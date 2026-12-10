@@ -14,7 +14,12 @@
 //! scrolling, which it knows; so a box of the text is placed with what was
 //! last seen and the scrolling since.
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
 use nsh_core::{
     keymap::Modifiers,
@@ -145,9 +150,6 @@ pub(crate) struct Hooks {
     pub(crate) outer: ElementRef,
     /// The rows' box.
     pub(crate) rows: ElementRef,
-    /// The text area's box (past the gutter) while the text wraps; with no
-    /// wrap it is the horizontal scroll view.
-    pub(crate) wrapped_text: ElementRef,
     place: Rc<RefCell<Option<Place>>>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
@@ -159,7 +161,6 @@ impl Hooks {
         Hooks {
             outer: element_ref(),
             rows: element_ref(),
-            wrapped_text: element_ref(),
             place: Rc::default(),
             placed: signal(0),
             hover: Rc::default(),
@@ -353,6 +354,16 @@ impl Ed {
             ed.scroll_y.get();
             ed.end_hover();
         });
+        // The horizontal scroll view is made or gone with the wrap, and starts
+        // at 0: what the signal last held does not carry over.
+        let ed = self.clone();
+        let first = Cell::new(true);
+        effect(move || {
+            ed.props.soft_wrap.get();
+            if !first.replace(false) {
+                ed.scroll_x.set(px(0.0));
+            }
+        });
         let ed = self.clone();
         let gutter = computed(move || {
             ed.text_rev.get();
@@ -374,15 +385,21 @@ impl Ed {
             let outer = ed.hooks.outer.measure();
             let rows = ed.hooks.rows.measure();
             let vertical = ed.vscroll.measure();
-            let horizontal = if wrap {
-                ed.hooks.wrapped_text.measure()
-            } else {
-                ed.hscroll.measure()
-            };
-            let (Some(outer), Some(rows), Some(vertical), Some(horizontal)) =
-                (outer.await, rows.await, vertical.await, horizontal.await)
+            // Wrapped text has no horizontal scroll view.
+            let horizontal = (!wrap).then(|| ed.hscroll.measure());
+            let (Some(outer), Some(rows), Some(vertical)) =
+                (outer.await, rows.await, vertical.await)
             else {
                 return;
+            };
+            let viewport_x = match horizontal {
+                Some(horizontal) => {
+                    let Some(horizontal) = horizontal.await else {
+                        return;
+                    };
+                    horizontal.page.x - outer.page.x
+                }
+                None => px(0.0),
             };
             // The rows' place in the editor is where the scroll views really
             // have them, so the scroll is the one that put them there: the
@@ -393,12 +410,17 @@ impl Ed {
             // can run ahead of the view (`set_scroll_offset`), so it is not
             // read here.
             let rows_in_editor = rows.page - outer.page;
-            let viewport = Point::new(horizontal.page.x, vertical.page.y) - outer.page;
+            let viewport = Point::new(viewport_x, vertical.page.y - outer.page.y);
             let content = Point::new(ed.rows_left.get_untracked(), ed.rows_top.get_untracked());
+            let mut scroll = viewport + content - rows_in_editor;
+            if wrap {
+                // The text does not scroll sideways.
+                scroll.x = px(0.0);
+            }
             *ed.hooks.place.borrow_mut() = Some(Place {
                 page: outer.page,
                 rows: rows_in_editor,
-                scroll: viewport + content - rows_in_editor,
+                scroll,
             });
             ed.hooks.placed.update(|n| *n += 1);
         });

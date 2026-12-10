@@ -2179,70 +2179,160 @@ fn triple_click_on_the_last_line_excludes_the_previous_newline() {
     see(&mut app, &value("alpha\nbeta\n"));
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct RestoredProps {
+    /// The editor starts with soft wrap on.
+    wrap: bool,
+    /// The offset the app sets after the first render.
+    offset_x: f32,
+    offset_y: f32,
+    /// Lines are long, so that the text scrolls sideways when it does not wrap.
+    long: bool,
+    /// The line whose box is read.
+    line: u32,
+}
+
+/// An editor of 400 × 300 with a wrap switch (`id:wrap`), and a button
+/// (`id:read`) that shows where the box of the first four characters of
+/// `line` is (`Box x y`).
+#[component]
+fn Restored(props: RestoredProps) -> impl IntoElement {
+    let box_at = signal(String::from("-"));
+    let wrap = signal(props.wrap);
+    let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        let Some(api) = ed.api::<EditorApi>() else {
+            return;
+        };
+        api.set_scroll_offset(point(px(props.offset_x), px(props.offset_y)));
+    });
+    let pad = if props.long {
+        " ".to_string() + &"x".repeat(150)
+    } else {
+        String::new()
+    };
+    let source = (0..300)
+        .map(|i| format!("line {i}{pad}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view()
+        .w(px(400.0))
+        .h(px(340.0))
+        .child(text(move || format!("Box {}", box_at.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("read")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                let line = nsh_base::EditorRange::new(
+                                    nsh_base::EditorPosition::new(props.line, 0),
+                                    nsh_base::EditorPosition::new(props.line, 4),
+                                );
+                                let at = api
+                                    .range_bounds(line)
+                                    .first()
+                                    .map_or((f32::NAN, f32::NAN), |b| {
+                                        (b.page_bounds.origin.x.0, b.page_bounds.origin.y.0)
+                                    });
+                                box_at.set(format!("{} {}", at.0, at.1));
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("wrap")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || wrap.update(|w| *w = !*w)),
+                ),
+        )
+        .child(
+            view().w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .default_value(source)
+                    .soft_wrap(move || wrap.get())
+                    .read_only(true)
+                    .size_full(),
+            ),
+        )
+}
+
+fn start_restored(props: RestoredProps) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(340.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Restored>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Box -").unwrap();
+    app
+}
+
+/// The first drawn row that starts with `text`, as (x, y) in the root view.
+fn row_at(app: &Headless, text: &str) -> Option<(f32, f32)> {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.starts_with(text))
+        })
+        .map(|n| (n.bounds.origin.x.0, n.bounds.origin.y.0))
+}
+
+/// The box that `id:read` shows.
+fn read_box(app: &mut Headless) -> (f32, f32) {
+    app.press("id:read").unwrap();
+    app.screen()
+        .texts()
+        .iter()
+        .find_map(|t| {
+            let (x, y) = t.trim().strip_prefix("Box ")?.split_once(' ')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        })
+        .expect("the box reads")
+}
+
+/// Presses `id:read` until the box is where the row `text` is drawn (the
+/// editor measures where it is after a layout), or fails after 5 seconds.
+fn box_meets_row(app: &mut Headless, text: &str) {
+    let mut last = String::new();
+    for _ in 0..50 {
+        if let Some(row) = row_at(app, text) {
+            let boxed = read_box(app);
+            if (boxed.0 - row.0).abs() < 1.0 && (boxed.1 - row.1).abs() < 1.0 {
+                return;
+            }
+            last = format!("the box is at {boxed:?}, the row is drawn at {row:?}");
+        }
+        app.wait(Duration::from_millis(100)).unwrap();
+    }
+    panic!("the box never met the row {text:?}: {last}");
+}
+
 /// A scroll offset the app sets as the editor opens, before its first
 /// layout, is where the editor's text is: a box of a line reads where the
 /// line is drawn once the editor shows it. The offset must not be read
 /// ahead of the scroll view that shows it.
 #[test]
 fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
-    #[component]
-    fn Restored() -> impl IntoElement {
-        let box_y = signal(String::from("-"));
-        let ed = component_ref::<Editor>();
-        nsh_core::element::after_render(move || {
-            let Some(api) = ed.api::<EditorApi>() else {
-                return;
-            };
-            api.set_scroll_offset(point(px(0.0), px(2400.0)));
-        });
-        let source = (0..300)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        view()
-            .w(px(400.0))
-            .h(px(340.0))
-            .child(text(move || format!("Box {}", box_y.get())))
-            .child(
-                view()
-                    .test_id("read")
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .on_press(move || {
-                        if let Some(api) = ed.api::<EditorApi>() {
-                            let line = nsh_base::EditorRange::new(
-                                nsh_base::EditorPosition::new(130, 0),
-                                nsh_base::EditorPosition::new(130, 4),
-                            );
-                            let at = api
-                                .range_bounds(line)
-                                .first()
-                                .map_or((f32::NAN, f32::NAN), |b| {
-                                    (b.page_bounds.origin.x.0, b.page_bounds.origin.y.0)
-                                });
-                            box_y.set(format!("{} {}", at.0, at.1));
-                        }
-                    }),
-            )
-            .child(
-                view().w(px(400.0)).h(px(300.0)).child(
-                    editor()
-                        .component_ref(&ed)
-                        .default_value(source)
-                        .read_only(true)
-                        .size_full(),
-                ),
-            )
-    }
-
-    let mut config = EngineConfig {
-        viewport: Size::new(px(400.0), px(340.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<Restored>(|| ()))
-    };
-    config.environment.os = Os::Linux;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.wait_for("text:Box -").unwrap();
+    let mut app = start_restored(RestoredProps {
+        wrap: false,
+        offset_x: 0.0,
+        offset_y: 2400.0,
+        long: false,
+        line: 130,
+    });
     // The restored offset is applied once the rows are laid out at it.
     app.wait_until("line 130 drawn", Duration::from_secs(5), |s| {
         s.layout_nodes()
@@ -2250,27 +2340,51 @@ fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
             .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "line 130"))
     })
     .unwrap();
-    app.press("id:read").unwrap();
-    let (boxed_x, boxed): (f32, f32) = app
-        .screen()
-        .texts()
-        .iter()
-        .find_map(|t| {
-            let (x, y) = t.trim().strip_prefix("Box ")?.split_once(' ')?;
-            Some((x.parse().ok()?, y.parse().ok()?))
-        })
-        .expect("the box reads");
-    // Line 130 is in view at the restored offset: its drawn row and its box
-    // are at the same place in the root view.
-    let drawn = row_top(&app, "line 130");
-    assert!(
-        (boxed - drawn).abs() < 1.0,
-        "the box is at {boxed}, the row is drawn at {drawn}"
-    );
+    box_meets_row(&mut app, "line 130");
     // And past the gutter: line numbers are on, so the text starts right of 0.
-    let drawn_x = row_left(&app, "line 130");
-    assert!(
-        drawn_x > 0.0 && (boxed_x - drawn_x).abs() < 1.0,
-        "the box is at x {boxed_x}, the row is drawn at x {drawn_x}"
-    );
+    assert!(row_left(&app, "line 130") > 0.0);
+}
+
+/// The same with soft wrap on.
+#[test]
+fn a_restored_scroll_offset_puts_the_text_boxes_where_the_wrapped_text_is() {
+    let mut app = start_restored(RestoredProps {
+        wrap: true,
+        offset_x: 0.0,
+        offset_y: 2400.0,
+        long: false,
+        line: 130,
+    });
+    app.wait_until("line 130 drawn", Duration::from_secs(5), |s| {
+        s.layout_nodes()
+            .iter()
+            .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "line 130"))
+    })
+    .unwrap();
+    box_meets_row(&mut app, "line 130");
+    assert!(row_left(&app, "line 130") > 0.0);
+}
+
+/// Text scrolled sideways, then wrapped: the text is back at the left, and
+/// the boxes follow it, not the scroll the editor had.
+#[test]
+fn turning_soft_wrap_on_after_a_sideways_scroll_keeps_the_text_boxes_on_the_text() {
+    let mut app = start_restored(RestoredProps {
+        wrap: false,
+        offset_x: 60.0,
+        offset_y: 0.0,
+        long: true,
+        line: 0,
+    });
+    app.wait_until("line 0 drawn", Duration::from_secs(5), |s| {
+        s.layout_nodes().iter().any(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.starts_with("line 0"))
+        })
+    })
+    .unwrap();
+    box_meets_row(&mut app, "line 0");
+    app.press("id:wrap").unwrap();
+    box_meets_row(&mut app, "line 0");
 }
