@@ -1374,10 +1374,12 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
 /// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)),
 /// taken as it is: no decode, at its own size; any thread.
 fn from_rgba(data: &ImageData) -> Result<Picture, String> {
-    let (width, height, rgba) = data.rgba().ok_or("not an RGBA image")?;
+    use nsh_platform_apple::rgba;
+
+    let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
-        let image = opaque_image(data).ok_or("cannot make a CGImage")?;
+    if rgba::is_opaque(pixels) {
+        let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::from_images(
             Arc::new([image]),
             Arc::new([0.0, 1.0]),
@@ -1385,84 +1387,16 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
             natural,
         ));
     }
-    if let Some(surface) = rgba_surface(width as usize, height as usize, rgba, true) {
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
         return Ok(Picture::from_surface(surface, natural));
     }
-    let image = premultiplied_image(width, height, rgba).ok_or("cannot make a CGImage")?;
+    let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
     Ok(Picture::from_images(
         Arc::new([image]),
         Arc::new([0.0, 1.0]),
         0.0,
         natural,
     ))
-}
-
-/// Keep the source alive until CoreGraphics releases its last reference.
-fn opaque_image(source: &ImageData) -> Option<CFRetained<CGImage>> {
-    let (width, height, rgba) = source.rgba()?;
-    use std::{ffi::c_void, ptr::NonNull};
-
-    use objc2_core_graphics::{
-        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImageAlphaInfo,
-        CGImageByteOrderInfo, kCGColorSpaceSRGB,
-    };
-
-    unsafe extern "C-unwind" fn release(info: *mut c_void, _: NonNull<c_void>, _: usize) {
-        // SAFETY: `info` is the Box transferred to this provider below,
-        // and CoreGraphics calls this exactly once when it releases it.
-        drop(unsafe { Box::from_raw(info.cast::<ImageData>()) });
-    }
-
-    // SAFETY: a constant of CoreGraphics.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
-    let owner = Box::into_raw(Box::new(source.clone()));
-    // SAFETY: ImageData shares the immutable pixels with `source`. The
-    // provider owns that clone, so the bytes outlive all its readers.
-    let provider = unsafe {
-        CGDataProvider::with_data(
-            owner.cast(),
-            rgba.as_ptr().cast(),
-            rgba.len(),
-            Some(release),
-        )
-    };
-    let Some(provider) = provider else {
-        // SAFETY: no provider was created to take ownership of the Box.
-        drop(unsafe { Box::from_raw(owner) });
-        return None;
-    };
-    // SAFETY: ImageData validates the dimensions and buffer length. The
-    // image retains the provider; null decode uses the default mapping.
-    unsafe {
-        CGImage::new(
-            width as usize,
-            height as usize,
-            8,
-            32,
-            width as usize * 4,
-            Some(&space),
-            CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0 | CGImageByteOrderInfo::Order32Big.0),
-            Some(&provider),
-            std::ptr::null(),
-            true,
-            CGColorRenderingIntent::RenderingIntentDefault,
-        )
-    }
-}
-
-fn premultiplied_image(width: u32, height: u32, rgba: &[u8]) -> Option<CFRetained<CGImage>> {
-    let mut pixels = rgba.to_vec();
-    for px in pixels.as_chunks_mut::<4>().0 {
-        let a = u16::from(px[3]);
-        for c in &mut px[..3] {
-            *c = ((u16::from(*c) * a + 127) / 255) as u8;
-        }
-    }
-    let mut raster = nsh_core::svg::Raster::default();
-    raster.width = width;
-    raster.height = height;
-    raster.pixels = pixels;
-    rgba_image(&raster)
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -2347,8 +2281,12 @@ mod tests {
         for _ in 0..30 {
             let start = Instant::now();
             let image = if baseline {
-                premultiplied_image(width, height, std::hint::black_box(data.rgba().unwrap().2))
-                    .unwrap()
+                nsh_platform_apple::rgba::premultiplied_image(
+                    width,
+                    height,
+                    std::hint::black_box(data.rgba().unwrap().2),
+                )
+                .unwrap()
             } else {
                 from_rgba(std::hint::black_box(&data))
                     .unwrap()

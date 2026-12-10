@@ -254,7 +254,10 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
-                let transient_flags = i32::from(
+                // Which of the source (1) and the placeholder (2) are pixel
+                // buffers, which `Images.java` copies into a bitmap rather
+                // than decodes (`Native.pixels`).
+                let pixel_flags = i32::from(
                     source
                         .as_ref()
                         .and_then(|s| s.data.as_ref())
@@ -293,7 +296,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
-                e.int(transient_flags);
+                e.int(pixel_flags);
             }
             MountItem::ScrollConfig {
                 id,

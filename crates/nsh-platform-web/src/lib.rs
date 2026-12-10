@@ -1514,7 +1514,17 @@ fn flush() {
                         if let Some(data) = &source.data
                             && app.inline_images.register(source)
                         {
-                            ffi::image_bytes(&source.uri, data);
+                            match data.rgba() {
+                                // An `<img>` shows files only: a pixel
+                                // buffer goes as a PNG made for the hand-over
+                                // and dropped after it, not kept with the
+                                // pixels.
+                                Some((width, height, pixels)) => ffi::image_bytes(
+                                    &source.uri,
+                                    &nsh_core::image::rgba_png(width, height, pixels),
+                                ),
+                                None => ffi::image_bytes(&source.uri, data),
+                            }
                         }
                     }
                 }

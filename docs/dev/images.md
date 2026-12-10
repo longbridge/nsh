@@ -193,10 +193,12 @@
   its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
   transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
   back to bitmap storage if surface allocation fails).
-  The other backends copy into their own format; every other path
-  reading `ImageData::bytes()` (iOS's `NSData`, Android's `Native.imageBytes`, the web's `image_bytes`, `getSize`)
-  gets an uncompressed PNG (stored deflate blocks) built once on first use. Old frames leave the caches as any
-  unshown source does (L3 never keeps in-memory bytes; L4 entries without a lease are evicted).
+  iOS makes its images the same way (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
+  pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
+  image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
+  only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
+  format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
+  any unshown source does.
 - **Picked images** (`nsh`'s `Picker`, `nsh_core::picker`): `Picker.pickImages` sends the root `Command::PickImages` with a
   `PickRequest` checked in Rust (`limit`: 1 for a single pick, at most `MAX_PICKED` = 100; `max_dimension`, `quality`
   as a `Percentage`, `PickFormat::Compatible` / `Current`); the `picker` capability gates it (denied: `[]` and a log

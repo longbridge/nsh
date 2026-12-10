@@ -47,7 +47,7 @@ public final class ImageBudgetRegression extends Instrumentation {
         setLimit(1 << 20);
 
         String a = "asset:/a.png", b = "asset:/b.png";
-        Images.Image first = load(loader, a, true);
+        Images.Image first = load(loader, a);
         int cost = ((Bitmap) first.content).getAllocationByteCount();
         require(used() == cost, "one decode should charge its allocation size");
         ImageBox[] views = new ImageBox[2];
@@ -58,7 +58,7 @@ public final class ImageBudgetRegression extends Instrumentation {
                 views[i].setImage(first, 0);
             }
         });
-        Images.Image second = load(loader, b, true);
+        Images.Image second = load(loader, b);
         require(used() == 2L * cost, "two images, including one displayed twice");
         setLimit(cost);
         onUi(() -> {
@@ -75,13 +75,13 @@ public final class ImageBudgetRegression extends Instrumentation {
         require(used() == cost, "idle image is reusable while it fits");
         Native.trimCaches();
         require(used() == 0, "clear releases the last idle bitmap");
-        Images.Image reloaded = load(loader, b, true);
+        Images.Image reloaded = load(loader, b);
         require(reloaded != second, "evicted image decodes again");
 
         // At a zero limit, both sides of a cross-fade may temporarily exceed the budget.
         onUi(() -> views[0].setImage(reloaded, 0));
         setLimit(0);
-        load(loader, a, true, views[0]);
+        load(loader, a, views[0]);
         require(used() == 2L * cost, "both sides of the fade are leased");
         android.os.SystemClock.sleep(5);
         onUi(() -> views[0].draw(new Canvas(pixels)));
@@ -90,8 +90,8 @@ public final class ImageBudgetRegression extends Instrumentation {
         require(used() == 0, "oversize entry leaves with its last view");
 
         setLimit(2 * cost);
-        Images.Image warm = load(loader, a, true);
-        load(loader, b, true);
+        Images.Image warm = load(loader, a);
+        load(loader, b);
         onUi(() -> require(lookup(loader, a) == warm, "hit refreshes the older image"));
         cacheDrawing(cost);
         onUi(() -> {
@@ -105,9 +105,41 @@ public final class ImageBudgetRegression extends Instrumentation {
         setLimit(2 * cost);
         checkPoster(loader, b, cost);
         setLimit(1 << 20);
-        load(loader, a, false);
-        require(used() == 0, "a transient request does not populate the reusable cache");
+        checkPixels(loader);
         return cost;
+    }
+
+    /** A pixel buffer is copied into a bitmap at its own size, not decoded, and kept for the views that show it next. */
+    private void checkPixels(Images loader) throws Exception {
+        String uri = "data:image/png;nsh-key=00000000000000000000000000000001";
+        loader.pixels = new Images.Pixels() {
+            @Override
+            public boolean size(long handle, String source, int[] size) {
+                size[0] = 32;
+                size[1] = 8;
+                return source.equals(uri);
+            }
+
+            @Override
+            public boolean fill(long handle, String source, Bitmap bitmap, int sample) {
+                if (sample != 1 || bitmap.getWidth() != 32 || bitmap.getHeight() != 8) return false;
+                bitmap.eraseColor(Color.BLUE);
+                return true;
+            }
+        };
+        Images.Image copied = load(loader, uri, null, 16, true);
+        require(copied.width == 32 && copied.height == 8, "a pixel buffer keeps its size");
+        require(((Bitmap) copied.content).getPixel(31, 7) == Color.BLUE, "the bitmap holds the buffer's pixels");
+        require(used() == ((Bitmap) copied.content).getAllocationByteCount(), "a pixel buffer's bitmap is cached");
+        onUi(() -> {
+            Images.Callback unused = (image, error) -> {};
+            require(loader.request(uri, 64, 0, 0, 0, true, unused) == copied, "every view size shares the bitmap");
+            Native.trimCaches();
+        });
+        require(used() == 0, "clear releases the idle pixel buffer bitmap");
+        require(Images.pixelSample(4096, 4096) == 1, "a buffer a bitmap can hold is kept whole");
+        require(Images.pixelSample(10000, 10) == 2, "a side past the largest bitmap halves");
+        require(Images.pixelSample(5000, 5000) == 2, "a buffer past the largest bitmap halves");
     }
 
     private static byte[] words(int... words) {
@@ -118,8 +150,8 @@ public final class ImageBudgetRegression extends Instrumentation {
 
     private void checkCanvas(Images loader, String uri, int cost) throws Exception {
         // Canvases ask for the natural size (0), separately from a view's sized variant.
-        load(loader, uri, true, null, 0);
-        load(loader, uri, true);
+        load(loader, uri, null, 0);
+        load(loader, uri);
         require(used() == 2L * cost, "decode sizes have separate entries");
         onUi(() -> {
             NshView host = new NshView(getTargetContext());
@@ -140,7 +172,7 @@ public final class ImageBudgetRegression extends Instrumentation {
     }
 
     private void checkPoster(Images loader, String uri, int cost) throws Exception {
-        load(loader, uri, true);
+        load(loader, uri);
         onUi(() -> {
             NshView host = new NshView(getTargetContext());
             try {
@@ -165,15 +197,19 @@ public final class ImageBudgetRegression extends Instrumentation {
         return hit;
     }
 
-    private Images.Image load(Images loader, String uri, boolean cacheable) throws Exception {
-        return load(loader, uri, cacheable, null);
+    private Images.Image load(Images loader, String uri) throws Exception {
+        return load(loader, uri, null);
     }
 
-    private Images.Image load(Images loader, String uri, boolean cacheable, ImageBox view) throws Exception {
-        return load(loader, uri, cacheable, view, 16);
+    private Images.Image load(Images loader, String uri, ImageBox view) throws Exception {
+        return load(loader, uri, view, 16);
     }
 
-    private Images.Image load(Images loader, String uri, boolean cacheable, ImageBox view, int maxPx) throws Exception {
+    private Images.Image load(Images loader, String uri, ImageBox view, int maxPx) throws Exception {
+        return load(loader, uri, view, maxPx, false);
+    }
+
+    private Images.Image load(Images loader, String uri, ImageBox view, int maxPx, boolean pixels) throws Exception {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Images.Image> result = new AtomicReference<>();
         AtomicReference<String> failure = new AtomicReference<>();
@@ -184,7 +220,7 @@ public final class ImageBudgetRegression extends Instrumentation {
                 failure.set(error);
                 done.countDown();
             };
-            Images.Image hit = loader.request(uri, maxPx, 0, cacheable, cb);
+            Images.Image hit = loader.request(uri, maxPx, 0, 0, 0, pixels, cb);
             if (hit != null) cb.done(hit, null);
         });
         require(done.await(10, TimeUnit.SECONDS), "decode timed out");

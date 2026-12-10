@@ -13,12 +13,15 @@ use std::{
 
 use jni::{
     JNIEnv,
-    objects::{GlobalRef, JByteArray, JClass, JFloatArray, JObject, JObjectArray, JString, JValue},
+    objects::{
+        GlobalRef, JByteArray, JClass, JFloatArray, JIntArray, JObject, JObjectArray, JString,
+        JValue,
+    },
     signature::{Primitive, ReturnType},
     sys::{jboolean, jfloat, jfloatArray, jint, jlong},
 };
 use nsh_core::{
-    EventKind, EventPayload, MountBatch, MountItem, NodeId, PayloadValue, Points, Size,
+    EventKind, EventPayload, ImageData, MountBatch, MountItem, NodeId, PayloadValue, Points, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
     platform::{Network, NetworkKind},
@@ -54,6 +57,11 @@ pub(crate) struct Host {
     /// Animation items of submitted batches, by batch number, applied on the
     /// UI thread once Java has applied that batch.
     animation_queue: Mutex<VecDeque<(u64, Vec<MountItem>)>>,
+    /// The pixel buffers whose last source went as batches were submitted,
+    /// by batch number: their bitmaps leave the decoded image cache on the
+    /// UI thread once Java has applied that batch, after the last view that
+    /// showed them let go ([`crate::image_cache::forget_pixels`]).
+    gone_pixels: Mutex<VecDeque<(u64, Vec<Arc<str>>)>>,
     /// Functions the app runs on the UI thread
     /// ([`MountSink::run_on_main_thread`]), until Java's post runs them.
     main_thread_tasks: Mutex<VecDeque<nsh_engine::MainThreadTask>>,
@@ -87,9 +95,10 @@ pub(crate) struct Host {
     /// Font files the embedding app registers (`NshView.registerFont`),
     /// applied to the running app and to every app loaded later.
     fonts: Mutex<Vec<Vec<u8>>>,
-    /// The bytes of the in-memory images (`data:` URIs, blobs) the app
-    /// shows, by URI, for `Images.java` (`Native.imageBytes`).
-    inline_images: Mutex<nsh_core::image::InlineImages>,
+    /// The bytes of the in-memory images (`data:` URIs, blobs, pixel
+    /// buffers) the app shows, by URI, for `Images.java`
+    /// (`Native.imageBytes`, `Native.pixels`).
+    inline_images: Mutex<InlineSources>,
     /// Where loaded apps keep their caches (`NshView.setCacheOptions`).
     cache: Mutex<nsh_engine::CacheOptions>,
     /// What [`nsh_engine::CacheLocation::System`] is here: `nsh` in the
@@ -416,11 +425,21 @@ impl Host {
     }
 }
 
+/// The in-memory images the app shows, by URI.
+#[derive(Default)]
+struct InlineSources {
+    images: nsh_core::image::InlineImages,
+    /// Which of them are pixel buffers: a pixel buffer's URI is its own and
+    /// never comes back, so its bitmaps go when it does.
+    pixels: rustc_hash::FxHashSet<Arc<str>>,
+}
+
 /// Makes the bytes of the in-memory images `batch` shows (`data:` URIs,
-/// blobs) reachable by their URI for `Images.java`, and forgets those no
-/// view's source holds any more.
-fn register_inline_images(host: &Host, batch: &MountBatch) {
-    let mut images = None;
+/// blobs, pixel buffers) reachable by their URI for `Images.java`, and
+/// forgets those no view's source holds any more: returns the pixel buffers
+/// among them.
+fn register_inline_images(host: &Host, batch: &MountBatch) -> Vec<Arc<str>> {
+    let mut inline = None;
     for item in &batch.items {
         let MountItem::Image {
             source, options, ..
@@ -429,16 +448,23 @@ fn register_inline_images(host: &Host, batch: &MountBatch) {
             continue;
         };
         for source in source.iter().chain(&options.placeholder) {
-            if source.data.is_some() {
-                images
-                    .get_or_insert_with(|| host.inline_images.lock().expect("inline images"))
-                    .register(source);
+            let Some(data) = &source.data else { continue };
+            let inline =
+                inline.get_or_insert_with(|| host.inline_images.lock().expect("inline images"));
+            if inline.images.register(source) && data.rgba().is_some() {
+                inline.pixels.insert(source.uri.clone());
             }
         }
     }
-    if let Some(mut images) = images {
-        images.prune();
-    }
+    let Some(mut inline) = inline else {
+        return Vec::new();
+    };
+    let InlineSources { images, pixels } = &mut *inline;
+    images
+        .prune()
+        .into_iter()
+        .filter(|uri| pixels.remove(uri))
+        .collect()
 }
 
 /// Hands commits to the UI thread: one `NshView.submit(bytes, objects, seq)`
@@ -452,8 +478,14 @@ impl MountSink for Sink {
         if let Some(model) = &*host.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.apply(&batch);
         }
-        register_inline_images(host, &batch);
+        let gone_pixels = register_inline_images(host, &batch);
         let seq = host.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if !gone_pixels.is_empty() {
+            host.gone_pixels
+                .lock()
+                .expect("gone pixels")
+                .push_back((seq, gone_pixels));
+        }
         crate::component::extract_batch_steps(host, seq, &mut batch);
         let mut encoded = encode::encode(batch, self.1);
         if let Some(keymap) = encoded.keymap.take() {
@@ -690,6 +722,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             ..Environment::default()
         }),
         animation_queue: Mutex::new(VecDeque::new()),
+        gone_pixels: Mutex::new(VecDeque::new()),
         main_thread_tasks: Mutex::new(VecDeque::new()),
         seq: AtomicU64::new(0),
         ui: Mutex::new(UiAnimation::default()),
@@ -1150,7 +1183,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
         return JByteArray::default();
     };
     let uri = String::from(uri);
-    let held = host.inline_images.lock().expect("inline images").get(&uri);
+    let held = host
+        .inline_images
+        .lock()
+        .expect("inline images")
+        .images
+        .get(&uri);
     // A held image's bytes go to Java as they are, not through a copy.
     let decoded;
     let bytes = match &held {
@@ -1165,6 +1203,64 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
     };
     env.byte_array_from_slice(bytes)
         .unwrap_or_else(|_| JByteArray::default())
+}
+
+/// The pixel buffer `uri` (`ImageSrc::rgba`), while a view's source holds
+/// it.
+fn held_pixels(env: &mut JNIEnv<'_>, handle: jlong, uri: &JString<'_>) -> Option<ImageData> {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let uri = String::from(env.get_string(uri).ok()?);
+    let held = host
+        .inline_images
+        .lock()
+        .expect("inline images")
+        .images
+        .get(&uri)?;
+    held.rgba().is_some().then_some(held)
+}
+
+/// `Native.pixelSize(handle, uri, size)`: the width and height of the pixel
+/// buffer `uri` a view shows, into `size`; false when no source holds it
+/// any more. Called on the image threads.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_pixelSize<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    uri: JString<'local>,
+    size: JIntArray<'local>,
+) -> jboolean {
+    let Some((width, height, _)) = held_pixels(&mut env, handle, &uri)
+        .as_ref()
+        .and_then(ImageData::rgba)
+    else {
+        return 0;
+    };
+    let side = |n: u32| n.min(i32::MAX as u32) as i32;
+    env.set_int_array_region(&size, 0, &[side(width), side(height)])
+        .is_ok()
+        .into()
+}
+
+/// `Native.pixels(handle, uri, bitmap, sample)`: writes the pixel buffer
+/// `uri` into `bitmap` (`ARGB_8888`, the buffer's size over `sample`),
+/// premultiplied, each `sample` × `sample` block one pixel; false when no
+/// source holds it any more or the bitmap does not fit it. Called on the
+/// image threads.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_pixels<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    uri: JString<'local>,
+    bitmap: JObject<'local>,
+    sample: jint,
+) -> jboolean {
+    let Some(data) = held_pixels(&mut env, handle, &uri) else {
+        return 0;
+    };
+    crate::pixels::fill(&env, &bitmap, &data, sample.max(1) as u32).into()
 }
 
 /// `Native.trimCaches()`: the app is in the background or the system runs
@@ -1195,6 +1291,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     drop(host.dev.lock().expect("dev").take());
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
+    // The surface's pixel buffers go with it.
+    let shown = std::mem::take(&mut host.inline_images.lock().expect("inline images").pixels);
+    let gone = std::mem::take(&mut *host.gone_pixels.lock().expect("gone pixels"));
+    for uri in shown
+        .into_iter()
+        .chain(gone.into_iter().flat_map(|(_, uris)| uris))
+    {
+        crate::image_cache::forget_pixels(&uri);
+    }
     crate::component::destroy_surface(&mut env, &host);
 }
 
@@ -2322,6 +2427,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_afterBatch(
         let mut queue = host.animation_queue.lock().expect("queue");
         while queue.front().is_some_and(|(s, _)| *s <= seq as u64) {
             items.extend(queue.pop_front().expect("front").1);
+        }
+    }
+    // The batch let go of these pixel buffers' views: nothing asks for
+    // their bitmaps again (each buffer's URI is its own).
+    loop {
+        let gone = {
+            let mut queue = host.gone_pixels.lock().expect("gone pixels");
+            match queue.front().is_some_and(|(s, _)| *s <= seq as u64) {
+                true => queue.pop_front().map(|(_, uris)| uris),
+                false => None,
+            }
+        };
+        let Some(gone) = gone else { break };
+        for uri in gone {
+            crate::image_cache::forget_pixels(&uri);
         }
     }
     let mut anim_updates = Vec::new();
