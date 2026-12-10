@@ -253,7 +253,10 @@
   `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen
   readers and `text_without_attachments` leave the glue out with the padding (`AttributedText::is_padding_glue`:
   a word joiner beside an empty attachment, which macOS's link elements also skip when they map VoiceOver's label
-  offsets back into the text).
+  offsets back into the text). The web isolates exactly these joiners as zero-width atoms and leaves them out of its
+  DOM runs (browser copy, search and selection therefore leave them out too) while hit offsets stay those of the
+  laid-out text; its wide-word splitting counts the glued padding, and its last-resort cuts cross no attachment or
+  U+2060.
 - **Baseline shift**: `verticalAlign` on a nested `<Text>` moves its characters off its parent's baseline, as CSS
   shifts an inline box: `sub` and `super` (a fifth or a third of the parent's font size and a point, rounded down
   to whole points, Blink's and WebKit's offsets), a length in points (`4`, `"0.25rem"`, negative lowers) or a
