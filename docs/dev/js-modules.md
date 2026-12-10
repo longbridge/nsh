@@ -225,7 +225,9 @@ and `crypto` globals. On the web, `path` uses POSIX separators and a virtual `/`
 published together at one version and pinned exactly (`=0.14.2`), with no git dependency or patch. `standard/declarations.rs` projects their actual exports from checksummed upstream assets in
 `crates/nsh-js/third_party/llrt-types`. `zlib` bounds each decompression (64 MiB, or the heap limit when smaller). NSH's WHATWG constructors (URL, Blob, streams, events)
 keep their identity. `console` declares the global `console`'s type next to its implementation. The
-declared interfaces define the API: Node-shaped subsets compatible with gpui-shell's, not Node.js itself; where
+declared interfaces define the API: basic capabilities for the TSX layer, compatible with gpui-shell's, whose
+names follow Node.js where that is familiar, not a Node.js compatibility layer (`CONTRIBUTING.md`, "NSH and the
+JavaScript ecosystem"): a gap against Node.js is no reason to add an API; where
 they differ (a symlink `exists`, listeners get the payload only, `Stats`' methods are on its prototype, the child
 environment and `cwd` rules), `website/modules/standard-modules.md` says so.
 

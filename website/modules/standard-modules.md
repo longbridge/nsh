@@ -1,10 +1,10 @@
 ---
 title: Standard modules
-description: "Eleven Node-shaped standard modules: pinned LLRT utilities and capability-checked files, processes and networking."
+description: "Eleven standard modules for the TSX layer: pinned LLRT utilities and capability-checked files, processes and networking."
 order: 14.5
 ---
 
-Native Shell provides eleven standard modules for TSX, imported by their bare names (Rust code uses Rust's own libraries: [From Rust](#from-rust)): Node-shaped APIs compatible with gpui-shell's, running in the app's VM on NSH's native runtime, with their capabilities checked in Rust. Their TypeScript declarations in `.nsh/types` are generated from the same specs as the modules, so what the types show is what the runtime exports.
+Native Shell provides eleven standard modules for TSX, imported by their bare names (Rust code uses Rust's own libraries: [From Rust](#from-rust)). They give the TSX layer basic capabilities on top of JavaScript, running in the app's VM on NSH's native runtime, with their capabilities checked in Rust. Some names and shapes follow Node.js because they are familiar, but they are not a Node.js compatibility layer: they cover what apps need, and NSH does not add APIs so that Node packages run unchanged. Their TypeScript declarations in `.nsh/types` are generated from the same specs as the modules, so what the types show is what the runtime exports.
 
 | Module | Exports |
 |---|---|
