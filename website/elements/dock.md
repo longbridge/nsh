@@ -329,7 +329,8 @@ pane becomes a bottom sheet:
   a panel of another group makes that group the one shown.
 - The left and right docks are drawers over the center from their edge, as wide as the dock, and the bottom dock is a
   sheet as tall as the dock. One shows at a time, when the app presents it (`toggleDock`, `setDockOpen`, which
-  dismiss the other); it slides in and out, and a press on its backdrop, Escape or back dismiss it. Entering the
+  dismiss the other); it slides in and out inside the area's own frame (a narrow pane beside a sidebar leaves the
+  sidebar alone), and a press on its backdrop, Escape or back dismiss it. Entering the
   compact presentation shows none.
 - A tab dragged (a finger after a long press, a pointer at once) moves within the tab bar to reorder it.
 
