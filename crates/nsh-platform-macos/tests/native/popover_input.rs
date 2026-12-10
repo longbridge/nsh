@@ -13,14 +13,18 @@
 //! the main window's field editor until its overlay moves to the panel.
 //! AppKit begins its editing again there, with the panel's field editor
 //! and its whole text selected, and leaves the window's editor in no
-//! window. The focus went to that detached editor, so the keyboard stayed
-//! with the main window and typing reached nothing (#5397). The field
-//! keeps the focus, its caret and the keyboard in the panel.
+//! window. The focus went to that detached editor: the panel never held
+//! the window's focus, so the keyboard stayed with the main window and
+//! typing reached nothing, and `dismiss_keyboard()` found no field editing
+//! (#5397). The field keeps the focus, its caret and the keyboard in the
+//! panel. A process started from a terminal may never be the active app
+//! (activation is cooperative), so the key window is checked only when it
+//! is; the focus the panel holds shows in `dismiss_keyboard()` either way.
 
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -32,7 +36,7 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
-        NSEventType, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+        NSEventType, NSResponder, NSTextField, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
 };
@@ -91,6 +95,10 @@ fn Entering() -> impl IntoElement {
 static FIND_OPEN: AtomicBool = AtomicBool::new(false);
 /// The focused popover's field as last changed.
 static FIND_TEXT: Mutex<String> = Mutex::new(String::new());
+/// The page calls `dismiss_keyboard()` next.
+static DISMISS: AtomicBool = AtomicBool::new(false);
+/// The blurs the focused popover's field reported.
+static FIND_BLURS: AtomicUsize = AtomicUsize::new(0);
 
 /// A popover the test opens, whose field the app focuses as it opens.
 #[component]
@@ -101,6 +109,9 @@ fn Focused() -> impl IntoElement {
         let next = FIND_OPEN.load(Ordering::SeqCst);
         if open.get_untracked() != next {
             open.set(next);
+        }
+        if DISMISS.swap(false, Ordering::SeqCst) {
+            dismiss_keyboard();
         }
     });
     view().size_full().p(px(20.0)).justify_end().child(
@@ -118,7 +129,10 @@ fn Focused() -> impl IntoElement {
                         .w(px(200.0))
                         .h(px(30.0))
                         .p(px(6.0))
-                        .on_change(|text: &str| *FIND_TEXT.lock().unwrap() = text.to_owned()),
+                        .on_change(|text: &str| *FIND_TEXT.lock().unwrap() = text.to_owned())
+                        .on_blur(|| {
+                            FIND_BLURS.fetch_add(1, Ordering::SeqCst);
+                        }),
                 ),
             ),
     )
@@ -282,12 +296,11 @@ fn check(case: &str, failures: &mut Vec<String>) {
     }
 }
 
-/// Types `chars` (virtual key `code`) as the keyboard does: to the key
-/// window.
-fn type_key(chars: &str, code: u16) -> Result<(), String> {
+/// Types `g` into `window`: through the application while it is the key
+/// window (as the keyboard does), else to the window itself.
+fn type_g(window: &NSWindow) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let window = app.keyWindow().ok_or("no key window")?;
-    let s = NSString::from_str(chars);
+    let s = NSString::from_str("g");
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             kind,
@@ -299,19 +312,38 @@ fn type_key(chars: &str, code: u16) -> Result<(), String> {
             &s,
             &s,
             false,
-            code,
+            5,
         )
-        .ok_or("no key event")?;
-        app.sendEvent(&event);
+        .expect("a key event");
+        if window.isKeyWindow() {
+            app.sendEvent(&event);
+        } else {
+            window.sendEvent(&event);
+        }
     }
-    Ok(())
+}
+
+/// Runs the app until `done` holds, for at most two seconds; whether it
+/// did.
+fn within(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        pump(10);
+    }
+    true
 }
 
 /// Opens the focused popover: its field edits in the panel with the caret
-/// at the end, and a typed key reaches it.
-fn check_focused(round: u32, failures: &mut Vec<String>) {
+/// at the end, the panel holds the window's focus (the keyboard, when the
+/// app is active), a typed key reaches the field and `dismiss_keyboard()`
+/// ends its editing.
+fn check_focused(round: u32, main: &NSWindow, failures: &mut Vec<String>) {
     let case = format!("focused popup, opening {round}");
     FIND_TEXT.lock().unwrap().clear();
+    FIND_BLURS.store(0, Ordering::SeqCst);
     FIND_OPEN.store(true, Ordering::SeqCst);
     until(&format!("{case}: the input"), || {
         view_with_id("find").is_some_and(|v| v.frame().size.width > 0.0)
@@ -320,32 +352,55 @@ fn check_focused(round: u32, failures: &mut Vec<String>) {
     pump(300);
     let input = view_with_id("find").expect("the input view");
     let field = editor().expect("the editor");
-    if field.currentEditor().is_none() {
-        failures.push(format!("{case}: the field is not edited"));
+    let panel = input.window().expect("the popup's window");
+    if &*panel == main {
+        failures.push(format!("{case}: the popup is not in a panel"));
+        return;
     }
-    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let key = app.keyWindow();
-    if key.is_none() || key != input.window() {
+    // The panel edits the field with its own field editor.
+    let editing = field.currentEditor();
+    let first = panel.firstResponder();
+    let edits_in_panel = editing.as_ref().is_some_and(|e| {
+        e.window().as_deref() == Some(&*panel)
+            && first
+                .as_deref()
+                .is_some_and(|r| std::ptr::eq::<NSResponder>(r, &****e))
+    });
+    if !edits_in_panel {
+        failures.push(format!("{case}: the field is not edited in the panel"));
+    }
+    // The main window keeps no responder outside every window.
+    if let Some(r) = main.firstResponder()
+        && let Some(v) = r.downcast_ref::<NSView>()
+        && v.window().is_none()
+    {
         failures.push(format!(
-            "{case}: the popup's window does not have the keyboard (the key window is {:?})",
-            key.map(|w| w.title().to_string())
+            "{case}: the main window's first responder is in no window"
         ));
     }
-    match type_key("g", 5) {
-        Ok(()) => {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while FIND_TEXT.lock().unwrap().as_str() != "Findg" && Instant::now() < deadline {
-                pump(10);
-            }
-            let text = FIND_TEXT.lock().unwrap().clone();
-            if text != "Findg" {
-                failures.push(format!(
-                    "{case}: typing `g` made `{text}` (the field holds `{}`), not `Findg`",
-                    field.stringValue()
-                ));
-            }
-        }
-        Err(e) => failures.push(format!("{case}: {e}")),
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    if app.isActive() && !panel.isKeyWindow() {
+        failures.push(format!(
+            "{case}: the app is active but the popup's panel is not the key window"
+        ));
+    }
+    // Typed at the end of the text, not over a selection of all of it.
+    type_g(&panel);
+    if !within(|| FIND_TEXT.lock().unwrap().as_str() == "Findg") {
+        failures.push(format!(
+            "{case}: typing `g` made `{}` (the field holds `{}`), not `Findg`",
+            FIND_TEXT.lock().unwrap(),
+            field.stringValue()
+        ));
+    }
+    // `dismiss_keyboard()` ends the editing the window's focus holds.
+    DISMISS.store(true, Ordering::SeqCst);
+    if !within(|| field.currentEditor().is_none() && FIND_BLURS.load(Ordering::SeqCst) == 1) {
+        failures.push(format!(
+            "{case}: `dismiss_keyboard()` did not end the field's editing (edited: {}, blurs: {})",
+            field.currentEditor().is_some(),
+            FIND_BLURS.load(Ordering::SeqCst)
+        ));
     }
     FIND_OPEN.store(false, Ordering::SeqCst);
     until(&format!("{case}: closing"), || {
@@ -394,7 +449,7 @@ pub(super) fn run() {
     surface.load(platform::App::Rust(platform::Root::of::<Focused>()));
     pump(100);
     for round in 1..=2 {
-        check_focused(round, &mut failures);
+        check_focused(round, &window, &mut failures);
     }
 
     surface.stop();
