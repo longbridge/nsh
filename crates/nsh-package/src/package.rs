@@ -157,6 +157,37 @@ fn check_path(path: &str) -> Result<(), Error> {
     }
 }
 
+/// Checks the names of the assets in `files`: each a valid path, and no two
+/// that land on the same place when written under one directory (the same
+/// path twice, or a path that is a directory of another: the later write
+/// would replace the earlier file, or fail).
+fn check_assets(files: &[FileEntry]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for file in files {
+        if file.known_kind() != Some(FileKind::Asset) {
+            continue;
+        }
+        check_path(&file.path)?;
+        if !seen.insert(file.path.as_str()) {
+            return Err(Error::Format(format!(
+                "duplicate file path `{}`",
+                file.path
+            )));
+        }
+    }
+    for path in &seen {
+        for (at, _) in path.match_indices('/') {
+            if seen.contains(&path[..at]) {
+                return Err(Error::Format(format!(
+                    "file path `{}` is a directory of `{path}`",
+                    &path[..at]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks that app id `id` is one path segment: devices name directories
 /// with it (`<assets>/<id>/`, the app's data), so a separator, a `:` (a
 /// drive or an NTFS stream on Windows), `.` or `..` would reach outside
@@ -208,6 +239,7 @@ pub fn build(
 pub fn resign(bytes: &[u8], key: &SecretKey, certificate: &Certificate) -> Result<Vec<u8>, Error> {
     let (header, data_start, signed) = self_signed(bytes)?;
     check_tiling(&header, data_start, signed)?;
+    check_assets(&header.files)?;
     for file in &header.files {
         file_data(bytes, data_start, signed, file)?;
     }
@@ -264,7 +296,6 @@ fn assemble(
         blobs.push(("bundle.js.map".into(), FileKind::SourceMap, map.as_bytes()));
     }
     for (path, bytes) in &contents.assets {
-        check_path(path)?;
         blobs.push((path.clone(), FileKind::Asset, bytes));
     }
     let mut files = Vec::with_capacity(blobs.len());
@@ -280,6 +311,7 @@ fn assemble(
         });
         offset += data.len() as u64;
     }
+    check_assets(&files)?;
     let header = Header {
         app: contents.app.clone(),
         capabilities: contents.capabilities.clone(),
@@ -517,6 +549,7 @@ pub(crate) fn open(
         });
     }
     check_tiling(&header, data_start, signed)?;
+    check_assets(&header.files)?;
     let mut package = VerifiedPackage {
         app: header.app.clone(),
         capabilities: header.capabilities.clone(),
@@ -553,7 +586,6 @@ pub(crate) fn open(
             FileKind::Bytecode => {}
             FileKind::SourceMap => package.source_map = String::from_utf8(data.to_vec()).ok(),
             FileKind::Asset => {
-                check_path(&file.path)?;
                 package.assets.push((file.path.clone(), data.to_vec()));
             }
         }
@@ -860,6 +892,70 @@ mod tests {
         assert!(package.bytecode().is_none());
         assert_eq!(package.source, "1");
         assert_eq!(package.ignored, ["file `bundle.nshc`"]);
+    }
+
+    /// Assets are written under one directory: two that land on the same
+    /// place (the same path, or a file that is another's directory) are
+    /// refused when building, verifying and signing again.
+    #[test]
+    fn assets_that_collide_are_refused() {
+        let (key, cert, store) = signer();
+        let (platform, platform_cert, _) = signer();
+        for paths in [["a.png", "a.png"], ["a", "a/b.png"], ["x/y", "x/y/z/w"]] {
+            let with = Contents {
+                assets: paths.iter().map(|p| ((*p).into(), vec![1])).collect(),
+                ..contents("com.example.demo")
+            };
+            assert!(
+                matches!(build(&with, &key, &cert), Err(Error::Format(_))),
+                "{paths:?}"
+            );
+            // A signer that skipped the check still cannot get past a device.
+            let bytes = assemble(&with, &key, &cert, 150);
+            assert!(bytes.is_err(), "{paths:?}");
+            let ok = Contents {
+                assets: vec![("a.png".into(), vec![1]), ("b/a.png".into(), vec![1])],
+                ..contents("com.example.demo")
+            };
+            let forged = newer(&ok, &key, &cert, |header, _| {
+                header["files"][1]["path"] = paths[0].into();
+                header["files"][2]["path"] = paths[1].into();
+            });
+            assert!(
+                matches!(store.verify(&forged, "v"), Err(Error::Format(_))),
+                "{paths:?}"
+            );
+            assert!(
+                matches!(
+                    resign(&forged, &platform, &platform_cert),
+                    Err(Error::Format(_))
+                ),
+                "{paths:?}"
+            );
+        }
+        // Siblings that only share a prefix are fine.
+        let fine = Contents {
+            assets: vec![("a".into(), vec![1]), ("ab/c".into(), vec![1])],
+            ..contents("com.example.demo")
+        };
+        assert!(build(&fine, &key, &cert).is_ok());
+    }
+
+    /// Signing again refuses an asset path devices refuse.
+    #[test]
+    fn signing_again_refuses_asset_paths_devices_refuse() {
+        let (ci, ci_cert, _) = signer();
+        let (key, cert, _) = signer();
+        let with = Contents {
+            assets: vec![("a.png".into(), vec![1])],
+            ..contents("com.example.demo")
+        };
+        let bad = newer(&with, &ci, &ci_cert, |header, _| {
+            header["files"][1]["path"] = "../escape".into();
+        });
+        assert!(matches!(resign(&bad, &key, &cert), Err(Error::Format(m)) if m.contains("path")));
+        let good = assemble(&with, &ci, &ci_cert, 150).unwrap();
+        assert!(resign(&good, &key, &cert).is_ok());
     }
 
     /// A package's header as JSON, with every field it holds.
