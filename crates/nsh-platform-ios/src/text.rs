@@ -26,12 +26,13 @@ use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerRegisterFontsForURL, CTFontManagerScope, CTFrame,
     CTFramesetter, CTLine, CTLineTruncationType, CTParagraphStyle, CTParagraphStyleSetting,
     CTParagraphStyleSpecifier, CTRun, CTRunDelegate, CTRunDelegateCallbacks, CTRunStatus,
-    CTTextAlignment, CTTypesetter, CTWritingDirection, kCTFontAttributeName,
-    kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute, kCTFontFeatureSettingsAttribute,
-    kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue, kCTFontTraitsAttribute,
-    kCTFontWeightTrait, kCTForegroundColorAttributeName, kCTKernAttributeName,
-    kCTLanguageAttributeName, kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName,
-    kCTRunDelegateCurrentVersion, kCTUnderlineColorAttributeName, kCTUnderlineStyleAttributeName,
+    CTTextAlignment, CTTypesetter, CTWritingDirection, kCTBaselineOffsetAttributeName,
+    kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
+    kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
+    kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorAttributeName,
+    kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
+    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineColorAttributeName,
+    kCTUnderlineStyleAttributeName,
 };
 use objc2_ui_kit::{
     UIFont, UIFontWeight, UIFontWeightBlack, UIFontWeightBold, UIFontWeightHeavy,
@@ -803,7 +804,11 @@ impl CoreTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
     ) -> CGFloat {
         let line_height = line_height(text);
-        if line_height <= 0.0 || text.attachments.is_empty() {
+        let shifted = text
+            .spans
+            .iter()
+            .any(|s| s.start < s.end && s.style.baseline_shift != Points::ZERO);
+        if line_height <= 0.0 || (text.attachments.is_empty() && !shifted) {
             return 0.0;
         }
         let (mut fit_up, mut fit_down, mut fit_lead) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -827,7 +832,11 @@ impl CoreTextEngine {
             let f = self.fonts.get(&span.style);
             // SAFETY: a valid font.
             let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
-            if ascent + descent + leading <= line_height + 1e-4 {
+            // A shifted run (`kCTBaselineOffsetAttributeName`) counts as an
+            // attachment does: its line holds it wherever it reaches.
+            let shift = span.style.baseline_shift.0 as CGFloat;
+            let (ascent, descent) = ((ascent + shift).max(0.0), (descent - shift).max(0.0));
+            if shift != 0.0 || ascent + descent + leading <= line_height + 1e-4 {
                 fit_up = fit_up.max(ascent);
                 fit_down = fit_down.max(descent);
                 fit_lead = fit_lead.max(leading);
@@ -932,6 +941,16 @@ impl CoreTextEngine {
             {
                 let kern = CFNumber::new_cgfloat(style.letter_spacing.0 as CGFloat);
                 set(range, unsafe { kCTKernAttributeName }, kern.as_ref());
+            }
+            // `verticalAlign` on a span: CoreText moves the run's glyph
+            // positions up by it and grows its line to hold them.
+            if style.baseline_shift != Points::ZERO {
+                let shift = CFNumber::new_cgfloat(style.baseline_shift.0 as CGFloat);
+                set(
+                    range,
+                    unsafe { kCTBaselineOffsetAttributeName },
+                    shift.as_ref(),
+                );
             }
             let decoration = cg_color(style.decoration_color.unwrap_or(style.color));
             let custom = style.decoration_style != nsh_core::DecorationStyle::Solid
@@ -1964,6 +1983,11 @@ pub(crate) fn draw_backgrounds(
                 // around it sets the box.
                 if text.attachments.iter().any(|a| a.index == index) {
                     (ascent, descent) = (0.0, 0.0);
+                } else {
+                    // A shifted run's glyphs (`kCTBaselineOffsetAttributeName`)
+                    // stand above the baseline by their position: its box
+                    // goes with them.
+                    (ascent, descent) = (ascent + first.y, descent - first.y);
                 }
                 pieces.push(nsh_core::LinePiece {
                     x: Points((line.origin.x + first.x) as f32),

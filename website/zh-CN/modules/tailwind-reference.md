@@ -246,6 +246,7 @@ view()
 | `text-left`、`text-center`、`text-right`、`text-justify` | `textAlign` |
 | `text-start`、`text-end` | `textAlign: "start"` / `"end"`：按布局方向的行首或行尾 |
 | `align-baseline`、`align-text-top`、`align-text-bottom`、`align-middle` | `verticalAlign`（文本中的视图和图片） |
+| `align-sub`、`align-super`、`align-[<长度>]` | `verticalAlign`（让嵌套文本的字符或文本中的视图离开基线） |
 | `uppercase`、`lowercase`、`capitalize`、`normal-case` | `textTransform` |
 | `truncate` | 单行、尾部省略、不换行、`overflow: hidden`（用在视图上时：其中的文本不换行） |
 | `line-clamp-<n>`、`line-clamp-none` | `numberOfLines`（`none` 显示全部行） |

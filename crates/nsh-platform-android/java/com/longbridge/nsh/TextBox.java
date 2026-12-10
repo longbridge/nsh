@@ -868,7 +868,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 float x1 = layout.getPrimaryHorizontal(a);
                 float x2 = b < layout.getLineEnd(line) ? layout.getPrimaryHorizontal(b) : layout.getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
-                float baseline = layout.getLineBaseline(line);
+                // A shifted run's lines go with its glyphs.
+                float baseline = layout.getLineBaseline(line) - d.shiftPx;
                 if (d.underline) {
                     float y = baseline + (Float.isNaN(d.offsetPx) ? d.sizePx * 0.11f : d.offsetPx + thickness / 2);
                     line(canvas, d.style, x1, x2, y, thickness);
