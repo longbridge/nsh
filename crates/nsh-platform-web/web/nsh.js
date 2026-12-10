@@ -433,6 +433,7 @@ img.nsh-fill { pointer-events: none; }
 .nsh-scroll.nsh-zoom.nsh-zoom { touch-action: none; }
 .nsh-snap-x { scroll-snap-type: x mandatory; }
 .nsh-snap-y { scroll-snap-type: y mandatory; }
+.nsh-scroll-animating { scroll-snap-type: none; }
 .nsh-snap { position: absolute; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; scroll-snap-align: start; }
 .nsh-snap-stop { scroll-snap-stop: always; }
 .nsh-offscreen { position: fixed; left: -9999px; top: 0; opacity: 0; }
@@ -12490,6 +12491,7 @@ class Player {
     if (!a) {
       a = el._smooth = { fromX: 0, fromY: 0, x: 0, y: 0, start: 0, frame: 0, step: null, watch: 0 };
       a.step = (now) => this.stepScroll(el, a, now);
+      el.classList.add("nsh-scroll-animating");
       this.drive(el, 1);
     }
     a.fromX = el.scrollLeft;
@@ -12511,7 +12513,7 @@ class Player {
 
   /** One frame of `el`'s scroll animation (`animateScroll`). */
   stepScroll(el, a, now) {
-    const t = Math.min((now - a.start) / SCROLL_MS, 1);
+    const t = Math.max(0, Math.min((now - a.start) / SCROLL_MS, 1));
     const k = 1 - (1 - t) ** 3;
     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
     el.scrollTop = a.fromY + (a.y - a.fromY) * k;
@@ -12532,6 +12534,7 @@ class Player {
     cancelAnimationFrame(a.frame);
     clearTimeout(a.watch);
     el._smooth = null;
+    el.classList.remove("nsh-scroll-animating");
     this.drive(el, -1);
     if (reached) this.ownEnd(el);
   }

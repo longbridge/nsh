@@ -1248,6 +1248,8 @@ retargets one in flight carries on from where it is, as the core's `animate_to` 
 animation with the content (`op_sb`, as `nsh-core`'s `shifted`), so it goes on from the content it was on. The
 scroll ends on the animation's last frame (`ownEnd`); the browser's `scrollend` for the frames it drew is not the
 end, because the scroll is driven here (`drive`). The user's wheel, pointer, touch or key takes it over.
+While the command drives the offsets, `nsh-scroll-animating` suspends CSS snapping so the browser paints the
+intermediate positions. Completion or takeover removes the class, restoring the scroll view's snapping policy.
 
 The glides of the wheel and the keys are nsh's too (`scrollSmoothly`, on animation frames), and each frame writes
 the glide's offset: a `ScrollBy` moves the glide with the content, and `scrollTo` / `scrollToEnd` stop it where it
