@@ -1273,7 +1273,7 @@ impl ListState {
             if self.inverted {
                 // `anchor_end` restores the natural offset the list had;
                 // the visible rows need it moved by as much as they did.
-                let delta = (self.item_at(moved_to) - from_top).max(0.0) - natural_before;
+                let delta = (self.item_at(moved_to) - from_top).max(-self.inset.1) - natural_before;
                 self.offset -= delta;
                 self.splice_anchor -= delta;
             } else {
@@ -1395,8 +1395,12 @@ impl ListState {
 
     /// [`ListState::keeps_visible_rows`] with the viewport at `natural`.
     fn keeps_visible_rows_at(&self, natural: f32) -> bool {
+        // At rest, an inverted list's viewport starts the trailing inset
+        // before item 0 (under a composer floating over it).
         !self.inverted
-            || (self.loads_at_start && !self.anchored_end.is_nan() && natural > PIN_SLACK)
+            || (self.loads_at_start
+                && !self.anchored_end.is_nan()
+                && natural + self.inset.1 > PIN_SLACK)
     }
 
     /// Where the viewport starts in natural coordinates while a layout
@@ -1411,7 +1415,9 @@ impl ListState {
     /// scroll view clamps it (#3925).
     fn measuring_natural_offset(&self) -> f32 {
         if self.inverted && !self.anchored_end.is_nan() {
-            self.anchored_end - self.offset - self.measured_scroll
+            // The end it anchored to rests the content's end the trailing
+            // inset above the viewport's end.
+            self.anchored_end - self.inset.1 - self.offset - self.measured_scroll
         } else if self.inverted {
             self.natural_offset()
         } else if self.parent {
@@ -1843,7 +1849,12 @@ impl ListState {
     /// scrolls).
     pub(super) fn content_len(&self) -> f32 {
         let total = self.blocks().total;
-        if self.inverted || self.bottom() {
+        if self.inverted {
+            // What the content insets leave of the viewport: short content
+            // lies between them, where the platforms rest a scroll view too
+            // short to scroll.
+            total.max((self.viewport - self.inset.0 - self.inset.1).max(0.0))
+        } else if self.bottom() {
             total.max(self.viewport)
         } else {
             total
@@ -2230,7 +2241,7 @@ impl ListState {
         match (keep, self.inverted) {
             (false, _) => 0.0,
             (true, false) => delta,
-            (true, true) => -delta.max(-natural),
+            (true, true) => -delta.max(-(natural + self.inset.1)),
         }
     }
 
@@ -2361,7 +2372,7 @@ impl ListState {
             self.offset = end;
             return delta;
         }
-        let end = (self.content_len() - self.viewport).max(0.0);
+        let end = self.own_end();
         let delta = if self.anchored_end.is_nan() {
             end - self.offset
         } else {
@@ -2405,7 +2416,7 @@ impl ListState {
     pub(super) fn jump(&mut self, offset: f32) {
         self.offset = offset;
         if self.inverted {
-            self.anchored_end = (self.content_len() - self.viewport).max(0.0);
+            self.anchored_end = self.own_end();
         }
         self.dirty = true;
     }
@@ -2430,7 +2441,8 @@ impl ListState {
 
     pub(super) fn end_offset(&self) -> f32 {
         if self.inverted {
-            0.0
+            // Its end is at the top, under the leading inset.
+            -self.inset.0
         } else if self.parent {
             // The list's end at the end of the viewport.
             let (min, max) = self.limits;
@@ -3518,6 +3530,91 @@ mod tests {
         l.reported(-116.0, 0);
         l.measured(1, 500.0);
         assert_eq!(l.anchor_end(0.0), 0.0);
+    }
+
+    #[test]
+    fn inverted_lists_rest_with_their_first_item_above_the_trailing_inset() {
+        // A chat: a card floats over the list's top and a composer over its
+        // bottom, each with a content inset to keep the rows clear of it.
+        let mut l = list(40, 50.0, 800.0);
+        l.set_inverted(true);
+        l.inset = (120.0, 100.0);
+        l.anchor_end(0.0);
+        // Item 0 ends where the composer starts, not under it, and the list
+        // is at its start.
+        let item_0_end = l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset;
+        assert_eq!(item_0_end, 700.0);
+        assert_eq!(l.offset, l.offset_limits().1);
+        // The viewport itself starts under the composer: the rows it shows
+        // are the ones between the card and the composer, not the ones
+        // above the screen.
+        assert_eq!(l.natural_offset(), -100.0);
+        assert_eq!(l.viewable_items(), Some((0, 13)));
+        // A chat that loads at its start is at its start: a new message
+        // shows, until the user scrolls away from item 0.
+        l.loads_at_start = true;
+        assert!(!l.keeps_visible_rows());
+        l.offset -= 2.0 * PIN_SLACK;
+        assert!(l.keeps_visible_rows());
+        l.offset += 2.0 * PIN_SLACK;
+        // Its end (the oldest rows) is at the top, under the card.
+        assert_eq!(l.end_offset(), -120.0);
+        // The composer grows a line: the list keeps item 0 above it, and
+        // back when it shrinks.
+        l.inset = (120.0, 140.0);
+        assert_eq!(l.anchor_end(0.0), 40.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 660.0);
+        l.inset = (120.0, 100.0);
+        assert_eq!(l.anchor_end(0.0), -40.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 700.0);
+        // A thread shorter than the screen lies between the insets, where
+        // the platforms rest a scroll view too short to scroll.
+        let mut l = list(3, 50.0, 800.0);
+        l.set_inverted(true);
+        l.inset = (120.0, 100.0);
+        l.anchor_end(0.0);
+        assert_eq!(l.offset_limits(), (-120.0, -120.0));
+        assert_eq!(l.offset, -120.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 700.0);
+        assert_eq!(l.to_content(l.item_at(2), 50.0) - l.offset, 550.0);
+        assert_eq!(l.viewable_items(), Some((0, 2)));
+        // The composer grows: the rows move up with it, the list still at
+        // its start under the card.
+        l.inset = (120.0, 140.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, -120.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 660.0);
+    }
+
+    #[test]
+    fn inverted_lists_scrolled_within_their_trailing_inset_keep_the_visible_rows() {
+        // A chat scrolled up less than its composer's inset is away from
+        // its start: changes around item 0 keep what shows in place, as
+        // they do further up.
+        let on_screen = |l: &ListState, i: u32| l.to_content(l.item_at(i), 50.0) - l.offset;
+        let mut l = list(100, 50.0, 400.0);
+        l.set_inverted(true);
+        l.loads_at_start = true;
+        l.inset = (0.0, 100.0);
+        l.anchor_end(0.0);
+        assert_eq!(l.offset, 4700.0);
+        l.measured(0, 50.0);
+        l.anchor_end(0.0);
+        l.reported(4650.0, 0);
+        assert_eq!(l.natural_offset(), -50.0);
+        // Item 0 grows (a reaction): it grows down, under the composer,
+        // the rows above it stay.
+        let before = on_screen(&l, 1);
+        let scroll = l.measured(0, 60.0);
+        l.offset += scroll;
+        l.anchor_end(0.0);
+        assert_eq!(on_screen(&l, 1), before);
+        // A new message arrives before item 0: the rows on screen stay.
+        let before = on_screen(&l, 1);
+        l.splice(0, 0, 1);
+        l.take_splice_anchor();
+        l.anchor_end(0.0);
+        assert_eq!(on_screen(&l, 2), before);
     }
 
     #[test]
