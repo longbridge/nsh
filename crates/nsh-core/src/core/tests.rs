@@ -33301,6 +33301,7 @@ mod views {
                         .header_right_items(vec![
                             HeaderItem::symbol("square.and.pencil")
                                 .key("new")
+                                .badge("3")
                                 .on_press(|| RIGHT.with(|c| c.set(c.get() + 1))),
                         ])
                         .header_left_symbol("line.3.horizontal")
@@ -33340,6 +33341,8 @@ mod views {
             "the single symbol stays in the config; the platform prefers the list"
         );
         assert_eq!(config.right_items.len(), 1);
+        assert_eq!(config.left_items[0].badge, None);
+        assert_eq!(config.right_items[0].badge.as_deref(), Some("3"));
         let menu = |id| EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]);
         let (left, right) = (
             config.left_items[1].press_id,
