@@ -3838,9 +3838,10 @@
 				};
 			}
 		});
-		const spread = (node, props) => {
+		const spread = (node, source) => {
 			let keys = [];
 			reactive.renderEffect(() => {
+				const props = typeof source === "function" ? source() ?? {} : source;
 				const next = Object.keys(props);
 				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
 				for (const key of next) prop(node, key, props[key]);
