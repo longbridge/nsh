@@ -3234,7 +3234,6 @@ class Player {
     // After the removals: what the batch took out of the page shows no class.
     if (CLASSES.unused.size >= CLASSES.sweepAt) sweepClasses();
     if (this.readingHosts?.size) this.orderReading();
-    if (this.selectingHosts?.size) this.orderSelecting();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
     if (this.focusing?.size) {
@@ -3386,33 +3385,37 @@ class Player {
   }
 
   /** `el` was placed or added in `parent`: when that is a scroll view's
-   * content, its reading order is set again after the batch, and its
-   * order for the selection (`orderSelecting`). */
+   * content, its reading order is set again after the batch. */
   readingChanged(parent) {
-    // Nothing to order: no `reading-flow`, and no selectable view yet.
-    if (!parent || !(READING_ORDER || this.hasAreas)) return;
+    if (!READING_ORDER || !parent) return;
     // A sticky cell is in a track among the other cells.
     const host = parent._list ? parent.parentNode : parent;
-    if (!host || !(host._kind === "scroll" || host._screenOrder || host.classList.contains("nsh-layer"))) return;
-    if (READING_ORDER) (this.readingHosts ??= new Set()).add(host);
-    if (this.hasAreas) (this.selectingHosts ??= new Set()).add(host);
+    if (host && (host._kind === "scroll" || host._screenOrder || host.classList.contains("nsh-layer"))) (this.readingHosts ??= new Set()).add(host);
   }
 
-  /** The browser's selection, and the copy of it, follow the DOM, so in a
-   * selectable view (`.nsh-area`) a scroll view's content is put there in
+  /** The browser's selection, and the copy of it, follow the DOM, so the
+   * content of the scroll views in selectable view `area` is put there in
    * the order it is on screen (as `orderReading` reads it): a list's
    * recycled cells are not in their rows' order otherwise, and a drag
-   * over them selected rows out of order. Only the children out of place
-   * move (`placeChild`, which keeps a focused field, and a frame and
-   * running animations where the browser has `moveBefore`). Left as it
-   * is: content a selection reaches into (a move would cut the
-   * selection's range), and content with children that overlap, which
-   * paint in the DOM's order (a list's cells never do). */
-  orderSelecting() {
-    const selection = document.getSelection();
-    const range = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : null;
-    for (const host of this.selectingHosts) {
-      if (!host.closest(".nsh-area") || range?.intersectsNode(host)) continue;
+   * over them selected rows out of order. Done as a selection is about to
+   * start (the press `press` in the area, `pointerDown`; select all), not
+   * as the content changes: a scroll costs nothing. Only the children out
+   * of place move (`placeChild`, which keeps a focused field, and a frame
+   * and running animations where the browser has `moveBefore`), and never
+   * the one pressed: Firefox starts the selection at the content's start
+   * when the cell under the press moved before its `mousedown`. Left as
+   * it is: content the selection reaches into (a move of the cell one of
+   * its ends is in would cut it), unless that selection is `replaced` by
+   * the one starting, a caret there too when the press extends from it
+   * (Shift); and content with children that overlap, which paint in the
+   * DOM's order (a list's cells never do). */
+  orderSelecting(area, replaced = false, press = null) {
+    const selection = getSelection();
+    const held = !replaced && selection?.rangeCount && (press?.shiftKey || !selection.isCollapsed) ? selection.getRangeAt(0) : null;
+    const hosts = [...area.querySelectorAll(".nsh-scroll, .nsh-layer, .nsh-screen-order")];
+    if (area.matches(".nsh-scroll, .nsh-screen-order")) hosts.push(area);
+    for (const host of hosts) {
+      if (held?.intersectsNode(host)) continue;
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
       const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
       // Each child's start and end along the axis, then across it, and
@@ -3440,25 +3443,58 @@ class Player {
       // The most children already in order among themselves stay (the
       // longest increasing run of their places): a scroll moves the cells
       // it recycled, whichever way it went, not the cells around them.
-      const ends = [];
-      const before = [];
-      for (let i = 0; i < kids.length; i++) {
-        let lo = 0, hi = ends.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (kids[ends[mid]][5] < kids[i][5]) lo = mid + 1;
-          else hi = mid;
-        }
-        before[i] = lo ? ends[lo - 1] : -1;
-        ends[lo] = i;
-      }
       const stays = new Set();
-      for (let i = ends[ends.length - 1]; i >= 0; i = before[i]) stays.add(i);
+      const before = [];
+      const longest = (from, to, fits) => {
+        const ends = [];
+        for (let i = from; i < to; i++) {
+          if (!fits(kids[i][5])) continue;
+          let lo = 0, hi = ends.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (kids[ends[mid]][5] < kids[i][5]) lo = mid + 1;
+            else hi = mid;
+          }
+          before[i] = lo ? ends[lo - 1] : -1;
+          ends[lo] = i;
+        }
+        for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = before[i]) stays.add(i);
+      };
+      // The child pressed stays, with the longest runs in order before
+      // it and after it.
+      const pressed = press ? kids.findIndex((k) => k[4].contains(press.target)) : -1;
+      if (pressed < 0) longest(0, kids.length, () => true);
+      else {
+        // Without `moveBefore`, `placeChild` moves the children around
+        // the one the focus is in, the pressed one among them perhaps.
+        const active = typeof host.moveBefore === "function" ? null : document.activeElement;
+        if (active && kids.some((k, i) => i !== pressed && k[4].contains(active))) continue;
+        const at = kids[pressed][5];
+        longest(0, pressed, (place) => place < at);
+        stays.add(pressed);
+        longest(pressed + 1, kids.length, (place) => place > at);
+      }
       for (let i = kids.length - 1; i >= 0; i--) {
         if (!stays.has(i)) this.placeChild(host, kids[i][4], i + 1 < kids.length ? kids[i + 1][4] : after);
       }
     }
-    this.selectingHosts.clear();
+  }
+
+  /** Whether the primary mouse press `e` in a selectable view makes the
+   * browser start a selection in place of the one there is: not with
+   * Shift (it extends that one), nor on that selection (the browser keeps
+   * it for the press) or on a scroll view's own scroll bar, nor where a
+   * press selects nothing (`areaSelects`). */
+  replacesSelection(e) {
+    if (e.pointerType !== "mouse" || e.shiftKey || !this.areaSelects(e.target)) return false;
+    const target = e.target;
+    if (target.classList?.contains("nsh-scroll") && (e.offsetX >= target.clientWidth || e.offsetY >= target.clientHeight)) return false;
+    const selection = getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return true;
+    const caret = document.caretPositionFromPoint?.(e.clientX, e.clientY);
+    const range = caret ? null : document.caretRangeFromPoint?.(e.clientX, e.clientY);
+    const [node, offset] = caret ? [caret.offsetNode, caret.offset] : [range?.startContainer, range?.startOffset];
+    return !node || !selection.getRangeAt(0).isPointInRange(node, offset);
   }
 
   /** Tab and screen readers go through a scroll view's content in the
@@ -3468,7 +3504,7 @@ class Player {
    * not in their rows' order: `reading-order` gives the rows' order
    * without moving them (a move would blur a focused field, restart
    * animations and reload frames inside them). In a selectable view they
-   * are moved all the same, for the selection (`orderSelecting`). */
+   * are moved all the same as a selection starts (`orderSelecting`). */
   orderReading() {
     for (const host of this.readingHosts) {
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
@@ -4453,6 +4489,8 @@ class Player {
     // A list in its parent's viewport: its cells are read in screen order.
     if (el._screenOrder !== props.screenOrder) {
       el._screenOrder = props.screenOrder;
+      // Found by its class as a selection starts (`orderSelecting`).
+      el.classList.toggle("nsh-screen-order", !!props.screenOrder);
       this.readingChanged(el);
     }
     if (props.testID) el.dataset.testid = props.testID;
@@ -4461,8 +4499,6 @@ class Player {
     el.classList.toggle("nsh-inert", pe === "none");
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
-    // The content of scroll views in one is kept in order (`orderSelecting`).
-    if (props.selectableView) this.hasAreas = true;
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
     const [top, right, bottom, left] = (props.hitSlop ?? [0, 0, 0, 0]).map((v) => Math.max(0, v));
     const slop = top || right || bottom || left ? `${-top}px ${-right}px ${-bottom}px ${-left}px` : null;
@@ -9429,7 +9465,10 @@ class Player {
         // All the texts of the selectable view `el` is or is in, as Ctrl+A
         // does there: `selectionchange` then reports them.
         const area = el && this.areaOf(el);
-        if (area) getSelection()?.selectAllChildren(area);
+        if (area) {
+          this.orderSelecting(area, true);
+          getSelection()?.selectAllChildren(area);
+        }
         break;
       }
       case "setSelection":
@@ -12050,8 +12089,11 @@ class Player {
     if (!text) return false;
     if (e.key === "a" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       e.preventDefault();
-      // In a selectable view: all of its texts.
-      sel.selectAllChildren(this.areaOf(text) ?? text);
+      // In a selectable view: all of its texts, its lists' cells in
+      // their rows' order.
+      const area = this.areaOf(text);
+      if (area) this.orderSelecting(area, true);
+      sel.selectAllChildren(area ?? text);
       return true;
     }
     if (e.key === "Escape") {
@@ -12888,6 +12930,12 @@ class Player {
     // does not also take the press and open it here.
     if (heldModifier(e) && e.target?.closest?.(LINK_SELECTOR)) return;
     if (e.pointerType === "mouse" && this.desktopUI && this.grabBar(e)) return;
+    // A press in a selectable view may start or extend a selection: its
+    // lists' cells are in their rows' order in the DOM first. Not a
+    // touch's, which scrolls far more often than it selects (by a long
+    // press): the cells would be put in order as every scroll starts.
+    const pressed = e.pointerType === "touch" ? null : this.areaOf(e.target);
+    if (pressed) this.orderSelecting(pressed, this.replacesSelection(e), e);
     // A drag selects in selectable text and fields instead of panning a
     // zoomable view.
     const selects = this.editable(e.target);
