@@ -302,19 +302,6 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   follows calls, so a helper of any name counts and one `shade` never calls does not); a program that reads none
   takes upstream's two bind group layouts, one that reads any the two with the pictures
   (`nsh_engine::shader::layout_index`). The web reads the pictures' sampler uniforms from `GlslProgram::pictures`.
-- **Blurred backdrops.** `sample_backdrop_lod(uv, lod)` reads level `lod` of the backdrop's mip chain (0 the
-  picture, each level half the one before, fractions blend two; four taps half a texel of the level apart smooth the
-  blocks a coarse level shows stretched) and `sample_backdrop_blur(uv, radius)` the level whose texels are `radius`
-  points wide in the picture's pixels. Both read `nsh_backdrop` through the same sampler, now with a linear mip
-  filter: no binding changes. `Shader::reads_backdrop_mips` reflects whether `nsh_fragment` calls either (a walk of
-  the calls from the entry point, `reads_backdrop_mips`). Only then does a backdrop picture get a chain:
-  `ShaderView::set_input` makes its texture with `mip_levels` levels (halving to a pixel, at most `MAX_MIPS`, 12)
-  and `Renderer::make_mips` draws each level from the one before after the upload, on the GPU, with one pipeline
-  (`Downsample`, Jimenez's 13-tap filter, built the first time a chain is made) and views and bind groups made with
-  the texture. A device whose pictures' format cannot be rendered into (`mips_renderable`), or that refuses the
-  pipeline, keeps one level, and the functions read the picture itself. The web generates the chain with
-  `generateMipmap` when the layer's `mips` is set. The names are built-ins: an app's own function of the same name
-  no longer compiles.
 - **Shared backdrops.** A backdrop is a picture per reader, so N glass controls pictured N times. Where the
   platform pictures by rendering the window's tree, readers whose backdrops are due in the same frame share one
   picture of their union and each takes its part, with the pixels its own picture would have:
@@ -331,7 +318,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
     at a reader, its picture is copied out of the union, and painting goes on. What another shader drew this frame
     shows a frame later there, as it already does for a view painted before it.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
-    they take the mip chain and no shared picture.
+    they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
   (wgpu refuses a uniform struct whose size is no multiple of 16 where the device lacks
   `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`, as GLES on an arm64 Android emulator does). The vertex stage maps the target
@@ -483,8 +470,7 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
   observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
-  (`shareBackdrops`, "Shared backdrops" above). A program that blurs it (`mips`) has its texture's mip chain made
-  by `generateMipmap`, read with `LINEAR_MIPMAP_LINEAR`.
+  (`shareBackdrops`, "Shared backdrops" above).
 - **Transitions.** `["sht"]` comes first in its batch: the children as they show (or, when one is running, what it
   draws) become `sample_from` and the shader draws over them at once; the children painted after the batch are
   `sample_to`, and `nsh.progress` runs from 0 to 1 over the duration on animation frames. At the end the canvas is

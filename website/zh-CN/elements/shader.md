@@ -202,27 +202,12 @@ shader 也可以绘制其他视图绘制的内容。此时它的 WGSL 通过四�
 |---|---|
 | `sample_content(uv)` | 效果的子元素；屏幕效果则是整个界面 |
 | `sample_backdrop(uv)` | 视图后面的内容（任何 shader 都可以读取） |
-| `sample_backdrop_blur(uv, radius)` | 视图后面的内容，模糊约 `radius` 点 |
-| `sample_backdrop_lod(uv, lod)` | 视图后面的内容在其 mip 链第 `lod` 级的样子（0 为清晰，每级细节减半） |
 | `sample_from(uv)` | 过渡离开的一侧 |
 | `sample_to(uv)` | 过渡到达的一侧 |
 
 `nsh.progress` 是效果的 `progress`，或过渡进行到的程度（0 到 1）；`nsh.overflow` 是 shader 超出区域绘制的距离（点）。
 
-磨砂和折射玻璃读取模糊后的背景。`sample_backdrop_blur` 和 `sample_backdrop_lod` 读取 GPU 在背景每次变化时生成一次的 mip 链，因此无论半径多大，宽模糊都只需少量纹理读取；shader 还可以混合不同级别，让边缘比中间更模糊。在 macOS、iOS 和 Web 上，彼此相邻的多个玻璃视图（一排标签栏按钮、一行卡片）共用一张背后内容的画面。
-
-```tsx
-const FROSTED = `
-fn shade(uv: vec2f) -> vec4f {
-  let edge = smoothstep(0.35, 0.5, length(uv - 0.5));
-  let behind = sample_backdrop_blur(uv + (uv - 0.5) * edge * 0.04, mix(10.0, 18.0, edge));
-  return vec4f(mix(behind.rgb, vec3f(1.0), 0.15 + 0.2 * edge), 1.0);
-}`;
-
-<Shader source={FROSTED} style={{ height: 56, borderRadius: 28, padding: 16 }}>
-  <Text>磨砂</Text>
-</Shader>
-```
+在 macOS、iOS 和 Web 上，彼此相邻的多个玻璃视图（一排标签栏按钮、一行卡片）共用一张背后内容的画面。
 
 **`ShaderEffect`** 让子元素经过 shader 绘制：子元素保留点按、焦点和无障碍，显示的是 shader 的结果。`progress` 是一个数或一个动画值，动画值在原生侧驱动效果。`maxSampleOffset` 让 shader 超出区域绘制这么多点（光晕、模糊的边缘），此时 `uv` 会小于 0、大于 1。没有 `source` 时子元素按原样绘制。
 

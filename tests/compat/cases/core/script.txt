@@ -127,15 +127,6 @@ expect Season 2
 tap id:next
 expect Autumn
 expect Season 3
-# core-shader-backdrop-blur
-tap id:case-core-shader-backdrop-blur
-expect Glass 0
-frame id:scene 0 64 390 120
-frame id:frosted 0 0 80 40
-frame id:level 90 0 80 40
-frame id:press 10 10 60 17
-tap id:press
-expect Glass 1
 # core-elements
 tap id:case-core-elements
 expect In scroll

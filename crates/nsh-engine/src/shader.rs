@@ -31,10 +31,6 @@
 //! renderer's [`PixelFormat`], covering the box and `overflow` points
 //! beyond it), bound as the program's `sample_*` inputs; a transition's
 //! `nsh.progress` runs on the view's clock ([`ShaderView::start_transition`]).
-//! The backdrop of a program that blurs it (`sample_backdrop_lod`,
-//! `sample_backdrop_blur`: [`Shader::reads_backdrop_mips`]) gets a mip
-//! chain, made on the GPU after each upload ([`Downsample`]), so a wide blur
-//! is a few taps of a small level rather than many of the picture.
 //! Frames cover the box and `overflow` points beyond each side
 //! ([`ShaderView::overflow`]): the backend places them that far outside the
 //! view.
@@ -129,12 +125,6 @@ pub struct Renderer {
     /// What a picture the platform has not given reads: transparent.
     empty: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    /// The pictures' format can be rendered into: backdrops that a program
-    /// blurs get a mip chain ([`Downsample`]).
-    mips_renderable: bool,
-    /// What makes the mip chains, built the first time one is made (`None`
-    /// inside: the device refused it, and pictures keep one level).
-    downsample: OnceLock<Option<Downsample>>,
     /// Pipelines by the hash of their shader's source and the format they
     /// render in, shared with the worker that compiles them.
     cache: Arc<Cache>,
@@ -358,21 +348,14 @@ impl Renderer {
             })
         });
         let empty = device
-            .create_texture(&picture_descriptor(texture_format(format), 1, 1, 1))
+            .create_texture(&picture_descriptor(texture_format(format), 1, 1))
             .create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nsh pictures"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            // Between the levels of a backdrop's mip chain; the other
-            // pictures have one.
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let mips_renderable = adapter
-            .get_texture_format_features(texture_format(format))
-            .allowed_usages
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
         let pipeline_layouts = [0, 1, 2, 3].map(|i| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -388,8 +371,6 @@ impl Renderer {
             pipeline_layouts,
             empty,
             sampler,
-            mips_renderable,
-            downsample: OnceLock::new(),
             cache: Default::default(),
             worker: OnceLock::new(),
             #[cfg(target_vendor = "apple")]
@@ -606,51 +587,6 @@ impl Renderer {
         submission.run(&self.queue);
     }
 
-    /// What makes mip chains, built the first time one is asked for.
-    fn downsample(&self) -> Option<&Downsample> {
-        self.downsample
-            .get_or_init(|| Downsample::new(&self.device, texture_format(self.format)))
-            .as_ref()
-    }
-
-    /// Draws each level of `picture`'s mip chain from the one before it,
-    /// after its upload (the same submitting thread on Apple's GPUs).
-    fn make_mips(&self, picture: &Picture) {
-        let Some(downsample) = (!picture.chain.is_empty())
-            .then(|| self.downsample())
-            .flatten()
-        else {
-            return;
-        };
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nsh mip chain"),
-            });
-        for (view, group) in &picture.chain {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh mip chain"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&downsample.pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.submit(Submission::transfer(encoder));
-    }
-
     fn write_picture(&self, texture: &wgpu::Texture, pixels: &[u8], stride: u32) {
         #[cfg(target_vendor = "apple")]
         if self.submitter().is_some() {
@@ -830,12 +766,7 @@ fn picture_descriptor(
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
-    mips: u32,
 ) -> wgpu::TextureDescriptor<'static> {
-    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-    if mips > 1 {
-        usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
-    }
     wgpu::TextureDescriptor {
         label: Some("nsh shader picture"),
         size: wgpu::Extent3d {
@@ -843,11 +774,11 @@ fn picture_descriptor(
             height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: mips,
+        mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     }
 }
@@ -880,153 +811,10 @@ fn picture_fits(
 /// A picture the platform gave, on the GPU.
 struct Picture {
     texture: wgpu::Texture,
-    /// All its levels.
     view: wgpu::TextureView,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-    /// Its levels: 1, or a backdrop's mip chain ([`mip_levels`]).
-    mips: u32,
-    /// Each level after the first: the view drawn into and the bind group
-    /// reading the level before it ([`Downsample`]), made with the texture.
-    chain: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
-}
-
-/// The most levels a backdrop's mip chain has: the twelfth level of a
-/// picture of [`MAX_SIDE`] pixels is two pixels a side, wider than any blur
-/// a box of points asks for.
-const MAX_MIPS: u32 = 12;
-
-/// The levels of a mip chain of a `width` × `height` picture: halving down
-/// to a pixel on its longer side, at most [`MAX_MIPS`].
-fn mip_levels(width: u32, height: u32) -> u32 {
-    (u32::BITS - width.max(height).max(1).leading_zeros()).min(MAX_MIPS)
-}
-
-/// Halves a level into the next: the 13-tap filter of Jimenez's
-/// "Next Generation Post Processing in Call of Duty: Advanced Warfare"
-/// (SIGGRAPH 2014), four overlapping 2 × 2 boxes around the centre one,
-/// each read with one bilinear tap. A plain 2 × 2 box aliases at every
-/// level, which a wide blur then stretches into blocks.
-const DOWNSAMPLE: &str = r#"
-@group(0) @binding(0) var level: texture_2d<f32>;
-@group(0) @binding(1) var linear: sampler;
-
-struct Varying {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-}
-
-@vertex
-fn vertex(@builtin(vertex_index) index: u32) -> Varying {
-    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-    var out: Varying;
-    out.position = vec4f(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
-    out.uv = corner;
-    return out;
-}
-
-fn tap(uv: vec2f, texel: vec2f, x: f32, y: f32) -> vec4f {
-    return textureSampleLevel(level, linear, uv + vec2f(x, y) * texel, 0.0);
-}
-
-@fragment
-fn fragment(in: Varying) -> @location(0) vec4f {
-    let texel = 1.0 / vec2f(textureDimensions(level, 0));
-    let uv = in.uv;
-    let a = tap(uv, texel, -2.0, -2.0);
-    let b = tap(uv, texel, 0.0, -2.0);
-    let c = tap(uv, texel, 2.0, -2.0);
-    let d = tap(uv, texel, -1.0, -1.0);
-    let e = tap(uv, texel, 1.0, -1.0);
-    let f = tap(uv, texel, -2.0, 0.0);
-    let g = tap(uv, texel, 0.0, 0.0);
-    let h = tap(uv, texel, 2.0, 0.0);
-    let i = tap(uv, texel, -1.0, 1.0);
-    let j = tap(uv, texel, 1.0, 1.0);
-    let k = tap(uv, texel, -2.0, 2.0);
-    let l = tap(uv, texel, 0.0, 2.0);
-    let m = tap(uv, texel, 2.0, 2.0);
-    return (d + e + i + j) * 0.125
-        + (a + b + g + f) * 0.03125
-        + (b + c + h + g) * 0.03125
-        + (f + g + l + k) * 0.03125
-        + (g + h + m + l) * 0.03125;
-}
-"#;
-
-/// What makes a backdrop's mip chain: one pipeline drawing each level from
-/// the one before it (premultiplied texels average without fringes).
-struct Downsample {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-}
-
-impl Downsample {
-    /// `None` (with a warning) where the device refuses it.
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Downsample> {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nsh mip chain"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nsh mip chain"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DOWNSAMPLE)),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nsh mip chain"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("nsh mip chain"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            log::warn!("shaders: no mip chains for blurred backdrops ({e})");
-            return None;
-        }
-        Some(Downsample { layout, pipeline })
-    }
 }
 
 /// The buffers of a view's uniforms and the bind group naming them.
@@ -1204,23 +992,11 @@ impl ShaderView {
             return;
         };
         let format = texture_format(renderer.format);
-        let mips = if input == ShaderInput::Backdrop
-            && renderer.mips_renderable
-            && self
-                .layer
-                .as_ref()
-                .is_some_and(|l| l.shader.reads_backdrop_mips())
-        {
-            mip_levels(width, height)
-        } else {
-            1
-        };
-        if picture_slot(renderer, slot, width, height, format, mips) {
+        if picture_slot(renderer, slot, width, height, format) {
             self.pictures_changed = true;
         }
         let picture = slot.as_ref().expect("a picture");
         renderer.write_picture(&picture.texture, pixels, stride);
-        renderer.make_mips(picture);
         self.dirty = true;
     }
 
@@ -1232,7 +1008,7 @@ impl ShaderView {
         if let Some(texture) = self.frames.shown_texture() {
             let (width, height) = (texture.width(), texture.height());
             let slot = &mut self.pictures[input.index()];
-            if picture_slot(renderer, slot, width, height, texture.format(), 1) {
+            if picture_slot(renderer, slot, width, height, texture.format()) {
                 self.pictures_changed = true;
             }
             let picture = slot.as_ref().expect("a picture");
@@ -1786,60 +1562,23 @@ fn picture_slot(
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-    mips: u32,
 ) -> bool {
     if slot
         .as_ref()
-        .is_some_and(|p| (p.width, p.height, p.format, p.mips) == (width, height, format, mips))
+        .is_some_and(|p| (p.width, p.height, p.format) == (width, height, format))
     {
         return false;
     }
-    let chain_with = |downsample: &Downsample, texture: &wgpu::Texture| {
-        let level = |level: u32| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            })
-        };
-        (1..mips)
-            .map(|i| {
-                let group = renderer
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("nsh mip chain"),
-                        layout: &downsample.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&level(i - 1)),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&renderer.sampler),
-                            },
-                        ],
-                    });
-                (level(i), group)
-            })
-            .collect::<Vec<_>>()
-    };
-    // A chain needs the pipeline that draws it; without one, one level.
-    let downsample = (mips > 1).then(|| renderer.downsample()).flatten();
-    let mips = if downsample.is_some() { mips } else { 1 };
     let texture = renderer
         .device
-        .create_texture(&picture_descriptor(format, width, height, mips));
+        .create_texture(&picture_descriptor(format, width, height));
     let view = texture.create_view(&Default::default());
-    let chain = downsample.map_or_else(Vec::new, |d| chain_with(d, &texture));
     *slot = Some(Picture {
         texture,
         view,
         width,
         height,
         format,
-        mips,
-        chain,
     });
     true
 }
@@ -2559,62 +2298,6 @@ mod tests {
         let f = frame(&mut view, &renderer);
         assert_eq!(pixel(&f, 0, 0), [0, 0, 255, 255]);
         assert_eq!(pixel(&f, 1, 0), [0, 255, 0, 255]);
-    }
-
-    #[test]
-    fn a_blurred_backdrop_reads_its_mip_chain() {
-        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
-            eprintln!("no GPU: skipped");
-            return;
-        };
-        // A checkerboard of 8 × 8 pixels, black and white, in a buffer twice
-        // as wide (a picture cut out of a larger one, as a shared capture's).
-        let mut pixels = vec![0u8; 16 * 8 * 4];
-        for y in 0..8 {
-            for x in 0..8 {
-                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
-                let at = (y * 16 + x) * 4;
-                pixels[at..at + 4].copy_from_slice(&[v, v, v, 255]);
-            }
-        }
-        let backdrop = |source: &str| {
-            let mut view = ShaderView::default();
-            view.set_size(size(px(8.0), px(8.0)), 1.0);
-            view.set_layer(Some(layer(source, &[])));
-            view.set_input(
-                &renderer,
-                ShaderInput::Backdrop,
-                Some((&pixels, 8, 8, 16 * 4)),
-            );
-            view
-        };
-        let mut sharp = backdrop("fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }");
-        let picture = sharp.pictures[ShaderInput::Backdrop.index()].as_ref();
-        assert_eq!(picture.map(|p| p.mips), Some(1), "no chain unless blurred");
-        let f = frame(&mut sharp, &renderer);
-        assert_eq!(pixel(&f, 0, 0), [255, 255, 255, 255]);
-        assert_eq!(pixel(&f, 1, 0), [0, 0, 0, 255]);
-
-        let mut blurred =
-            backdrop("fn shade(uv: vec2f) -> vec4f { return sample_backdrop_lod(uv, 3.0); }");
-        if !renderer.mips_renderable {
-            eprintln!("no renderable picture format: skipped");
-            return;
-        }
-        let picture = blurred.pictures[ShaderInput::Backdrop.index()].as_ref();
-        assert_eq!(picture.map(|p| p.mips), Some(4));
-        let f = frame(&mut blurred, &renderer);
-        for (x, y) in [(0, 0), (1, 0), (4, 5), (7, 7)] {
-            let [r, g, b, a] = pixel(&f, x, y);
-            assert!((120..=136).contains(&r), "{x},{y}: {r}");
-            assert_eq!((r, g, a), (b, b, 255));
-        }
-        // A blur of 4 points over a picture at 1 pixel a point is level 2.
-        let mut radius =
-            backdrop("fn shade(uv: vec2f) -> vec4f { return sample_backdrop_blur(uv, 4.0); }");
-        let f = frame(&mut radius, &renderer);
-        let [r, ..] = pixel(&f, 3, 3);
-        assert!((120..=136).contains(&r), "{r}");
     }
 
     #[test]
