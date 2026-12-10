@@ -127,8 +127,8 @@ pub(crate) struct ToastAdvance {
 /// coordination, headless, as `gpui-base`'s `ToastManager`: the app keeps
 /// its toasts here, renders `visible(limit)` as `Toast`s in a
 /// `ToastStack` with their `status`, and calls `advance` on a timer while
-/// any is mounted (`paused` while the stack is expanded). Its clock is the
-/// engine's.
+/// any is mounted (`paused` while the stack is expanded), or waits for
+/// `nextDeadline` and calls it then. Its clock is the engine's.
 #[class]
 #[derive(Debug)]
 pub(crate) struct ToastManager {
@@ -194,6 +194,18 @@ impl ToastManager {
                 })
                 .collect(),
         }
+    }
+
+    /// Milliseconds from now until a toast next changes phase, for
+    /// `advance` to report it; `null` when nothing is pending (no toast,
+    /// or only untimed ones, or present ones while `paused`). The deadline
+    /// moves with `push`, `dismiss`, `dismissAll` and a change of
+    /// `paused` (`advance` first, under the old value): wait for it on one
+    /// timer and re-arm after each.
+    pub(crate) fn next_deadline(&self, paused: Option<bool>) -> Option<f64> {
+        self.inner
+            .next_deadline(now(), paused.unwrap_or(false))
+            .map(|d| d.as_secs_f64() * 1000.0)
     }
 
     /// The mounted toasts, oldest first.
@@ -276,5 +288,19 @@ mod tests {
             .advance(start + motion.duration + Duration::from_secs(3600), false);
         assert!(later.ending.is_empty());
         assert_eq!(manager.entries()[0].status, ToastTransitionStatus::Present);
+    }
+
+    #[test]
+    fn next_deadline_is_milliseconds_or_null() {
+        let mut manager = ToastManager::new(None);
+        assert_eq!(manager.next_deadline(None), None);
+        manager.push("a".into(), JsonValue::Null, None);
+        let wait = manager.next_deadline(None).expect("it is starting");
+        assert!(wait > 0.0 && wait <= Motion::sonner().duration.as_secs_f64() * 1000.0);
+        manager
+            .inner
+            .advance(now() + Motion::sonner().duration, false);
+        // Present and untimed: nothing is pending.
+        assert_eq!(manager.next_deadline(Some(true)), None);
     }
 }

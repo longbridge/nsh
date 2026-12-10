@@ -215,6 +215,38 @@ impl<I: Clone + Eq, T> ToastManager<I, T> {
         changed
     }
 
+    /// How long from `now` until a toast next changes phase, for
+    /// [`advance`](Self::advance) to report it: a starting toast becomes
+    /// present, a present toast's timeout runs out (never while `paused`,
+    /// or without a timeout), an ending toast is removed. `None` when
+    /// nothing is pending; zero when a step is already due. An app waits
+    /// for it once and calls `advance` then, instead of on an interval;
+    /// the deadline moves with `push`, `dismiss`, `dismiss_all` and a
+    /// change of `paused`, which is `advance`d first under the old value
+    /// (the time since the last `advance` counts as the state it had).
+    pub fn next_deadline(&self, now: Instant, paused: bool) -> Option<Duration> {
+        self.entries
+            .iter()
+            .filter_map(|e| {
+                let delta = now.saturating_duration_since(e.last_advance);
+                match e.status {
+                    ToastTransitionStatus::Starting => Some(
+                        self.transition_duration
+                            .saturating_sub(e.transition_elapsed + delta),
+                    ),
+                    ToastTransitionStatus::Present if !paused => {
+                        e.timeout_remaining.map(|r| r.saturating_sub(delta))
+                    }
+                    ToastTransitionStatus::Present => None,
+                    ToastTransitionStatus::Ending => Some(
+                        self.exit_duration
+                            .saturating_sub(e.transition_elapsed + delta),
+                    ),
+                }
+            })
+            .min()
+    }
+
     /// Advances the lifecycle to `now`; present toasts' timeouts stand
     /// still while `paused`.
     pub fn advance(&mut self, now: Instant, paused: bool) -> ToastAdvance<I, T> {
@@ -351,5 +383,104 @@ mod tests {
         );
         assert_eq!(manager.dismiss_all(later), vec!["old", "new"]);
         assert!(!manager.dismiss(&"old", later));
+    }
+
+    #[test]
+    fn the_next_deadline_follows_each_phase() {
+        let motion = ToastMotion::sonner();
+        let start = Instant::now();
+        let mut manager = ToastManager::new(motion);
+        assert_eq!(manager.next_deadline(start, false), None);
+
+        // Starting: the enter's duration, less what has passed.
+        manager.push(
+            "a",
+            1,
+            ToastOptions::timeout(Some(Duration::from_secs(5))),
+            start,
+        );
+        assert_eq!(manager.next_deadline(start, false), Some(motion.duration));
+        let later = start + Duration::from_millis(150);
+        assert_eq!(
+            manager.next_deadline(later, false),
+            Some(motion.duration - Duration::from_millis(150))
+        );
+        // Paused or not, a starting toast still becomes present.
+        assert_eq!(
+            manager.next_deadline(later, true),
+            manager.next_deadline(later, false)
+        );
+        assert_eq!(
+            manager.next_deadline(start + Duration::from_secs(60), false),
+            Some(Duration::ZERO)
+        );
+
+        // Present: the timeout's remainder, which only counts while not paused.
+        let present = start + motion.duration;
+        manager.advance(present, false);
+        assert_eq!(
+            manager.next_deadline(present, false),
+            Some(Duration::from_secs(5))
+        );
+        let two = present + Duration::from_secs(2);
+        assert_eq!(
+            manager.next_deadline(two, false),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(manager.next_deadline(two, true), None);
+        manager.advance(two, true);
+        assert_eq!(manager.next_deadline(two, true), None);
+        assert_eq!(
+            manager.next_deadline(two, false),
+            Some(Duration::from_secs(5))
+        );
+
+        // Ending: the exit's duration, less what has passed.
+        assert!(manager.dismiss(&"a", two));
+        assert_eq!(manager.next_deadline(two, true), Some(motion.exit_duration));
+        assert_eq!(
+            manager.next_deadline(two + Duration::from_millis(50), false),
+            Some(motion.exit_duration - Duration::from_millis(50))
+        );
+        manager.advance(two + motion.exit_duration, false);
+        assert_eq!(
+            manager.next_deadline(two + motion.exit_duration, false),
+            None
+        );
+    }
+
+    #[test]
+    fn untimed_present_toasts_have_no_deadline() {
+        let motion = ToastMotion::sonner();
+        let start = Instant::now();
+        let mut manager = ToastManager::new(motion);
+        manager.push("a", 1, ToastOptions::default(), start);
+        manager.push(
+            "b",
+            2,
+            ToastOptions::timeout(Some(Duration::from_secs(5))),
+            start,
+        );
+        manager.advance(start + motion.duration, false);
+        // The timed one is the only one pending; paused, nothing is.
+        let present = start + motion.duration;
+        assert_eq!(
+            manager.next_deadline(present, false),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(manager.next_deadline(present, true), None);
+        // The earliest of several: an ending toast leaves before the timeout.
+        manager.dismiss(&"a", present);
+        assert_eq!(
+            manager.next_deadline(present, false),
+            Some(motion.exit_duration)
+        );
+        // Once advanced to the deadline, the step it named has happened.
+        let at = present + motion.exit_duration;
+        assert!(manager.advance(at, false).changed);
+        assert_eq!(
+            manager.next_deadline(at, false),
+            Some(Duration::from_secs(5) - motion.exit_duration)
+        );
     }
 }

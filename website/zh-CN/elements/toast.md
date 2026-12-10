@@ -25,29 +25,38 @@ const manager = new ToastManager();
 const shown = signal<ToastEntry[]>([]);
 const expanded = signal(false);
 const sync = () => shown.set(manager.visible(3));
-// Advance the lifecycle on a timer, paused while the stack is expanded.
-setInterval(() => {
+// Wait for the next phase change on one timer, paused while the stack is expanded;
+// re-arm after anything that moves the deadline. A pause change advances first, under the old state.
+let timer: ReturnType<typeof setTimeout> | undefined;
+const arm = () => {
+  clearTimeout(timer);
+  const wait = manager.nextDeadline(expanded());
+  if (wait !== null) timer = setTimeout(tick, wait);
+};
+const tick = () => {
   if (manager.advance(expanded()).changed) sync();
-}, 50);
+  arm();
+};
 
 export function toast(title: string) {
   manager.push(crypto.randomUUID(), { title }, { timeout: 5000 });
   sync();
+  arm();
 }
 
 export function Toaster() {
   return (
     <Overlay class="inset-x-0 bottom-0 items-center p-4" style={{ paddingBottom: safeArea().bottom + 16 }}>
-      <ToastStack placement="bottomCenter" class="w-80" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
+      <ToastStack placement="bottomCenter" class="w-80" onExpandedChange={(e) => { tick(); expanded.set(e.expanded); arm(); }} onCancel={() => {
         const newest = shown().filter((t) => t.status !== "ending").at(-1);
-        if (newest) { manager.dismiss(newest.id); sync(); }
+        if (newest) { manager.dismiss(newest.id); sync(); arm(); }
       }}>
         <Each of={shown()} key={(t: ToastEntry) => t.id}>
           {(t) => (
             <Toast
               transitionStatus={t().status}
               accessibilityLabel={(t().value as { title: string }).title}
-              onDismissRequest={() => { manager.dismiss(t().id); sync(); }}
+              onDismissRequest={() => { manager.dismiss(t().id); sync(); arm(); }}
               class="rounded-xl bg-card px-4 py-3 shadow-lg transition-all duration-200"
               startingClass="opacity-0 translate-y-4"
               endingClass="opacity-0 scale-95"
@@ -82,12 +91,13 @@ fn toasts() -> impl IntoElement {
                 .collect::<Vec<_>>()
         }))
     };
-    // Advance the lifecycle while toasts are mounted, paused while expanded.
-    set_interval(Duration::from_millis(50), move || {
-        if manager.with(|m| m.advance(now(), state.is_expanded()).changed) {
-            sync();
-        }
-    });
+    // Wait for the next phase change on one timer, paused while expanded. The
+    // effect runs again when the pause changes or `epoch` is bumped (after a
+    // `dismiss`, or when the timer fires): it advances under the pause it last
+    // saw, then re-arms.
+    let epoch = signal(0u32);
+    let timer = stored(None::<Spawned<()>>);
+    let was_paused = stored(false);
     manager.with(|m| {
         m.push(
             1,
@@ -95,6 +105,20 @@ fn toasts() -> impl IntoElement {
             ToastOptions::timeout(Some(Duration::from_secs(5))),
             now(),
         )
+    });
+    effect(move || {
+        epoch.get();
+        let paused = state.is_expanded();
+        let before = was_paused.with(|p| std::mem::replace(p, paused));
+        if manager.with(|m| m.advance(now(), before).changed) {
+            sync();
+        }
+        if let Some(previous) = timer.with(Option::take) {
+            previous.cancel();
+        }
+        if let Some(wait) = manager.with(|m| m.next_deadline(now(), paused)) {
+            timer.with(|t| *t = Some(set_timeout(wait, move || epoch.update(|e| *e += 1))));
+        }
     });
     sync();
     toast_stack()
@@ -110,6 +134,7 @@ fn toasts() -> impl IntoElement {
                     .accessibility_label(move || Some(item.get().1))
                     .on_dismiss_request(move || {
                         manager.with(|m| m.dismiss(&item.get().0, now()));
+                        epoch.update(|e| *e += 1);
                     })
                     .rounded_xl()
                     .px_4()
@@ -132,11 +157,12 @@ fn toasts() -> impl IntoElement {
 
 ## ToastManager
 
-Manager 没有界面：它不渲染任何东西，也不运行计时器。应用 push toast，用 `visible(limit)` 返回的 toast 及其状态进行渲染，并在有 toast 挂载期间用计时器调用 `advance`，在栈展开时传入 `paused`。在 Rust 中它是基于应用自己的 id 和值的 `ToastManager<I, T>`，每次调用传入一个 `Instant`；在 TS 中它是基于字符串 id 和任意 JSON 值的类，使用引擎的时钟（包括测试的手动时钟）。
+Manager 没有界面：它不渲染任何东西，也不运行计时器。应用 push toast，用 `visible(limit)` 返回的 toast 及其状态进行渲染，并在 toast 下次变换阶段时（`nextDeadline` 给出时间）调用 `advance`，在栈展开时传入 `paused`。在 Rust 中它是基于应用自己的 id 和值的 `ToastManager<I, T>`，每次调用传入一个 `Instant`；在 TS 中它是基于字符串 id 和任意 JSON 值的类，使用引擎的时钟（包括测试的手动时钟）。
 
 - `push(id, value, options)` 添加最新的 toast，替换 id 相同的 toast（并返回其值）；`options.timeout` 是它以毫秒计的显示时长（不设置时一直保留到被关闭）。
 - `dismiss(id)` 开始一个 toast 的退出；`dismissAll()` 开始所有 toast 的退出，并返回它们的 id。
 - `advance(paused)` 推进生命周期并报告变化：`presented`、`ending`（计时结束）、`removed`（带其值）以及 `changed`。
+- `nextDeadline(paused)` 返回从现在到某个 toast 下次变换阶段的毫秒数；没有待处理的（没有 toast、只有未设时长的 toast，或 `paused` 时只有 present 的 toast）则返回 `null`；Rust 的 `next_deadline(now, paused)` 返回 `Option<Duration>`。用一个计时器等待它，而不是轮询，并在 `push`、`dismiss`、`dismissAll` 和 `paused` 变化之后重新设置。`paused` 变化时先以旧值调用 `advance`，这样上次调用以来的时间按当时的状态计算。
 - `visible(limit)` 是最新的 `limit` 个未处于 ending 的 toast 加上所有 ending 的 toast，从旧到新；`entries()`（Rust 的 `iter()`）是全部 toast；还有 `get(id)`、`len()`、`isEmpty()`。
 
 `ToastMotion` 保存两者共用的参数：`duration`（400 毫秒：进入的期限和栈的弹簧响应时间）、`exitDuration`（200 毫秒）、`collapsedPeek`（14）、`expandedGap`（14）、`collapsedScaleStep`（0.05）和 `collapsedVisible`（3），即 Sonner 的取值（Rust 中为 `ToastMotion::sonner()`；TS 中省略的字段保持这些值）。
