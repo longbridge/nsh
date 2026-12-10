@@ -15584,6 +15584,60 @@ fn focus_shows_before_any_input() {
     assert_eq!(view_style_of(&batch, 2).unwrap().opacity, 0.5);
 }
 
+/// A core whose platform asks for `focus_cues`, with a view `2` that shows
+/// its focus by opacity.
+fn core_with_focus_cues(focus_cues: crate::platform::FocusCues) -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        focus_cues,
+        ..Default::default()
+    });
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    c
+}
+
+#[test]
+fn a_focus_hiding_platform_shows_the_first_focus_once_a_key_is_typed() {
+    use crate::{
+        platform::{FocusCues, InputModality},
+        tailwind::state::FOCUSED,
+    };
+    let mut c = core_with_focus_cues(FocusCues::OnKey);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!focus_visible(&c, 2));
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+}
+
+#[test]
+fn a_focus_hiding_platform_shows_no_focus_a_press_moved() {
+    use crate::{
+        platform::{FocusCues, InputModality},
+        tailwind::state::FOCUSED,
+    };
+    let mut c = core_with_focus_cues(FocusCues::OnKey);
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!focus_visible(&c, 2));
+}
+
+#[test]
+fn focus_cues_asked_for_at_all_times_show_every_focus() {
+    use crate::{
+        platform::{FocusCues, InputModality},
+        tailwind::state::FOCUSED,
+    };
+    let mut c = core_with_focus_cues(FocusCues::Always);
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+}
+
 #[test]
 fn an_input_that_edits_shows_its_focus_whatever_gave_it() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};

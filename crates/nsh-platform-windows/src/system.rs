@@ -42,6 +42,8 @@
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
 //!   it);
+//! - when focus shows: hidden until a key is typed, or always with
+//!   `SPI_GETKEYBOARDCUES` ("Underline access keys");
 //! - the pixel ratio: the window's DPI over 96;
 //! - the OS version: `RtlGetVersion`'s major and minor version (10.0 on
 //!   Windows 10 and 11 alike: Windows 11 kept the version number);
@@ -88,7 +90,7 @@ use nsh_core::{
     PayloadValue, Points, ROOT_ID,
     element::AdaptiveColor,
     geometry::px,
-    platform::{Appearance, clipboard},
+    platform::{Appearance, FocusCues, clipboard},
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Languages, Lifecycle, Locale, LocaleSettings,
@@ -128,9 +130,9 @@ use windows::{
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLOSE,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
             },
         },
     },
@@ -184,6 +186,7 @@ struct Settings {
     reduce_motion: bool,
     rtl: bool,
     screen_reader: bool,
+    focus_cues: FocusCues,
     locale: Locale,
     /// All but the time zone, which [`update`] reads ([`time_zone`]).
     locale_settings: LocaleSettings,
@@ -299,6 +302,7 @@ fn settings() -> Settings {
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
+        focus_cues: focus_cues(spi_bool(SPI_GETKEYBOARDCUES) == Some(true)),
         locale,
         locale_settings: locale_settings(locale, name.as_deref()),
     }
@@ -501,6 +505,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
+    env.focus_cues = settings.focus_cues;
     if !surface.hwnd().is_invalid() {
         env.pixel_ratio = surface.scale();
     }
@@ -584,6 +589,16 @@ fn reg_dword(key: HKEY, subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
         )
     };
     result.is_ok().then_some(data)
+}
+
+/// Windows hides focus rectangles until the keyboard is used in a window,
+/// unless the user asked for them at all times.
+fn focus_cues(always: bool) -> FocusCues {
+    if always {
+        FocusCues::Always
+    } else {
+        FocusCues::OnKey
+    }
 }
 
 /// A `BOOL` system parameter, if the system answers.

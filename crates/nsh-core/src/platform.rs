@@ -83,6 +83,24 @@ pub enum InputModality {
     Pointer,
 }
 
+/// When a focus shows before the keyboard has moved it
+/// ([`Environment::focus_cues`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FocusCues {
+    /// A focus shows unless the last input was a pointer's, so an app's
+    /// first focus shows as a browser's `autofocus` does.
+    #[default]
+    Auto,
+    /// A focus shows only once a key is typed in the surface: an app's
+    /// first focus is placed unseen, as Windows hides focus rectangles
+    /// until the keyboard is used.
+    OnKey,
+    /// Every focus shows, a press's too: the user asked for it (Windows'
+    /// "Underline access keys", `SPI_GETKEYBOARDCUES`).
+    Always,
+}
+
 /// The operating system (`platform.os`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -465,6 +483,8 @@ pub struct Environment {
     pub pixel_ratio: f32,
     /// A screen reader runs (VoiceOver, TalkBack).
     pub screen_reader: bool,
+    /// When a focus shows (`focus-visible:`) before the keyboard moves it.
+    pub focus_cues: FocusCues,
     /// The platform's screen readers follow the active descendant a
     /// focused view names (`accessibilityActiveDescendant`): they read the
     /// element named as it changes while the focus stays. `nsh-base`'s
@@ -671,6 +691,7 @@ impl Default for Environment {
             reduce_motion: false,
             pixel_ratio: 1.0,
             screen_reader: false,
+            focus_cues: FocusCues::Auto,
             reads_active_descendants: false,
             os: Os::default(),
             platform: None,

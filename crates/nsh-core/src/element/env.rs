@@ -39,6 +39,8 @@ pub struct Environment {
     pub reduce_motion: bool,
     /// A screen reader runs.
     pub screen_reader: bool,
+    /// When a focus shows ([`crate::platform::Environment::focus_cues`]).
+    pub focus_cues: crate::platform::FocusCues,
     /// The platform's screen readers follow active descendants
     /// ([`crate::platform::Environment::reads_active_descendants`]).
     pub reads_active_descendants: bool,
@@ -152,6 +154,7 @@ impl Default for Environment {
             font_scale: 1.0,
             reduce_motion: false,
             screen_reader: false,
+            focus_cues: crate::platform::FocusCues::Auto,
             reads_active_descendants: false,
             rtl: false,
             pixel_ratio: 1.0,

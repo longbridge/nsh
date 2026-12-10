@@ -18,7 +18,7 @@ use crate::{
     geometry::{Corners, Points, Size},
     mount::MountItem,
     ops::{Command, EventKind, EventPayload, NodeId, ResizeMode},
-    platform::{Appearance, ColorScheme, InputModality},
+    platform::{Appearance, ColorScheme, FocusCues, InputModality},
     props::PointerEvents,
     style::{Color, PaintStyle, Style, StylePatch, TextStyle, VerticalAlign, ViewStyle},
     tailwind::{
@@ -652,7 +652,9 @@ impl<M: TextEngine> Core<M> {
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// focus, unless the platform hides focus until a key is typed
+    /// ([`FocusCues::OnKey`]); when the user asked for focus at all times
+    /// ([`FocusCues::Always`]), every move counts. `focus-visible:` ([`Self::focus_shows`]) follows it; the
     /// hints the focus shows (`Core::focus_hints`) ask for a key first
     /// and a platform whose tooltips follow the focus
     /// ([`Self::focus_shows_hints`]).
@@ -677,7 +679,11 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn keyboard_moves_focus(&self) -> bool {
-        self.modality != Some(InputModality::Pointer)
+        match self.components.environment.focus_cues {
+            FocusCues::Auto => self.modality != Some(InputModality::Pointer),
+            FocusCues::OnKey => self.modality == Some(InputModality::Keyboard),
+            FocusCues::Always => true,
+        }
     }
 
     /// Puts `FOCUS_VISIBLE` on the focus while it shows and takes it off
