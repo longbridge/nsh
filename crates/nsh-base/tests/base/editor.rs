@@ -704,6 +704,65 @@ fn a_controlled_value_from_the_parent_replaces_the_text() {
     see(&mut app, "Api \"> from parent\\nsecond\"");
 }
 
+/// A parent that passes `onChange` back late: the reports wait in a queue
+/// until `echo` passes the oldest back as `value`, one per press.
+#[component]
+fn LaggingParent() -> impl IntoElement {
+    let value = signal(String::new());
+    let queue = signal(std::collections::VecDeque::<String>::new());
+    let last = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .on_change(move |text: &SharedString| {
+                        last.set(text.to_string());
+                        queue.update(|q| q.push_back(text.to_string()));
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(text(move || format!("Queued {}", queue.get().len())))
+        .child(
+            view()
+                .test_id("echo")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    let mut popped = None;
+                    queue.update(|q| popped = q.pop_front());
+                    if let Some(t) = popped {
+                        value.set(t);
+                    }
+                }),
+        )
+}
+
+/// More keystrokes than any small bound arrive before the parent passes
+/// the first of them back; the late echoes are not taken as new texts
+/// (#5319).
+#[test]
+fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    // The first echo makes the editor controlled.
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, "Queued 1");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    let long = "the quick brown fox jumps over the lazy dog, ".repeat(4);
+    app.type_text("id:editor", &long).unwrap();
+    let n = long.chars().count();
+    see(&mut app, &format!("Queued {n}"));
+    for _ in 0..n {
+        app.press("id:echo").unwrap();
+    }
+    see(&mut app, "Queued 0");
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value(&format!("x{long}!")));
+}
+
 #[test]
 fn a_search_finds_its_matches_and_replace_all_replaces_them() {
     let mut app = start(props("foo bar foo\nfoo"));
@@ -1038,13 +1097,61 @@ fn a_read_only_editor_moves_but_does_not_edit() {
         read_only: true,
         ..props("locked")
     });
-    app.type_text("id:editor", "x").unwrap();
+    // Its sink is a read-only input: nothing can be typed into it.
+    assert!(app.type_text("id:editor", "x").is_err());
+    keys(&mut app, &["tab"]);
     keys(&mut app, &["backspace", "enter", "tab", "mod+/", "right"]);
     see(&mut app, "Sel 0:1");
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(app.shows(&value("locked")));
     assert!(app.shows("Changes 0"));
     assert!(app.shows("locked"));
+}
+
+/// A read-only editor's caret sink is a read-only input, so a phone raises
+/// no soft keyboard for it (nsh#5492), and an editable one's stays
+/// editable; read-only, it is still a stop of Tab whose keys move the
+/// caret.
+#[test]
+fn a_read_only_editor_s_sink_is_a_read_only_input_that_takes_the_focus() {
+    for read_only in [true, false] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+                HarnessProps {
+                    read_only,
+                    ..props("locked")
+                }
+            }))
+        };
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Phone;
+        let mut app = Headless::start(config).expect("the engine starts");
+        let editable = Arc::new(Mutex::new(Vec::new()));
+        let into = editable.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Input { config, .. } = item
+                    && config.multiline
+                {
+                    into.lock().unwrap().push(config.editable);
+                }
+            }
+        });
+        app.wait_for("text:Changes 0").unwrap();
+        assert_eq!(
+            editable.lock().unwrap().last().copied(),
+            Some(!read_only),
+            "the sink is editable exactly when the editor is (read_only {read_only})"
+        );
+    }
+    let mut app = start(HarnessProps {
+        read_only: true,
+        ..props("locked")
+    });
+    keys(&mut app, &["tab", "right"]);
+    see(&mut app, "Sel 0:1");
+    assert!(app.shows(&value("locked")));
 }
 
 /// Scrolling far moves the rows already made to the lines it shows (their

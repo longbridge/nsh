@@ -183,8 +183,8 @@ pub use self::{
         native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
         shader_transition, svg, video, web_view, web_view_html,
     },
-    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
-    json_host::from_json,
+    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw, RowField},
+    json_host::{from_json, to_json},
     keyboard::Keyboard,
     module::{
         Constant, ConstantValue, Function, FunctionCall, FunctionKind, FunctionSpec, Module,

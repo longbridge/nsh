@@ -1429,6 +1429,10 @@ struct TextContext<P> {
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
+    /// The width of the content box its attachments are laid out in (that
+    /// of its last final layout, [`Core::fit_attachments`]); `None` until
+    /// it has one, when they take their max-content width.
+    attachment_width: Option<f32>,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1579,6 +1583,7 @@ impl<P> TextContext<P> {
             cache: None,
             baseline: None,
             laid_out: None,
+            attachment_width: None,
             metadata_changed: false,
             pretty: None,
         }
@@ -1922,6 +1927,14 @@ pub struct Core<M: TextEngine> {
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
+    /// Attachments resized to their text's new width in this round
+    /// ([`Core::fit_attachments`]): their texts are built and laid out
+    /// again in another round.
+    attachments_resized: bool,
+    /// The text blocks whose attachments were fitted to their width in
+    /// this commit: once each, as a text sized by its content takes
+    /// another width from attachments sized by its width.
+    attachments_fitted: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
@@ -2446,6 +2459,8 @@ impl<M: TextEngine> Core<M> {
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
             placeholders_resized: false,
+            attachments_resized: false,
+            attachments_fitted: Vec::new(),
             containers: Vec::new(),
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -3752,6 +3767,16 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op as is (also for the nodes components expand).
     fn apply_op(&mut self, op: Op) -> Result<(), ApplyError> {
+        // A drawing its canvas shows already (a component recording the
+        // same drawing again, an app drawing the same again) changes
+        // nothing, so nothing below runs for it.
+        let op = match op {
+            Op::Draw { id, drawing } => match self.changed_drawing(id, drawing) {
+                Some(drawing) => Op::Draw { id, drawing },
+                None => return Ok(()),
+            },
+            op => op,
+        };
         if !self.detached_parents.is_empty()
             && !matches!(
                 op,
@@ -3950,21 +3975,18 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::Animation(op));
                 Ok(())
             }
-            Op::Draw { id, mut drawing } => {
+            Op::Draw { id, drawing } => {
+                // Checked and compared by `Self::changed_drawing`.
                 let key = self.key(id)?;
                 if self.nodes[key as usize].kind != Kind::Canvas {
                     return Ok(());
                 }
-                self.check_canvas_images(&mut drawing);
                 let node = &mut self.nodes[key as usize];
                 let slots_changed = node
                     .rare()
                     .drawing
                     .as_ref()
                     .map_or(!drawing.slots.is_empty(), |d| d.slots != drawing.slots);
-                if node.rare().drawing.as_deref() == Some(&*drawing) {
-                    return Ok(());
-                }
                 // An empty drawing on a canvas that has drawn nothing shows
                 // nothing new (a component's canvas before its first layout).
                 if node.rare().drawing.is_none()
@@ -3999,7 +4021,7 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
                 let node = &mut self.nodes[key as usize];
-                node.set_rare(Some(Arc::from(drawing)), |r| &mut r.drawing);
+                node.set_rare(Some(drawing), |r| &mut r.drawing);
                 let flags = dirty::CANVAS
                     | if slots_changed { dirty::ANIMATION } else { 0 }
                     | if background_moved { dirty::VIEW } else { 0 };
@@ -4561,6 +4583,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::commit`] without counting it.
     fn commit_items(&mut self) -> Option<MountBatch> {
         self.start_laps();
+        self.attachments_fitted.clear();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -4598,6 +4621,8 @@ impl<M: TextEngine> Core<M> {
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
+                // Texts whose attachments took their new width.
+                && !std::mem::take(&mut self.attachments_resized)
                 // Views queried by `@md:` classes that changed size.
                 && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
@@ -4683,6 +4708,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
@@ -5598,7 +5624,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Tells the layout what its grid takes from node `key`
     /// ([`Self::grid_role`]).
-    fn sync_grid_role(&mut self, key: Key) {
+    pub(super) fn sync_grid_role(&mut self, key: Key) {
         if terminal_layout::Grid::SUPPORTED
             && let Some(layout) = self.nodes[key as usize].layout
         {
@@ -6750,6 +6776,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// `drawing` for canvas `id` with its images checked
+    /// ([`Self::check_canvas_images_shared`]), or `None` when the canvas
+    /// shows it already. Compared once, and the whole drawing only when it
+    /// is not the very one the canvas keeps: `Drawing` holds floats, so
+    /// `Arc`'s `==` never takes that shortcut by itself. Anything but a
+    /// canvas's node is left to [`Op::Draw`]'s own handling.
+    fn changed_drawing(
+        &mut self,
+        id: NodeId,
+        mut drawing: Arc<crate::canvas::Drawing>,
+    ) -> Option<Arc<crate::canvas::Drawing>> {
+        let Ok(key) = self.key(id) else {
+            return Some(drawing);
+        };
+        if self.nodes[key as usize].kind != Kind::Canvas {
+            return Some(drawing);
+        }
+        self.check_canvas_images_shared(&mut drawing);
+        let shown = self.nodes[key as usize].rare().drawing.as_ref();
+        if shown.is_some_and(|d| Arc::ptr_eq(d, &drawing) || **d == *drawing) {
+            return None;
+        }
+        Some(drawing)
+    }
+
     /// The images `drawing` draws as the app may load them
     /// ([`crate::access::Access::media_url`] against [`Core::set_base_url`]'s
     /// URL and the `capabilities.fs.read` roots): one the check grants is
@@ -6760,46 +6811,77 @@ impl<M: TextEngine> Core<M> {
     /// drawing (`Op::Draw`); offscreen renders check the same way before
     /// the platform draws (`canvas_render.rs`).
     fn check_canvas_images(&mut self, drawing: &mut crate::canvas::Drawing) {
-        if self.access.is_unrestricted() {
-            return;
+        if let Some(answers) = self.canvas_image_answers(drawing) {
+            self.apply_canvas_image_answers(drawing, &answers);
         }
-        let access = self.access.clone();
-        let base = self.base_url.clone();
-        let files = self.media_files.clone();
-        let mut refused = Vec::new();
+    }
+
+    /// [`Self::check_canvas_images`] for a drawing shared with whoever
+    /// recorded it: copied only when the check changes an image of it.
+    fn check_canvas_images_shared(&mut self, drawing: &mut Arc<crate::canvas::Drawing>) {
+        if let Some(answers) = self.canvas_image_answers(drawing) {
+            self.apply_canvas_image_answers(Arc::make_mut(drawing), &answers);
+        }
+    }
+
+    /// What the check of [`Self::check_canvas_images`] answers for each
+    /// image `drawing` draws (granted as what URL, or refused); `None`
+    /// when it grants every one as written, so the drawing stays as it is.
+    fn canvas_image_answers(
+        &mut self,
+        drawing: &crate::canvas::Drawing,
+    ) -> Option<rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>>> {
+        if self.access.is_unrestricted() {
+            return None;
+        }
+        let base = self.base_url.as_deref();
         let checked = &mut self.canvas_images;
-        // Each file's answer for this drawing: a drawing names the same
+        // Each image's answer for this drawing: a drawing names the same
         // image many times (a game's map draws thousands of tiles from a
         // few sheets), and resolving a file is disk work, once per image.
-        let mut files_here: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
+        let mut answers: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
             rustc_hash::FxHashMap::default();
+        let mut changes = false;
+        for image in drawing.images() {
+            if answers.contains_key(&image.uri) {
+                continue;
+            }
+            let granted = match checked.get(&image.uri) {
+                Some(granted) => granted.clone(),
+                None => {
+                    let granted = self
+                        .access
+                        .media_url(&image.uri, base, Some(&self.media_files))
+                        .map(|url| match url {
+                            std::borrow::Cow::Owned(url) => Arc::from(url),
+                            std::borrow::Cow::Borrowed(_) => image.uri.clone(),
+                        });
+                    if crate::access::media_capability(&image.uri, base) == "network" {
+                        if checked.len() >= CANVAS_IMAGES {
+                            checked.clear();
+                        }
+                        checked.insert(image.uri.clone(), granted.clone());
+                    }
+                    granted
+                }
+            };
+            changes |= granted.as_ref() != Some(&image.uri);
+            answers.insert(image.uri.clone(), granted);
+        }
+        changes.then_some(answers)
+    }
+
+    /// Rewrites the images of `drawing` to what [`Self::canvas_image_answers`]
+    /// granted and drops the ones it refused, reporting those.
+    fn apply_canvas_image_answers(
+        &mut self,
+        drawing: &mut crate::canvas::Drawing,
+        answers: &rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>>,
+    ) {
+        let mut refused = Vec::new();
         drawing.ops.retain_mut(|op| match op {
             crate::canvas::CanvasOp::DrawImage { image, .. } => {
-                let granted = match checked
-                    .get(&image.uri)
-                    .or_else(|| files_here.get(&image.uri))
-                {
-                    Some(granted) => granted.clone(),
-                    None => {
-                        let granted = access
-                            .media_url(&image.uri, base.as_deref(), Some(&files))
-                            .map(|url| match url {
-                                std::borrow::Cow::Owned(url) => Arc::from(url),
-                                std::borrow::Cow::Borrowed(_) => image.uri.clone(),
-                            });
-                        if crate::access::media_capability(&image.uri, base.as_deref()) == "network"
-                        {
-                            if checked.len() >= CANVAS_IMAGES {
-                                checked.clear();
-                            }
-                            checked.insert(image.uri.clone(), granted.clone());
-                        } else {
-                            files_here.insert(image.uri.clone(), granted.clone());
-                        }
-                        granted
-                    }
-                };
-                match granted {
+                match answers.get(&image.uri).cloned().flatten() {
                     Some(url) => {
                         image.uri = url;
                         true
@@ -7699,6 +7781,13 @@ impl<M: TextEngine> Core<M> {
             // describing it to go.
             Prop::Accessibility(AccessibilityProp::Description(description))
                 if !self.relators.is_empty() && self.set_own_description(key, &description) =>
+            {
+                return Ok(());
+            }
+            // The own label of a view with a `tooltip` waits for the
+            // tooltip to name it or not.
+            Prop::Accessibility(AccessibilityProp::Label(label))
+                if !self.relators.is_empty() && self.set_own_label(key, &label) =>
             {
                 return Ok(());
             }
@@ -10388,6 +10477,25 @@ impl<M: TextEngine> Core<M> {
         mounted
     }
 
+    /// A batch carries one keymap: each item holds the whole table, so
+    /// the last replaces the ones before it, and a platform rebuilds its
+    /// shortcuts once however many bindings changed in the commit.
+    fn drop_superseded_keymaps(&mut self) {
+        let Some(last) = self
+            .mount
+            .iter()
+            .rposition(|m| matches!(m, MountItem::Keymap(_)))
+        else {
+            return;
+        };
+        let mut at = 0;
+        self.mount.retain(|m| {
+            let i = at;
+            at += 1;
+            i == last || !matches!(m, MountItem::Keymap(_))
+        });
+    }
+
     /// The focus a pointer gave came or went: the keymap whose bindings
     /// ask for it is mounted again, so the platform matches the next keys
     /// with it. One item per move, only for an app that asks.
@@ -12758,8 +12866,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Lays out the attachments of text block `key` (each a layout root
-    /// at its own content size) and keeps their native views inside the
-    /// block's. Returns true if views were inserted (they need placing).
+    /// in the block's width, [`attachment_space`]) and keeps their native
+    /// views inside the block's. Returns true if views were inserted (they
+    /// need placing).
     fn update_attachments(&mut self, key: Key) -> bool {
         let mut keys = Vec::new();
         self.attachments_of(key, &mut keys);
@@ -12767,7 +12876,8 @@ impl<M: TextEngine> Core<M> {
         if keys.is_empty() && block.rare().attached.is_empty() {
             return false;
         }
-        let (block_id, created) = (block.id, block.created);
+        let (block_id, created, block_layout) = (block.id, block.created, block.layout);
+        let space = attachment_space(block_layout.and_then(|l| self.text_cx(l).attachment_width));
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -12789,13 +12899,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_root(
-                    layout,
-                    taffy::Size {
-                        width: AvailableSpace::MaxContent,
-                        height: AvailableSpace::MaxContent,
-                    },
-                );
+                self.layout_root(layout, space);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -12825,6 +12929,66 @@ impl<M: TextEngine> Core<M> {
             _ => {}
         }
         inserted
+    }
+
+    /// Lays out the attachments of text block `key` again in `width`, its
+    /// content box's in its final layout, if they were laid out in another
+    /// (or none yet). Returns true if one of them changed size: the block
+    /// is built again and makes its final layout with them, in another
+    /// round of this commit.
+    fn fit_attachments(&mut self, key: Key, width: f32) -> bool {
+        let Some(l) = self.nodes[key as usize].layout else {
+            return false;
+        };
+        let fitted = self.attachments_fitted.contains(&key);
+        let cx = self.text_cx(l);
+        if fitted {
+            // Fitted once in this commit, the text took another width from
+            // them: sized by its content, its attachments by its width (a
+            // cyclic percentage). That width is the one they settle in, or
+            // each later layout of the text would fit them again and widen
+            // it again.
+            cx.attachment_width = Some(width);
+            return false;
+        }
+        if cx.attachment_width == Some(width) {
+            return false;
+        }
+        cx.attachment_width = Some(width);
+        self.attachments_fitted.push(key);
+        let attached = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .map(|r| std::mem::take(&mut r.attached))
+            .unwrap_or_default();
+        let space = attachment_space(Some(width));
+        let mut resized = false;
+        for &id in &attached {
+            let Ok(a) = self.key(id) else { continue };
+            let Some(layout) = self.nodes[a as usize].layout else {
+                continue;
+            };
+            let before = self.rounded_layout(layout).size;
+            self.layout_root(layout, space);
+            if self.rounded_layout(layout).size == before {
+                // The same size lays its content out as before.
+                continue;
+            }
+            resized = true;
+            if self.nodes[a as usize].created {
+                let children = std::mem::take(&mut self.nodes[a as usize].children);
+                for &child in &children {
+                    self.emit_frames(child);
+                }
+                self.nodes[a as usize].children = children;
+            }
+        }
+        self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        if resized {
+            self.mark(key, dirty::TEXT_BUILD);
+            self.attachments_resized = true;
+        }
+        resized
     }
 
     /// Text blocks whose attachments' content changed are built again.
@@ -13639,6 +13803,7 @@ impl<M: TextEngine> Core<M> {
             // of them when the list's cross size or columns changed.
             let list_state = self.nodes[key as usize].list.as_mut().expect("list");
             let resized = list_state.cells_cross != cross;
+            list_state.resized |= resized;
             list_state.cells_cross = cross;
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
             for &cell in &cells {
@@ -13661,8 +13826,65 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Prepares the texts under `roots` that are about to be measured for
+    /// the first time, together ([`TextEngine::prepare_batch`]): a page of
+    /// new texts is prepared on several threads where the engine can, not
+    /// one by one as the layout reaches each. Texts with a layout already
+    /// or far from the screen (estimated, `cull.rs`) are left to the
+    /// layout, which may not need to prepare them.
+    fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
+        let mut found = Vec::new();
+        for &root in roots {
+            self.layout.each_dirty_context(root, |node, cx| {
+                if let LeafContext::Text(t) = cx
+                    && t.prepared.is_none()
+                    && t.laid_out.is_none()
+                    && t.cache.is_none()
+                    && !t.deferred
+                    && !t.text.text.is_empty()
+                {
+                    found.push(node);
+                }
+            });
+        }
+        // Nested boundaries reach a text twice.
+        found.sort_unstable_by_key(|&node| u64::from(node));
+        found.dedup();
+        if found.len() < MIN_BATCH {
+            return;
+        }
+        let started = self.measure_cache.timing.then(crate::time::Instant::now);
+        let requests: Vec<_> = found
+            .iter()
+            .filter_map(|&node| match self.layout.get_node_context(node) {
+                Some(LeafContext::Text(t)) => Some(crate::PrepareRequest {
+                    text: &t.text,
+                    alignments: &t.alignments,
+                    options: &t.options,
+                }),
+                _ => None,
+            })
+            .collect();
+        let prepared = self.text_engine.prepare_batch(&requests);
+        drop(requests);
+        for (node, prepared) in found.into_iter().zip(prepared) {
+            if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                t.prepared = Some(prepared);
+                self.measure_cache.record_prepared(node);
+            }
+        }
+        if let Some(started) = started {
+            self.measure_cache.typeset += started.elapsed();
+        }
+    }
+
     /// Lays out the tree under `root` within `available`.
     fn layout_root(&mut self, root: LayoutId, available: taffy::Size<AvailableSpace>) {
+        if self.text_engine.prepares_in_batches() {
+            self.prepare_new_texts(&[root]);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout
             .compute_layout_with_measure(root, available, measure);
@@ -13672,6 +13894,10 @@ impl<M: TextEngine> Core<M> {
     /// (`LayoutTree::relayout_boundaries`), returning those laid out on
     /// their own: their subtrees' frames are new.
     fn relayout_boundaries(&mut self) -> Vec<Key> {
+        if self.text_engine.prepares_in_batches() && !self.layout.dirty_boundaries().is_empty() {
+            let roots = self.layout.dirty_boundaries().to_vec();
+            self.prepare_new_texts(&roots);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout.relayout_boundaries(measure)
     }
@@ -13749,6 +13975,14 @@ impl<M: TextEngine> Core<M> {
             let unrounded = (!hidden && self.layout.grid().is_none())
                 .then(|| content_box(self.layout.unrounded_layout(layout)).size);
             let measured_width = unrounded.map(|size| size.width);
+            // Attachments that take another size in this box's width build
+            // the text again: it is laid out with them in another round.
+            if !hidden
+                && !self.nodes[key as usize].rare().attached.is_empty()
+                && self.fit_attachments(key, content.size.width.0)
+            {
+                continue;
+            }
             let ratio = self.frame_ratio().width;
             let engine = &self.text_engine;
             let cache = &mut self.measure_cache;
@@ -14733,6 +14967,7 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
+        list.resized |= list.viewport > 0.0 && main != list.viewport;
         list.viewport = main;
         list.inset = inset;
         list.offset += anchor;
@@ -15979,6 +16214,18 @@ fn min_content_width<M: TextEngine>(
     }
     cx.min_content = Some(width);
     width
+}
+
+/// The space an attachment of a text is laid out in, as CSS lays out an
+/// `inline-block` in its containing block: `width`, the text's content
+/// box's, which its percentages are of and which it shrinks to fit (its
+/// own content's width when narrower, its min-content width at least), and
+/// its content's height. Before the text has a width, its max-content.
+fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
+    taffy::Size {
+        width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
+        height: AvailableSpace::MaxContent,
+    }
 }
 
 /// What measures the leaves in every layout pass ([`measure_leaf`]): one

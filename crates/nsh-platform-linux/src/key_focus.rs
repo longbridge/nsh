@@ -66,11 +66,12 @@ pub(crate) fn offer(view: &NshView) {
 
 /// Whether GTK's focus traversal (Tab, Shift+Tab, the focus GTK hands out
 /// as a window maps) passes over `view` and everything in it: a disabled
-/// view takes its subtree out of it, the native fields in it too, as the
-/// headless runner and a browser's disabled `fieldset` do. `focus()` grabs
-/// the focus directly and is not affected.
+/// or `visibility: hidden` view takes its subtree out of it, the native
+/// fields in it too, as the headless runner and a browser's disabled
+/// `fieldset` do. `focus()` grabs the focus directly and is not affected.
 pub(crate) fn skips_subtree(view: &NshView) -> bool {
-    view.state().props.accessibility.state.disabled
+    let state = view.state();
+    state.style.hidden || state.props.accessibility.state.disabled
 }
 
 /// Whether `view` turns away a focus traversal GTK starts by itself: with
@@ -1809,6 +1810,79 @@ mod tests {
             let passed = after.is_focus();
             window.destroy();
             assert!(passed, "a panel disabled later is passed over");
+        });
+    }
+
+    /// A stop (2), a `visibility: hidden` panel (3) holding a stop (5), then
+    /// a stop (6): Tab and Shift+Tab pass over the panel while it is hidden
+    /// and enter it again once it is not.
+    #[test]
+    fn tab_passes_over_a_hidden_subtree() {
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            for (id, parent, y) in [
+                (2, ROOT_ID, 0.0),
+                (3, ROOT_ID, 40.0),
+                (5, 3, 0.0),
+                (6, ROOT_ID, 120.0),
+            ] {
+                items.extend([
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, y, 100.0, 30.0),
+                    },
+                ]);
+                if id != 3 {
+                    let mut events = EventMask::default();
+                    events.set(EventKind::Press, true);
+                    items.push(MountItem::Events { id, events });
+                }
+            }
+            apply(&surface, &items);
+            let hide = |hidden: bool| {
+                apply(
+                    &surface,
+                    &[MountItem::ViewStyle {
+                        id: 3,
+                        style: Box::new(ViewStyle {
+                            hidden,
+                            ..Default::default()
+                        }),
+                    }],
+                )
+            };
+            hide(true);
+            let window = show(&surface);
+            let (before, inside, after) = (view(&surface, 2), view(&surface, 5), view(&surface, 6));
+            assert!(wait_until(|| after.is_mapped()));
+            let back = |w: &gtk::Window| {
+                TABBING.set(true);
+                w.child_focus(gtk::DirectionType::TabBackward);
+                TABBING.set(false);
+            };
+
+            tab(&window);
+            assert!(before.is_focus(), "Tab enters the first stop");
+            tab(&window);
+            assert!(after.is_focus(), "Tab passes over the hidden panel");
+            back(&window);
+            assert!(before.is_focus(), "Shift+Tab passes over it too");
+
+            hide(false);
+            tab(&window);
+            let entered = inside.is_focus();
+            window.destroy();
+            assert!(entered, "a visible panel's stop is a stop again");
         });
     }
 
