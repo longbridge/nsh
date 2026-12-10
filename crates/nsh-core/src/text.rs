@@ -2425,6 +2425,14 @@ pub(crate) struct MeasureCache<P> {
     /// How many times the text engine measured a text, which no clearing
     /// resets ([`crate::WorkCounts::text_measures`]).
     pub(crate) measures: u64,
+    /// How many text measurements the node or this cache held
+    /// ([`crate::WorkCounts::text_cache_hits`]).
+    pub(crate) hits: u64,
+    /// Whether the text engine's work is timed (`Core::set_phase_timing`).
+    pub(crate) timing: bool,
+    /// The text engine's time since the last commit phase took it, while
+    /// [`MeasureCache::timing`] (`core/phases.rs`).
+    pub(crate) typeset: std::time::Duration,
     /// Layout nodes whose `TextContext::prepared` was populated during this
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
@@ -2569,6 +2577,9 @@ impl<P> Default for MeasureCache<P> {
             resizing: None,
             lines: Vec::new(),
             measures: 0,
+            hits: 0,
+            timing: false,
+            typeset: std::time::Duration::ZERO,
             prepared_layouts: Vec::new(),
             shared: SharedPrepared::default(),
             prepares: 0,

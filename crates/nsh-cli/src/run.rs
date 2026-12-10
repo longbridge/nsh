@@ -913,7 +913,7 @@ fn run_android(
     let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
     let session = DevSession::start(entry, listen, release, limits, app_id.as_deref())?;
     let abis = android::dev_abis(&sdk, &serial)?;
-    let runtime = crate::runtime::android(true, &abis)?;
+    let runtime = crate::runtime::android(true, true, &abis)?;
     install_android_host(
         &sdk,
         &serial,

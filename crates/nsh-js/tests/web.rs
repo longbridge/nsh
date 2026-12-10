@@ -1055,6 +1055,46 @@ fn abandoned_responses_cancel_their_requests() {
 }
 
 #[test]
+fn date_time_format_offset_time_zones_handle_unicode_minus() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", { timeZone: "\u221205:00" });
+        const clock = (timeZone) => new Intl.DateTimeFormat("en", {
+            timeZone,
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+        }).format(Date.UTC(2026, 0, 15, 17, 0));
+        const err = (timeZone) => {
+            try {
+                new Intl.DateTimeFormat("en", { timeZone });
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+        globalThis.out = [
+            fmt.format(Date.UTC(2026, 0, 15, 2, 0)),
+            fmt.resolvedOptions().timeZone,
+            clock("\u221205:00"),
+            clock("\u22120530"),
+            clock("\u221205"),
+            err("€05:00"),
+            err("—05:00"),
+            err("+0:800"),
+            err("+08::00"),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["1/14/2026","-05:00","12:00","11:30","12:00","RangeError","RangeError","RangeError","RangeError"]"#
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;
