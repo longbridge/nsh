@@ -1,6 +1,6 @@
 [package]
 name = "nsh-extra"
-description = "NSH's official modules apps install with `nsh add` (an nshm), one Cargo feature each: `camera` takes photos with the system's camera, `image_manipulator` crops, scales, rotates and encodes images, `local_auth` asks the user to confirm with biometrics or the device passcode, `location` reads the device's position, `media_viewer` previews files with the system's viewer, `passkeys` signs in with passkeys, `photos` reads the user's recent photos, `purchases` sells in-app products, `push` receives remote notifications, `secure_store` keeps secrets in the system's keychain, `share` shows the system's share sheet, `speech` recognizes what the user says."
+description = "NSH's official modules apps install with `nsh add` (an nshm), one Cargo feature each: `camera` takes photos with the system's camera, `location` reads the device's position, `media_viewer` previews files with the system's viewer, `photos` reads the user's recent photos, `push` receives remote notifications, `share` shows the system's share sheet, `speech` recognizes what the user says."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,19 +20,6 @@ workspace = true
 default = []
 # `Camera`: photos taken with the system's camera (iOS, Android).
 camera = ["dep:tokio"]
-# `ImageManipulator`: images cropped, scaled, rotated, flipped and encoded
-# again in Rust (every platform).
-image_manipulator = ["dep:image"]
-# `LocalAuth`: the user confirms it is them with biometrics or the
-# device's passcode (macOS, iOS, Windows).
-local_auth = [
-  "dep:tokio",
-  "dep:block2",
-  "dep:objc2",
-  "dep:objc2-foundation",
-  "dep:windows",
-  "windows?/Security_Credentials_UI",
-]
 # `Location`: the device's position (macOS, iOS, the web).
 location = [
   "dep:dispatch2",
@@ -46,30 +33,12 @@ location = [
 # `MediaViewer`: local files previewed full screen with the system's
 # viewer, Quick Look (iOS).
 media_viewer = ["dep:tokio"]
-# `Passkeys`: passkeys created and used with WebAuthn's JSON options
-# (the web).
-passkeys = [
-  "dep:tokio",
-  "dep:serde_json",
-  "dep:wasm-bindgen",
-  "dep:js-sys",
-]
 # `Photos`: the user's photo library, its recent photos, and `PhotosPicker`,
 # the system's photo picker embedded in the layout (iOS).
 photos = ["dep:tokio"]
-# `Purchases`: in-app products sold through the app store; headless runs
-# and embedding apps answer through its fake or a backend.
-purchases = ["dep:tokio"]
 # `Push`: remote notifications with any push service (iOS, Android with a
 # push service's binding).
 push = ["dep:tokio"]
-# `SecureStore`: small secrets kept in the system's keychain (macOS, iOS,
-# Windows).
-secure_store = [
-  "dep:security-framework",
-  "dep:windows",
-  "windows?/Win32_Security_Credentials",
-]
 # `Share`: the system's share sheet (iOS, Android, macOS, the web).
 share = [
   "dep:tokio",
@@ -105,9 +74,6 @@ nsh-core.workspace = true
 log.workspace = true
 tokio = { workspace = true, features = ["sync"], optional = true }
 url = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-# ImageManipulator's decoders and encoders.
-image = { workspace = true, optional = true, features = ["jpeg", "gif", "webp"] }
 
 # Speech's recognizer, Location's CoreLocation and Share's menu on macOS
 # (which finds its views through the platform crate); iOS has these below.
@@ -119,8 +85,6 @@ dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
-# SecureStore's keychain (iOS has it below).
-security-framework = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 nsh-platform-ios.workspace = true
@@ -133,15 +97,12 @@ objc2-foundation.workspace = true
 objc2-ui-kit.workspace = true
 libc.workspace = true
 objc2-core-location = { workspace = true, optional = true }
-security-framework = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 nsh-platform-android.workspace = true
 ndk-context.workspace = true
 
-# Speech's recognizer on Windows: WinRT's dictation; LocalAuth's Windows
-# Hello (`Security_Credentials_UI`) and SecureStore's Credential Manager
-# (`Win32_Security_Credentials`) are their features'.
+# Speech's recognizer on Windows: WinRT's dictation.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, optional = true, features = [
   "Foundation",
@@ -149,7 +110,6 @@ windows = { workspace = true, optional = true, features = [
   "Globalization",
   "Media_Devices",
   "Media_SpeechRecognition",
-  "Win32_Foundation",
 ] }
 
 # Speech's recognizer on the web: the browser's Web Speech API; Location's
@@ -248,8 +208,3 @@ NSSpeechRecognitionUsageDescription = "The app turns what you say into text."
 [package.metadata.nsh.features.speech.android]
 permissions = ["android.permission.RECORD_AUDIO"]
 queries = ['<intent><action android:name="android.speech.RecognitionService"/></intent>']
-
-# Face ID needs the user's permission, which the system asks with this
-# text; without it the system answers with the passcode only.
-[package.metadata.nsh.features.local_auth.ios.infoPlist]
-NSFaceIDUsageDescription = "The app confirms it is you before it shows protected content."

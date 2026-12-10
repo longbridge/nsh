@@ -128,8 +128,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # The manifests of Android libraries (AARs) `nsh package` merges (`nsh-cli`).
 quick-xml = { version = "0.42", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
-# `nsh-extra`'s SecureStore: the Apple keychain's generic passwords.
-security-framework = { version = "3.7", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rustc-hash = "2.1"

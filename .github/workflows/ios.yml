@@ -99,5 +99,5 @@ jobs:
         run: >
           cargo clippy --locked --target aarch64-apple-ios
           -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra
-          --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech,nsh-extra/image_manipulator,nsh-extra/local_auth,nsh-extra/media_viewer,nsh-extra/secure_store
+          --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech,nsh-extra/media_viewer
           -- -D warnings

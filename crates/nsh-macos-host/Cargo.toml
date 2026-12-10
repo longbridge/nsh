@@ -29,5 +29,5 @@ nsh-platform-macos = { workspace = true, features = ["dev"] }
 nsh-dev.workspace = true
 nsh-engine = { workspace = true, features = ["js"] }
 nsh-core = { workspace = true, optional = true }
-nsh-extra = { workspace = true, optional = true, features = ["camera", "image_manipulator", "local_auth", "location", "media_viewer", "passkeys", "photos", "purchases", "push", "secure_store", "share", "speech"] }
+nsh-extra = { workspace = true, optional = true, features = ["camera", "location", "photos", "push", "share", "speech"] }
 nsh-icon = { workspace = true, optional = true }

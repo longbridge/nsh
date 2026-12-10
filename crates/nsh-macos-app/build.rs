@@ -33,15 +33,9 @@ const PARTS: &[(&str, Option<&str>)] = &[
 /// `nsh-icon`.
 const NSHM_PARTS: &[&str] = &[
     "extra_camera",
-    "extra_image_manipulator",
-    "extra_local_auth",
     "extra_location",
-    "extra_media_viewer",
-    "extra_passkeys",
     "extra_photos",
-    "extra_purchases",
     "extra_push",
-    "extra_secure_store",
     "extra_share",
     "extra_speech",
     "icon",

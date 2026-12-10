@@ -177,15 +177,10 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | Feature | TSX | What it does |
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
-| `image_manipulator` | `ImageManipulator` | Crops, scales, rotates and flips images and encodes them as JPEG or PNG, on every platform |
-| `local_auth` | `LocalAuth` | Asks the user to confirm with biometrics or the device's passcode, on macOS, iOS and Windows |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS and the web |
 | `media_viewer` | `MediaViewer` | Shows local files full screen in the system's viewer (Quick Look) on iOS |
-| `passkeys` | `Passkeys` | Creates passkeys and signs in with them from WebAuthn's JSON options, on the web |
 | `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
-| `purchases` | `Purchases` | Sells in-app products through the store binding the embedding app gives |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
-| `secure_store` | `SecureStore` | Keeps small secrets encrypted by the system's keychain on macOS, iOS and Windows |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
 
@@ -213,75 +208,6 @@ sheet has closed. `available()` is `false` where there is no camera to show (the
 and there `takePhoto` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. The feature adds what the packaged app needs:
 the camera's usage description on iOS (an app sets its own wording with `ios.infoPlist`'s
 `NSCameraUsageDescription`) and the query of camera apps on Android.
-
-### ImageManipulator
-
-`ImageManipulator` crops, scales, rotates and flips an image and encodes it again as a JPEG or a PNG before the app
-uploads or keeps it. It runs natively in Rust, the same on every platform, off the JS thread.
-
-```sh
-nsh add nsh-extra --features image_manipulator
-```
-
-```tsx
-import { Picker } from "nsh";
-import { ImageManipulator } from "nsh-extra";
-
-const [picked] = await Picker.pickImages();
-if (picked) {
-  const avatar = await ImageManipulator.manipulate(
-    await picked.file.bytes(),
-    [{ crop: { x: 0, y: 0, width: 1200, height: 1200 } }, { resize: { width: 512 } }, { rotate: 90 }],
-    { format: "jpeg", quality: 0.8, name: "avatar" },
-  );
-  upload(avatar.file); // avatar.size is { width: 512, height: 512 }
-}
-```
-
-The source is a `Uint8Array` of a JPEG, PNG, GIF or WebP; it starts upright (its EXIF orientation applied). Each
-action names one step and they run in order: `{ resize: { width?, height? } }` (one side alone keeps the aspect
-ratio), `{ crop: { x, y, width, height } }`, `{ rotate: degrees }` (a multiple of 90, clockwise) and
-`{ flip: "horizontal" | "vertical" }`. The result comes as `Picker.pickImages` gives an image (`{ file, size }`),
-without the source's metadata. `manipulate` rejects with a `RangeError` for sizes out of range (1 to 16384 pixels, a
-crop outside the image, more than 32 actions) and an `Error` for bytes it does not decode (or over 64 MiB, 100
-megapixels). Rust apps call `nsh_extra::image_manipulator::manipulate(&bytes, &request)` with a `ManipulateRequest`.
-
-### LocalAuth
-
-`LocalAuth` asks the user to confirm it is them, with the device's biometrics (Face ID, Touch ID, a fingerprint) or its
-passcode, before the app shows or does something protected. macOS and iOS show LocalAuthentication's prompt, Windows
-shows Windows Hello.
-
-```sh
-nsh add nsh-extra --features local_auth
-```
-
-```tsx
-import { LocalAuth } from "nsh-extra";
-
-if (await LocalAuth.available()) {
-  const { success, error } = await LocalAuth.authenticate({ reason: "Unlock your notes" });
-  if (success) showNotes();
-  else if (error === "lockout") showPasscodeHint();
-}
-```
-
-`authenticate({ reason, deviceCredential?, cancelLabel? })` resolves once the prompt ends, with
-`{ success: true, error: null }` or `{ success: false, error }`, where `error` is `"cancelled"`, `"system-cancelled"`,
-`"failed"`, `"lockout"`, `"not-enrolled"`, `"passcode-not-set"` or `"not-available"`. The passcode (Windows' PIN) is
-allowed unless `deviceCredential` is `false`; Windows Hello always offers its PIN, so there a biometrics-only request
-answers `"not-available"`. `biometry()` resolves with `"face"`, `"fingerprint"`, `"iris"` or
-`"none"` (Windows does not tell). Android, Linux and the web have no prompt: `available()` is `false` and
-`authenticate` answers `"not-available"`. The feature adds `NSFaceIDUsageDescription` to the packaged iOS app.
-
-In `nsh test`, prompts reach the fake `"nsh-extra/local_auth"`. Until the test enrolls the device nothing confirms
-the user:
-
-| Method | `args` | What it does, and its answer |
-|---|---|---|
-| `enroll` | `[biometry]` | The device confirms the user from now on, with `"face"`, `"fingerprint"`, `"iris"` or `"none"` (the passcode only), and every prompt passes. Resolves with `null`. |
-| `answer` | `[result]` | Every prompt from now on answers `"success"` or the failure named (`"cancelled"`, `"lockout"`, ...). Resolves with `null`. |
-| `requests` | `[]` | Resolves with the prompts the app showed: `[{ reason, deviceCredential, cancelLabel }]`. |
 
 ### Location
 
@@ -353,33 +279,6 @@ checked against `capabilities.fs.read` as `fs/promises` checks it. One viewer sh
 
 In `nsh test` the fake `"nsh-extra/media_viewer"` stands in: `answer` `[]` (a viewer shows and closes at once),
 `hold` `[]` (it stays open), `close` `[]` (the user closes it) and `shown` `[]` (`[{ files, index }]`).
-
-### Passkeys
-
-`Passkeys` creates passkeys and signs in with them, using the WebAuthn options the relying party's server sends as
-JSON and handing back the credential's JSON for the server to verify. Browsers with WebAuthn's JSON parsers show their
-passkey prompt.
-
-```sh
-nsh add nsh-extra --features passkeys
-```
-
-```tsx
-import { Passkeys } from "nsh-extra";
-
-const options = await (await fetch("/webauthn/login/options")).json();
-const assertion = await Passkeys.get(options);
-await fetch("/webauthn/login", { method: "POST", body: JSON.stringify(assertion) });
-```
-
-`create(options)` takes `PublicKeyCredentialCreationOptionsJSON` and resolves with `RegistrationResponseJSON`;
-`get(options)` takes `PublicKeyCredentialRequestOptionsJSON` and resolves with `AuthenticationResponseJSON`. They
-reject with `ERR_NSH_PASSKEY_CANCELLED` when the user cancels or the prompt times out, `ERR_NSH_PASSKEY_EXISTS` when
-the authenticator already has one of `excludeCredentials`, `ERR_ACCESS_DENIED` for a relying party the page may not
-use, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where there is no prompt. An embedding app that has one
-(AuthenticationServices, Android's Credential Manager) gives it with `nsh_extra::passkeys::set_backend`. In
-`nsh test` the fake `"nsh-extra/passkeys"` answers: `answer` `[credential]`, `fail` `[code]`, `requests` `[]`
-(`[{ kind, options }]`).
 
 ### Photos
 
@@ -477,36 +376,6 @@ picker?.deselect(id);
 Rust code makes it with `photos_picker()` (`.selection_limit(10).on_change(..)`), deselects through a
 `component_ref::<PhotosPicker>()`'s `PhotosPickerApi`, and reads with `nsh_extra::photos::load_picked`.
 
-### Purchases
-
-`Purchases` sells in-app products: their localized details, a purchase the user confirms, the purchases restored on a
-new device, and each transaction finished once the app delivered it. The store is the embedding app's binding to
-StoreKit or Play Billing (`nsh_extra::purchases::set_backend`, a `PurchasesBackend`); Native Shell links no store SDK
-itself, so without one `available()` is `false`.
-
-```sh
-nsh add nsh-extra --features purchases
-```
-
-```tsx
-import { Purchases } from "nsh-extra";
-
-const [pro] = await Purchases.products(["com.example.pro"]);
-const { status, transaction } = await Purchases.purchase(pro.id);
-if (status === "purchased" && transaction) {
-  await verifyOnServer(transaction.receipt); // the store's signed proof
-  await Purchases.finish(transaction.id);
-}
-```
-
-`products(ids)` resolves with `{ id, title, description, displayPrice, price, currency }` for the ids the store sells;
-`purchase(id)` with `{ status: "purchased" | "pending" | "cancelled", transaction }`; `restore()` with the user's
-transactions; `finish(transactionId)` tells the store the purchase was delivered.
-
-In `nsh test` the fake store `"nsh-extra/purchases"` answers: `stock` `[products]` (what it sells), `answer`
-`[status]` (how the user answers each purchase, `"purchased"` by default) and `transactions` `[]`
-(`[{ id, productId, finished }]`).
-
 ### Push
 
 `Push` registers the device with a push service and hands the app its token, which the app sends to its server.
@@ -580,30 +449,6 @@ implements `PushProvider` (it registers the device with its service), sets it wi
 `provide_registration_failure`, `provide_notification` and `provide_background`. A press of a notification the binding
 posted opens the app with the payload as the intent's extras, and reaches `press` with them as its `payload` (Android
 does not say which notification it was, so it has no `id` or `threadId`).
-
-### SecureStore
-
-`SecureStore` keeps small secrets (tokens, passwords, keys) encrypted by the system: the keychain on macOS and iOS, the
-Credential Manager on Windows. It keeps strings by string key, as `nsh/storage` keeps plain ones, and each app has
-its own.
-
-```sh
-nsh add nsh-extra --features secure_store
-```
-
-```tsx
-import { SecureStore } from "nsh-extra";
-
-await SecureStore.setItem("refresh_token", token);
-const saved = await SecureStore.getItem("refresh_token"); // null when there is none
-await SecureStore.deleteItem("refresh_token");
-```
-
-Keys have 1 to 256 bytes of ASCII letters, digits, `.`, `-` and `_` (else a `TypeError` or `RangeError`); values
-have at most 2048 bytes. Android, Linux and the web have no secure store here: `available()` is `false` and every call
-rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and nothing falls back to plain storage. In `nsh test` the fake
-`"nsh-extra/secure_store"` keeps the items in memory: `items` `[]` (`{ key: value }`), `set` `[key, value]` (an item
-from an earlier launch) and `unavailable` `[]` (no store from now on).
 
 ### Share
 

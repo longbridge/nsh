@@ -3752,7 +3752,6 @@ version = "0.9.0"
 dependencies = [
  "block2",
  "dispatch2",
- "image",
  "js-sys",
  "libc",
  "log",
@@ -3769,7 +3768,6 @@ dependencies = [
  "objc2-core-location",
  "objc2-foundation",
  "objc2-ui-kit",
- "security-framework",
  "serde_json",
  "tokio",
  "url",

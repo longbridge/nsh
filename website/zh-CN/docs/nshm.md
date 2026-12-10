@@ -171,15 +171,10 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | Feature | TSX | 作用 |
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
-| `image_manipulator` | `ImageManipulator` | 在所有平台上裁剪、缩放、旋转、翻转图片并编码为 JPEG 或 PNG |
-| `local_auth` | `LocalAuth` | 在 macOS、iOS 和 Windows 上请用户用生物识别或设备密码确认身份 |
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS 和 Web |
 | `media_viewer` | `MediaViewer` | 在 iOS 上用系统查看器（Quick Look）全屏显示本地文件 |
-| `passkeys` | `Passkeys` | 在 Web 上用 WebAuthn 的 JSON 选项创建通行密钥并用它登录 |
 | `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
-| `purchases` | `Purchases` | 通过嵌入应用提供的商店绑定销售应用内商品 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
-| `secure_store` | `SecureStore` | 在 macOS、iOS 和 Windows 上用系统钥匙串加密保存少量机密 |
 | `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
 
@@ -202,59 +197,6 @@ if (await Camera.available()) {
 ```
 
 用户取消时 `takePhoto` 返回 `null`；用户不允许应用使用相机时，它以错误码 `EACCES` 拒绝。应用可以在同一次点按里关掉 sheet 并请求拍照：相机会在 sheet 关好之后出现。没有相机可用的地方（桌面、Web、模拟器）`available()` 为 `false`，`takePhoto` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。开启这个 feature 后，打包的应用会带上它需要的条目：iOS 上的相机用途说明（应用可以在 `ios.infoPlist` 里写自己的 `NSCameraUsageDescription` 文案），Android 上对相机应用的查询声明。
-
-### ImageManipulator
-
-`ImageManipulator` 在应用上传或保存图片之前裁剪、缩放、旋转、翻转图片，并重新编码为 JPEG 或 PNG。它在 Rust 中原生运行，各平台行为一致，不占用 JS 线程。
-
-```sh
-nsh add nsh-extra --features image_manipulator
-```
-
-```tsx
-import { Picker } from "nsh";
-import { ImageManipulator } from "nsh-extra";
-
-const [picked] = await Picker.pickImages();
-if (picked) {
-  const avatar = await ImageManipulator.manipulate(
-    await picked.file.bytes(),
-    [{ crop: { x: 0, y: 0, width: 1200, height: 1200 } }, { resize: { width: 512 } }, { rotate: 90 }],
-    { format: "jpeg", quality: 0.8, name: "avatar" },
-  );
-  upload(avatar.file); // avatar.size 为 { width: 512, height: 512 }
-}
-```
-
-源图是 JPEG、PNG、GIF 或 WebP 的 `Uint8Array`，先按 EXIF 方向摆正。每个 action 只写一步，按顺序执行：`{ resize: { width?, height? } }`（只给一边时保持宽高比）、`{ crop: { x, y, width, height } }`、`{ rotate: degrees }`（90 的倍数，顺时针）和 `{ flip: "horizontal" | "vertical" }`。结果的形式和 `Picker.pickImages` 给出的图片一样（`{ file, size }`），不带源图的元数据。尺寸超出范围（1 到 16384 像素、裁剪超出图片、超过 32 个 action）时以 `RangeError` 拒绝；无法解码的字节（或超过 64 MiB、1 亿像素）以 `Error` 拒绝。Rust 应用调用 `nsh_extra::image_manipulator::manipulate(&bytes, &request)`，传入 `ManipulateRequest`。
-
-### LocalAuth
-
-`LocalAuth` 在应用显示或执行受保护的内容之前，请用户用设备的生物识别（Face ID、Touch ID、指纹）或设备密码确认身份。macOS 和 iOS 显示 LocalAuthentication 的提示，Windows 显示 Windows Hello。
-
-```sh
-nsh add nsh-extra --features local_auth
-```
-
-```tsx
-import { LocalAuth } from "nsh-extra";
-
-if (await LocalAuth.available()) {
-  const { success, error } = await LocalAuth.authenticate({ reason: "解锁你的笔记" });
-  if (success) showNotes();
-  else if (error === "lockout") showPasscodeHint();
-}
-```
-
-`authenticate({ reason, deviceCredential?, cancelLabel? })` 在提示结束后完成，结果为 `{ success: true, error: null }` 或 `{ success: false, error }`，`error` 是 `"cancelled"`、`"system-cancelled"`、`"failed"`、`"lockout"`、`"not-enrolled"`、`"passcode-not-set"` 或 `"not-available"`。除非 `deviceCredential` 为 `false`，否则允许使用设备密码（Windows 上是 PIN）；Windows Hello 总会提供 PIN，所以在 Windows 上只要求生物识别的请求返回 `"not-available"`。`biometry()` 返回 `"face"`、`"fingerprint"`、`"iris"` 或 `"none"`（Windows 不提供这一信息）。Android、Linux 和 Web 上没有这个提示：`available()` 为 `false`，`authenticate` 返回 `"not-available"`。开启这个 feature 后，打包的 iOS 应用会带上 `NSFaceIDUsageDescription`。
-
-在 `nsh test` 中，提示交给 fake `"nsh-extra/local_auth"`。测试登记设备之前，没有任何方式能确认用户：
-
-| 方法 | `args` | 作用和返回值 |
-|---|---|---|
-| `enroll` | `[biometry]` | 从现在起设备可以确认用户，使用 `"face"`、`"fingerprint"`、`"iris"` 或 `"none"`（只有密码），每次提示都通过。返回 `null`。 |
-| `answer` | `[result]` | 从现在起每次提示都返回 `"success"` 或指定的失败原因（`"cancelled"`、`"lockout"` 等）。返回 `null`。 |
-| `requests` | `[]` | 返回应用显示过的提示：`[{ reason, deviceCredential, cancelLabel }]`。 |
 
 ### Location
 
@@ -306,24 +248,6 @@ if (await MediaViewer.available()) await MediaViewer.show({ files: photos, index
 `show({ files, index? })` 在用户关闭查看器后完成。每个文件是绝对路径或 `${dataDir}/…`，和 `fs/promises` 一样按 `capabilities.fs.read` 检查。同一时间只显示一个查看器。其他平台上 `available()` 为 `false`，`show` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 在 `nsh test` 中由 fake `"nsh-extra/media_viewer"` 代替：`answer` `[]`（查看器显示后立即关闭）、`hold` `[]`（保持打开）、`close` `[]`（用户关闭它）和 `shown` `[]`（`[{ files, index }]`）。
-
-### Passkeys
-
-`Passkeys` 创建通行密钥并用它登录：使用依赖方服务器以 JSON 发来的 WebAuthn 选项，并把凭据的 JSON 交回给服务器验证。带有 WebAuthn JSON 解析器的浏览器会显示通行密钥提示。
-
-```sh
-nsh add nsh-extra --features passkeys
-```
-
-```tsx
-import { Passkeys } from "nsh-extra";
-
-const options = await (await fetch("/webauthn/login/options")).json();
-const assertion = await Passkeys.get(options);
-await fetch("/webauthn/login", { method: "POST", body: JSON.stringify(assertion) });
-```
-
-`create(options)` 接收 `PublicKeyCredentialCreationOptionsJSON`，返回 `RegistrationResponseJSON`；`get(options)` 接收 `PublicKeyCredentialRequestOptionsJSON`，返回 `AuthenticationResponseJSON`。用户取消或提示超时时以 `ERR_NSH_PASSKEY_CANCELLED` 拒绝，认证器已有 `excludeCredentials` 中的某个凭据时以 `ERR_NSH_PASSKEY_EXISTS` 拒绝，页面不能使用的依赖方以 `ERR_ACCESS_DENIED` 拒绝，没有提示的地方以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。已有通行密钥实现的嵌入应用（AuthenticationServices、Android 的 Credential Manager）可以用 `nsh_extra::passkeys::set_backend` 提供它。在 `nsh test` 中由 fake `"nsh-extra/passkeys"` 应答：`answer` `[credential]`、`fail` `[code]`、`requests` `[]`（`[{ kind, options }]`）。
 
 ### Photos
 
@@ -397,29 +321,6 @@ picker?.deselect(id);
 
 Rust 代码用 `photos_picker()` 创建它（`.selection_limit(10).on_change(..)`），通过 `component_ref::<PhotosPicker>()` 的 `PhotosPickerApi` 取消选中，用 `nsh_extra::photos::load_picked` 读取。
 
-### Purchases
-
-`Purchases` 销售应用内商品：商品的本地化信息、用户确认的购买、在新设备上恢复的购买，以及应用交付后完成的交易。商店由嵌入应用对 StoreKit 或 Play Billing 的绑定提供（`nsh_extra::purchases::set_backend`，一个 `PurchasesBackend`）；Native Shell 自身不链接商店 SDK，所以没有绑定时 `available()` 为 `false`。
-
-```sh
-nsh add nsh-extra --features purchases
-```
-
-```tsx
-import { Purchases } from "nsh-extra";
-
-const [pro] = await Purchases.products(["com.example.pro"]);
-const { status, transaction } = await Purchases.purchase(pro.id);
-if (status === "purchased" && transaction) {
-  await verifyOnServer(transaction.receipt); // 商店签名的凭证
-  await Purchases.finish(transaction.id);
-}
-```
-
-`products(ids)` 返回商店销售的那些 id 的 `{ id, title, description, displayPrice, price, currency }`；`purchase(id)` 返回 `{ status: "purchased" | "pending" | "cancelled", transaction }`；`restore()` 返回用户的交易；`finish(transactionId)` 告诉商店购买已交付。
-
-在 `nsh test` 中由 fake 商店 `"nsh-extra/purchases"` 应答：`stock` `[products]`（它销售的商品）、`answer` `[status]`（用户如何回应每次购买，默认 `"purchased"`）和 `transactions` `[]`（`[{ id, productId, finished }]`）。
-
 ### Push
 
 `Push` 向推送服务注册设备，把设备 token 交给应用，应用再把它发给自己的服务器。之后通知以事件的形式到达。iOS 上用的是系统的推送服务；Android 没有每台设备都有的推送服务，因此应用要链接一个推送服务的绑定，即基于 `nsh_extra::push`、封装该服务 SDK 的 crate：
@@ -465,24 +366,6 @@ function closeConversation(threadId: string) {
 - 声明了 `"capabilities"` 的应用用 [`"notifications": true`](./sandbox-and-capabilities.md#notifications) 授予 `Push`，与 `Notifications` 用的是同一项能力。token、投递和它们的显示方式属于整个应用，所以除 `available()` 外的每个函数都先检查这项能力。
 
 开启这个 feature 后，打包的 iOS 应用会带上 `remote-notification` 后台模式。`aps-environment` entitlement 来自应用签名所用的描述文件（[iOS 真机](./packaging.md#ios-真机)）。Android 上它不添加任何条目：推送服务的 SDK 自带它的 manifest 所需。Rust 代码（比如某个推送服务 SDK 的绑定）使用 `nsh_extra::push`：`on_event` 收到同样的事件，并带 token 的原始字节；`set_foreground_presentation_decider` 在原生侧决定每条通知怎么显示；iOS 的启动参数从 `nsh_platform_ios::on_application_event` 取得（[应用事件](./ios.md#应用事件)）。绑定实现 `PushProvider`（向它的服务注册设备），在自己的 `#[native_module]` 入口里用 `set_provider` 设上，再用 `provide_token`、`provide_registration_failure`、`provide_notification` 和 `provide_background` 报告服务送来的内容。点按绑定发出的通知会以 intent 的 extras 携带 payload 打开应用，`press` 收到的 `payload` 就是这些 extras（Android 不告诉是哪条通知，所以没有 `id` 和 `threadId`）。
-
-### SecureStore
-
-`SecureStore` 让系统加密保存少量机密（令牌、密码、密钥）：macOS 和 iOS 上用钥匙串，Windows 上用凭据管理器。它和 `nsh/storage` 保存普通字符串一样，按字符串键保存字符串，每个应用各有自己的条目。
-
-```sh
-nsh add nsh-extra --features secure_store
-```
-
-```tsx
-import { SecureStore } from "nsh-extra";
-
-await SecureStore.setItem("refresh_token", token);
-const saved = await SecureStore.getItem("refresh_token"); // 没有时为 null
-await SecureStore.deleteItem("refresh_token");
-```
-
-键为 1 到 256 字节的 ASCII 字母、数字、`.`、`-` 和 `_`（否则以 `TypeError` 或 `RangeError` 拒绝）；值最多 2048 字节。Android、Linux 和 Web 上这里没有安全存储：`available()` 为 `false`，每次调用都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，不会退回到普通存储。在 `nsh test` 中 fake `"nsh-extra/secure_store"` 把条目保存在内存中：`items` `[]`（`{ key: value }`）、`set` `[key, value]`（上次启动留下的条目）和 `unavailable` `[]`（从现在起没有安全存储）。
 
 ### Share
 

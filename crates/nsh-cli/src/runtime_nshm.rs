@@ -75,16 +75,11 @@ static SERVED: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 /// Each export of `nsh-extra` and the feature that makes it.
 const EXTRA_EXPORTS: &[(&str, &str)] = &[
     ("Camera", "camera"),
-    ("ImageManipulator", "image_manipulator"),
-    ("LocalAuth", "local_auth"),
     ("Location", "location"),
     ("MediaViewer", "media_viewer"),
-    ("Passkeys", "passkeys"),
     ("Photos", "photos"),
     ("PhotosPicker", "photos"),
-    ("Purchases", "purchases"),
     ("Push", "push"),
-    ("SecureStore", "secure_store"),
     ("Share", "share"),
     ("Speech", "speech"),
     ("SpeechSession", "speech"),

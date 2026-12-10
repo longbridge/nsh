@@ -123,15 +123,9 @@ mod nshm {
 
     gates!(
         nsh_extra::parts::camera => nsh_part_extra_camera / nsh_have_extra_camera,
-        nsh_extra::parts::image_manipulator => nsh_part_extra_image_manipulator / nsh_have_extra_image_manipulator,
-        nsh_extra::parts::local_auth => nsh_part_extra_local_auth / nsh_have_extra_local_auth,
         nsh_extra::parts::location => nsh_part_extra_location / nsh_have_extra_location,
-        nsh_extra::parts::media_viewer => nsh_part_extra_media_viewer / nsh_have_extra_media_viewer,
-        nsh_extra::parts::passkeys => nsh_part_extra_passkeys / nsh_have_extra_passkeys,
         nsh_extra::parts::photos => nsh_part_extra_photos / nsh_have_extra_photos,
-        nsh_extra::parts::purchases => nsh_part_extra_purchases / nsh_have_extra_purchases,
         nsh_extra::parts::push => nsh_part_extra_push / nsh_have_extra_push,
-        nsh_extra::parts::secure_store => nsh_part_extra_secure_store / nsh_have_extra_secure_store,
         nsh_extra::parts::share => nsh_part_extra_share / nsh_have_extra_share,
         nsh_extra::parts::speech => nsh_part_extra_speech / nsh_have_extra_speech,
     );
