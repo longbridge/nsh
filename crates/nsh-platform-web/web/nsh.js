@@ -470,6 +470,13 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 /* A page's header (the app's view): above the page's content. */
 .nsh-page-header { z-index: 1; }
 .nsh-screen { isolation: isolate; }
+/* contentBackground (on unless the page sets it off): a fill in the window's color (the page's, nsh-cli's web.rs
+   LIGHT and DARK) under the page's content, as the desktop backends draw, so the page below does not show through
+   during a push or pop. Not drawn when the page's own
+   background is opaque (op_scr), which already hides it; in the screen's stacking context it stays under its children. */
+.nsh-screen-fill::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit;
+  background: #fff; pointer-events: none; }
+.nsh-dark .nsh-screen-fill::after { background: #000; }
 /* Modals: transparent layers over the root; what shows is the app's. */
 .nsh-modal { transition: transform .35s cubic-bezier(.2,.8,.2,1), opacity .25s ease; z-index: 100; }
 /* Dialogs and alerts over the window (dialogs: "viewport") are popovers in
@@ -3827,6 +3834,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     swapClass(el, "_class", this.styleClass(css));
+    if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
       el._transform = nextTransform;
@@ -7613,13 +7621,22 @@ class Player {
 
   // Navigation
 
-  op_scr([, id, height, preventBack, header, animation]) {
+  op_scr([, id, height, preventBack, header, animation, contentBackground]) {
     const el = this.view(id);
     if (!el) return;
-    el._screen = { height, preventBack, header, animation };
+    el._screen = { height, preventBack, header, animation, contentBackground: contentBackground !== false };
     this.placeHeader(el);
+    this.screenFill(el);
     const stack = el.parentNode;
     if (stack?._kind === "stack" && stack._frame) this.reportRoot(el, stack._frame[2], stack._frame[3], this.screenInsets(el));
+  }
+
+  /** Gives screen `screen` its `contentBackground` fill (`.nsh-screen-fill`) unless it is off or the screen's own
+   * background color is opaque, as the desktop backends do (CSSOM writes an opaque color as `rgb(…)`). Like their
+   * fill, it covers a translucent background of the screen's own. */
+  screenFill(screen) {
+    const opaque = /^rgb\(/.test(CLASSES.rules.get(screen._class)?.style.backgroundColor || "");
+    screen.classList.toggle("nsh-screen-fill", !!screen._screen?.contentBackground && !opaque);
   }
 
   /** Puts screen `screen`'s `header` (the app's view, which the core
@@ -7683,6 +7700,16 @@ class Player {
     return { duration: SLIDE_MS, fade: false };
   }
 
+  /** The browser's back showed its own motion (`hasUAVisualTransition`):
+   * the top screen of the stack that goes back leaves without one of the
+   * player's, when it leaves before the app's answer is late. */
+  browserMoved() {
+    const stack = this.backStack(this.topModal());
+    const screens = stack ? this.screensOf(stack) : [];
+    const top = screens[screens.length - 1];
+    if (top) top._browserMoved = performance.now();
+  }
+
   /** Animates a stack's top screen changing from `old` to `top`:
    * pushed (`pushing`) or popped. Calls `done` when the motion ends. */
   moveScreens(old, top, pushing, done) {
@@ -7691,11 +7718,15 @@ class Player {
     const upper = pushing ? top : old;
     const stack = (top ?? old)?.parentNode;
     this.endNavShader(stack);
-    if (upper?._navShader && stack) {
+    // Gone back by the browser with its own motion (`browserMoved`): a
+    // second one would slide the page below in again.
+    const moved = !pushing && old?._browserMoved != null && performance.now() - old._browserMoved < POP_ANSWER_MS;
+    if (old) old._browserMoved = null;
+    if (upper?._navShader && stack && !moved) {
       if (!pushing) old.style.pointerEvents = "none";
       if (this.shaderNav(stack, upper, upper._navShader, !pushing, done)) return;
     }
-    const motion = this.screenMotion(pushing ? top : old);
+    const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
       // At once: the screen that leaves shows no more.
       if (!pushing && old) old.style.visibility = "hidden";
@@ -8524,6 +8555,9 @@ class Player {
       // The core answers a back press in the call that reports it: a
       // `Command::Back` with nothing to go back (`defaultBack`) comes while
       // it is asked.
+      // The browser has shown the way back itself (iOS Safari's edge
+      // swipe): the page it uncovered stays as it is, not slid in again.
+      if (e.hasUAVisualTransition) this.browserMoved();
       this.backAsked = true;
       try {
         while (at + popped < have && this.back()) popped++;

@@ -534,6 +534,9 @@ pub struct AccessibilityNode {
     /// A toggle button's toggle state (`accessibilityState.pressed`):
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     pub pressed: Option<String>,
+    /// The ARIA token for `accessibilityState.current`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`.
     #[serde(default)]
     pub busy: bool,

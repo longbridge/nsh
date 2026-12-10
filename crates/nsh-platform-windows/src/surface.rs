@@ -237,6 +237,63 @@ pub(crate) fn retry_exhausted(attempts: &Cell<u8>) -> bool {
     attempts.get() as usize >= RETRY_DELAYS_MS.len()
 }
 
+/// New damage: a window not waiting on a retry gets its whole budget again.
+/// Device loss on another window does not come this way
+/// ([`Surface::invalidate_after_device_lost`], `app_window::device_lost`), or
+/// windows invalidating each other would refill each other's budget forever.
+pub(crate) fn refill_retry_budget(attempts: &Cell<u8>, armed: &Cell<bool>) {
+    if armed.get() {
+        return;
+    }
+    #[cfg(test)]
+    if attempts.get() > 0 {
+        BUDGETS_REFILLED.with(|n| n.set(n.get() + 1));
+        if HANDLING_DEVICE_LOSS.with(Cell::get) > 0 {
+            REFILLED_BY_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        }
+    }
+    attempts.set(0);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spent retry budgets [`refill_retry_budget`] gave back on this thread.
+    static BUDGETS_REFILLED: Cell<u32> = const { Cell::new(0) };
+    /// Those of them given back while a device loss was handled.
+    static REFILLED_BY_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+    /// How many device losses this thread is handling ([`HandlingDeviceLoss`]).
+    static HANDLING_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The spent retry budgets given back on this thread so far, and how many of
+/// them while a device loss was handled.
+#[cfg(test)]
+pub(crate) fn budgets_refilled() -> (u32, u32) {
+    (
+        BUDGETS_REFILLED.with(Cell::get),
+        REFILLED_BY_DEVICE_LOSS.with(Cell::get),
+    )
+}
+
+/// A device loss is being handled on this thread until it is dropped.
+#[cfg(test)]
+pub(crate) struct HandlingDeviceLoss(());
+
+#[cfg(test)]
+impl HandlingDeviceLoss {
+    pub(crate) fn enter() -> Self {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandlingDeviceLoss {
+    fn drop(&mut self) {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() - 1));
+    }
+}
+
 /// Kills any armed [`RETRY_TIMER`] on `hwnd` without resetting the retry counter.
 pub(crate) fn disarm_retry(hwnd: HWND, armed: &Cell<bool>) {
     if armed.replace(false) && !hwnd.is_invalid() {
@@ -1177,13 +1234,7 @@ impl Surface {
         if !crate::window::is_paintable(hwnd) {
             return;
         }
-        // New damage: a window not waiting on a retry gets the whole budget
-        // again. Device loss on another window does not come this way
-        // (`invalidate_after_device_lost`), or windows invalidating each other
-        // would refill each other's budget forever.
-        if !self.retry_armed.get() {
-            self.retry_count.set(0);
-        }
+        refill_retry_budget(&self.retry_count, &self.retry_armed);
         self.request_paint_keep_budget();
     }
 
