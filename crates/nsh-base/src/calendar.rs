@@ -182,12 +182,14 @@ impl Date {
     }
 
     /// A complete value in `format` (`chrono`'s, `"%Y/%m/%d"`), a range's
-    /// ends joined by ` - `.
+    /// ends joined by ` - `. None for an incomplete value, and for a format
+    /// `chrono` cannot write (an unknown specifier, a lone `%`).
     pub fn format(&self, format: &str) -> Option<SharedString> {
         match self {
-            Self::Single(Some(v)) => Some(v.format(format).to_string().into()),
+            Self::Single(Some(v)) => written(v.format(format)).map(Into::into),
             Self::Range(Some(a), Some(b)) => {
-                Some(format!("{} - {}", a.format(format), b.format(format)).into())
+                let (a, b) = (written(a.format(format))?, written(b.format(format))?);
+                Some(format!("{a} - {b}").into())
             }
             _ => None,
         }
@@ -212,6 +214,15 @@ impl Date {
             Self::Range(..) => Self::Range(Some(day), None),
         }
     }
+}
+
+/// `value` as text, or none when it cannot be written: `chrono`'s formatted
+/// values fail on a format they cannot follow, and `to_string` panics on it.
+pub(crate) fn written(value: impl std::fmt::Display) -> Option<String> {
+    use std::fmt::Write;
+    let mut text = String::new();
+    write!(text, "{value}").ok()?;
+    Some(text)
 }
 
 /// An ISO date (`2026-10-28`).
@@ -2352,6 +2363,25 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn a_format_chrono_cannot_write_gives_no_text() {
+        let day = d(2025, 2, 10);
+        assert_eq!(
+            Date::Single(Some(day)).format("%Y/%m/%d").as_deref(),
+            Some("2025/02/10")
+        );
+        // An unknown specifier, one a date has no value for (a zone) and a
+        // lone `%` make `chrono`'s `Display` fail.
+        for format in ["%Q", "%Z", "%"] {
+            assert_eq!(Date::Single(Some(day)).format(format), None, "{format}");
+            assert_eq!(
+                Date::Range(Some(day), Some(day)).format(format),
+                None,
+                "{format}"
+            );
+        }
     }
 
     #[test]

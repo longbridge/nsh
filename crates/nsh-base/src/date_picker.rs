@@ -43,7 +43,8 @@ use nsh_core::{
 
 use crate::{
     calendar::{
-        self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso, parse_date,
+        self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso,
+        parse_date, written,
     },
     popup::{self, DropdownFrame, OpenChangeReason, OpenState, Presence},
     time_field::{self, FieldConfig, HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision},
@@ -119,12 +120,14 @@ impl DateTime {
     }
 
     /// A complete value in `format` (`chrono`'s), a range's ends joined by
-    /// ` - `.
+    /// ` - `. None for an incomplete value, and for a format `chrono` cannot
+    /// write (an unknown specifier, a lone `%`).
     pub fn format(&self, format: &str) -> Option<SharedString> {
         match self {
-            Self::Single(Some(v)) => Some(v.format(format).to_string().into()),
+            Self::Single(Some(v)) => written(v.format(format)).map(Into::into),
             Self::Range(Some(a), Some(b)) => {
-                Some(format!("{} - {}", a.format(format), b.format(format)).into())
+                let (a, b) = (written(a.format(format))?, written(b.format(format))?);
+                Some(format!("{a} - {b}").into())
             }
             _ => None,
         }
@@ -1050,6 +1053,21 @@ mod tests {
         );
         assert_eq!(parse_date_time("2026-10-28T25:00"), None);
         assert_eq!(parse_date_time("tomorrow"), None);
+    }
+
+    #[test]
+    fn a_format_chrono_cannot_write_gives_no_text() {
+        let v = NaiveDate::from_ymd_opt(2026, 10, 28)
+            .unwrap()
+            .and_hms_opt(9, 5, 0)
+            .unwrap();
+        let single = DateTime::Single(Some(v));
+        let range = DateTime::Range(Some(v), Some(v));
+        assert_eq!(single.format("%H:%M").as_deref(), Some("09:05"));
+        for format in ["%Q", "%Z", "%"] {
+            assert_eq!(single.format(format), None, "{format}");
+            assert_eq!(range.format(format), None, "{format}");
+        }
     }
 
     #[test]
