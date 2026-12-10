@@ -973,11 +973,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
       - run: cargo test                            # a Rust app's tests
       - run: nsh test --junit test-results.xml     # its TypeScript tests, or a TSX app's
 ```
 
-(Install the `nsh` CLI on the runner the way you install it locally; see [Installation](./installation.md).)
+([native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) installs and caches the `nsh` CLI on Linux, macOS and Windows runners; see [Installation](./installation.md#github-actions) for version pinning and other CI systems.)
 
 `--junit <FILE>` also writes the results as a JUnit XML report, which CI services (GitHub Actions test reporters,
 GitLab, Jenkins, Azure Pipelines) show per test: a `testsuite` per test file, a `testcase` per test, with what failed,
