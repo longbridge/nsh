@@ -108,7 +108,17 @@ fn resolve_data_dir_in(template: &str, home: Option<&Path>) -> Option<PathBuf> {
     let path = match template.strip_prefix(HOME) {
         Some("") => home?.to_path_buf(),
         Some(rest) => {
-            let rest = rest.strip_prefix(['/', '\\'])?;
+            let rest = Path::new(rest.strip_prefix(['/', '\\'])?);
+            // Names only: a rooted rest (`//x`, `C:/x`, `\\srv\share`)
+            // would make `join` replace the home directory.
+            if !rest.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) {
+                return None;
+            }
             home?.join(rest)
         }
         None => PathBuf::from(template),
@@ -388,6 +398,16 @@ mod tests {
         assert_eq!(resolve("${appId}/data"), None);
         assert_eq!(resolve("${homeDir}/${appId}"), None);
         assert_eq!(resolve("${homeDir}/../elsewhere"), None);
+        // Refused: a rooted rest, which `join` takes for a replacement of
+        // the home directory (not for a name under it).
+        assert_eq!(resolve("${homeDir}//elsewhere"), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(resolve(r"${homeDir}/\\elsewhere"), None);
+            assert_eq!(resolve("${homeDir}/C:/elsewhere"), None);
+            assert_eq!(resolve(r"${homeDir}\\srv\share\x"), None);
+            assert_eq!(resolve(r"${homeDir}/\\srv\share\x"), None);
+        }
         assert_eq!(resolve_data_dir_in("${homeDir}/.myapp", None), None);
     }
 
