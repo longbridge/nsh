@@ -237,6 +237,63 @@ pub(crate) fn retry_exhausted(attempts: &Cell<u8>) -> bool {
     attempts.get() as usize >= RETRY_DELAYS_MS.len()
 }
 
+/// New damage: a window not waiting on a retry gets its whole budget again.
+/// Device loss on another window does not come this way
+/// ([`Surface::invalidate_after_device_lost`], `app_window::device_lost`), or
+/// windows invalidating each other would refill each other's budget forever.
+pub(crate) fn refill_retry_budget(attempts: &Cell<u8>, armed: &Cell<bool>) {
+    if armed.get() {
+        return;
+    }
+    #[cfg(test)]
+    if attempts.get() > 0 {
+        BUDGETS_REFILLED.with(|n| n.set(n.get() + 1));
+        if HANDLING_DEVICE_LOSS.with(Cell::get) > 0 {
+            REFILLED_BY_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        }
+    }
+    attempts.set(0);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spent retry budgets [`refill_retry_budget`] gave back on this thread.
+    static BUDGETS_REFILLED: Cell<u32> = const { Cell::new(0) };
+    /// Those of them given back while a device loss was handled.
+    static REFILLED_BY_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+    /// How many device losses this thread is handling ([`HandlingDeviceLoss`]).
+    static HANDLING_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The spent retry budgets given back on this thread so far, and how many of
+/// them while a device loss was handled.
+#[cfg(test)]
+pub(crate) fn budgets_refilled() -> (u32, u32) {
+    (
+        BUDGETS_REFILLED.with(Cell::get),
+        REFILLED_BY_DEVICE_LOSS.with(Cell::get),
+    )
+}
+
+/// A device loss is being handled on this thread until it is dropped.
+#[cfg(test)]
+pub(crate) struct HandlingDeviceLoss(());
+
+#[cfg(test)]
+impl HandlingDeviceLoss {
+    pub(crate) fn enter() -> Self {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandlingDeviceLoss {
+    fn drop(&mut self) {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() - 1));
+    }
+}
+
 /// Kills any armed [`RETRY_TIMER`] on `hwnd` without resetting the retry counter.
 pub(crate) fn disarm_retry(hwnd: HWND, armed: &Cell<bool>) {
     if armed.replace(false) && !hwnd.is_invalid() {
@@ -1177,13 +1234,7 @@ impl Surface {
         if !crate::window::is_paintable(hwnd) {
             return;
         }
-        // New damage: a window not waiting on a retry gets the whole budget
-        // again. Device loss on another window does not come this way
-        // (`invalidate_after_device_lost`), or windows invalidating each other
-        // would refill each other's budget forever.
-        if !self.retry_armed.get() {
-            self.retry_count.set(0);
-        }
+        refill_retry_budget(&self.retry_count, &self.retry_armed);
         self.request_paint_keep_budget();
     }
 
@@ -1559,6 +1610,15 @@ impl Surface {
     }
 
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
+        let now = self.clock();
+        let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
+        let has_anim_ops = batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Animation(_)));
+        if was_suppressed && has_anim_ops {
+            self.anim.borrow_mut().tick(now);
+        }
         crate::access::prepare(batch);
         // The toasts' and the badge's COM calls to the shell may pump the
         // thread's messages (a tick, a deadline's timer, which write the
@@ -1597,6 +1657,13 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        self.anim.borrow().invalidate_visibility();
+        if was_suppressed && self.anim_wants_frames() {
+            self.anim.borrow_mut().mark_bound_dirty();
+            if !has_anim_ops {
+                self.anim.borrow_mut().tick(now);
+            }
+        }
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
@@ -1697,10 +1764,59 @@ impl Surface {
         *self.test_model.borrow_mut() = model;
     }
 
+    /// Whether mounted view `id` is effectively visible in the live tree.
+    /// The walk happens only when animation frame demand is recomputed;
+    /// borrow-blocked trees stay conservatively visible.
+    fn view_visible(&self, id: NodeId) -> bool {
+        let Ok(mounter) = self.mounter.try_borrow() else {
+            return true;
+        };
+        let Some(found) = mounter.views.try_get(id) else {
+            return true;
+        };
+        let Some(mut cur) = found else {
+            return false;
+        };
+        for _ in 0..256 {
+            {
+                let state = cur.state();
+                if state.style.hidden {
+                    return false;
+                }
+                if state.props.beyond_root && state.props.overlay_anchor.is_some() {
+                    return true;
+                }
+            }
+            if cur.id() == ROOT_ID || crate::app_window::is_window(self, cur.id()) {
+                return true;
+            }
+            let Some(parent) = cur.parent_view() else {
+                return false;
+            };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Frame demand of the animation graph, using the live mounter tree
+    /// only when the epoch-keyed cache misses.
+    fn anim_wants_frames(&self) -> bool {
+        let Ok(anim) = self.anim.try_borrow() else {
+            return true;
+        };
+        if !anim.animating() {
+            return false;
+        }
+        if let Some(cached) = anim.cached_wants_frames() {
+            return cached;
+        }
+        anim.wants_frames(|id| self.view_visible(id))
+    }
+
     fn wants_frames(&self) -> bool {
         self.fps.borrow().is_some()
             || self.js_frame.get()
-            || self.anim.borrow().animating()
+            || self.anim_wants_frames()
             || !self.frame_clients.borrow().is_empty()
     }
 
@@ -1709,6 +1825,12 @@ impl Surface {
     /// ([`Surface::keep_deadline`]).
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
+            if self.anim.borrow().animating() {
+                self.keep_deadline();
+            }
+            if let Some(t) = &*self.ticker.borrow() {
+                t.pause();
+            }
             return;
         }
         self.keep_deadline();

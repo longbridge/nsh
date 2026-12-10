@@ -716,12 +716,15 @@ mod native {
             .with("path", command)
     }
 
-    fn resolve_executable(command: &str) -> Result<PathBuf, JsError> {
+    pub(super) fn resolve_executable(command: &str) -> Result<PathBuf, JsError> {
         let path = Path::new(command);
         if path.is_absolute() {
             return executable(path);
         }
-        if command.contains('/') || command.contains('\\') {
+        // On Windows `:` names a drive (`C:tool.exe` is relative to that
+        // drive's current directory, and joined to a PATH directory it
+        // replaces it) or a stream: neither is a bare name.
+        if command.contains(['/', '\\']) || (cfg!(windows) && command.contains(':')) {
             return Err(JsError::Type(
                 "use a bare executable name or an absolute path".into(),
             ));
@@ -2008,5 +2011,23 @@ mod tests {
         assert!(only_npm.is_err(), "{only_npm:?}");
         let found = found.unwrap();
         assert!(found.ends_with("tool.exe"), "{}", found.display());
+    }
+
+    /// A drive-relative name (`C:tool.exe`) is no bare name: joined to a PATH
+    /// directory it would replace it and run what the process's current
+    /// directory holds.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_drive_relative_name_is_not_a_bare_name() {
+        let cwd = std::env::current_dir().unwrap();
+        let file = cwd.join(format!("nsh-drive-relative-{}.exe", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let drive = cwd.to_string_lossy()[..2].to_owned();
+        let name = format!("{drive}{}", file.file_name().unwrap().to_string_lossy());
+        let found = super::native::resolve_executable(&name);
+        let _ = std::fs::remove_file(&file);
+        let message = format!("{found:?}");
+        assert!(found.is_err(), "{message}");
+        assert!(message.contains("bare executable name"), "{message}");
     }
 }

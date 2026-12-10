@@ -25,6 +25,12 @@
 //!   (`EventKind::Window`). The main window's close press waits for the
 //!   engine's turn at most [`CLOSE_GRACE_MS`], so the app's handler sees
 //!   the window before it goes.
+//! - **Requests** apply in the batch that asks for them, with the content
+//!   it changes, except those whose AppKit call resizes the window within
+//!   it (a mode, a placement, an animated `setBounds`): they wait for the
+//!   main queue's next turn, where each step of the resize can wait for
+//!   the layout at its size, and the requests asked for after them wait
+//!   behind them ([`request`]).
 //! - **State** is reported per window when it changes
 //!   ([`crate::window_state`]); the main window's goes into the
 //!   environment.
@@ -1304,29 +1310,76 @@ fn set_look(
     }
 }
 
-/// A request to window `id`.
+/// A request to window `id`. One whose AppKit call resizes the window
+/// within it ([`leaves_batch`]), asked for by a batch, which holds the
+/// mounter, waits for the main queue's next turn, and every request asked
+/// for after it waits behind it, so they still apply in the order asked.
+/// The others apply in the batch, with the content it changes.
 fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
-    // A mode or a placement asked for by a batch, which holds the mounter,
-    // waits for the main queue's next turn. Leaving full screen, AppKit
-    // resizes the window within `toggleFullScreen:`: in the batch, that
-    // resize could not wait for the layout at the windowed size
-    // (`Surface::await_layout`), and the shrink animation showed the full
-    // screen content (#3494). A zoom runs its animation's run loop within
-    // `zoom:` (#3175).
-    if matches!(
-        request,
-        WindowRequest::SetMode(_) | WindowRequest::SetPlacement(_)
-    ) && surface.mounter.try_borrow_mut().is_err()
     {
-        let key = surface.key();
-        let request = request.clone();
-        DispatchQueue::main().exec_async(move || {
-            if let Some(surface) = Surface::with_key(key) {
-                self::request(&surface, id, &request);
+        let mut waiting = surface.window_requests.borrow_mut();
+        if !waiting.is_empty()
+            || (leaves_batch(request) && surface.mounter.try_borrow_mut().is_err())
+        {
+            let first = waiting.is_empty();
+            waiting.push_back((id, request.clone()));
+            drop(waiting);
+            if first {
+                schedule_requests(surface);
             }
-        });
-        return;
+            return;
+        }
     }
+    apply_request(surface, id, request);
+}
+
+/// Whether `request` must apply outside the batch that asked for it: AppKit
+/// resizes the window within the call, and only outside the batch can that
+/// resize wait for the layout at each new size (`Surface::await_layout`)
+/// and its frames reach the screen (a batch is applied in one Core
+/// Animation transaction, and frames are not drawn while it applies).
+/// Leaving full screen, `toggleFullScreen:` resizes the window, and the
+/// shrink animation showed the full screen content (#3494); a zoom runs
+/// its animation's run loop within `zoom:` (#3175), as does an animated
+/// `setFrame:display:animate:`, which otherwise jumped to its end (#5213).
+fn leaves_batch(request: &WindowRequest) -> bool {
+    match request {
+        WindowRequest::SetMode(_) | WindowRequest::SetPlacement(_) => true,
+        WindowRequest::SetBounds(frame) => frame.animated == Some(true),
+        _ => false,
+    }
+}
+
+/// Applies the waiting requests ([`request`]) on the main queue's next
+/// turn.
+fn schedule_requests(surface: &Surface) {
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        if let Some(surface) = Surface::with_key(key) {
+            apply_waiting(&surface);
+        }
+    });
+}
+
+/// Applies the waiting requests in order. Each stays first in line while it
+/// applies, so a request asked for meanwhile (a batch applied in its
+/// animation's run loop) waits behind it.
+fn apply_waiting(surface: &Rc<Surface>) {
+    loop {
+        // Run from a batch's nested run loop: the next turn.
+        if surface.mounter.try_borrow_mut().is_err() {
+            return schedule_requests(surface);
+        }
+        let Some((id, request)) = surface.window_requests.borrow().front().cloned() else {
+            return;
+        };
+        apply_request(surface, id, &request);
+        surface.window_requests.borrow_mut().pop_front();
+    }
+}
+
+/// Carries out `request` to window `id`.
+fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
     let Some(window) = window_of(surface, id) else {
         return log::debug!("window: no window for {id}");
     };
@@ -1668,7 +1721,6 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         unsafe { msg_send![super(d), init] }
     };
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    crate::system::open_window(&window, surface.appearance.get());
     // The root sits in a container, the backdrop under it.
     let container = NSView::initWithFrame(
         NSView::alloc(mtm),

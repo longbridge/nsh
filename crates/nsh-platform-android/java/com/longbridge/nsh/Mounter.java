@@ -2163,7 +2163,7 @@ final class Mounter {
                 if (!shown) {
                     look.held |= 1 << prop;
                     if (held.get(id) == null) held.put(id, look);
-                    listenForHeld();
+                    listenForHeld(v);
                     continue;
                 }
                 look.held &= ~(1 << prop);
@@ -2234,6 +2234,13 @@ final class Mounter {
     private final android.graphics.Rect sight = new android.graphics.Rect();
     /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
     private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
+    /**
+     * The root views of the windows {@link #heldListener} listens to: the activity's and each dialog window a held
+     * view is in. A modal's dialog window has its own tree observer, and a modal shown in the batch that sets its
+     * views' values is not laid out yet as the batch ends (its views not in sight): its first frame would draw them
+     * with their static look, the next one where the animation starts (a sheet drew once fully open, #5263).
+     */
+    private final java.util.ArrayList<View> heldRoots = new java.util.ArrayList<>();
 
     /**
      * Whether `v` may show: its parent is shown and partly on screen. The
@@ -2246,13 +2253,26 @@ final class Mounter {
         return parent.isShown() && parent.getGlobalVisibleRect(sight);
     }
 
-    private void listenForHeld() {
-        if (heldListener != null) return;
-        heldListener = () -> {
-            showHeld();
-            return true;
-        };
-        host.getViewTreeObserver().addOnPreDrawListener(heldListener);
+    /** Sets the held values before the next frame of the activity's window and of `v`'s. */
+    private void listenForHeld(View v) {
+        if (heldListener == null) {
+            heldListener = () -> {
+                showHeld();
+                return true;
+            };
+            listenForHeldIn(host);
+        }
+        listenForHeldIn(v.getRootView());
+    }
+
+    private void listenForHeldIn(View root) {
+        // Window roots only (a `ViewRootImpl` parents them from `addView` on, before their first frame), and the
+        // host's own window once: a detached subtree's top would leave the listener on whatever window it joins.
+        if (root != host && (root.getParent() == null || root == host.getRootView())) return;
+        if (heldRoots.contains(root)) return;
+        heldRoots.add(root);
+        // A window not drawn yet hands out a floating observer, merged into its own as it is attached.
+        root.getViewTreeObserver().addOnPreDrawListener(heldListener);
     }
 
     /** Sets the held values of the views now in sight. */
@@ -2270,9 +2290,18 @@ final class Mounter {
                 if ((mask & (1 << prop)) != 0) animated(v, id, prop, h.values[prop]);
             }
         }
+        // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
+        // the activity. Its observer went with it.
+        for (int i = heldRoots.size() - 1; i >= 0; i--) {
+            View root = heldRoots.get(i);
+            if (root != host && root.getParent() == null) heldRoots.remove(i);
+        }
         if (held.size() == 0 && heldListener != null) {
-            android.view.ViewTreeObserver observer = host.getViewTreeObserver();
-            if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
+            for (View root : heldRoots) {
+                android.view.ViewTreeObserver observer = root.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
+            }
+            heldRoots.clear();
             heldListener = null;
         }
     }
@@ -2750,9 +2779,12 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
+        // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
+        boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
-        boolean same = (uri == null ? image.uri == null : uri.equals(image.uri))
+        boolean same = sameDecode
+                && (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && blurPx == image.blurPx
                 && transientSource == image.transientSource
@@ -2807,9 +2839,16 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
+        // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
+        Box.Frame f = Box.frame(image);
+        boolean cover = image.resizeMode == 0 && maxPx > 0;
+        int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
-            Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
+            image.coverWidth = coverWidth;
+            image.coverHeight = coverHeight;
+            Images.Image cached = images.request(
+                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
@@ -2827,7 +2866,10 @@ final class Mounter {
                 && !image.placeholderSettled
                 && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
-            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
+            image.placeholderCoverWidth = coverWidth;
+            image.placeholderCoverHeight = coverHeight;
+            Images.Image cached = images.request(image.placeholderUri, maxPx, coverWidth, coverHeight, 0,
+                    !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
@@ -2837,9 +2879,12 @@ final class Mounter {
     }
 
     private void cancelImage(ImageBox image) {
-        if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
+        if (image.uri != null && image.requestedPx != 0) {
+            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx, image.callback);
+        }
         if (image.placeholderUri != null && image.placeholderPx != 0) {
-            images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
+            images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCoverWidth,
+                    image.placeholderCoverHeight, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
@@ -4365,13 +4410,15 @@ final class Mounter {
 
     /**
      * Press event {@code kind} of node {@code id} (view {@code v}, or a text span of it), with
-     * where the touch is in {@code v} and in its root view.
+     * where the touch is in {@code v} and in its root view. A {@code PRESS} plays the click sound.
      */
     void press(int id, int kind, View v, PressAt at) {
         if (kind == Native.LONG_PRESS) longPressed = true;
         if (kind == Native.PRESS && tapScroll != null) return;
         long handle = handle();
         if (handle == 0) return;
+        // As a `View`'s own click does: the system plays it only when "Touch sounds" is on.
+        if (kind == Native.PRESS) v.playSoundEffect(android.view.SoundEffectConstants.CLICK);
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] rootAt = new int[2];

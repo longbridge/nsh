@@ -58,8 +58,12 @@
 //! The font scale is 1 (macOS has no text size setting apps follow), the
 //! safe area and keyboard height are zero: desktop windows have neither.
 //!
-//! The app's appearance is set on the root view too, so the AppKit views
-//! it hosts (text fields, scroll bars) match the app. The surface's
+//! The app's appearance is set on the root view too, from launch, so the
+//! AppKit views it hosts (text fields, scroll bars) match the app, and on
+//! the app's own windows. The standalone runner also sets it on the
+//! application, which the UI AppKit draws itself follows (the dimming
+//! behind a sheet); an embedded `AppView` leaves its host app's
+//! appearance alone. The surface's
 //! background, under the root view (which has none of its own), is the
 //! app's: the opaque background of its top view when that fills the root,
 //! else, in the standalone runner's window, white / neutral-950 by the
@@ -86,8 +90,8 @@ use dispatch2::{
     dispatch_source_memorypressure_flags_t,
 };
 use nsh_core::{
-    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    ROOT_ID, geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Haptic,
+    HapticNotification, NodeId, PayloadValue, ROOT_ID, geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -107,9 +111,11 @@ use objc2_app_kit::{
     NSApplicationOcclusionState, NSAttributedStringAppKitDocumentFormats,
     NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep,
     NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
-    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
-    NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
+    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
+    NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
+    NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
+    NSScreen, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -921,6 +927,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 ]),
             );
         }
+        Command::Haptic(haptic) => perform_haptic(*haptic),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp => {
             // Closing calls the window delegate synchronously, which stops
@@ -947,6 +954,20 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
+}
+
+/// Plays `haptic` on the trackpad. A selection is the alignment tick, a
+/// level change marks a success, and every other haptic is the generic
+/// tap. The system plays nothing without a Force Touch trackpad under the
+/// user's finger, nor when "Force Click and haptic feedback" is off.
+fn perform_haptic(haptic: Haptic) {
+    let pattern = match haptic {
+        Haptic::Selection => NSHapticFeedbackPattern::Alignment,
+        Haptic::Notification(HapticNotification::Success) => NSHapticFeedbackPattern::LevelChange,
+        _ => NSHapticFeedbackPattern::Generic,
+    };
+    NSHapticFeedbackManager::defaultPerformer()
+        .performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
 }
 
 /// A batch was applied.
@@ -1022,12 +1043,23 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
     if surface.appearance.replace(appearance) == appearance {
         return;
     }
-    surface
-        .root
-        .ns()
-        .setAppearance(ns_appearance(appearance).as_deref());
-    crate::window::set_appearance(surface, ns_appearance(appearance).as_deref());
+    apply_appearance(surface);
     update(surface);
+}
+
+/// Gives AppKit the surface's appearance: its root view (the AppKit views
+/// it hosts, the dialogs, which take the root's), the app's own windows
+/// and, in the standalone runner, the application. The application's is
+/// what AppKit draws the UI it owns in (the dimming behind a sheet, a
+/// window it opens itself); an embedded `AppView` leaves its host app's
+/// alone. `System` clears them all: they follow the system's again.
+pub(crate) fn apply_appearance(surface: &Surface) {
+    let appearance = ns_appearance(surface.appearance.get());
+    surface.root.ns().setAppearance(appearance.as_deref());
+    crate::window::set_appearance(surface, appearance.as_deref());
+    if surface.standalone.get() {
+        NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
+    }
 }
 
 /// The AppKit appearance of `appearance` (`None`: the system's).
@@ -1042,17 +1074,6 @@ pub(crate) fn ns_appearance(
         Appearance::System => return None,
     };
     NSAppearance::appearanceNamed(name)
-}
-
-/// Gives a new window the app's appearance (`nsh.json`), so it opens in
-/// it rather than flashing the system's.
-pub(crate) fn open_window(
-    window: &objc2_app_kit::NSWindow,
-    appearance: nsh_core::platform::Appearance,
-) {
-    if let Some(appearance) = ns_appearance(appearance) {
-        window.setAppearance(Some(&appearance));
-    }
 }
 
 /// Reports one dialog's answer, once.
