@@ -264,7 +264,8 @@ letters and digits are typed into the input, which filters the list, rather than
 list; Return toggles the highlighted item with `multiple` and keeps the list open; Cmd+Return on a Mac (Ctrl+Return
 elsewhere) closes it and confirms. Tab and Shift+Tab close the open list and move the focus to the next or previous
 control. When the list closes otherwise on the desktops, the input keeps the focus, unless the choice's `onChange` moved
-it to another view.
+it to another view. Home and End stay with the focused input for text editing, even when the query is empty.
+Page Up and Page Down move the highlight by a page.
 
 ## Accessibility
 

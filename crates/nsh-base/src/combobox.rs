@@ -288,8 +288,9 @@ enum Opening {
 /// a title each, optionally disabled or in a section), typed into an input
 /// that filters them: typing, Down or Up, or a press on `triggerButton`
 /// opens the list, as a popup under the field and as wide as it on the
-/// desktops and as a sheet at the bottom on phones and tablets. The keys move the highlight (Up,
-/// Down, Home, End, Page Up and Down), Return or a press choose (with
+/// desktops and as a sheet at the bottom on phones and tablets. Up and Down move the
+/// highlight by one item, Page Up and Page Down by a page. Home and End stay with
+/// the focused input for text editing. Return or a press choose (with
 /// `multiple`, toggle and stay open), Cmd+Return confirms and closes,
 /// Escape, back and a press outside close it; with `cleanable` a button
 /// after the input clears the value, and `footer` shows below the rows. The value
