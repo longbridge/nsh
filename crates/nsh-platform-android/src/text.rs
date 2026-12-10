@@ -293,6 +293,12 @@ fn prepare_options(
     }))
 }
 
+/// How many threads prepare a batch of texts ([`TextEngine::prepare_batch`]).
+const BATCH_THREADS: usize = 4;
+/// Below this many texts a batch is prepared on the engine thread alone:
+/// starting threads (and attaching them to the VM) would cost more.
+const MIN_PARALLEL_BATCH: usize = 24;
+
 impl TextEngine for AndroidTextEngine {
     type Prepared = Prepared;
 
@@ -315,6 +321,52 @@ impl TextEngine for AndroidTextEngine {
         options: &nsh_core::TextOptions,
     ) -> Prepared {
         prepare_options(self, text, alignments, options.indent)
+    }
+
+    /// Prepares on up to [`BATCH_THREADS`] threads, the engine thread
+    /// one of them: preparing (span objects, `PrecomputedText`, i.e.
+    /// shaping) is most of a text's cost on Android, and texts do not
+    /// depend on each other. Each is measured at its natural width there
+    /// too, which builds the `StaticLayout` a text that fits keeps, so the
+    /// layout's own measurements of it find it built.
+    fn prepare_batch(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
+        let warm = |t: &nsh_core::PrepareRequest<'_>| {
+            let prepared = prepare_options(self, t.text, t.alignments, t.options.indent);
+            self.measure(&prepared, None);
+            prepared
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(BATCH_THREADS);
+        if threads <= 1 || texts.len() < MIN_PARALLEL_BATCH {
+            return texts.iter().map(warm).collect();
+        }
+        let chunk = texts.len().div_ceil(threads);
+        let mut chunks = texts.chunks(chunk);
+        let first = chunks.next().unwrap_or_default();
+        std::thread::scope(|scope| {
+            let others: Vec<_> = chunks
+                .map(|c| {
+                    let spawned = std::thread::Builder::new()
+                        .name("nsh-text".into())
+                        .spawn_scoped(scope, move || c.iter().map(warm).collect::<Vec<_>>());
+                    (c, spawned)
+                })
+                .collect();
+            let mut out: Vec<Prepared> = first.iter().map(warm).collect();
+            for (c, spawned) in others {
+                match spawned.map(|h| h.join()) {
+                    Ok(Ok(prepared)) => out.extend(prepared),
+                    // No thread, or it failed: these on this one.
+                    _ => out.extend(c.iter().map(warm)),
+                }
+            }
+            out
+        })
+    }
+
+    fn prepares_in_batches(&self) -> bool {
+        true
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
