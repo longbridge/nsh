@@ -398,6 +398,10 @@ mod imp {
             self.host.collect_garbage();
         }
 
+        pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+            self.host.take_auto_gcs()
+        }
+
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
             self.host.heap_usage()
         }
@@ -584,6 +588,10 @@ mod stub {
         }
 
         pub(crate) fn collect_garbage(&self) {
+            match *self {}
+        }
+
+        pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
             match *self {}
         }
 

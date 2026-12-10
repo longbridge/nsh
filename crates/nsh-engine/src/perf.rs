@@ -281,6 +281,13 @@ pub struct GcSample {
     pub count: u32,
     /// The longest of them (zero without any).
     pub longest: Duration,
+    /// Calls into JS in the window during which QuickJS collected by itself
+    /// (the app's allocations crossed its threshold): one per call, though
+    /// a long call may hold several collections.
+    pub auto: u32,
+    /// The longest call into JS that held one of them: the pause is inside
+    /// it, so this is its upper bound (zero without any).
+    pub auto_longest: Duration,
 }
 
 /// What a [`PerfMonitor`] read, as of one moment.
@@ -378,8 +385,10 @@ struct Inner {
     busy: VecDeque<(Instant, Duration)>,
     process: ProcessSample,
     memory: Option<MemorySample>,
-    /// Idle collections: when they ended, and how long they took.
-    gcs: VecDeque<(Instant, Duration)>,
+    /// Collections: when they ended, how long they took, and whether
+    /// QuickJS ran them by itself (inside a call into JS) rather than the
+    /// engine when idle.
+    gcs: VecDeque<(Instant, Duration, bool)>,
 }
 
 impl Default for PerfMonitor {
@@ -515,19 +524,29 @@ impl PerfMonitor {
 
     /// Engine thread: an idle collection took `pause`.
     pub fn record_gc(&self, pause: Duration) {
-        self.record_gc_at(Instant::now(), pause);
+        self.record_gc_at(Instant::now(), pause, false);
     }
 
-    fn record_gc_at(&self, at: Instant, pause: Duration) {
+    /// Engine thread: QuickJS collected `count` times by itself, inside
+    /// calls into JS the longest of which took `longest` (the pause's upper
+    /// bound).
+    pub fn record_auto_gcs(&self, count: u32, longest: Duration) {
+        let now = Instant::now();
+        for _ in 0..count {
+            self.record_gc_at(now, longest, true);
+        }
+    }
+
+    fn record_gc_at(&self, at: Instant, pause: Duration, auto: bool) {
         let mut inner = self.lock();
         while inner
             .gcs
             .front()
-            .is_some_and(|&(then, _)| at.duration_since(then) > GC_WINDOW)
+            .is_some_and(|&(then, _, _)| at.duration_since(then) > GC_WINDOW)
         {
             inner.gcs.pop_front();
         }
-        inner.gcs.push_back((at, pause));
+        inner.gcs.push_back((at, pause, auto));
     }
 
     /// Engine thread: what the app holds, shown with the next snapshots.
@@ -631,10 +650,14 @@ impl PerfMonitor {
                 let window = inner
                     .gcs
                     .iter()
-                    .filter(|&&(at, _)| now.duration_since(at) <= GC_WINDOW);
+                    .filter(|&&(at, _, _)| now.duration_since(at) <= GC_WINDOW);
+                let idle = window.clone().filter(|&&(_, _, auto)| !auto);
+                let auto = window.filter(|&&(_, _, auto)| auto);
                 GcSample {
-                    count: window.clone().count() as u32,
-                    longest: window.map(|&(_, pause)| pause).max().unwrap_or_default(),
+                    count: idle.clone().count() as u32,
+                    longest: idle.map(|&(_, pause, _)| pause).max().unwrap_or_default(),
+                    auto: auto.clone().count() as u32,
+                    auto_longest: auto.map(|&(_, pause, _)| pause).max().unwrap_or_default(),
                 }
             },
         }
@@ -1007,15 +1030,16 @@ mod tests {
         let monitor = PerfMonitor::new();
         let start = Instant::now();
         assert_eq!(monitor.snapshot_at(start).gc, GcSample::default());
-        monitor.record_gc_at(start, ms(90));
-        monitor.record_gc_at(start + ms(5000), ms(30));
-        monitor.record_gc_at(start + ms(9000), ms(40));
+        monitor.record_gc_at(start, ms(90), false);
+        monitor.record_gc_at(start + ms(5000), ms(30), false);
+        monitor.record_gc_at(start + ms(9000), ms(40), false);
         let at = start + ms(9000);
         assert_eq!(
             monitor.snapshot_at(at).gc,
             GcSample {
                 count: 3,
-                longest: ms(90)
+                longest: ms(90),
+                ..GcSample::default()
             }
         );
         // The long one leaves the window.
@@ -1024,11 +1048,36 @@ mod tests {
             monitor.snapshot_at(at).gc,
             GcSample {
                 count: 2,
-                longest: ms(40)
+                longest: ms(40),
+                ..GcSample::default()
             }
         );
-        monitor.record_gc_at(start + ms(20_000), ms(10));
+        monitor.record_gc_at(start + ms(20_000), ms(10), false);
         assert_eq!(monitor.lock().gcs.len(), 1);
+    }
+
+    /// Collections QuickJS ran by itself are counted apart from idle ones.
+    #[test]
+    fn auto_collections_apart_from_idle_ones() {
+        let ms = Duration::from_millis;
+        let monitor = PerfMonitor::new();
+        let start = Instant::now();
+        monitor.record_gc_at(start, ms(5), false);
+        monitor.record_gc_at(start + ms(10), ms(12), true);
+        monitor.record_gc_at(start + ms(20), ms(3), true);
+        assert_eq!(
+            monitor.snapshot_at(start + ms(30)).gc,
+            GcSample {
+                count: 1,
+                longest: ms(5),
+                auto: 2,
+                auto_longest: ms(12),
+            }
+        );
+        let monitor = PerfMonitor::new();
+        monitor.record_auto_gcs(3, ms(7));
+        let gc = monitor.snapshot().gc;
+        assert_eq!((gc.count, gc.auto, gc.auto_longest), (0, 3, ms(7)));
     }
 
     #[test]
