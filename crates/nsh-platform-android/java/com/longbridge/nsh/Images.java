@@ -477,7 +477,9 @@ final class Images {
         android.graphics.drawable.Drawable d = android.graphics.ImageDecoder.decodeDrawable(source, (decoder, info, src) -> {
             size[0] = info.getSize().getWidth();
             size[1] = info.getSize().getHeight();
-            decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, coverWidth, coverHeight));
+            int[] exact = CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight);
+            if (exact != null) decoder.setTargetSize(exact[0], exact[1]);
+            else decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, coverWidth, coverHeight));
         });
         return d instanceof android.graphics.drawable.AnimatedImageDrawable ? new Image(d, size[0], size[1]) : null;
     }
@@ -811,6 +813,13 @@ final class Images {
         options.inSampleSize = CoverDecode.sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
+        // A covering decode, past the view's longer side, is scaled from its power-of-two sample to the size it needs.
+        int[] exact = CoverDecode.size(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        if (exact != null && exact[0] < bitmap.getWidth() && exact[1] < bitmap.getHeight()) {
+            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, exact[0], exact[1], true);
+            if (scaled != bitmap) bitmap.recycle();
+            bitmap = scaled;
+        }
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
         return new Image(bitmap, bounds.outWidth, bounds.outHeight);
     }

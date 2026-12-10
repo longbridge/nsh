@@ -42,4 +42,26 @@ final class CoverDecode {
         }
         return sample;
     }
+
+    /**
+     * The exact size to decode a {@code width} × {@code height} image covering a {@code coverWidth} ×
+     * {@code coverHeight} view at: its longer side {@link #side} (never past the image's own), within
+     * {@link #MAX_BYTES} (ARGB_8888). Null when the image does not cover the view, so it keeps its power-of-two
+     * {@link #sample} size: power-of-two sampling alone leaves a covering decode up to twice as large on each side as
+     * it needs.
+     */
+    static int[] size(int width, int height, int maxPx, int coverWidth, int coverHeight) {
+        if (maxPx <= 0 || coverWidth <= 0 || coverHeight <= 0 || width <= 0 || height <= 0) return null;
+        int side = side(maxPx, coverWidth, coverHeight, width, height);
+        double f = Math.min(1.0, (double) side / Math.max(width, height));
+        double bytes = width * f * (height * f) * 4;
+        if (bytes > MAX_BYTES) f *= Math.sqrt(MAX_BYTES / bytes);
+        int w = Math.max(1, (int) Math.round(width * f)), h = Math.max(1, (int) Math.round(height * f));
+        // Rounding up can pass the byte limit by a row or a column.
+        while ((long) w * h * 4 > MAX_BYTES) {
+            if (w >= h) w--;
+            else h--;
+        }
+        return new int[] {w, h};
+    }
 }
