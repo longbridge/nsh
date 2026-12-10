@@ -198,11 +198,17 @@ expect Install on quit: rejected
 expect Prompt: resolved
 expect Download update: rejected
 expect Install and restart: rejected
+expect Extensions: 0
+expect Extension: null
+expect Download extension: rejected
+covers [nsh/updater] checkForExtension
 covers [nsh/updater] checkForPackage
 covers [nsh/updater] checkForUpdate
+covers [nsh/updater] downloadExtension
 covers [nsh/updater] downloadPackage
 covers [nsh/updater] downloadUpdate
 covers [nsh/updater] installAndRestart
+covers [nsh/updater] installedExtensions
 covers [nsh/updater] installOnQuit
 covers [nsh/updater] promptForUpdate
 covers [nsh/updater] restartToPackage
