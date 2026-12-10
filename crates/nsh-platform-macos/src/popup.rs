@@ -103,6 +103,7 @@ pub(crate) fn sync(surface: &Surface) {
             .cloned()
             .collect()
     });
+    let mut adoption_changed = false;
     for popup in shown {
         let keep = popup.view.parent_view().as_ref() == Some(&popup.root)
             && popup.root.ns().window().as_deref() == Some(&*popup.owner)
@@ -111,6 +112,7 @@ pub(crate) fn sync(surface: &Surface) {
             place(&popup);
         } else {
             close(&popup);
+            adoption_changed = true;
         }
     }
     for root in roots {
@@ -124,8 +126,12 @@ pub(crate) fn sync(surface: &Surface) {
             let known = OPEN.with_borrow(|o| o.iter().any(|p| p.view == view));
             if !known {
                 open(surface, &root, &owner, &view);
+                adoption_changed = true;
             }
         }
+    }
+    if adoption_changed && let Ok(anim) = surface.anim.try_borrow() {
+        anim.invalidate_visibility();
     }
     follow_while_open();
 }
