@@ -283,9 +283,10 @@ Only the innermost pressable view responds (see [Touch and gestures](../docs/tou
 element with its text as the label, and on the web the role makes its children presentational, so a control inside it
 is not reached on its own. Prefer one of these:
 
-- A link inside the label: a nested `<Text onPress role="link">` span is a link inside its paragraph. VoiceOver lists
-  it with the Links rotor, and in a terminal and in a browser it is a stop of the keyboard focus (see
-  [Text](./text.md#links)). A press on the span goes to it, a press elsewhere on the text to the button.
+- A link in a paragraph beside the button, not inside it: a `<Text onPress role="link">` span in a `Text` is a link
+  inside its paragraph. VoiceOver lists it with the Links rotor, and in a terminal and in a browser it is a stop of
+  the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and leave
+  the title text outside it.
 - Siblings: put the link and the button side by side in a `View`, so each is its own element and its own Tab stop.
 
 ```tsx tabs
@@ -293,7 +294,7 @@ is not reached on its own. Prefer one of these:
   <Button onPress={toggle} expanded={open()} class="flex-1">
     <Text>Transcript</Text>
   </Button>
-  <Button onPress={openPage} accessibilityLabel="Open the transcript page">
+  <Button onPress={openPage} role="link" accessibilityLabel="Open the transcript page">
     <Text class="underline">Open</Text>
   </Button>
 </View>
@@ -308,6 +309,7 @@ view()
     .child(
         button()
             .on_press(open_page)
+            .role(AccessibilityRole::Link)
             .accessibility_label("Open the transcript page")
             .child(text("Open").underline()),
     )
