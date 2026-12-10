@@ -1069,6 +1069,38 @@ impl Headless {
         self.done()
     }
 
+    /// The step `nativeEvent(<selector>, <name>)`: the registered native
+    /// component the view `selector` names emits its event `name` with
+    /// `data`, as its platform view does (`onNativeEvent`); then waits
+    /// until the app is quiet.
+    pub fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        self.step(format!("nativeEvent({selector}, {name})"));
+        let id = self.screen.native_view(selector)?.ok_or_else(|| {
+            format!(
+                "{}; {}",
+                failure::not_found("view", selector),
+                self.on_screen()
+            )
+        })?;
+        if !self.screen.hears(id, EventKind::NativeEvent) {
+            return Err(format!("no `onNativeEvent` of `{selector}` listens"));
+        }
+        self.send(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: name.into(),
+                data,
+            },
+        );
+        self.done()
+    }
+
     /// The step `openWithUrl(<url>)`: the system hands the app `url`, a
     /// link that opens it, as a platform reports it (`UrlScheme.on("open")`
     /// gets it when the app claims its scheme); then waits until the app

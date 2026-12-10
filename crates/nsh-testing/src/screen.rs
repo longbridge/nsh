@@ -8,7 +8,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -434,6 +434,18 @@ struct View {
     beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
+    /// The registered native component the view hosts (`native()`).
+    native: Option<NativeComponent>,
+}
+
+/// A registered native component a view hosts, as the app last set it
+/// ([`Screen::native_component`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: Arc<str>,
+    /// Its props, by name.
+    pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -886,6 +898,22 @@ impl Screen {
                 self.nodes.entry(*id).or_default().gestures = *values;
             }
             MountItem::Canvas { id, drawing } => self.canvas(*id, &drawing.nodes),
+            MountItem::Component { id, name } => {
+                self.nodes.entry(*id).or_default().native = Some(NativeComponent {
+                    name: name.clone(),
+                    props: BTreeMap::new(),
+                });
+            }
+            MountItem::ComponentProps { id, props } => {
+                if let Some(native) = self.nodes.entry(*id).or_default().native.as_mut() {
+                    for (name, value) in props {
+                        match value {
+                            Some(value) => native.props.insert(name.clone(), value.clone()),
+                            None => native.props.remove(name),
+                        };
+                    }
+                }
+            }
             MountItem::AccessibilityLabel { id, label } => {
                 self.nodes.entry(*id).or_default().label = label.clone();
             }
@@ -1285,6 +1313,33 @@ impl Screen {
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
             border_colors: view.map_or([0; 4], |v| v.border_colors),
         }))
+    }
+
+    /// The registered native component the view `selector` names hosts:
+    /// its name and the props the app set last. `None` when no view
+    /// matches; an error when several do, or the view hosts none.
+    pub fn native_component(&self, selector: &str) -> Result<Option<NativeComponent>, String> {
+        let Some(id) = self.native_view(selector)? else {
+            return Ok(None);
+        };
+        Ok(self.nodes.get(&id).and_then(|v| v.native.clone()))
+    }
+
+    /// The view `selector` names, which hosts a native component.
+    pub(crate) fn native_view(&self, selector: &str) -> Result<Option<NodeId>, String> {
+        let parsed = Selector::parse(selector)?;
+        let id = match self.resolve(&parsed)[..] {
+            [id] => id,
+            [] => return Ok(None),
+            ref all => return Err(format!("`{selector}` matches {} views", all.len())),
+        };
+        if self.nodes.get(&id).is_some_and(|v| v.native.is_some()) {
+            Ok(Some(id))
+        } else {
+            Err(format!(
+                "`{selector}` is not a native component: name the view of a `native()` element"
+            ))
+        }
     }
 
     /// Where layout placed the view `selector` names: its bounds in the

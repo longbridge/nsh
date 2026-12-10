@@ -826,6 +826,19 @@ fn view_styles_read_corner_radii_and_borders() {
 }
 
 #[test]
+fn native_components_are_read_and_emit_events() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/NativeComponent.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+#[test]
 fn layout_and_accessibility_read_what_is_on_screen() {
     let file = todo().parent().unwrap().join("queries/Layout.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();

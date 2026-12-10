@@ -477,6 +477,8 @@ one: a selector matching several fails the step, and the error says how to narro
 | `app.spanStyle(selector)` | The first matched character’s resolved style, headless and on every `--target`: `color`, optional `backgroundColor`, `fontSize`, `fontWeight`, optional `lineHeight` (absent for the font's natural line height), `letterSpacing`, optional `fontFamily` (the family the app set, as written; absent for the system font), `italic`, `underline`, and `lineThrough`. Colors are `#rrggbbaa`; sizes are in points. |
 | `app.viewStyle(selector)` | The matched view’s style as the app set it, headless and on every `--target`: optional `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (its opacity times every ancestor’s), and, when it has them, `cornerRadii` (top left, top right, bottom right, bottom left, in points) and `borderWidths` with `borderColors` (top, right, bottom, left). Colors are `#rrggbbaa`. Returns `null` when nothing matches; reports an error for an ambiguous selector. |
 | `app.layout(selector)` | Where layout placed the matched view, in the root's points: `x`, `y`, `width`, `height`, `hidden` (it or an ancestor has `visibility: hidden`), and `clipped` (an ancestor with `overflow: hidden` or a scroll view cuts part of it). On macOS, coordinates inside a scroll view include its scroll offset and exclude visual transforms. Returns `null` when nothing on screen matches; reports an error for an ambiguous selector. |
+| `app.nativeProps(selector)` | The registered native component the matched view hosts (`native()`, `nativeComponent`): its `name` and the `props` the app set last, as JSON. Returns `null` when nothing matches; rejects when the view hosts no native component or the selector is ambiguous. Headless runs only. |
+| `await app.nativeEvent(selector, name, data?)` | The matched native component emits its event `name` with `data` (any JSON value), as its platform view does: the app's `onNativeEvent` or the component's `on<Name>` handler hears it. Resolves once the app is quiet. Rejects when the view hosts no native component. Headless runs only. |
 | `app.accessibility(selector?)` | The accessibility tree: views on screen with a `role` or an `accessibilityLabel`, each with `role`, `label`, `name` (the accessible name `role:<role>[<name>]` matches: the `accessibilityLabel`, else the texts inside the view; empty for the root), `disabled`, `selected`, `checked` (`"true"`, `"false"` or `"mixed"`), `expanded`, `pressed` (a toggle button's toggle state: `"true"`, `"false"` or `"mixed"`; omitted when `accessibilityState.pressed` is unset), `current` (the ARIA token, such as `"page"` or `"true"`, omitted when unset), `busy` (`accessibilityState.busy`), `value` (`accessibilityValue.text`; omitted when unset), `level`, `description` and `children`. With a selector, the tree from the matched view (`null` when nothing on screen matches); without, from a root that has no role. |
 | `app.storage()` | What the app's storage holds now. |
 | `await app.back()` | Goes back as the user does (a header's back button, swiping a sheet down; in a sheet showing a pushed page, its header's back button): the innermost stack of the newest modal, else of the screen, that is laid out with a size (not in a tab laid out at no size) pops its top screen (`onDismiss`), or asks it (`onBackRequest`) when it has `preventBack`; without one, the newest modal asks to close (`onRequestClose`). Rejects when there is nothing to go back from. |
@@ -546,6 +548,18 @@ await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISAB
 ```
 
 `app.viewStyle("id:card")` checks that a view is dimmed or highlighted without a screenshot. It reads the values the app set: while an animation runs it reports the animation’s end value, not the frame on screen. Backgrounds a native control paints by itself are not reported; check those with `app.screenshot`.
+
+A headless run draws no native component, but keeps its registered name and last props, so a screen that uses one can be tested without a device:
+
+```tsx
+await app.nativeEvent("id:wifi", "change", { checked: true });
+expect(app.nativeProps("id:wifi")).toEqual({
+  name: "acme.toggle",
+  props: { checked: true, title: "Wi-Fi" },
+});
+```
+
+The component has no role or label there, so select it by `id:`. With `--target` the platform runs the real component, which `app.press` reaches.
 
 `app.spanStyle("id:guide")` reads a nested `<Text testID="guide">`; `text:word` reads the first character
 of that match. Scope queries with `id:note >> text:word` and select repeated matches with `>> nth=0`.
