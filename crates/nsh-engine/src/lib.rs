@@ -1421,6 +1421,8 @@ pub struct EnvironmentPins {
     /// Whether the user asked for less motion
     /// (`Environment::reduce_motion`).
     pub reduce_motion: Option<bool>,
+    /// The text size relative to the default (`Environment::font_scale`).
+    pub font_scale: Option<f32>,
     /// The safe area insets (`Environment::safe_area`).
     pub safe_area: Option<nsh_core::geometry::Edges<Points>>,
 }
@@ -1452,6 +1454,9 @@ impl EnvironmentPins {
         }
         if let Some(reduce_motion) = self.reduce_motion {
             environment.reduce_motion = reduce_motion;
+        }
+        if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
+            environment.font_scale = scale;
         }
         if let Some(safe_area) = self.safe_area {
             environment.safe_area = safe_area;
@@ -5922,6 +5927,13 @@ mod tests {
         // What is not pinned stays the platform's.
         assert_eq!(reported.font_scale, 1.5);
         assert_eq!(reported.safe_area, Default::default());
+        // A pinned text size holds whatever the system's setting is.
+        let scaled = super::EnvironmentPins {
+            font_scale: Some(1.0),
+            ..Default::default()
+        };
+        scaled.apply(&mut reported);
+        assert_eq!(reported.font_scale, 1.0);
     }
 
     #[test]
