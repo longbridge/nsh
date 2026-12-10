@@ -5026,6 +5026,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         keyboard_height: env.keyboard_height,
         keyboard_duration: env.keyboard_duration,
         dark: env.color_scheme == ColorScheme::Dark,
+        accent_color: env.accent_color,
         font_scale: env.font_scale,
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,

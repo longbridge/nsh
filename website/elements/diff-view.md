@@ -312,6 +312,14 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
 ```
 
+### Counting without a view
+
+`DiffView.stats(oldText, newText, options?)` (`DiffView::stats(old, new, options)` in Rust) returns the same `DiffStats` a view showing the two texts would report, without mounting one, for a "+12 −3" on a collapsed row or a list of changed files. `options.ignoreWhitespace` counts as the prop does. It diffs synchronously on the calling thread.
+
+```tsx
+const { added, deleted } = DiffView.stats(before, after, { ignoreWhitespace: true });
+```
+
 ## An overview ruler
 
 `onScroll({ offset, contentSize, size })` reports where the rows are, with the keys of a [`Scroll`](./scroll.md)'s:

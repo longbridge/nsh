@@ -1491,101 +1491,22 @@ impl TextOptions {
     }
 }
 
-/// One text [`prepare_on_threads`] prepares: what
-/// [`TextEngine::prepare_with`] takes, borrowed.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PrepareRequest<'a> {
-    /// The text's characters, runs and attachments.
-    text: &'a AttributedText,
-    /// Its attachments' alignments.
-    alignments: &'a AttachmentAlignments,
-    /// What else the block asks of its engine.
-    options: &'a TextOptions,
+/// One text of a [`TextEngine::prepare_batch`]: what
+/// [`TextEngine::prepare_with`] takes.
+#[derive(Clone, Copy)]
+pub struct PrepareRequest<'a> {
+    /// The text.
+    pub text: &'a AttributedText,
+    /// How its attachments align.
+    pub alignments: &'a AttachmentAlignments,
+    /// The block's options.
+    pub options: &'a TextOptions,
 }
-
-impl<'a> PrepareRequest<'a> {
-    /// A request to prepare `text` as [`TextEngine::prepare_with`] would.
-    pub(crate) fn new(
-        text: &'a AttributedText,
-        alignments: &'a AttachmentAlignments,
-        options: &'a TextOptions,
-    ) -> Self {
-        Self {
-            text,
-            alignments,
-            options,
-        }
-    }
-}
-
-/// Prepares `texts` with `engine`, in order, on as many threads as it
-/// allows ([`TextEngine::max_prepare_threads`]), the calling one among
-/// them.
-///
-/// The threads are scoped to this call: no pool outlives it, so two
-/// surfaces' engines never share one. Each thread takes a run of at least
-/// [`PREPARE_CHUNK`] texts, so a short batch stays on the calling thread,
-/// where starting a thread would cost more than it saves. A panic in a
-/// thread is raised again here.
-pub(crate) fn prepare_on_threads<E: TextEngine>(
-    engine: &E,
-    texts: &[PrepareRequest<'_>],
-) -> Vec<E::Prepared> {
-    /// Takes to another thread what the engine lets go there.
-    struct Promised<T>(T);
-    // SAFETY: made below only of the engine, shared with the threads, and
-    // of what they prepared, sent back. It is done only for an engine whose
-    // `max_prepare_threads` is above 1, which is its promise that both are
-    // sound: that it is `Sync` and its `Prepared` is `Send`.
-    unsafe impl<T> Send for Promised<T> {}
-    impl<T> Promised<T> {
-        fn into_inner(self) -> T {
-            self.0
-        }
-    }
-
-    fn run<E: TextEngine>(engine: &E, texts: &[PrepareRequest<'_>]) -> Vec<E::Prepared> {
-        texts
-            .iter()
-            .map(|r| engine.prepare_with(r.text, r.alignments, r.options))
-            .collect()
-    }
-
-    // Whole runs only: each thread's run is at least `PREPARE_CHUNK` long.
-    let runs = (texts.len() / PREPARE_CHUNK).max(1);
-    let threads = engine.max_prepare_threads().clamp(1, runs);
-    if threads == 1 {
-        return run(engine, texts);
-    }
-    let mut chunks = texts.chunks(texts.len().div_ceil(threads));
-    let own = chunks.next().unwrap_or_default();
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = chunks
-            .map(|chunk| {
-                let engine = Promised(engine);
-                scope.spawn(move || Promised(run(engine.into_inner(), chunk)))
-            })
-            .collect();
-        let mut out = run(engine, own);
-        out.reserve(texts.len() - out.len());
-        for worker in workers {
-            match worker.join() {
-                Ok(prepared) => out.extend(prepared.into_inner()),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        out
-    })
-}
-
-/// The fewest texts [`prepare_on_threads`] gives one thread.
-const PREPARE_CHUNK: usize = 8;
 
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
-/// All methods run on the engine thread, but for preparing texts where the
-/// engine allows more ([`TextEngine::max_prepare_threads`]), so
-/// implementations must not touch UI-thread-only objects. The split mirrors how native text stacks work:
+/// All methods run on the engine thread, so implementations must not touch
+/// UI-thread-only objects. The split mirrors how native text stacks work:
 /// typesetting state is prepared once per content, measured at any number
 /// of widths during layout, and finally laid out once at the final size.
 pub trait TextEngine {
@@ -1619,19 +1540,23 @@ pub trait TextEngine {
         self.prepare_aligned(text, alignments)
     }
 
-    /// Upper bound on the threads the core may prepare texts on with this
-    /// engine. The default, 1, prepares each on the engine thread as layout
-    /// first needs it; above 1, the core prepares the texts of list cells
-    /// laid out for the first time together, on up to that many.
-    ///
-    /// An engine that returns more than 1 promises that it may prepare
-    /// texts on several threads at once, and that the engine thread may use
-    /// and drop what they prepared: that it is [`Sync`] and its
-    /// [`TextEngine::Prepared`] is [`Send`]. The core relies on that for
-    /// memory safety, and the compiler does not check it: assert both where
-    /// you override this.
-    fn max_prepare_threads(&self) -> usize {
-        1
+    /// Prepares several texts, in order ([`Self::prepare_with`] each): the
+    /// new texts of a layout, before it measures any, when the engine
+    /// [`prepares_in_batches`](Self::prepares_in_batches). An engine whose
+    /// preparation can run on several threads at once overrides it.
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        texts
+            .iter()
+            .map(|t| self.prepare_with(t.text, t.alignments, t.options))
+            .collect()
+    }
+
+    /// Whether a layout prepares the texts it has never laid out all at
+    /// once with [`Self::prepare_batch`] before measuring, rather than each
+    /// on its first measurement. Worth it where preparing (shaping) is the
+    /// bulk of a text's cost and can run in parallel.
+    fn prepares_in_batches(&self) -> bool {
+        false
     }
 
     /// Size of the prepared text with an optional maximum width.
@@ -1772,9 +1697,12 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         (**self).prepare_with(text, alignments, options)
     }
 
-    // The threads only prepare through the `Rc`; none clones or drops it.
-    fn max_prepare_threads(&self) -> usize {
-        (**self).max_prepare_threads()
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        (**self).prepare_batch(texts)
+    }
+
+    fn prepares_in_batches(&self) -> bool {
+        (**self).prepares_in_batches()
     }
 
     fn breaks_lines_greedily(&self) -> bool {
@@ -2444,7 +2372,7 @@ pub(crate) struct MeasureCache<P> {
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
-    /// Typesetting states equal paragraphs share ([`SharedPrepared`]).
+    /// Typesetting states equal texts share ([`SharedPrepared`]).
     pub(crate) shared: SharedPrepared<P>,
     /// How many times the text engine prepared a text.
     pub(crate) prepares: u64,
@@ -2803,83 +2731,6 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An engine safe on any thread that notes the threads it prepared on.
-    struct Threads {
-        most: usize,
-        seen: std::sync::Mutex<Vec<std::thread::ThreadId>>,
-    }
-
-    impl TextEngine for Threads {
-        type Prepared = String;
-
-        fn prepare(&self, text: &AttributedText) -> String {
-            let id = std::thread::current().id();
-            let mut seen = self.seen.lock().unwrap();
-            if !seen.contains(&id) {
-                seen.push(id);
-            }
-            text.text.clone()
-        }
-
-        fn max_prepare_threads(&self) -> usize {
-            self.most
-        }
-
-        fn measure(&self, _: &String, _: Option<Points>) -> Size<Points> {
-            Size::default()
-        }
-
-        fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
-            TextLayout(Arc::new(()))
-        }
-    }
-
-    #[test]
-    fn prepare_on_threads_keeps_the_order_and_spreads_the_work() {
-        let texts: Vec<AttributedText> = (0..100)
-            .map(|i| AttributedText {
-                text: format!("text {i}"),
-                ..Default::default()
-            })
-            .collect();
-        let (alignments, options) = (AttachmentAlignments::default(), TextOptions::default());
-        let requests: Vec<_> = texts
-            .iter()
-            .map(|t| PrepareRequest::new(t, &alignments, &options))
-            .collect();
-        let threads = |most| Threads {
-            most,
-            seen: Default::default(),
-        };
-        let engine = threads(4);
-        let prepared = prepare_on_threads(&engine, &requests);
-        let expected: Vec<String> = texts.iter().map(|t| t.text.clone()).collect();
-        assert_eq!(prepared, expected);
-        assert_eq!(engine.seen.lock().unwrap().len(), 4);
-        assert!(
-            engine
-                .seen
-                .lock()
-                .unwrap()
-                .contains(&std::thread::current().id())
-        );
-
-        // A batch shorter than two runs stays on the calling thread.
-        let engine = threads(8);
-        let few = prepare_on_threads(&engine, &requests[..PREPARE_CHUNK]);
-        assert_eq!(few.len(), PREPARE_CHUNK);
-        assert_eq!(
-            *engine.seen.lock().unwrap(),
-            vec![std::thread::current().id()]
-        );
-        assert!(prepare_on_threads(&engine, &[]).is_empty());
-
-        // An engine that allows no other thread keeps to the calling one.
-        let engine = threads(1);
-        assert_eq!(prepare_on_threads(&engine, &requests), expected);
-        assert_eq!(engine.seen.lock().unwrap().len(), 1);
-    }
 
     #[test]
     fn shared_prepared_states_match_their_text_and_stay_bounded() {

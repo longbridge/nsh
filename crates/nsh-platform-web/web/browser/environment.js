@@ -23,7 +23,7 @@ export function createEnvironment(reactive, invoke, dom) {
   const initial = { window: { width: 0, height: 0 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
     reservedRegions: [],
     titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 0.25 },
-    colorScheme: "light", fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, screenReader: false, host: false,
+    colorScheme: "light", accentColor: null, fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, screenReader: false, host: false,
     lifecycle: "active", shaders: true, wakeCount: 0,
     network: { online: true, kind: "unknown", expensive: false, constrained: false, cellularData: "unknown" },
     horizontalSizeClass: "compact", verticalSizeClass: "compact",
@@ -64,6 +64,11 @@ export function createEnvironment(reactive, invoke, dom) {
     horizontalSizeClass: () => fields.horizontalSizeClass(),
     verticalSizeClass: () => fields.verticalSizeClass(),
     windowSize: () => fields.window(), colorScheme: () => fields.colorScheme(), setColorScheme,
+    // The engine reports a shade for each appearance; the one shown is read.
+    accentColor: () => {
+      const accent = fields.accentColor();
+      return accent ? accent[fields.colorScheme()] : null;
+    },
     // What the engine reports; a page has none to report (an empty list).
     reservedRegions: () => fields.reservedRegions(),
     fontScale: () => fields.fontScale(), pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),

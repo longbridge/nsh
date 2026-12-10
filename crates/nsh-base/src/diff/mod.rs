@@ -17,7 +17,7 @@ mod view;
 use nsh_core::prelude::*;
 pub use parts::{DiffViewClasses, DiffViewPart, DiffViewStyles};
 
-use self::controller::Dv;
+use self::{controller::Dv, model::DiffModel};
 
 /// How a [`DiffView`] lays the two texts out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
@@ -111,6 +111,29 @@ pub struct DiffStats {
     pub deleted: u32,
     /// Changes (hunks).
     pub hunks: u32,
+}
+
+impl DiffStats {
+    /// The counts of `model`.
+    pub(crate) fn of(model: &DiffModel) -> DiffStats {
+        let (added, deleted) = model.stats();
+        DiffStats {
+            added: added as u32,
+            deleted: deleted as u32,
+            hunks: model.hunks.len() as u32,
+        }
+    }
+}
+
+/// What [`DiffView::stats`] counts with: the props of a [`DiffView`] that
+/// change what differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffStatsOptions {
+    /// Whitespace changes do not count (default false), as
+    /// [`DiffViewProps::ignore_whitespace`].
+    #[prop(default)]
+    pub ignore_whitespace: bool,
 }
 
 /// A separator of a [`DiffView`] (`renderSeparator`): unchanged lines
@@ -531,6 +554,20 @@ impl DiffViewApi {
     /// their horizontal scroll (`offset.x` is ignored).
     pub fn set_scroll_offset(&self, offset: Point<Points>) {
         self.dv.set_scroll_offset(offset.y);
+    }
+}
+
+#[module]
+impl DiffView {
+    /// What `old` and `new` differ by, as a [`DiffView`] showing them
+    /// reports it (`stats()`, `onStatsChange`), without mounting one.
+    pub fn stats(old: String, new: String, options: Option<DiffStatsOptions>) -> DiffStats {
+        let options = options.unwrap_or_default();
+        DiffStats::of(&DiffModel::compute_with(
+            &old,
+            &new,
+            options.ignore_whitespace,
+        ))
     }
 }
 

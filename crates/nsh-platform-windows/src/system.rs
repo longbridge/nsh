@@ -32,6 +32,10 @@
 //!   unit setting: the region's; the time zone, below;
 //! - the font scale: Settings > Accessibility > Text size
 //!   (`TextScaleFactor`, 100 to 225 percent);
+//! - the accent color (`accentColor()`): Settings > Personalization >
+//!   Colors > Accent color, the `AccentPalette`'s shades Windows 11's own
+//!   accent buttons use on light and dark backgrounds, live
+//!   (`WM_SETTINGCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`);
 //! - reduce motion: Settings > Accessibility > Visual effects > Animation
 //!   effects off (`SPI_GETCLIENTAREAANIMATION`);
 //! - right to left: the reading direction of the UI language (what the
@@ -82,6 +86,7 @@ use std::{
 use nsh_core::{
     AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
+    element::AdaptiveColor,
     geometry::px,
     platform::{Appearance, clipboard},
 };
@@ -486,6 +491,9 @@ fn update(surface: &Surface, settings: Settings) {
         ColorScheme::Light
     };
     env.color_scheme = surface.appearance.get().resolve(system);
+    env.accent_color = ACCENT
+        .with(Cell::get)
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
     env.locale_settings.time_zone = time_zone();

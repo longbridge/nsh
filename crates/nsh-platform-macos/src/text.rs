@@ -7,14 +7,15 @@ use std::{
     ops::Range,
     ptr::NonNull,
     sync::{
-        Mutex, OnceLock,
+        Mutex,
         atomic::{AtomicU32, Ordering},
     },
 };
 
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, FontSmoothing,
-    Point, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
+    Point, Points, PrepareRequest, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout,
+    TextPosition,
 };
 use nsh_platform_apple::{
     core_text::{
@@ -69,9 +70,9 @@ type FontKey = (
 /// `fontSize` would otherwise grow it without limit, and clearing it when
 /// full would make the fonts every other text uses again.
 ///
-/// Behind a lock: the threads the core prepares texts on
-/// ([`TextEngine::max_prepare_threads`]) share it. Uncontended but for those, and held for one lookup (or
-/// the making of one font, which the other threads would make too).
+/// Behind a lock: the threads of [`TextEngine::prepare_batch`] share it. Held
+/// for one lookup, or for the making of one font, which the other threads
+/// would make too.
 #[derive(Default)]
 struct FontCache {
     fonts: Mutex<Generations<FontKey, CFRetained<CTFont>, 64>>,
@@ -413,12 +414,13 @@ struct Measured {
 // SAFETY: an immutable frame, only read, under the `typesetting` lock.
 unsafe impl Send for Measured {}
 
-// SAFETY: a text's typesetting state moves once, from the thread that
-// prepared it (`TextEngine::max_prepare_threads`) to the engine thread, and
-// is used from one thread at a time after that, as before. Its string is
-// no longer changed once prepared, its framesetter is only used under its
-// `typesetting` lock, and CoreText and CoreFoundation objects may be used
-// and released on any thread.
+// SAFETY: a text's typesetting state is made on a thread of
+// `prepare_batch`, which hands it to the engine thread (the one that joins
+// it) and does not touch it again. After that one thread at a time uses it,
+// as before. Its string is never changed once prepared (nothing mutates it
+// after `prepare_options`), its framesetter is only used under its
+// `typesetting` lock, and CoreText and CoreFoundation objects may be
+// retained, released and read on any thread.
 unsafe impl Send for Prepared {}
 
 impl Measured {
@@ -525,29 +527,30 @@ unsafe impl Sync for CoreTextLayout {}
 pub struct CoreTextEngine {
     fonts: FontCache,
     paragraphs: ParagraphStyles,
-    /// [`TextEngine::max_prepare_threads`]: the cores the process may use,
-    /// up to [`PREPARE_THREADS`].
-    threads: OnceLock<usize>,
 }
 
-// SAFETY: its caches are behind locks, and what they hold (fonts,
+// SAFETY: both caches are behind `Mutex`es, and what they hold (fonts and
 // paragraph styles) are immutable CoreText objects, which CoreText allows
-// any thread to use: the threads the core prepares texts on share them.
+// any thread to use. That is what lets `prepare_batch` share the engine
+// between its threads, each of which only reads it through those locks.
 unsafe impl Sync for CoreTextEngine {}
 
-/// The most threads the core prepares texts on with CoreText: past a
-/// few the lock on the font cache and CoreText's own locks take back what
+/// The most threads [`TextEngine::prepare_batch`] prepares texts on: past
+/// a few, the locks on the caches and CoreText's own locks take back what
 /// another thread gives.
 const PREPARE_THREADS: usize = 4;
+/// The fewest texts a batch has before [`TextEngine::prepare_batch`] uses
+/// threads at all, and the fewest a thread is given: below these a thread
+/// costs more than it saves.
+const PREPARE_BATCH_MIN: usize = 32;
+const PREPARE_MIN_PER_THREAD: usize = 8;
 
-impl CoreTextEngine {
-    fn threads(&self) -> usize {
-        *self.threads.get_or_init(|| {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(PREPARE_THREADS)
-        })
-    }
+/// Prepares `texts` one after another on this thread.
+fn prepare_each(engine: &CoreTextEngine, texts: &[PrepareRequest<'_>]) -> Vec<Prepared> {
+    texts
+        .iter()
+        .map(|t| engine.prepare_with(t.text, t.alignments, t.options))
+        .collect()
 }
 
 const WHOLE: CFRange = CFRange {
@@ -1403,16 +1406,48 @@ fn prepare_options(
 impl TextEngine for CoreTextEngine {
     type Prepared = Prepared;
 
+    /// Layouts prepare their new texts in one batch ([`Self::prepare_batch`]).
+    fn prepares_in_batches(&self) -> bool {
+        true
+    }
+
     /// CoreText typesets on any thread: making a text's attributed string
     /// and framesetter (which shapes it) reads nothing but the text, the
-    /// fonts and the paragraph styles, both behind locks. The core's
-    /// threads end with the batch they prepare, so what AppKit autoreleases
-    /// on them (a font made there) is drained as each exits.
-    fn max_prepare_threads(&self) -> usize {
-        // What returning more than 1 promises.
-        const fn promised<E: Sync, P: Send>() {}
-        const { promised::<CoreTextEngine, Prepared>() };
-        self.threads()
+    /// fonts and the paragraph styles, both behind locks. A batch of
+    /// `PREPARE_BATCH_MIN` texts or more is split into runs of at least
+    /// `PREPARE_MIN_PER_THREAD` texts, one per thread (up to
+    /// `PREPARE_THREADS`, and the cores available), the calling thread
+    /// taking the first. Each worker runs in an autorelease pool of its own,
+    /// drained as it ends, so what AppKit autoreleases there (a font it makes)
+    /// does not outlive it.
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Prepared> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(PREPARE_THREADS)
+            .min(texts.len() / PREPARE_MIN_PER_THREAD);
+        if texts.len() < PREPARE_BATCH_MIN || threads <= 1 {
+            return prepare_each(self, texts);
+        }
+        // Run `i` is from `i * len / threads` to `(i + 1) * len / threads`: each
+        // has `len / threads` texts or one more, and as `threads` is at most
+        // `len / PREPARE_MIN_PER_THREAD`, that is at least `PREPARE_MIN_PER_THREAD`.
+        let run = |i: usize| &texts[i * texts.len() / threads..(i + 1) * texts.len() / threads];
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..threads)
+                .map(|i| {
+                    let chunk = run(i);
+                    scope.spawn(move || objc2::rc::autoreleasepool(|_| prepare_each(self, chunk)))
+                })
+                .collect();
+            let mut prepared = prepare_each(self, run(0));
+            for worker in workers {
+                match worker.join() {
+                    Ok(part) => prepared.extend(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            prepared
+        })
     }
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
@@ -4012,7 +4047,7 @@ mod tests {
     use super::CoreTextEngine;
 
     #[test]
-    fn texts_prepared_on_threads_measure_as_texts_prepared_alone() {
+    fn batch_prepared_texts_measure_as_texts_prepared_alone() {
         let engine = CoreTextEngine::default();
         let texts: Vec<AttributedText> = (0..64)
             .map(|i| {
@@ -4030,19 +4065,19 @@ mod tests {
                 t
             })
             .collect();
-        let engine = &engine;
-        let together: Vec<_> = std::thread::scope(|scope| {
-            let threads: Vec<_> = texts
-                .chunks(16)
-                .map(|texts| {
-                    scope.spawn(move || texts.iter().map(|t| engine.prepare(t)).collect::<Vec<_>>())
-                })
-                .collect();
-            threads
-                .into_iter()
-                .flat_map(|t| t.join().unwrap())
-                .collect()
-        });
+        let alignments = nsh_core::AttachmentAlignments::default();
+        let options = nsh_core::TextOptions::default();
+        let requests: Vec<_> = texts
+            .iter()
+            .map(|text| nsh_core::PrepareRequest {
+                text,
+                alignments: &alignments,
+                options: &options,
+            })
+            .collect();
+        // Past `PREPARE_BATCH_MIN`, so the batch is split over threads where
+        // the machine has more than one core.
+        let together = engine.prepare_batch(&requests);
         assert_eq!(together.len(), texts.len());
         for (prepared, text) in together.iter().zip(&texts) {
             let alone = engine.prepare(text);

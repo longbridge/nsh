@@ -601,7 +601,8 @@ first), `regional` (the locale's hour cycle and first day of the week from `Intl
 (`Intl.DateTimeFormat().resolvedOptions().timeZone`), `lifecycle` (`background` while `document.visibilityState` is
 `hidden` or the page is in the back / forward cache, from a `persisted` `pagehide` to a `persisted` `pageshow`, else
 `active` with the focus and `inactive` without), `rtl` (`<html dir>`, else the locale's script),
-`reduceMotion`, `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
+`reduceMotion`, `accentColor` (the `AccentColor` system color of a hidden probe in each `color-scheme`, `null` where
+the browser has none; read again with the rest), `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
 hidden probe element, clipped to the container) and `keyboard` (the container's part below `visualViewport`). The Rust
 side keeps it (`PAGE`) for the next start; the appearance and the window keep their own calls (`nsh_set_dark`,
 `nsh_resize`). Changes come from media query listeners, `languagechange`, `visibilitychange`, `focus` and `blur` (the
@@ -952,7 +953,7 @@ browsers' touches into what phones report:
   shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
-  the DOM, which is also their paint order, left alone), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
+  the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
   they are all that shows it: as the desktop backends, the runtime draws no ring of its own; a popped page gives the focus back to what had it when the page was pushed
   (`screenGone`). A click never moves the focus (`mousedown` is prevented outside fields, selectable
   text, selectable views and hosted pages), as in native apps; it focuses the app's window in an iframe. A touch moves
@@ -1129,7 +1130,18 @@ browsers' touches into what phones report:
   except texts set off (`userSelect: "none"`: `nsh-noselect`, set by `op_t`), images and videos; an area inside
   another is part of the outer one (`areaOf`). `textAt` takes the area's texts and `areaGap` its other places outside
   views that take presses, so `mousedown` is not prevented there and a drag may start between texts, as between a
-  web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. Copying joins
+  web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. The selection
+  and its copy (`copyText`) follow the DOM order, and a list's recycled cells are not in their rows' order there, so
+  the content of the area's scroll views is put in the DOM in the order it is on screen (`orderSelecting`, as
+  `orderReading` reads it; `placeChild` moves only the children out of place) as a selection is about to start: by
+  a mouse's or a pen's primary press in the area (`pointerDown`: before the browser's `mousedown` starts it, and not
+  at `selectstart`, after which Firefox places the first move of the drag at the content's start) and by select all.
+  Nothing is done as the content changes, so a scroll costs nothing, and nothing for a touch, which would pay as
+  every scroll starts: a long press there still selects recycled cells in the DOM order. The cell pressed never
+  moves (Firefox starts the selection at the content's start when it did): the others go around it. Content the
+  selection reaches into stays as it is (a move of the cell one of its ends is in would cut it) unless the press
+  replaces that selection: a mouse's, without Shift, off the selection and off a scroll bar (`replacesSelection`).
+  So does content whose children overlap, which paint in the DOM order (a list's cells never overlap). Copying joins
   the area's texts on one row (their boxes overlap vertically: a table's cells) with a tab instead of a newline, joins
   a text whose props have `continuesText` (`ViewProps::continues_text`: a wrapped line's later part) to the one
   before it with nothing, puts a blank line between two single-text rows `BLOCK_BREAK` (`nsh-core`'s

@@ -1664,12 +1664,6 @@ fn take_queued_binds(binds: &mut Vec<ListBind>, list: NodeId) -> Vec<u32> {
 /// in a debug build.
 pub const MAX_TREE_DEPTH: usize = 1024;
 
-/// The fewest never measured texts of list cells laid out together that
-/// [`Core::prepare_cold_cells`] prepares in one batch, on several threads.
-/// With CoreText a batch of 16 takes as long as one text after another,
-/// and one of 40 takes less (`docs/dev/performance.md`).
-const COLD_BATCH_MIN: usize = 32;
-
 /// The work a [`Core`] did since it was created ([`Core::work_counts`]):
 /// counts that depend on the app and its input alone, not on the machine's
 /// speed, so a test can hold them to a number (`nsh/test`'s
@@ -4720,6 +4714,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
@@ -10488,6 +10483,25 @@ impl<M: TextEngine> Core<M> {
         mounted
     }
 
+    /// A batch carries one keymap: each item holds the whole table, so
+    /// the last replaces the ones before it, and a platform rebuilds its
+    /// shortcuts once however many bindings changed in the commit.
+    fn drop_superseded_keymaps(&mut self) {
+        let Some(last) = self
+            .mount
+            .iter()
+            .rposition(|m| matches!(m, MountItem::Keymap(_)))
+        else {
+            return;
+        };
+        let mut at = 0;
+        self.mount.retain(|m| {
+            let i = at;
+            at += 1;
+            i == last || !matches!(m, MountItem::Keymap(_))
+        });
+    }
+
     /// The focus a pointer gave came or went: the keymap whose bindings
     /// ask for it is mounted again, so the platform matches the next keys
     /// with it. One item per move, only for an app that asks.
@@ -12869,7 +12883,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
-        let space = attachment_space(block_layout.and_then(|l| self.text_cx(l).attachment_width));
+        let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -12891,7 +12905,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_root(layout, space);
+                self.layout_attachment(layout, width);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -12953,7 +12967,6 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
-        let space = attachment_space(Some(width));
         let mut resized = false;
         for &id in &attached {
             let Ok(a) = self.key(id) else { continue };
@@ -12961,7 +12974,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let before = self.rounded_layout(layout).size;
-            self.layout_root(layout, space);
+            self.layout_attachment(layout, Some(width));
             if self.rounded_layout(layout).size == before {
                 // The same size lays its content out as before.
                 continue;
@@ -12981,6 +12994,23 @@ impl<M: TextEngine> Core<M> {
             self.attachments_resized = true;
         }
         resized
+    }
+
+    /// Lays out attachment `layout` in its text's content width `width`
+    /// ([`attachment_space`]). One whose own width is auto shrinks to fit,
+    /// as an `inline-block` does: its max-content width when that fits in
+    /// `width`, else `width` (its content wraps). A layout root with an auto
+    /// width would otherwise fill all of `width`.
+    fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
+        if let Some(width) = width
+            && self.layout.style(layout).size.width.is_auto()
+        {
+            self.layout_root(layout, attachment_space(None));
+            if self.layout.unrounded_layout(layout).size.width <= width {
+                return;
+            }
+        }
+        self.layout_root(layout, attachment_space(width));
     }
 
     /// Text blocks whose attachments' content changed are built again.
@@ -13795,9 +13825,9 @@ impl<M: TextEngine> Core<M> {
             // of them when the list's cross size or columns changed.
             let list_state = self.nodes[key as usize].list.as_mut().expect("list");
             let resized = list_state.cells_cross != cross;
+            list_state.resized |= resized;
             list_state.cells_cross = cross;
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
-            self.prepare_cold_cells(&cells, resized);
             for &cell in &cells {
                 let node = &self.nodes[cell as usize];
                 // Its built-in bar: laid out by `layout_scrollbars`.
@@ -13818,56 +13848,41 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Prepares the texts of the `cells` about to be laid out
-    /// (`layout_cells`) that were never measured, in one batch, when the engine prepares texts on several threads
-    /// ([`TextEngine::max_prepare_threads`]): a list's first page, or a
-    /// fast scroll binding many rows, shapes its labels at once instead of
-    /// one by one as Taffy first measures each.
+    /// Prepares the texts under `roots` that are about to be measured for
+    /// the first time, together ([`TextEngine::prepare_batch`]): a page of
+    /// new texts is prepared on several threads where the engine can, not
+    /// one by one as the layout reaches each. Texts with a layout already
+    /// or far from the screen (estimated, `cull.rs`) are left to the
+    /// layout, which may not need to prepare them.
     ///
-    /// Each cell is a layout root of its own, and preparing a text reads
-    /// nothing but that text: no two of them depend on each other. Equal
-    /// texts are prepared once and share the state, with each other and
-    /// with the rest of the commit's equal texts
-    /// ([`crate::text::SharedPrepared`]). Fewer than [`COLD_BATCH_MIN`]
-    /// texts are left to layout, as an engine preparing one at a time
-    /// always leaves them: a thread would cost more than it saves.
-    fn prepare_cold_cells(&mut self, cells: &[Key], resized: bool) {
-        if self.text_engine.max_prepare_threads() <= 1 || self.measure_cache.resizing.is_some() {
-            return;
-        }
-        let mut found: Vec<LayoutId> = Vec::new();
-        let mut stack: Vec<Key> = Vec::new();
-        for &cell in cells {
-            let node = &self.nodes[cell as usize];
-            let (Some(layout), false) = (node.layout, node.decoration) else {
-                continue;
-            };
-            if !resized && !self.layout.dirty(layout) {
-                continue;
-            }
-            stack.push(cell);
-            while let Some(k) = stack.pop() {
-                let node = &self.nodes[k as usize];
-                // A layout root inside (a fixed view) is laid out on its own.
-                if k != cell && node.is_layout_root() {
-                    continue;
-                }
-                if let Some(layout) = node.layout
-                    && let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                    && cx.prepared.is_none()
-                    && cx.cache.is_none()
-                    && cx.laid_out.is_none()
-                    && !cx.deferred
-                    && !cx.text.text.is_empty()
+    /// A text takes the typesetting state an equal text of this commit
+    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
+    /// still to be prepared make one request, and share the state the
+    /// batch returns for it.
+    fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
+        let mut found = Vec::new();
+        for &root in roots {
+            self.layout.each_dirty_context(root, |node, cx| {
+                if let LeafContext::Text(t) = cx
+                    && t.prepared.is_none()
+                    && t.laid_out.is_none()
+                    && t.cache.is_none()
+                    && !t.deferred
+                    && !t.text.text.is_empty()
                 {
-                    found.push(layout);
+                    found.push(node);
                 }
-                stack.extend_from_slice(&node.children);
-            }
+            });
         }
-        if found.len() < COLD_BATCH_MIN {
+        // Nested boundaries reach a text twice.
+        found.sort_unstable_by_key(|&node| u64::from(node));
+        found.dedup();
+        if found.len() < MIN_BATCH {
             return;
         }
+        let started = self.measure_cache.timing.then(crate::time::Instant::now);
         let colors_from_text = self.text_engine.draws_colors_from_text();
         // The distinct texts to prepare, and which of them each block takes.
         let mut texts: Vec<(
@@ -13878,8 +13893,8 @@ impl<M: TextEngine> Core<M> {
         )> = Vec::new();
         let mut first: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
         let mut takes: Vec<(LayoutId, usize)> = Vec::with_capacity(found.len());
-        for layout in found {
-            let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
+        for node in found {
+            let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(node) else {
                 continue;
             };
             if let Some(shared) = self.measure_cache.shared.get(
@@ -13890,7 +13905,7 @@ impl<M: TextEngine> Core<M> {
                 colors_from_text,
             ) {
                 cx.prepared = Some(shared);
-                self.measure_cache.record_prepared(layout);
+                self.measure_cache.record_prepared(node);
                 continue;
             }
             // Equal as `SharedPrepared` matches them: colors aside when the
@@ -13919,23 +13934,21 @@ impl<M: TextEngine> Core<M> {
                     texts.len() - 1
                 }
             };
-            takes.push((layout, i));
+            takes.push((node, i));
         }
-        if texts.len() < COLD_BATCH_MIN {
+        if texts.is_empty() {
             return;
         }
-        let requests: Vec<crate::text::PrepareRequest<'_>> = texts
+        let requests: Vec<_> = texts
             .iter()
-            .map(|(_, text, alignments, options)| {
-                crate::text::PrepareRequest::new(text, alignments, options)
+            .map(|(_, text, alignments, options)| crate::PrepareRequest {
+                text,
+                alignments,
+                options,
             })
             .collect();
-        let started = self.measure_cache.timing.then(crate::time::Instant::now);
-        let prepared = crate::text::prepare_on_threads(&self.text_engine, &requests);
+        let prepared = self.text_engine.prepare_batch(&requests);
         drop(requests);
-        if let Some(started) = started {
-            self.measure_cache.typeset += started.elapsed();
-        }
         self.measure_cache.prepares += prepared.len() as u64;
         let prepared: Vec<Rc<M::Prepared>> = prepared
             .into_iter()
@@ -13948,16 +13961,22 @@ impl<M: TextEngine> Core<M> {
                 prepared
             })
             .collect();
-        for (layout, i) in takes {
-            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) {
-                cx.prepared = Some(prepared[i].clone());
-                self.measure_cache.record_prepared(layout);
+        for (node, i) in takes {
+            if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                t.prepared = Some(prepared[i].clone());
+                self.measure_cache.record_prepared(node);
             }
+        }
+        if let Some(started) = started {
+            self.measure_cache.typeset += started.elapsed();
         }
     }
 
     /// Lays out the tree under `root` within `available`.
     fn layout_root(&mut self, root: LayoutId, available: taffy::Size<AvailableSpace>) {
+        if self.text_engine.prepares_in_batches() {
+            self.prepare_new_texts(&[root]);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout
             .compute_layout_with_measure(root, available, measure);
@@ -13967,6 +13986,10 @@ impl<M: TextEngine> Core<M> {
     /// (`LayoutTree::relayout_boundaries`), returning those laid out on
     /// their own: their subtrees' frames are new.
     fn relayout_boundaries(&mut self) -> Vec<Key> {
+        if self.text_engine.prepares_in_batches() && !self.layout.dirty_boundaries().is_empty() {
+            let roots = self.layout.dirty_boundaries().to_vec();
+            self.prepare_new_texts(&roots);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout.relayout_boundaries(measure)
     }
@@ -15034,6 +15057,7 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
+        list.resized |= list.viewport > 0.0 && main != list.viewport;
         list.viewport = main;
         list.inset = inset;
         list.offset += anchor;
@@ -16282,9 +16306,9 @@ fn min_content_width<M: TextEngine>(
 
 /// The space an attachment of a text is laid out in, as CSS lays out an
 /// `inline-block` in its containing block: `width`, the text's content
-/// box's, which its percentages are of and which it shrinks to fit (its
-/// own content's width when narrower, its min-content width at least), and
-/// its content's height. Before the text has a width, its max-content.
+/// box's, which its percentages are of, and its content's height. Before
+/// the text has a width, its max-content. One with an auto width shrinks
+/// to fit in it ([`Core::layout_attachment`]).
 fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
     taffy::Size {
         width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),

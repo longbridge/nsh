@@ -41,6 +41,7 @@ enum Part {
     SafeArea,
     Keyboard,
     ColorScheme,
+    AccentColor,
     FontScale,
     ScreenReader,
     ReduceMotion,
@@ -62,7 +63,7 @@ enum Part {
     InputModality,
 }
 
-const PARTS: usize = 23;
+const PARTS: usize = 24;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -579,9 +580,28 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     if let Err(err) = crate::dom::push_op(cx, op) {
         return err;
     }
-    let value = string(cx, scheme(e, &current(cx)));
+    let env = current(cx);
+    let value = string(cx, scheme(e, &env));
     reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
+    // The accent's shade follows the appearance shown.
+    let value = accent(cx, e, &env);
+    reactive::set_signal(cx, e.signals[Part::AccentColor as usize].get(), value);
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// The system's accent in the shade of the appearance shown, as `#RRGGBB`;
+/// `null` where the system reports none.
+fn accent(cx: *mut JsContext, e: &Env, env: &Environment) -> JsValue {
+    match env.accent_color {
+        Some(color) => {
+            let shade = match e.appearance.get().resolve(env.color_scheme) {
+                ColorScheme::Light => color.light,
+                ColorScheme::Dark => color.dark,
+            };
+            string(cx, &shade.to_hex())
+        }
+        None => qjs::JS_NULL,
+    }
 }
 
 /// `"light"` / `"dark"` / `"system"`.
@@ -689,6 +709,9 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.color_scheme == next.color_scheme) {
         writes.push((Part::ColorScheme, string(cx, scheme(e, next))));
+    }
+    if changed(&|p| p.accent_color == next.accent_color && p.color_scheme == next.color_scheme) {
+        writes.push((Part::AccentColor, accent(cx, e, next)));
     }
     if changed(&|p| p.font_scale == next.font_scale) {
         writes.push((Part::FontScale, number(next.font_scale)));
@@ -1162,6 +1185,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Ts::value(
             "The appearance shown (reactive): the system's, unless the app set its\nown (`nsh.json` `\"appearance\"`, `setColorScheme`).",
             "Accessor<\"light\" | \"dark\">",
+        ),
+    ),
+    (
+        "accentColor",
+        Export::Value(|cx| accessor(cx, Part::AccentColor)),
+        Ts::value(
+            "The accent color the user chose in the system's settings, as `#RRGGBB`\nin the shade of the appearance shown (reactive): macOS's accent color,\nWindows' accent color, the desktop portal's `accent-color`, Android's\ndynamic colors, a browser's `AccentColor`. `null` where the system has\nnone (iOS, the terminal) or does not say.",
+            "Accessor<string | null>",
         ),
     ),
     (
