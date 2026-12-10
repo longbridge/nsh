@@ -706,6 +706,9 @@ pub(super) struct ListState {
     /// [`ListState::anchor_end`] left a large step of the end to an
     /// animated scroll the core sends ([`ListState::take_animated_end`]).
     animated_end: bool,
+    /// The list's own size changed since [`ListState::anchor_end`] last ran:
+    /// its rows reflowed, so the end it moved to is not content growing.
+    pub(super) resized: bool,
     /// Where the list rests ([`ListAlignment`]; an inverted list ignores it).
     pub(super) alignment: ListAlignment,
     /// `stickyHeaderIndices`, sorted.
@@ -856,6 +859,7 @@ impl ListState {
             viewable: None,
             end_threshold: END_THRESHOLD,
             revealing: false,
+            resized: false,
             start_threshold: START_THRESHOLD,
             offset: 0.0,
             viewport: 0.0,
@@ -2296,11 +2300,13 @@ impl ListState {
     /// With `follow_end_animated`, a step of [`ANIMATED_FOLLOW_STEP`] or more
     /// is left to an animated scroll to the end
     /// ([`ListState::take_animated_end`]), and while that scroll is in flight
-    /// its pin follows the end, not this.
+    /// its pin follows the end, not this. A step the list's own resize made
+    /// (its rows reflowed) is not content growing: it is followed at once.
     pub(super) fn anchor_end(&mut self, kept: f32) -> f32 {
         self.measured_scroll = 0.0;
         self.animated_end = false;
         let revealing = std::mem::take(&mut self.revealing);
+        let resized = std::mem::take(&mut self.resized);
         if self.viewport <= 0.0 {
             return 0.0;
         }
@@ -2346,7 +2352,7 @@ impl ListState {
                     // would cut it short.
                     return 0.0;
                 }
-                if delta >= self.viewport * ANIMATED_FOLLOW_STEP {
+                if !resized && delta >= self.viewport * ANIMATED_FOLLOW_STEP {
                     // The platform animates there from where the list is.
                     self.animated_end = true;
                     return 0.0;
@@ -3376,6 +3382,27 @@ mod tests {
         l.offset += kept;
         assert_eq!(l.anchor_end(kept), 0.0);
         assert_eq!(l.offset, up + kept);
+    }
+
+    /// An animated follow of the end is for content growing; rows that
+    /// reflow because the list's own size changed move the end too, and
+    /// the list follows that at once, not with a scroll that drifts on after
+    /// the layout settled.
+    #[test]
+    fn animated_follow_end_skips_the_step_of_the_lists_own_resize() {
+        for (resized, animated) in [(false, true), (true, false)] {
+            let mut l = list(100, 50.0, 400.0);
+            l.set_follow_end(Some(40.0), true);
+            l.offset = l.content_len() - 400.0;
+            l.anchor_end(0.0);
+            // The last row grows by more than a quarter of the viewport.
+            assert_eq!(l.measured(99, 250.0), 0.0);
+            l.resized = resized;
+            let scroll = l.anchor_end(0.0);
+            assert_eq!(l.take_animated_end(), animated, "{resized}");
+            assert_eq!(scroll, if resized { 200.0 } else { 0.0 }, "{resized}");
+            assert!(!l.resized);
+        }
     }
 
     #[test]
