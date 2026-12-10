@@ -1111,6 +1111,16 @@ fn transitions_and_animations() {
         .transition
         .unwrap();
     assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+    // An argument that is not a number is not skipped over: it makes the
+    // curve invalid, even with four numbers around it.
+    for unknown in [
+        "ease-[cubic-bezier(0.4,0,,0.2,1)]",
+        "ease-[cubic-bezier(0.4,0,0.2,1,)]",
+        "ease-[cubic-bezier(0.4,oops,0,0.2,1)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
     let s = styled("animate-spin");
     assert_eq!(s.view.animation.unwrap().keyframes, Keyframes::Spin);
 }
