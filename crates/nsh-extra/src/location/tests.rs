@@ -27,6 +27,21 @@ fn a_request_out_of_range_is_refused() {
 }
 
 #[test]
+fn a_timeout_beyond_the_clock_never_comes() {
+    let now = std::time::Instant::now();
+    assert_eq!(super::deadline(now, None), None);
+    assert_eq!(
+        super::deadline(now, Some(Duration::from_secs(2))),
+        Some(now + Duration::from_secs(2))
+    );
+    // A duration holds more seconds than an `Instant` does: `now + timeout`
+    // panics for these.
+    for timeout in [Duration::from_secs(u64::MAX), Duration::MAX] {
+        assert_eq!(super::deadline(now, Some(timeout)), None);
+    }
+}
+
+#[test]
 fn options_become_the_request() {
     let current = CurrentOptions {
         accuracy: Some(LocationAccuracy::High),
