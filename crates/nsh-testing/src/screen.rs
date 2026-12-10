@@ -1533,8 +1533,8 @@ impl Screen {
     /// scroll, the window), transforms aside. A scroll view the user can
     /// scroll shows all of its content: it scrolls into view. The views a
     /// platform places show where it puts them: modals over the window,
-    /// screens in their stack, header items and input accessories
-    /// anywhere.
+    /// screens in their stack, header items, input accessories and
+    /// overlays shown beyond their window anywhere.
     fn shown(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
         let window = self.viewport.map_or(Clip::All, |size| {
@@ -1568,6 +1568,11 @@ impl Screen {
                     Clip::Within(Bounds::new(Point::default(), *size))
                 });
                 (Point::default(), clip)
+            } else if view.beyond_root {
+                // Shown in a popup window of its own past its window's
+                // edges (a desktop's menu or tooltip): wherever the core
+                // placed it, as the agent reaches it there.
+                (origin, Clip::All)
             } else {
                 (origin, clip)
             };
@@ -4895,6 +4900,63 @@ mod tests {
         );
         screen.apply(&batch(vec![style(2, |s| s.hidden = true)]));
         assert_eq!(shown(&screen), "");
+    }
+
+    #[test]
+    fn an_overlay_shown_beyond_its_window_is_on_screen_past_its_edges() {
+        // A tooltip of a view at the window's top edge, which a desktop
+        // shows above it in a popup window of its own (#5274).
+        let mut screen = Screen::default();
+        screen.set_viewport(Size::new(Points(300.0), Points(200.0)));
+        let beyond = |id, beyond_root| {
+            let mut props = nsh_core::ViewProps {
+                test_id: Some("tip".into()),
+                ..Default::default()
+            };
+            props.beyond_root = beyond_root;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::Text),
+            create(6, ViewKind::Scroll),
+            create(8, ViewKind::Text),
+            create(10, ViewKind::Text),
+            text(4, "Copy the id"),
+            text(8, "row"),
+            text(10, "Inside"),
+            frame(2, 3.0, -25.0, 90.0, 25.0),
+            frame(4, 8.0, 4.0, 74.0, 17.0),
+            // A locked scroll view in it still clips its content.
+            frame(6, 0.0, 0.0, 90.0, 25.0),
+            frame(8, 0.0, 40.0, 50.0, 17.0),
+            frame(10, 0.0, 0.0, 50.0, 17.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(6, 8),
+            insert(1, 10),
+            MountItem::ScrollBehavior {
+                id: 6,
+                behavior: Box::new(nsh_core::ScrollBehavior {
+                    enabled: false,
+                    ..Default::default()
+                }),
+            },
+        ]));
+        // Kept to its window, it is not on screen.
+        assert_eq!(screen.texts(), ["Inside"]);
+        assert_eq!(screen.layout("id:tip"), Ok(None));
+        screen.apply(&batch(vec![beyond(2, true)]));
+        assert_eq!(screen.texts(), ["Copy the id", "Inside"]);
+        let layout = screen.layout("id:tip").unwrap().expect("on screen");
+        assert_eq!(layout.bounds.origin.y, Points(-25.0));
+        assert!(!layout.hidden);
+        screen.apply(&batch(vec![beyond(2, false)]));
+        assert_eq!(screen.texts(), ["Inside"]);
     }
 
     #[test]
