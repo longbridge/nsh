@@ -17,7 +17,9 @@ packages (`libgtk-4-dev` on Debian / Ubuntu, `gtk4` on Arch, `gtk4-devel` on Fed
 and, for QuickJS, clang. GStreamer needs no development package: sounds (`sound.rs`, the feature `sound`) load
 `libgstreamer-1.0.so.0` and `libgstapp-1.0.so.0` at run time (`gst.rs`), so an app starts without GStreamer and a
 sound's load then fails naming the library missing; without the feature `sound_off.rs` fails every load as
-`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Off Linux the crates are empty (like the other platform crates off their targets), so check them on
+`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Running the widget tests
+on a virtual display (`xvfb-run`) needs Xvfb (`xvfb` and `xauth` on Debian / Ubuntu, `xorg-server-xvfb` on Arch,
+`xorg-x11-server-Xvfb` on Fedora). Off Linux the crates are empty (like the other platform crates off their targets), so check them on
 Linux:
 
 ```sh
@@ -33,7 +35,8 @@ The Linux binaries are built for the machine itself, so the CLI finds them in `t
 clippy and tests of the Linux crates, the CLI, `nsh-dev` and xtask). The backend's tests that make GTK widgets all run
 on one thread of their own (`gtk_test.rs`: GTK keeps the thread that initialized it as its main thread, and each test
 runs on a thread of its own), in a window where they need GTK to lay out and draw; without a display they do not run,
-and CI runs them on Xvfb.
+and CI runs them on Xvfb. They run on X11 only (Xwayland on a Wayland desktop): a Wayland session without Xwayland
+fails them rather than leaving GTK blocked in a popup's configure, so run them under `xvfb-run -a` there.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS), `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`) and `webview` (web views with WebKitGTK 6.0, the `webkit6`
