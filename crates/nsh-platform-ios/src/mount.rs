@@ -5943,6 +5943,9 @@ impl Mounter {
                 // views below it (an editor's hidden input at its caret,
                 // over the selection's handles); it stays able to become
                 // the first responder and take typed text.
+                if let Native::Input(input) = &s.native {
+                    input.set_accessibility_value(mtm, props.accessibility.value.as_ref());
+                }
                 if matches!(s.native, Native::Input(_)) {
                     view.setUserInteractionEnabled(!matches!(
                         props.pointer_events,
@@ -8111,6 +8114,264 @@ mod tests {
             ],
         });
         assert_editor_a11y(&mounter, false, None);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
+    /// A rich editor's sink answers accessibility clients from its
+    /// editor's text, selection and selection's rects
+    /// (`AccessibilityValue::text_selection`, nsh#5292): the value, the
+    /// selection UIKit's accessibility reads, the text box's frame, and a
+    /// range's text and bounds through `accessibilityTextInputResponder`,
+    /// while the sink's own text (the keyboard's context) is untouched.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_sink_answers_accessibility_from_its_editors_text() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::geometry::{point, px, size};
+        use nsh_core::{
+            AccessibilityValue, InputConfig, MountBatch, ViewProps, geometry::Bounds, prelude::*,
+        };
+        use objc2::{msg_send, runtime::AnyObject};
+        use objc2_foundation::{NSArray, NSRange, NSString};
+        use objc2_ui_kit::{UITextInput, UITextRange, UITextSelectionRect, UITextView};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the test above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        root.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(300.0, 120.0),
+        ));
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root.clone(),
+            engine.control(),
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        // The sink: multiline, no caret, transparent text, at the caret.
+        let id = 10;
+        let mut sink = InputConfig::default();
+        sink.multiline = true;
+        sink.caret_hidden = true;
+        sink.style.color = nsh_core::Color::TRANSPARENT;
+        let props = |value: Option<AccessibilityValue>| {
+            let mut props = ViewProps::default();
+            props.accessibility.value = value;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Input {
+                    id,
+                    config: Box::new(sink),
+                },
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(point(px(60.0), px(30.0)), size(px(1.0), px(16.0))),
+                },
+                props(None),
+            ],
+        });
+        let editor = || {
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            input.editor_view().retain()
+        };
+        let view = editor();
+        assert!(
+            view.downcast_ref::<UITextView>().is_some(),
+            "a multiline input hosts a text view"
+        );
+        let value = |v: &UIView| -> Option<String> {
+            // SAFETY: UIAccessibility's getter.
+            let s: Option<Retained<NSString>> = unsafe { msg_send![v, accessibilityValue] };
+            s.map(|s| s.to_string())
+        };
+        let selected = |v: &UIView| -> NSRange {
+            // SAFETY: the sink's override (UITextView's selection before
+            // UIKit's accessibility loads).
+            unsafe { msg_send![v, _accessibilitySelectedTextRange] }
+        };
+        let responder = |v: &UIView| -> Option<Retained<AnyObject>> {
+            // SAFETY: the sink's override (UIAccessibility, iOS 18.1).
+            unsafe { msg_send![v, accessibilityTextInputResponder] }
+        };
+
+        // Without the editor's model: the sink's own text and selection.
+        assert_eq!(value(&view).unwrap_or_default(), "");
+        assert_ne!(
+            selected(&view),
+            NSRange::new(3, 4),
+            "the sink's own selection"
+        );
+        assert!(responder(&view).is_none());
+
+        mounter.apply(MountBatch {
+            items: vec![props(Some(AccessibilityValue {
+                text: Some("Hello wörld".into()),
+                text_selection: Some((3, 7)),
+                text_selection_rects: vec![Bounds::new(
+                    point(px(-36.0), px(0.0)),
+                    size(px(40.0), px(16.0)),
+                )]
+                .into(),
+                ..Default::default()
+            }))],
+        });
+        assert_eq!(value(&view).as_deref(), Some("Hello wörld"));
+        assert_eq!(selected(&view), NSRange::new(3, 4));
+        // SAFETY: UIAccessibility's getter.
+        let frame: CGRect = unsafe { msg_send![&*view, accessibilityFrame] };
+        assert_eq!(
+            frame.size,
+            CGSize::new(300.0, 120.0),
+            "the text box's frame"
+        );
+        let mirror = responder(&view).expect("a text input responder");
+        let mirror: Retained<UITextView> = mirror.downcast().expect("a text view");
+        let range = |from: isize, len: isize| -> Retained<UITextRange> {
+            let start = mirror
+                .positionFromPosition_offset(&mirror.beginningOfDocument(), from)
+                .unwrap();
+            let end = mirror.positionFromPosition_offset(&start, len).unwrap();
+            mirror
+                .textRangeFromPosition_toPosition(&start, &end)
+                .unwrap()
+        };
+        assert_eq!(
+            mirror
+                .textInRange(&range(6, 5))
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("wörld")
+        );
+        let rects: Retained<NSArray<UITextSelectionRect>> =
+            mirror.selectionRectsForRange(&range(3, 4));
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            rects.objectAtIndex(0).rect(),
+            CGRect::new(CGPoint::new(-36.0, 0.0), CGSize::new(40.0, 16.0)),
+            "relative to the sink, which textInputView is"
+        );
+        assert!(std::ptr::eq(
+            &*mirror.textInputView(),
+            mounter.slot(id).unwrap().native.view()
+        ));
+        assert_eq!(
+            mirror.selectionRectsForRange(&range(0, 2)).len(),
+            0,
+            "no rects off the selection"
+        );
+        // The keyboard's text is the sink's own.
+        // SAFETY: UITextView's getter.
+        let own: Retained<NSString> = unsafe { msg_send![&*view, text] };
+        assert_eq!(own.to_string(), "");
+
+        // The model gone: the sink answers for itself again.
+        mounter.apply(MountBatch {
+            items: vec![props(None)],
+        });
+        assert_eq!(value(&view).unwrap_or_default(), "");
+        assert_ne!(
+            selected(&view),
+            NSRange::new(3, 4),
+            "the sink's own selection"
+        );
+        assert!(responder(&view).is_none());
+
+        // nsh-core sends a new view's props before its input's
+        // configuration, which swaps the single-line field for a text view:
+        // the editor's text carries over to it.
+        let model = || AccessibilityValue {
+            text: Some("Hello wörld".into()),
+            text_selection: Some((7, 3)),
+            ..Default::default()
+        };
+        let fresh = 11;
+        let mut fresh_props = ViewProps::default();
+        fresh_props.accessibility.value = Some(model());
+        let mut sink = InputConfig::default();
+        sink.multiline = true;
+        sink.caret_hidden = true;
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: fresh,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: fresh,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id: fresh,
+                    props: Box::new(fresh_props),
+                },
+                MountItem::Input {
+                    id: fresh,
+                    config: Box::new(sink),
+                },
+            ],
+        });
+        let Some(super::Slot {
+            native: Native::Input(input),
+            ..
+        }) = mounter.slot(fresh)
+        else {
+            panic!("expected Native::Input");
+        };
+        let fresh_view = input.editor_view().retain();
+        assert!(fresh_view.downcast_ref::<UITextView>().is_some());
+        assert_eq!(value(&fresh_view).as_deref(), Some("Hello wörld"));
+        // A backward selection, as a range.
+        assert_eq!(selected(&fresh_view), NSRange::new(3, 4));
+        assert!(responder(&fresh_view).is_some());
 
         drop(mounter);
         drop(engine);

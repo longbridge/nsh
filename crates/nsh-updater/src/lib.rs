@@ -419,10 +419,14 @@ impl Config {
     ) -> Result<Option<Available>, Error> {
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
-        let version = semver::Version::parse(&parsed.version)
+        let mut version = semver::Version::parse(&parsed.version)
             .map_err(|e| Error::Manifest(format!("version {:?}: {e}", parsed.version)))?;
-        let current =
+        let mut current =
             semver::Version::parse(&self.version).map_err(|e| Error::Config(e.to_string()))?;
+        // Build metadata does not take part in precedence (semver 2.0.0 §10),
+        // but `semver::Version`'s ordering compares it.
+        version.build = semver::BuildMetadata::EMPTY;
+        current.build = semver::BuildMetadata::EMPTY;
         if version <= current {
             return Ok(None);
         }
@@ -1213,6 +1217,25 @@ mod tests {
             available.url,
             "https://github.com/owner/repo/releases/latest/download/app.tar.gz"
         );
+    }
+
+    #[test]
+    fn build_metadata_does_not_make_a_version_newer() {
+        let check = |running: &str, offered: &str| {
+            let config = Config {
+                version: running.into(),
+                ..config()
+            };
+            config
+                .check(&manifest(offered, "app.tar.gz"), None, "linux-x86_64")
+                .unwrap()
+        };
+        assert!(check("1.2.0", "1.2.0+20241231").is_none());
+        assert!(check("1.2.0+b2", "1.2.0+b10").is_none());
+        assert!(check("1.2.0+build.1", "1.2.0").is_none());
+        // Only the version core and the pre-release take part.
+        assert!(check("1.2.0-rc.1+a", "1.2.0+a").is_some());
+        assert!(check("1.2.0+a", "1.2.1+a").is_some());
     }
 
     #[test]

@@ -72,8 +72,11 @@
 - **First frame**: an animation counts from the first frame anyone sees. The change that starts it often mounts and
   lays out what it shows, which can hold the UI thread right after its first step; display frames step the graph with
   `Graph::tick_frame`, which then counts that animation (or composite) from about the next frame instead of skipping
-  its beginning, once. Deadline steps use `Graph::tick` and keep real time. Linux (frame clock and deadlines share one
-  path) and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; `pan` lets drags drive animated values
+  its beginning, once. Deadline steps use `Graph::tick` and keep real time. A view's transitions (`transition::Live`:
+  layout, style, text color, appearing and disappearing) follow the same rule: display frames step them with
+  `Live::step_frame` (iOS a text's color with `TextColor::step_frame`), deadlines with `Live::step`, since a deadline
+  is the earliest end of any of the surface's transitions and would shift a longer one that has no frame. Keyframes
+  count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; `pan` lets drags drive animated values
   directly, and JS receives the velocity when the drag ends. Animated values referenced by a view's style (or `pan`, `scrollValue`, ...) are kept by its node
   (`nsh-js` `dom.rs`) and derived nodes hold their inputs, so bindings do not break when JS objects are collected. In
   Rust components `AnimatedValue` / `AnimatedNode` are `Copy` handles their owner keeps; the element's bindings, a

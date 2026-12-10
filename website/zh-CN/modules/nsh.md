@@ -978,7 +978,7 @@ view()
 设备 API 向应用提供设备及其环境的信息。Rust 代码调用 `nsh_core::prelude` 中的函数（`window()`、`dark()`、`font_scale()`、`locale()`、`locale_settings()`、`lifecycle()`、`os()`、`idiom()`、`pixel_ratio()`、`set_color_scheme()` 等）；TSX 从 `nsh` 导入它们。窗口尺寸、配色方案、字体缩放、像素密度、区域设置、语言与地区设置和应用状态是响应式的：在绑定（Rust 中传给元素的闭包，TSX 中的 JSX）、`computed` 或 `effect` 中读取它们，平台报告变化（旋转、窗口缩放、切换深色模式、修改文字大小、语言或地区设置、移到另一个时区、移到另一种像素密度的屏幕、离开应用再回来）时，读取它们的地方会随之更新。
 
 ```tsx tabs
-import { colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
+import { accentColor, colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
 ```
 
 ```rust tabs
@@ -1044,6 +1044,31 @@ const dark = () => colorScheme() === "dark";
 
 ```rust tabs
 view().flex_1().bg(move || if dark() { black() } else { white() })
+```
+
+### accentColor
+
+```ts
+const accentColor: Accessor<string | null>;
+```
+
+用户在系统设置中选择的强调色，以当前显示外观下的色调给出 `#RRGGBB`（随 [`colorScheme`](#colorscheme) 变化）；系统没有强调色时为 `null`。响应式：实时跟随设置。Rust：`accent_color() -> Option<AdaptiveColor>`，每种外观一个色调，样式可以像主题颜色一样直接使用。
+
+- macOS：“系统设置 > 外观”中的强调色，即 AppKit 在每种外观下绘制的颜色（`NSColor.controlAccentColor`）。
+- Windows：“设置 > 个性化 > 颜色”中的强调色，取 Windows 11 自己的强调色按钮在浅色和深色背景上使用的色调。
+- Linux：通过设置门户读取桌面的 `accent-color`（GNOME 47 及以上、KDE Plasma），两种外观相同；没有门户时为 `null`。
+- Android：动态配色的主色（Android 12 及以上）；更早的版本为 `null`。
+- Web：浏览器的 `AccentColor` 系统颜色，不支持它的浏览器为 `null`。浏览器可能给出自己的颜色而不是用户的。
+- iOS 和终端没有强调色设置：`null`。GPUI 也为 `null`。
+
+跟随系统强调色的应用，在没有强调色时使用自己的颜色：
+
+```tsx tabs
+<View style={{ borderWidth: 2, borderColor: accentColor() ?? "#2563eb" }} />
+```
+
+```rust tabs
+view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::rgb(0x2563eb, 0x60a5fa)))
 ```
 
 ### fontScale
@@ -2950,6 +2975,7 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  keystrokesFor(name: string): string[];
   bind(keystroke: string, action: string | null, options?: { context?: string }): void;
   load(table: string | KeymapSection[]): void;
   onAction(name: string, handler: (e: ActionEvent) => void): () => void;
@@ -2992,6 +3018,7 @@ keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
 keymap.bind("mod+p", "workspace::Search");  // 改绑
 keymap.bind("mod+shift+r", null, { context: "Editor" }); // 解绑
+keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // 显示动作的按键，例如 "⌘P"
 ```
 
 | TS | Rust（`nsh_core::actions`） |
@@ -2999,11 +3026,13 @@ keymap.bind("mod+shift+r", null, { context: "Editor" }); // 解绑
 | `keymap.load(table)` | `ActionKeymap::load_json(json)` |
 | `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
 | `keymap.onAction(name, handler)` | —（组件上的处理器随组件迁移一起提供） |
+| `keymap.keystrokesFor(name)` | `ActionKeymap::keystrokes_for(name, &[])` |
 
 - **按平台的默认表。** keymap 先装入当前平台的表（macOS、Windows、Linux；iOS 跟 macOS，Android 跟 Linux，浏览器跟它所在的系统）。例如重做在 macOS 是 `cmd+shift+z`，Windows 是 `ctrl+y`（也接受 `ctrl+shift+z`），Linux 是 `ctrl+shift+z`。Rust 用 `ActionKeymap::defaults(os, apple_keyboard)` 取得。[`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) 把每个默认 action 在三个平台上的按键并排列出。
 - **内置上下文。** 默认表覆盖所有内置组件：`Editor`（及 `Editor && completing`）、`TextField`、`RichEditor`、`Slider`、`NumberInput`、`TimeField`、`Tabs`、`Select`、`Combobox`、`Listbox`、`Tree`、`DataTable`、`Calendar`、`EmojiPicker`、`Menu`、`MenuBar`、`CommandPalette`，以及 `Dialog`、`Popover`、`Sheet`、`Tooltip`（Escape 对应 `overlay::Dismiss`，可按上下文解绑）。各平台遵循自己的习惯：macOS 用 Command 与方向键组合（`cmd+left` 到行首，`ctrl+cmd+e` 重命名），不用功能键；Windows 和 Linux 用 `home`、`ctrl+home`、`f2`、`f12`。
 - **覆盖。** 表按顺序加载。后加载的、同一上下文里的同一按键会改绑它；值为 `null` 表示解绑。
 - **上下文。** 每节的 `context` 是一个谓词，从焦点元素开始向外逐个匹配它和祖先的 key context：名字（`Editor`）、`!`、`&&`、`||`、`key == value`、`key != value` 和括号。最内层有该按键绑定的上下文说了算，解绑也一样；没有 `context` 的绑定属于根，最后匹配。
+- **读取按键。** `keymap.keystrokesFor(name)` 按绑定顺序返回在根上运行该 action 的按键组合（默认表、已加载的表和 `bind` 的结果），格式与 `ActionEvent.keystroke` 相同（`"cmd+shift+k"`），没有按键时返回空数组；传给 `keymap.label` 即可在菜单或提示中显示。
 - **参数。** Action 可以写名字，也可以写 `[name, args]`；处理器收到 `{ action, args, keystroke }`。
 
 > [!NOTE]
