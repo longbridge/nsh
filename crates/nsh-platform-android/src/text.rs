@@ -10,6 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
+        mpsc,
     },
 };
 
@@ -93,6 +94,45 @@ impl Density {
 /// [`TextEngine`] backed by Android's `StaticLayout`.
 pub(crate) struct AndroidTextEngine {
     pub(crate) density: Density,
+    /// The threads that prepare a batch's texts beside this one
+    /// ([`TextEngine::prepare_batch`]); empty on those threads themselves.
+    workers: Vec<mpsc::Sender<Job>>,
+}
+
+/// Work for a text worker, given the worker's own engine.
+type Job = Box<dyn FnOnce(&AndroidTextEngine) + Send>;
+
+impl AndroidTextEngine {
+    /// An engine with its text workers: up to [`BATCH_THREADS`] − 1
+    /// threads, started now and attached to the VM for good, so that a
+    /// batch pays neither a thread start nor an attach. (Starting and
+    /// attaching three threads per batch made a page's first, cold batch
+    /// slower than preparing it on one thread.) They end with the engine.
+    pub(crate) fn new(density: Density) -> Self {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(BATCH_THREADS);
+        let workers = (1..threads)
+            .filter_map(|i| {
+                let (jobs, inbox) = mpsc::channel::<Job>();
+                let engine = Self {
+                    density: density.clone(),
+                    workers: Vec::new(),
+                };
+                std::thread::Builder::new()
+                    .name(format!("nsh-text-{i}"))
+                    .spawn(move || {
+                        with_env(|_| Ok(()));
+                        for job in inbox {
+                            job(&engine);
+                        }
+                    })
+                    .ok()
+                    .map(|_| jobs)
+            })
+            .collect();
+        Self { density, workers }
+    }
 }
 
 /// Android Paint feature syntax, with explicit settings overriding variants.
@@ -296,7 +336,7 @@ fn prepare_options(
 /// How many threads prepare a batch of texts ([`TextEngine::prepare_batch`]).
 const BATCH_THREADS: usize = 4;
 /// Below this many texts a batch is prepared on the engine thread alone:
-/// starting threads (and attaching them to the VM) would cost more.
+/// handing chunks to the workers would cost more than it saves.
 const MIN_PARALLEL_BATCH: usize = 24;
 
 impl TextEngine for AndroidTextEngine {
@@ -323,46 +363,65 @@ impl TextEngine for AndroidTextEngine {
         prepare_options(self, text, alignments, options.indent)
     }
 
-    /// Prepares on up to [`BATCH_THREADS`] threads, the engine thread
-    /// one of them: preparing (span objects, `PrecomputedText`, i.e.
+    /// Prepares on up to [`BATCH_THREADS`] threads: the engine thread and
+    /// its text workers. Preparing (span objects, `PrecomputedText`, i.e.
     /// shaping) is most of a text's cost on Android, and texts do not
     /// depend on each other. Each is measured at its natural width there
     /// too, which builds the `StaticLayout` a text that fits keeps, so the
     /// layout's own measurements of it find it built.
     fn prepare_batch(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
-        let warm = |t: &nsh_core::PrepareRequest<'_>| {
-            let prepared = prepare_options(self, t.text, t.alignments, t.options.indent);
-            self.measure(&prepared, None);
+        fn warm(
+            engine: &AndroidTextEngine,
+            text: &AttributedText,
+            alignments: &nsh_core::AttachmentAlignments,
+            indent: Option<Points>,
+        ) -> Prepared {
+            let prepared = prepare_options(engine, text, alignments, indent);
+            engine.measure(&prepared, None);
             prepared
-        };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(BATCH_THREADS);
-        if threads <= 1 || texts.len() < MIN_PARALLEL_BATCH {
-            return texts.iter().map(warm).collect();
         }
-        let chunk = texts.len().div_ceil(threads);
+        let here =
+            |t: &nsh_core::PrepareRequest<'_>| warm(self, t.text, t.alignments, t.options.indent);
+        if self.workers.is_empty() || texts.len() < MIN_PARALLEL_BATCH {
+            return texts.iter().map(here).collect();
+        }
+        let chunk = texts.len().div_ceil(self.workers.len() + 1);
         let mut chunks = texts.chunks(chunk);
         let first = chunks.next().unwrap_or_default();
-        std::thread::scope(|scope| {
-            let others: Vec<_> = chunks
-                .map(|c| {
-                    let spawned = std::thread::Builder::new()
-                        .name("nsh-text".into())
-                        .spawn_scoped(scope, move || c.iter().map(warm).collect::<Vec<_>>());
-                    (c, spawned)
-                })
-                .collect();
-            let mut out: Vec<Prepared> = first.iter().map(warm).collect();
-            for (c, spawned) in others {
-                match spawned.map(|h| h.join()) {
-                    Ok(Ok(prepared)) => out.extend(prepared),
-                    // No thread, or it failed: these on this one.
-                    _ => out.extend(c.iter().map(warm)),
-                }
-            }
-            out
-        })
+        let (done, results) = mpsc::channel::<(usize, Vec<Prepared>)>();
+        // The workers' chunks, copied: a job outlives this borrow as far as
+        // the compiler can tell.
+        let others: Vec<_> = chunks
+            .zip(&self.workers)
+            .enumerate()
+            .map(|(i, (c, worker))| {
+                let owned: Vec<_> = c
+                    .iter()
+                    .map(|t| (t.text.clone(), t.alignments.clone(), t.options.indent))
+                    .collect();
+                let done = done.clone();
+                let _ = worker.send(Box::new(move |engine: &AndroidTextEngine| {
+                    let prepared = owned
+                        .iter()
+                        .map(|(text, alignments, indent)| warm(engine, text, alignments, *indent))
+                        .collect();
+                    let _ = done.send((i, prepared));
+                }));
+                c
+            })
+            .collect();
+        drop(done);
+        let mut out: Vec<Prepared> = first.iter().map(here).collect();
+        let mut parts: Vec<Option<Vec<Prepared>>> = others.iter().map(|_| None).collect();
+        // Ends once every job has answered or was dropped unrun.
+        for (i, prepared) in results {
+            parts[i] = Some(prepared);
+        }
+        for (c, part) in others.into_iter().zip(parts) {
+            // A worker that is gone: its chunk on this thread.
+            out.extend(part.unwrap_or_else(|| c.iter().map(here).collect()));
+        }
+        out
     }
 
     fn prepares_in_batches(&self) -> bool {
