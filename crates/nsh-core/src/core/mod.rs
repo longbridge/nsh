@@ -4708,6 +4708,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
@@ -10474,6 +10475,25 @@ impl<M: TextEngine> Core<M> {
         let mounted = Arc::new((*keymap).clone().with_pointer_focus(pointer));
         self.pointer_keymap = Some((keymap, pointer));
         mounted
+    }
+
+    /// A batch carries one keymap: each item holds the whole table, so
+    /// the last replaces the ones before it, and a platform rebuilds its
+    /// shortcuts once however many bindings changed in the commit.
+    fn drop_superseded_keymaps(&mut self) {
+        let Some(last) = self
+            .mount
+            .iter()
+            .rposition(|m| matches!(m, MountItem::Keymap(_)))
+        else {
+            return;
+        };
+        let mut at = 0;
+        self.mount.retain(|m| {
+            let i = at;
+            at += 1;
+            i == last || !matches!(m, MountItem::Keymap(_))
+        });
     }
 
     /// The focus a pointer gave came or went: the keymap whose bindings

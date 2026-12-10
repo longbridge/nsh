@@ -35620,6 +35620,43 @@ mod views {
     }
 
     #[test]
+    fn keymap_changes_in_one_commit_mount_one_table() {
+        use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
+        let bind = |id: u32, keys: &str| {
+            KeyBinding::new(
+                id,
+                Keystroke::parse_with(keys, true).unwrap(),
+                When::Auto,
+                false,
+            )
+        };
+        let set = |bindings: Vec<KeyBinding>| Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::Keymap(std::sync::Arc::new(Keymap::new(bindings))),
+        };
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                set(vec![bind(1, "mod+j")]),
+                set(vec![bind(1, "mod+j"), bind(2, "mod+k")]),
+                set(vec![bind(2, "mod+k")]),
+            ],
+        );
+        let tables: Vec<Vec<u32>> = c
+            .commit()
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Keymap(k) => Some(k.bindings().iter().map(|b| b.id).collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables, [vec![2]]);
+    }
+
+    #[test]
     fn jss_shortcuts_bound_before_any_view_stay_beside_the_views() {
         use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
         let tables = |batch: &MountBatch| -> Vec<Vec<u32>> {
