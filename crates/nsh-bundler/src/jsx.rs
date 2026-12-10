@@ -2432,6 +2432,10 @@ mod tests {
     }
 
     fn string_literals(body: &str) -> std::collections::BTreeSet<&str> {
+        assert!(
+            body.matches('"').count() % 2 == 0,
+            "unbalanced quotation marks"
+        );
         body.split('"')
             .skip(1)
             .step_by(2)
@@ -2464,6 +2468,9 @@ mod tests {
             "uniforms",
         ]
         .into();
+        assert!(runtime.contains("tooltip"));
+        assert!(compiler.contains("ref"));
+        assert!(set_prop.contains("selectionMenu") && set_prop.contains("panActivation"));
         for name in &compiler {
             assert!(
                 runtime.contains(name),
@@ -2475,7 +2482,7 @@ mod tests {
         for name in set_prop.difference(&not_prop_names) {
             assert!(
                 runtime.contains(name),
-                "set_prop handles {name}, packs packs it"
+                "set_prop handles {name}, packs allows it"
             );
         }
     }
