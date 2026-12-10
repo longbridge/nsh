@@ -1869,3 +1869,93 @@ fn a_tab_bar_ends_with_the_toolbar_of_its_displayed_tab() {
     app.wait_for("Toolbar c of 0").unwrap();
     assert_eq!(app.screen().count("text:Toolbar a of 0"), Ok(0));
 }
+
+/// A sidebar 200 wide beside a compact dock area 300 wide, which has a left
+/// dock of `files`. A press on `open-files` presents it; a press on
+/// `sidebar` is counted.
+#[component]
+fn Beside() -> impl IntoElement {
+    let area = component_ref::<DockArea>();
+    let presses = signal(0);
+    view()
+        .child(
+            view()
+                .test_id("open-files")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.toggle_dock(DockPlacement::Left);
+                    }
+                }),
+        )
+        .child(text(move || format!("Sidebar pressed {}", presses.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("sidebar")
+                        .w(px(200.0))
+                        .h(px(300.0))
+                        .on_press(move || presses.update(|n| *n += 1)),
+                )
+                .child(
+                    view().w(px(300.0)).h(px(300.0)).child(
+                        dock_area()
+                            .default_layout(two_groups().with_dock(
+                                DockPlacement::Left,
+                                DockRegion::new(DockLayout::tabs().panel("files")),
+                            ))
+                            .compact(true)
+                            .tab_bar_class("flex-row h-6")
+                            .render_tab(|tab: &DockTab| {
+                                view()
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .child(text(format!("Tab {}", tab.panel)))
+                            })
+                            .render_panel(|panel: &DockPanel| text(format!("Panel {}", panel.id)))
+                            .component_ref(&area)
+                            .size_full(),
+                    ),
+                ),
+        )
+}
+
+#[test]
+fn a_compact_drawer_and_its_backdrop_stay_inside_the_area_beside_a_sidebar() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Beside>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app.press("id:open-files").unwrap();
+    app.run_for(std::time::Duration::from_millis(600)).unwrap();
+    app.wait_for("Panel files").unwrap();
+    // The drawer is at the area's left edge, not the window's.
+    let label = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text == "Panel files")
+        })
+        .expect("the files panel's text")
+        .bounds;
+    assert!(
+        label.origin.x >= px(200.0),
+        "the drawer starts at the area's edge, past the sidebar: {label:?}"
+    );
+    // The backdrop leaves the sidebar alone: a press reaches it, and the
+    // drawer stays presented.
+    app.press("id:sidebar").unwrap();
+    assert!(app.shows("Sidebar pressed 1"));
+    assert!(app.shows("Panel files"));
+}
