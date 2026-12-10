@@ -117,7 +117,7 @@ thread_local! {
     static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
     /// A Rust app's components whose part of its own UI set the page
     /// loads on demand, with the part's gate ([`ui_set_parts_on_demand`]).
-    #[cfg(feature = "rust-parts")]
+    #[cfg(feature = "rust-app-parts")]
     static APP_PARTS: Cell<&'static [(&'static str, &'static str)]> = const { Cell::new(&[]) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
@@ -178,16 +178,47 @@ pub fn add_ui_set_part(
 }
 
 /// Says which of a Rust app's components (`nsh.json` `"root"`, feature
-/// `rust-parts`) are registered by a part of its own UI sets the page loads
-/// on demand: `(component, gate)`, the gate a [`ui_set_part!`] exports. An
+/// `rust-app-parts`) are registered by a part of its own UI sets the page
+/// loads on demand: `(component, gate)`, the gate a [`ui_set_part!`] exports. An
 /// element of one made by name (`ComponentElement::by_name`) loads its
 /// part the first time it is made, as one of `nsh/base`'s does.
 ///
 /// Only the code `nsh` generates calls it; it may change.
 #[doc(hidden)]
-#[cfg(feature = "rust-parts")]
+#[cfg(feature = "rust-app-parts")]
 pub fn ui_set_parts_on_demand(parts: &'static [(&'static str, &'static str)]) {
     APP_PARTS.with(|p| p.set(parts));
+}
+
+/// Asks the page for each part of the app's own UI sets that registers
+/// component `name` ([`ui_set_parts_on_demand`]): whether one does.
+#[cfg(feature = "rust-app-parts")]
+fn request_app_parts(name: &str) -> bool {
+    let mut any = false;
+    for data in app_part_data(APP_PARTS.with(Cell::get), name) {
+        ffi::load_data(&data);
+        any = true;
+    }
+    any
+}
+
+/// The runtime data (`ui_set:<set>__<part>`, [`ffi::load_data`]) of each
+/// of `parts` that registers component `name`: every one, as two of the
+/// app's sets may each have a component of that name.
+#[cfg(any(feature = "rust-app-parts", test))]
+fn app_part_data<'a>(
+    parts: &'a [(&str, &'a str)],
+    name: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    parts
+        .iter()
+        .filter(move |(component, _)| *component == name)
+        .map(|(_, gate)| {
+            format!(
+                "ui_set:{}",
+                gate.strip_prefix("nsh_ui_set_").unwrap_or(gate)
+            )
+        })
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
@@ -241,14 +272,16 @@ fn open_current_filesystem() -> Option<std::sync::Arc<dyn nsh_core::filesystem::
     FS_NAMESPACE.with(|n| n.borrow().as_deref().and_then(open_filesystem))
 }
 
-/// A Rust app's sets with the parts of its own sets and of `nsh/base`
-/// whose gates ran since (feature `rust-parts`): those of its main module,
-/// which ran before it started, and the side modules of the components it
-/// makes by name (`ComponentElement::by_name`).
+/// A Rust app's sets with the parts of `nsh/base`, and of its own sets
+/// when it loads some on demand (feature `rust-app-parts`), whose gates
+/// ran since (feature `rust-parts`): those of its main module, which ran
+/// before it started, and the side modules of the components it makes by
+/// name (`ComponentElement::by_name`).
 fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     #[cfg(feature = "rust-parts")]
     {
         let mut sets = sets;
+        #[cfg(feature = "rust-app-parts")]
         APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
         for part in nsh_base::gated_parts() {
             let mut set = Registry::ui_set(nsh_base::SPECIFIER);
@@ -265,25 +298,24 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 /// `name`, made by name and not registered yet: it loads the part's side
 /// module and runs its gate, then [`nsh_after_gate`].
 ///
-/// A part of the app's own UI sets that registers a component of that name
-/// ([`ui_set_parts_on_demand`]) loads the same way, by its gate. A name both
-/// register loads both: the request names no type, and the one whose type
-/// the element has makes it.
+/// Each part of the app's own UI sets that registers a component of that
+/// name ([`ui_set_parts_on_demand`], feature `rust-app-parts`) loads the
+/// same way, by its gate. A name several register loads them all: the
+/// request names no type, and the one whose type the element has makes it.
 #[cfg(feature = "rust-parts")]
 fn request_part(name: &str) {
-    let app = APP_PARTS.with(|p| p.get().iter().find(|(c, _)| *c == name).map(|(_, g)| *g));
-    if let Some(gate) = app {
-        ffi::load_data(&format!(
-            "ui_set:{}",
-            gate.strip_prefix("nsh_ui_set_").unwrap_or(gate)
-        ));
-    }
+    #[cfg(feature = "rust-app-parts")]
+    let app = request_app_parts(name);
     match nsh_base::part_of_component(name) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
-        None if app.is_some() => {}
+        #[cfg(feature = "rust-app-parts")]
+        None if app => {}
+        #[cfg(feature = "rust-app-parts")]
         None => log::warn!(
             "`{name}` is made by name, and neither nsh/base nor a part of the app's UI sets registers it"
         ),
+        #[cfg(not(feature = "rust-app-parts"))]
+        None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
     }
 }
 
@@ -2688,5 +2720,28 @@ mod typed_key_tests {
         // Not while a field edits, nor a held key's repeat.
         assert_eq!(typed_match(&table, "a", 0, 1, false, false), -1.0);
         assert_eq!(typed_match(&table, "a", 0, 0, true, false), -2.0);
+    }
+}
+
+#[cfg(test)]
+mod app_part_tests {
+    use super::app_part_data;
+
+    #[test]
+    fn a_name_two_of_the_app_s_sets_register_loads_both_parts() {
+        let parts = [
+            ("Notes", "nsh_ui_set_app_ui__Notes"),
+            ("Editor", "nsh_ui_set_app_ui__Editor"),
+            ("Notes", "nsh_ui_set_app_extra__Notes"),
+        ];
+        assert_eq!(
+            app_part_data(&parts, "Notes").collect::<Vec<_>>(),
+            ["ui_set:app_ui__Notes", "ui_set:app_extra__Notes"]
+        );
+        assert_eq!(
+            app_part_data(&parts, "Editor").collect::<Vec<_>>(),
+            ["ui_set:app_ui__Editor"]
+        );
+        assert_eq!(app_part_data(&parts, "Chart").count(), 0);
     }
 }

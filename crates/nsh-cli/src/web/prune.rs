@@ -154,14 +154,15 @@ const MAKE_MARK: &str = nsh_core::element::__private::MAKE_MARKER;
 /// path from the gate is followed up to the first `make` it meets (past it
 /// lie the component's view and the `make`s of what that shows), and not
 /// into code `main` reaches, which is not the part's. A gate that reaches
-/// no `make` counts as made by type, so it stays where it was.
+/// no `make` stays where it was too ([`KeptParts::no_make`]).
 pub(crate) fn made_by_type(
     wasm: &[u8],
     main: &[&str],
     gates: &[&str],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<KeptParts> {
+    let mut kept = KeptParts::default();
     if gates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(kept);
     }
     let module = Module::parse(wasm)?;
     let export = |name: &str| {
@@ -180,15 +181,35 @@ pub(crate) fn made_by_type(
         }
     }
     let body_relocs = module.body_relocs()?;
-    let mut by_type = Vec::new();
     for &gate in gates {
         let Some(start) = export(gate) else { continue };
         let makes = module.first_reached(start, &body_relocs, &live, &is_make)?;
-        if makes.is_empty() || makes.iter().any(|&make| live.funcs[make as usize]) {
-            by_type.push(gate.to_owned());
+        if makes.is_empty() {
+            kept.no_make.push(gate.to_owned());
+        } else if makes.iter().any(|&make| live.funcs[make as usize]) {
+            kept.by_type.push(gate.to_owned());
         }
     }
-    Ok(by_type)
+    Ok(kept)
+}
+
+/// The gates of parts of an app's own UI sets that stay in its main
+/// module ([`made_by_type`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptParts {
+    /// Those whose component the main module makes by type.
+    pub(crate) by_type: Vec<String>,
+    /// Those whose gate reaches no component's `make` ([`MAKE_MARK`]),
+    /// which tells nothing about how the app makes it: a toolchain that
+    /// inlined or renamed `make_instance` would keep every part here.
+    pub(crate) no_make: Vec<String>,
+}
+
+impl KeptParts {
+    /// Whether `gate` stays in the main module.
+    pub(crate) fn contains(&self, gate: &str) -> bool {
+        self.by_type.iter().chain(&self.no_make).any(|g| g == gate)
+    }
 }
 
 /// The import modules of the functions wasm-bindgen replaces in the module
@@ -1181,20 +1202,26 @@ pub(super) mod tests {
         // The gate takes the component's `make`, and so does the entry.
         let wasm = module_linking(APP_PART, "a", &make, true, true);
         Validator::new().validate_all(&wasm).unwrap();
-        assert_eq!(
-            made_by_type(&wasm, &["a"], &[APP_PART]).unwrap(),
-            [APP_PART]
-        );
+        let kept = made_by_type(&wasm, &["a"], &[APP_PART]).unwrap();
+        assert_eq!(kept.by_type, [APP_PART]);
+        assert!(kept.no_make.is_empty());
         // Only the gate does: the app makes it by name, or not at all.
         let wasm = module_linking(APP_PART, "a", &make, true, false);
-        assert!(made_by_type(&wasm, &["a"], &[APP_PART]).unwrap().is_empty());
-        // A part the gate reaches no `make` of stays where it was.
-        let wasm = module_linking(APP_PART, "a", "app::helper", true, false);
         assert_eq!(
             made_by_type(&wasm, &["a"], &[APP_PART]).unwrap(),
-            [APP_PART]
+            KeptParts::default()
         );
-        assert!(made_by_type(&wasm, &["a"], &[]).unwrap().is_empty());
+        // A part the gate reaches no `make` of stays where it was, told
+        // apart from one made by type.
+        let wasm = module_linking(APP_PART, "a", "app::helper", true, false);
+        let kept = made_by_type(&wasm, &["a"], &[APP_PART]).unwrap();
+        assert!(kept.by_type.is_empty());
+        assert_eq!(kept.no_make, [APP_PART]);
+        assert!(kept.contains(APP_PART));
+        assert_eq!(
+            made_by_type(&wasm, &["a"], &[]).unwrap(),
+            KeptParts::default()
+        );
     }
 
     #[test]

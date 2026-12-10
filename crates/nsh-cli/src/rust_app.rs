@@ -4354,7 +4354,9 @@ incremental = false
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
                  [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
                  [features]\n# What `nsh package` links the app's runtime from (its relocations kept).\n\
-                 linkable = [\"nsh-platform-web/linkable\"]\n\n\
+                 linkable = [\"nsh-platform-web/linkable\"]\n\
+                 # Loads parts of the app's own UI sets on demand (`lib.rs`).\n\
+                 app-parts = [\"nsh-platform-web/rust-app-parts\"]\n\n\
                  [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
                  [target.'cfg(target_arch = \"wasm32\")'.dependencies]\n\
                  nsh-platform-web = {}\n",
@@ -4384,20 +4386,34 @@ incremental = false
     /// only by name (`ComponentElement::by_name`) loads with its part the
     /// first time it is made (`crate::web::rust_on_demand_parts`), which
     /// `ui_set_parts_on_demand` tells the runtime. Any other set is
-    /// registered whole.
+    /// registered whole, as is one whose only component in a part of its
+    /// own is the root, which the app always makes by type.
+    ///
+    /// Returns whether the runtime has parts to load on demand: it is then
+    /// built with the feature `app-parts`, and otherwise links none of what
+    /// loads them.
     fn write_rust_web_lib(
         &self,
         ws: &Path,
         described: &[crate::web::AppSet],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let Some(root) = &self.root else {
             anyhow::bail!("only a Rust app (nsh.json \"root\") has a Rust web runtime");
         };
         let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
-        let (whole, parted): (Vec<&AppCrate>, Vec<&AppCrate>) = self
-            .crates
-            .iter()
-            .partition(|c| parts_of(c, described).is_empty());
+        // The parts whose component the app may make only by name: not
+        // `__set`, nor the root's ([`root_fn`]: the first crate's).
+        let root_name = root.component.rsplit("::").next().unwrap_or_default();
+        let on_demand_of = |krate: &AppCrate| -> Vec<&PartDescription> {
+            let is_root = self.crates.first().is_some_and(|c| c.dir == krate.dir);
+            parts_of(krate, described)
+                .iter()
+                .filter(|p| !p.set_level && !p.exports.is_empty())
+                .filter(|p| !(is_root && p.name == root_name))
+                .collect()
+        };
+        let (whole, parted): (Vec<&AppCrate>, Vec<&AppCrate>) =
+            self.crates.iter().partition(|c| on_demand_of(c).is_empty());
         let mut sets = vec![
             "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])".to_owned(),
         ];
@@ -4409,14 +4425,15 @@ incremental = false
             let specifier = specifier_of(&krate.dir).unwrap_or_else(|| krate.name());
             let parts = parts_of(krate, described);
             gates.push_str(&self.part_gates(wasm, krate, &specifier, parts));
-            for part in parts.iter().filter(|p| !p.set_level) {
+            for part in on_demand_of(krate) {
                 let gate = crate::web::ui_set_part_gate(&specifier, &part.name);
                 for export in &part.exports {
                     on_demand.push_str(&format!("        ({export:?}, {gate:?}),\n"));
                 }
             }
         }
-        let register = if on_demand.is_empty() {
+        let app_parts = !on_demand.is_empty();
+        let register = if !app_parts {
             format!("{wasm}nsh_platform_web::rust_app!({sets}, app_root());\n")
         } else {
             format!(
@@ -4444,7 +4461,8 @@ incremental = false
                 set_fns(wasm, &whole),
                 self.root_fn(wasm, root),
             ),
-        )
+        )?;
+        Ok(app_parts)
     }
 
     /// Writes `<ws>/rust-app`: the Rust app's UI sets and root as a library
@@ -4798,11 +4816,12 @@ opt-level = \"s\"
         if !build {
             return Ok((runtime.wasm.exists() && runtime.js.exists()).then_some(runtime));
         }
-        if rust {
-            self.write_rust_web_lib(&self.workspace, &crate::web::described_app_sets())?;
+        let app_parts = if rust {
+            self.write_rust_web_lib(&self.workspace, &crate::web::described_app_sets())?
         } else {
             self.write_web_lib(&self.workspace, &crate::web::described_app_sets())?;
-        }
+            false
+        };
         let mut cmd = Command::new(cargo());
         // The C code of the dependencies (zstd) needs an `ar` that knows
         // WebAssembly objects.
@@ -4813,11 +4832,21 @@ opt-level = \"s\"
         // A Rust app's runtime is one: it has no JS, so no hot updates.
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
-        let features: &[&str] = match kind {
-            crate::runtime::WebKind::Browser if rust => &["--features", "linkable"],
-            _ if rust => &[],
-            crate::runtime::WebKind::Browser => &["--features", "browser,linkable"],
-            crate::runtime::WebKind::Dev => &["--features", "dev"],
+        let mut features: Vec<&str> = match kind {
+            crate::runtime::WebKind::Browser if rust => vec!["linkable"],
+            _ if rust => vec![],
+            crate::runtime::WebKind::Browser => vec!["browser", "linkable"],
+            crate::runtime::WebKind::Dev => vec!["dev"],
+        };
+        // A Rust app with parts of its own sets to load on demand.
+        if app_parts {
+            features.push("app-parts");
+        }
+        let features = features.join(",");
+        let features: &[&str] = if features.is_empty() {
+            &[]
+        } else {
+            &["--features", &features]
         };
         let (package, artifact) = if rust {
             (
@@ -9168,14 +9197,21 @@ mod tests {
                 ..crate::web::AppSet::default()
             },
         ];
-        app.write_rust_web_lib(&app.workspace, &described).unwrap();
+        // Built with the feature that loads them.
+        assert!(app.write_rust_web_lib(&app.workspace, &described).unwrap());
+        let manifest = std::fs::read_to_string(app.workspace.join("rust-web/Cargo.toml")).unwrap();
+        assert!(
+            manifest.contains("app-parts = [\"nsh-platform-web/rust-app-parts\"]"),
+            "{manifest}"
+        );
         let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
         let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
         for line in [
             format!("{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n"),
             // The core part and the set of one function; not `app_ui`.
             "    vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_storage()]\n".to_owned(),
-            "    nsh_platform_web::ui_set_parts_on_demand(&[\n        (\"App\", \"nsh_ui_set_app_ui__App\"),\n        (\"Editor\", \"nsh_ui_set_app_ui__Editor\"),\n    ]);\n".to_owned(),
+            // Not the root (`App`): the app makes it by type.
+            "    nsh_platform_web::ui_set_parts_on_demand(&[\n        (\"Editor\", \"nsh_ui_set_app_ui__Editor\"),\n    ]);\n".to_owned(),
             format!(
                 "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui____set, \"app_ui\", \"__set\", 0, app_ui::__nsh_native_part___set);\n"
             ),
@@ -9190,11 +9226,21 @@ mod tests {
         // The whole set's function would link every part.
         assert!(!lib.contains("fn set_app_ui()"), "{lib}");
         assert!(!lib.contains("set_app_ui(),"), "{lib}");
-        // Undescribed (or only sets of one function): as before.
-        app.write_rust_web_lib(&app.workspace, &[]).unwrap();
-        let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
-        assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
-        assert!(!lib.contains("ui_set_parts_on_demand"), "{lib}");
+        // Undescribed, only sets of one function, or a set whose only
+        // component in a part of its own is the root: as before, with
+        // nothing to load on demand.
+        let root_only = [crate::web::AppSet {
+            specifier: "app_ui".to_owned(),
+            parts: vec![part("__set", &[], true), part("App", &["App"], false)],
+            ..crate::web::AppSet::default()
+        }];
+        for described in [&[][..], &root_only] {
+            assert!(!app.write_rust_web_lib(&app.workspace, described).unwrap());
+            let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
+            assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
+            assert!(!lib.contains("ui_set_parts_on_demand"), "{lib}");
+            assert!(!lib.contains("ui_set_part!"), "{lib}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

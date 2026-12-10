@@ -425,20 +425,21 @@ fn app_split<'a>(
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
     if built.rust_root {
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
-        let by_type = prune::made_by_type(linkable, &keep, &app_parts)?;
-        if !by_type.is_empty() {
+        let kept = prune::made_by_type(linkable, &keep, &app_parts)?;
+        if !kept.by_type.is_empty() {
             ui::debug(format!(
                 "web runtime: kept the parts of the app's UI sets it makes by type: {}",
-                by_type.join(", ")
+                kept.by_type.join(", ")
             ));
-            lazy.retain(|g| !by_type.iter().any(|b| b == g));
-            keep.extend(
-                app_parts
-                    .iter()
-                    .copied()
-                    .filter(|g| by_type.iter().any(|b| b == g)),
-            );
         }
+        if !kept.no_make.is_empty() {
+            ui::debug(format!(
+                "web runtime: kept the parts of the app's UI sets whose gate reaches no component's make (no make found): {}",
+                kept.no_make.join(", ")
+            ));
+        }
+        lazy.retain(|g| !kept.contains(g));
+        keep.extend(app_parts.iter().copied().filter(|g| kept.contains(g)));
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
         let unused = prune::unused_gates(linkable, &app_parts)?;
         if !unused.is_empty() {

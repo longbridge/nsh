@@ -286,7 +286,8 @@ has what the side modules import from it. A Rust app's runtime, with wasm-bindge
 of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
 (`web::rust_on_demand_parts`, below), which the page loads the first time the app makes a component of the part by
 name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
-stays in the main module, which has that code anyway, and registers before the start (`prune::made_by_type`). It leaves out the gates the app never needs
+stays in the main module, which has that code anyway, and registers before the start (`prune::made_by_type`; `-v`
+lists apart a part whose gate reaches no component's `make`, which it keeps too). It leaves out the gates the app never needs
 before it is split (`prune::unused_gates`), rather than publishing side modules no page loads: when no code
 reachable from its other exports makes a component by name (`ComponentElement::by_name`, found by the symbol
 `nsh_core::element::__private::BY_NAME_MARKER` names: the stand-in `make` of such an element, kept by a test in
@@ -355,7 +356,9 @@ spans of the function's statements and its lint attributes. A Rust app's root ga
 way (`RustApp::write_rust_web_lib`, written after the app is described, as the TSX runtime's library): `__set` and
 the parts of components it makes by type register before it starts, and a component it makes only by name
 (`ComponentElement::by_name`) loads with its part when first made, like a part of `nsh/base`; the generated library
-tells the runtime which component each such part registers (`ui_set_parts_on_demand`). This is the Rust
+tells the runtime which component each such part registers (`ui_set_parts_on_demand`). A set whose only component
+in a part of its own is the root, always made by type, registers whole, and only a runtime with a part to load on
+demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
