@@ -297,7 +297,7 @@ The [modules reference](../modules/index.md) documents each one. Importing a mod
 
 ### npm packages
 
-NSH needs nothing from npm, but the bundler resolves bare imports from a `node_modules` directory if you install packages with a package manager. Packages resolve their browser builds, because the runtime provides web APIs (`fetch`, streams, `URL`, `TextEncoder`, ...) and not Node's (`fs`, `Buffer`, `process`). Packages that touch the DOM do not work: there is none.
+NSH needs nothing from npm, but the bundler resolves bare imports from a `node_modules` directory if you install packages with a package manager. Packages resolve their browser builds, because the runtime provides web APIs (`fetch`, streams, `URL`, `TextEncoder`, ...) and not Node's built-ins. NSH's own [standard modules](/modules/standard-modules) (including `Buffer` and `process`) give apps basic capabilities but are not a Node.js compatibility layer, so packages written for Node.js are not expected to work. Packages that touch the DOM do not work: there is none.
 
 The bundler looks for `node_modules` in the directories above the importing file. An import it cannot resolve fails the build, naming the file that imports it. A TSX [nshm](./nshm.md) is installed outside the app, in `~/.nsh/nshms`, so a package it imports is not found there. Install the package in the app and point the import at the package's file with `resolve.alias`; the package's own imports then resolve from the app's `node_modules`:
 

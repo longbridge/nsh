@@ -325,6 +325,9 @@ pub(crate) struct Surface {
     /// clock's, or one a deadline ran without it. Frames never go back
     /// before it.
     last_frame: Cell<f64>,
+    /// The frame running now is the frame clock's, not a deadline's run
+    /// without it ([`Surface::display_frame`]).
+    drawn: Cell<bool>,
     /// How many frames ran (the clock's and the keeper's): whether one ran
     /// since the keeper's timer was armed ([`Surface::keep_deadline`]).
     frames: Cell<u64>,
@@ -456,6 +459,7 @@ impl Surface {
             resize_clocks: RefCell::default(),
             frame_callbacks: RefCell::default(),
             last_frame: Cell::new(0.0),
+            drawn: Cell::new(false),
             frames: Cell::new(0),
             keeper: Cell::new(None),
             on_error: RefCell::new(None),
@@ -1368,7 +1372,7 @@ impl Surface {
             // GDK frame times are microseconds; the animation graph runs on
             // seconds. Never before a frame a deadline ran meanwhile.
             let now = clock.frame_time() as f64 / 1_000_000.0;
-            surface.frame(now.max(surface.last_frame.get()));
+            surface.frame(now.max(surface.last_frame.get()), true);
             if surface.wants_frames() {
                 glib::ControlFlow::Continue
             } else {
@@ -1444,23 +1448,32 @@ impl Surface {
             // it due: the timer is armed again at once, and runs the frame
             // on its next turn of the loop, ahead of the paint.
             if surface.frames.get() == stepped {
-                surface.frame(surface.now());
+                surface.frame(surface.now(), false);
             }
             surface.keep_deadline();
         });
     }
 
-    /// One frame at `now` (seconds, the frame clock's): the clock's, or
-    /// one a deadline ran without it.
-    fn frame(self: &Rc<Self>, now: f64) {
+    /// True while the frame clock's frame runs, false while a deadline
+    /// runs one without it: what a frame callback starting an animation's
+    /// clock counts as its first frame (`transition::Live::step_frame`).
+    pub(crate) fn display_frame(&self) -> bool {
+        self.drawn.get()
+    }
+
+    /// One frame at `now` (seconds, the frame clock's): the clock's
+    /// (`drawn`), or one a deadline ran without it, which keeps the real
+    /// time ([`nsh_core::animation::Animator::tick_frame`]).
+    fn frame(self: &Rc<Self>, now: f64, drawn: bool) {
         self.last_frame.set(now);
         self.frames.set(self.frames.get().wrapping_add(1));
+        self.drawn.set(drawn);
         if self.anim.borrow().animating() {
-            // Frame clock frames and deadline runs both step here, so it
-            // keeps the plain tick, without the first frame's stall
-            // compensation (`Animator::tick_frame`) the other backends give
-            // their display frames.
-            self.anim.borrow_mut().tick(now);
+            if drawn {
+                self.anim.borrow_mut().tick_frame(now);
+            } else {
+                self.anim.borrow_mut().tick(now);
+            }
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1600,7 +1613,7 @@ mod tests {
             });
             // A frame timed half a second ago, as a slow frame's is: the
             // callback comes due 0.1 s after that, already past.
-            surface.frame(monotonic() - 0.5);
+            surface.frame(monotonic() - 0.5, true);
             assert_eq!(calls.get(), 1);
             surface.keep_deadline();
             let below = Rc::new(Cell::new(false));
@@ -1629,7 +1642,7 @@ mod tests {
         gtk_test::run(|| {
             let surface = gtk_test::surface();
             let ahead = monotonic() + 0.5;
-            surface.frame(ahead);
+            surface.frame(ahead, true);
             let called = Rc::new(Cell::new(false));
             let seen = called.clone();
             surface.add_frame_callback(move |_, _| {
@@ -1662,7 +1675,7 @@ mod tests {
                 seen.set(seen.get() + 1);
                 Next::Frame
             });
-            surface.frame(monotonic());
+            surface.frame(monotonic(), true);
             assert_eq!(calls.get(), 1);
             let until = Instant::now() + Duration::from_millis(300);
             gtk_test::wait_until(|| Instant::now() >= until);
@@ -1734,7 +1747,7 @@ mod tests {
                 }));
             }
             // Started by a frame: from here its deadline is "checked again".
-            surface.frame(monotonic());
+            surface.frame(monotonic(), true);
             assert!(surface.anim.borrow().animating());
             surface.ensure_ticking();
             assert!(

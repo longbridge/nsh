@@ -4,6 +4,21 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Encoded image disk cache (`nsh-core` `image/cache.rs`, 2026-12-10, Apple Silicon, macOS, optimized,
+against `c5b3ab267`). Fresh hits validate, read and check the LRU touch window from the same open
+file, parsing the header once and skipping a second path `stat`. Two-slice vectored writes pass a
+single encoded metadata frame and the encoded body directly to the temporary file. The format and
+eviction policy stay compatible with existing caches.
+
+Medians of nine alternating runs using the cache implementation with local test files and no network
+requests or image decoding:
+
+| Workload | Metric | Before | After |
+|---|---|---:|---:|
+| 10,240 warm hits across 128 images of 46,000 B | Elapsed | 246.09 ms | 124.53 ms |
+| 120 replacements of a 1 MiB image | Elapsed | 26.71 ms | 24.27 ms |
+| Storing one 24 MiB image | Peak process RSS | 50.00 MiB | 25.98 MiB |
+
 Editor direct `rows_height` and incremental `widest_row` (`nsh-base` `editor/{view,display}.rs`, 2026-12-10, Linux
 x86_64, AMD Ryzen 9 7950X, release, against `79cdf201c`):
 
@@ -2627,6 +2642,20 @@ canvas recorded twice per update, four times with `motion.update`.
 (the press that swaps the rows, the commits and the layout events after it) of the same plot over 10,000 rows with
 a y axis, 100 updates, Mac mini (Apple Silicon): median 1.105 → 0.713 ms, 6 → 3 drawings per update; with
 `motion.update` 1.081 → 0.617 ms, 6.03 → 3 drawings. Mount items per update: 60.6 → 60.6, 76.9 → 76.1.
+
+Lines and areas with more rows than the plot has device pixel columns draw only as finely as the screen shows them;
+the hover and the dots keep every row, and sparser series draw as before. The same benchmark (10,000 rows on a 300 pt
+plot at 1x) then takes 0.606 → 0.231 ms per update, 0.569 → 0.234 ms with `motion.update`. `cargo test --release -p
+nsh-base --test base bench_plot_dense -- --ignored --nocapture` times the update turn of a 256 pt plot on a 2x screen
+with a smooth line and a smooth band, and counts the operations of the drawings it mounts. Mac mini (Apple Silicon),
+medians of seven alternating runs:
+
+| Rows | Update turn | Drawing operations per update |
+| --- | --- | --- |
+| 200 | 0.023 → 0.021 ms | 820 → 820 |
+| 1,000 | 0.093 → 0.078 ms | 4,020 → 4,020 |
+| 10,000 | 0.911 → 0.337 ms | 40,020 → 9,813 |
+| 100,000 | 9.808 → 1.975 ms | 400,020 → 10,860 |
 
 ## Canvas drawings from the painter to the platform
 

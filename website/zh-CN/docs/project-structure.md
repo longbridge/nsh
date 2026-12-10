@@ -294,7 +294,7 @@ const open = async () => {
 
 ### npm 包
 
-NSH 本身不依赖 npm 上的任何东西，但如果你用包管理器安装了包，打包器会从 `node_modules` 目录解析裸导入。包会解析到它们的浏览器版本，因为运行时提供的是 Web API（`fetch`、streams、`URL`、`TextEncoder` 等），而不是 Node 的 API（`fs`、`Buffer`、`process`）。依赖 DOM 的包无法工作：这里没有 DOM。
+NSH 本身不依赖 npm 上的任何东西，但如果你用包管理器安装了包，打包器会从 `node_modules` 目录解析裸导入。包会解析到它们的浏览器版本，因为运行时提供的是 Web API（`fetch`、streams、`URL`、`TextEncoder` 等），而不是 Node 的内置模块。NSH 自己的[标准模块](/zh-CN/modules/standard-modules)（包括 `Buffer` 和 `process`）为应用提供基础能力，但不是 Node.js 兼容层，因此为 Node.js 编写的包不保证可用。依赖 DOM 的包无法工作：这里没有 DOM。
 
 打包器从导入它的文件所在目录逐级向上查找 `node_modules`。解析不到的导入会让构建失败，错误里写明是哪个文件导入的。TSX [nshm](./nshm.md) 安装在应用之外的 `~/.nsh/nshms`，它导入的包在那里找不到。做法是在应用里安装这个包，再用 `resolve.alias` 把导入指向包里的文件；包自己的导入随后从应用的 `node_modules` 解析：
 

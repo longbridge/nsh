@@ -184,7 +184,7 @@ pub use self::{
         shader_transition, svg, video, web_view, web_view_html,
     },
     js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw, RowField},
-    json_host::from_json,
+    json_host::{from_json, to_json},
     keyboard::Keyboard,
     module::{
         Constant, ConstantValue, Function, FunctionCall, FunctionKind, FunctionSpec, Module,

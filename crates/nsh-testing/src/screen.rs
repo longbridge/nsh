@@ -400,6 +400,10 @@ struct View {
     opacity: Option<f32>,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
+    /// Its border widths (top, right, bottom, left).
+    border_widths: [Points; 4],
+    /// Its border colors, `0xRRGGBBAA` (top, right, bottom, left).
+    border_colors: [u32; 4],
     /// A span of a text that takes presses (a nested `<Text onPress>`):
     /// not a view of its own, its parent is the text view showing it, or
     /// the span around it.
@@ -433,6 +437,13 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f32,
+    /// The radii of its corners: top left, top right, bottom right,
+    /// bottom left.
+    pub corner_radii: [Points; 4],
+    /// Its border widths: top, right, bottom, left.
+    pub border_widths: [Points; 4],
+    /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
+    pub border_colors: [u32; 4],
 }
 
 /// Where layout placed the view [`Screen::layout`] names, in the root's
@@ -805,6 +816,8 @@ impl Screen {
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
+                view.border_widths = style.borders.widths.to_array();
+                view.border_colors = style.borders.colors.map(|c| c.0);
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -1217,8 +1230,9 @@ impl Screen {
     }
 
     /// The style of the view `selector` names: its `backgroundColor` (when
-    /// not transparent), its own `opacity`, and the opacity it shows with
-    /// (its own times every view's around it). The values are those the
+    /// not transparent), its own `opacity`, the opacity it shows with
+    /// (its own times every view's around it), the radii of its corners and
+    /// its border widths and colors. The values are those the
     /// app set last, an animation's end value while it runs. `None` when no
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
@@ -1241,6 +1255,9 @@ impl Screen {
             background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
+            corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
+            border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
+            border_colors: view.map_or([0; 4], |v| v.border_colors),
         }))
     }
 
