@@ -705,6 +705,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `setFocusedByDefault` for the first key after touches from Android 9, and for Android 8, whose first key searches
   down from the top instead, a focus posted from the touch mode listener, which runs just before that search.
   `tests/alert-focus/run.py` checks both on a device or emulator.
+- **Android, a modal's first frame**: a dialog window has its own `ViewTreeObserver`, and a view in it is not laid
+  out (not in sight) before the window's first traversal. Values set right after `dialog.show()` that wait for the
+  activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
+  (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
+  from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
