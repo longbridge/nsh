@@ -82,6 +82,8 @@ struct Leaving {
     taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
+    /// The layout root it was in ([`Core::shared_root`]).
+    root: NodeId,
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -208,6 +210,7 @@ impl<M: TextEngine> Core<M> {
                     inside.extend(node.children.iter().rev());
                 }
                 let style = self.mounted_view_style(k);
+                let root = self.shared_root(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
@@ -216,6 +219,7 @@ impl<M: TextEngine> Core<M> {
                     subtree,
                     taken,
                     style,
+                    root,
                 });
             }
         }
@@ -268,7 +272,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let Some(name) = s.key.as_ref() else { continue };
-            let Some(at) = leaving.iter().position(|l| &l.name == name) else {
+            // Only within one layout root: a modal is placed by the
+            // platform, so frames in two roots do not compare.
+            let root = self.shared_root(key);
+            let Some(at) = leaving
+                .iter()
+                .position(|l| &l.name == name && l.root == root)
+            else {
                 continue;
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
@@ -654,6 +664,21 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
+    }
+
+    /// The layout root `key` is in (a modal, an overlay, ...), or the
+    /// window's root view. A page (`Screen`) is not one here: pages are
+    /// laid out where their stack puts them.
+    fn shared_root(&self, key: Key) -> NodeId {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY && k != self.root {
+            let n = &self.nodes[k as usize];
+            if n.kind.is_root() && n.kind != super::Kind::Screen {
+                return n.id;
+            }
+            k = n.parent;
+        }
+        self.nodes[self.root as usize].id
     }
 
     /// Where `key` shows in the window: `None` when it does not (not laid
