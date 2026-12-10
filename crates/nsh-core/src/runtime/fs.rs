@@ -609,7 +609,7 @@ fn user_file(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
 /// A capability-checked path in the host's private virtual filesystem.
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-struct VirtualGrant {
+pub(crate) struct VirtualGrant {
     filesystem: std::sync::Arc<dyn crate::filesystem::FileSystem>,
     relative: String,
     path: String,
