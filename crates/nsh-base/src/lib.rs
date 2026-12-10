@@ -34,6 +34,7 @@ mod date_picker;
 #[cfg(feature = "editor")]
 mod diff;
 pub mod dock;
+mod drag_and_drop;
 #[cfg(feature = "editor")]
 pub mod editor;
 #[cfg(feature = "emoji-picker")]
@@ -183,6 +184,10 @@ pub use crate::{
         DateRangePreset, DateTime, PickedDate, date_picker,
     },
     dock::{DockArea, DockAreaElement, DockAreaEvent, DockAreaProps, dock_area},
+    drag_and_drop::{
+        CanDrop, DRAG_SLOP, DragValue, Draggable, DraggableElement, DraggableEvent, DraggableProps,
+        DropTarget, DropTargetElement, DropTargetEvent, DropTargetProps, draggable, drop_target,
+    },
     hover_card::{HoverCard, HoverCardElement, HoverCardEvent, HoverCardProps, hover_card},
     link::{Link, LinkElement, LinkEvent, LinkOpenWith, LinkProps, link},
     menu::{
@@ -349,12 +354,13 @@ pub mod parts {
         Avatar, AvatarGroup, Button, Calendar, Carousel, CarouselContent, CarouselItem,
         CarouselNext, CarouselPagination, CarouselPaginationItem, CarouselPrevious, Checkbox,
         Collapsible, ColorArea, ColorEyeDropper, ColorField, ColorPicker, ColorSlider, ColorSwatch,
-        Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, HoverCard, Link, Menu,
-        MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput, Pagination, Popover, Progress,
-        Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar, Select, Sheet, Slider,
-        SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption, TableCell, TableFooter,
-        TableHead, TableHeader, TableRow, Tabs, TextView, TimeField, TitleBar, Toast, ToastStack,
-        Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator, Tooltip, Tree,
+        Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, Draggable, DropTarget,
+        HoverCard, Link, Menu, MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput,
+        Pagination, Popover, Progress, Radio, RadioGroup, ResizablePanel, ResizablePanelGroup,
+        Scrollbar, Select, Sheet, Slider, SplitView, Submenu, Switch, Tab, Table, TableBody,
+        TableCaption, TableCell, TableFooter, TableHead, TableHeader, TableRow, Tabs, TextView,
+        TimeField, TitleBar, Toast, ToastStack, Toggle, ToggleGroup, Toolbar, ToolbarGroup,
+        ToolbarSeparator, Tooltip, Tree,
     };
     #[cfg(feature = "editor")]
     use crate::{DiffView, Editor};
@@ -414,6 +420,8 @@ pub mod parts {
             .register::<Link>()
             .register::<Checkbox>()
             .register::<Collapsible>()
+            .register::<Draggable>()
+            .register::<DropTarget>()
             .register::<Pagination>()
             .register::<Radio>()
             .register::<RadioGroup>()
@@ -687,6 +695,8 @@ mod tests {
                 "DatePicker",
                 "DiffView",
                 "DockArea",
+                "Draggable",
+                "DropTarget",
                 "Editor",
                 "EmojiPicker",
                 "HoverCard",

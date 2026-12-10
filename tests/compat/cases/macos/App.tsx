@@ -6,6 +6,7 @@ import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import BaseDialogFocus from "./base-dialog-focus";
 import BaseDock from "./base-dock";
+import BaseDragAndDrop from "./base-drag-and-drop";
 import BaseSelectCover from "./base-select-cover";
 import BaseSheetFocus from "./base-sheet-focus";
 import ModAccessDenied from "./mod-access-denied";
@@ -22,6 +23,7 @@ import ApplicationRefused from "./application-refused";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-dock": BaseDock,
+  "base-drag-and-drop": BaseDragAndDrop,
   "base-select-cover": BaseSelectCover,
   "base-dialog-focus": BaseDialogFocus,
   "base-sheet-focus": BaseSheetFocus,
