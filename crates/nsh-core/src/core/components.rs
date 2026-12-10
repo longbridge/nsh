@@ -4539,12 +4539,14 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if nr.drawing != or.drawing
-                && let Some(drawing) = &nr.drawing
+            // The painter's drawing goes to the canvas as it is (no copy); a
+            // new recording of the same drawing is compared once, there.
+            if let Some(drawing) = &nr.drawing
+                && or.drawing.as_ref().is_none_or(|o| !Arc::ptr_eq(o, drawing))
             {
                 let _ = self.apply_op(Op::Draw {
                     id,
-                    drawing: Box::new((**drawing).clone()),
+                    drawing: drawing.clone(),
                 });
             }
             if nr.window != or.window

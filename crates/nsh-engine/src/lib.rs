@@ -3319,6 +3319,12 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// due, once a second while it measures, and what the app holds when
     /// no idle collection read it for [`PERF_MEMORY_INTERVAL`].
     fn read_perf_stats(&mut self) {
+        if let (Some(script), Some(monitor)) = (&self.script, &self.state.perf) {
+            let (count, longest) = script.take_auto_gcs();
+            if count > 0 {
+                monitor.record_auto_gcs(count, longest);
+            }
+        }
         let Some(at) = self.state.perf_stats_at else {
             return;
         };

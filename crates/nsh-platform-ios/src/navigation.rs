@@ -2323,10 +2323,7 @@ impl StackHost {
         }
         .unwrap_or_default();
         // A page cross-fades around its shared elements.
-        let fades = matches!(
-            animation,
-            ScreenAnimation::Fade | ScreenAnimation::Shared
-        );
+        let fades = matches!(animation, ScreenAnimation::Fade | ScreenAnimation::Shared);
         let shader = if pushing { shaders.0 } else { shaders.1 }
             .filter(|_| top_changed && current.count() > 0);
         let through = match (shader, self.nav.view()) {

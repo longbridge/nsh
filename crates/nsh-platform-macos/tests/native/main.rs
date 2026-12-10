@@ -113,6 +113,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod pan_input;
+#[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
 mod presenting;
@@ -136,6 +138,8 @@ mod scroll_hover;
 mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
+#[cfg(target_os = "macos")]
+mod scroll_thumb_press;
 #[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
@@ -293,6 +297,8 @@ fn main() {
                 input_clip::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
+            } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
+                scroll_thumb_press::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
@@ -317,6 +323,8 @@ fn main() {
                 scaled_input::run();
             } else if std::env::var_os("NSH_SHAKE_INPUT_CHECK_ONLY").is_some() {
                 shake_input::run();
+            } else if std::env::var_os("NSH_PAN_INPUT_CHECK_ONLY").is_some() {
+                pan_input::run();
             } else if std::env::var_os("NSH_GLASS_OVERLAYS_CHECK_ONLY").is_some() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
@@ -464,6 +472,7 @@ fn main() {
                 input_line_height::run();
                 input_restyle::run();
                 input_press::run();
+                scroll_thumb_press::run();
                 removed_focus::run();
                 blur_focus::run();
                 focus_selection::run();
@@ -471,6 +480,7 @@ fn main() {
                 fps_collapse::run();
                 scaled_input::run();
                 shake_input::run();
+                pan_input::run();
                 popover_input::run();
                 zoom::run();
                 deleted_scroll::run();

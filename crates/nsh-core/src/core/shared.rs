@@ -82,6 +82,8 @@ struct Leaving {
     taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
+    /// The layout root it was in ([`Core::shared_root`]).
+    root: NodeId,
     /// It leaves with a hero page being popped: the shared element of its
     /// key on the page below, which it goes back into.
     reverse: Option<NodeId>,
@@ -224,6 +226,7 @@ impl<M: TextEngine> Core<M> {
                     self.hero_page(k, Some(key))
                         .and_then(|page| self.shared_source(&name, page))
                 };
+                let root = self.shared_root(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
@@ -232,6 +235,7 @@ impl<M: TextEngine> Core<M> {
                     subtree,
                     taken,
                     style,
+                    root,
                     reverse,
                 });
             }
@@ -294,7 +298,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let Some(name) = s.key.as_ref() else { continue };
-            let Some(at) = leaving.iter().position(|l| &l.name == name) else {
+            // Only within one layout root: a modal is placed by the
+            // platform, so frames in two roots do not compare.
+            let root = self.shared_root(key);
+            let Some(at) = leaving
+                .iter()
+                .position(|l| &l.name == name && l.root == root)
+            else {
                 continue;
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
@@ -415,6 +425,7 @@ impl<M: TextEngine> Core<M> {
                 subtree: Vec::new(),
                 taken: source,
                 style: self.mounted_view_style(sk),
+                root: self.shared_root(sk),
                 reverse: None,
             });
         }
@@ -767,6 +778,21 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
+    }
+
+    /// The layout root `key` is in (a modal, an overlay, ...), or the
+    /// window's root view. A page (`Screen`) is not one here: pages are
+    /// laid out where their stack puts them.
+    fn shared_root(&self, key: Key) -> NodeId {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY && k != self.root {
+            let n = &self.nodes[k as usize];
+            if n.kind.is_root() && n.kind != super::Kind::Screen {
+                return n.id;
+            }
+            k = n.parent;
+        }
+        self.nodes[self.root as usize].id
     }
 
     /// Where `key` shows in the window: `None` when it does not (not laid

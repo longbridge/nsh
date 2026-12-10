@@ -64,7 +64,8 @@ use nsh_core::{
     ROOT_ID, ScreenConfig, Size, ViewKind,
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, dim, innermost, insets_payload,
-        modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion, transition_payload,
+        modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion,
+        transition_payload,
     },
 };
 use rustc_hash::FxHashMap;

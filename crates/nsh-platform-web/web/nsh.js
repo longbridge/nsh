@@ -7700,6 +7700,16 @@ class Player {
     return { duration: SLIDE_MS, fade: false };
   }
 
+  /** The browser's back showed its own motion (`hasUAVisualTransition`):
+   * the top screen of the stack that goes back leaves without one of the
+   * player's, when it leaves before the app's answer is late. */
+  browserMoved() {
+    const stack = this.backStack(this.topModal());
+    const screens = stack ? this.screensOf(stack) : [];
+    const top = screens[screens.length - 1];
+    if (top) top._browserMoved = performance.now();
+  }
+
   /** Animates a stack's top screen changing from `old` to `top`:
    * pushed (`pushing`) or popped. Calls `done` when the motion ends. */
   moveScreens(old, top, pushing, done) {
@@ -7718,11 +7728,15 @@ class Player {
     const upper = pushing ? top : old;
     const stack = (top ?? old)?.parentNode;
     this.endNavShader(stack);
-    if (upper?._navShader && stack) {
+    // Gone back by the browser with its own motion (`browserMoved`): a
+    // second one would slide the page below in again.
+    const moved = !pushing && old?._browserMoved != null && performance.now() - old._browserMoved < POP_ANSWER_MS;
+    if (old) old._browserMoved = null;
+    if (upper?._navShader && stack && !moved) {
       if (!pushing) old.style.pointerEvents = "none";
       if (this.shaderNav(stack, upper, upper._navShader, !pushing, ended)) return;
     }
-    const motion = this.screenMotion(pushing ? top : old);
+    const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
       // At once: the screen that leaves shows no more.
       if (!pushing && old) old.style.visibility = "hidden";
@@ -8550,6 +8564,9 @@ class Player {
       // The core answers a back press in the call that reports it: a
       // `Command::Back` with nothing to go back (`defaultBack`) comes while
       // it is asked.
+      // The browser has shown the way back itself (iOS Safari's edge
+      // swipe): the page it uncovered stays as it is, not slid in again.
+      if (e.hasUAVisualTransition) this.browserMoved();
       this.backAsked = true;
       try {
         while (at + popped < have && this.back()) popped++;
@@ -11530,10 +11547,11 @@ class Player {
       return;
     }
     if (editing) {
-      // Escape leaves the field.
+      // Escape leaves the field; in the newest modal it goes back there
+      // instead, as native dialogs close on the first Escape.
       if (e.key === "Escape" && plain && focus.classList.contains("nsh-field")) {
         e.preventDefault();
-        focus.blur();
+        if (!(this.topModal()?.contains(focus) && this.defaultBack())) focus.blur();
       }
       return;
     }

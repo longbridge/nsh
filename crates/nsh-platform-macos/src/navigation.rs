@@ -1594,11 +1594,32 @@ fn focused_field(root: &NshView) -> bool {
 }
 
 /// A focused field normally keeps Escape from navigating away from a form.
-/// Windows opting into `closeOnEscape` instead dismiss on the first unused
-/// Escape, with their inner modals/stacks taking priority over the window.
+/// A field in the newest modal hands its first unused Escape to that modal,
+/// as native dialogs do, and windows opting into `closeOnEscape` dismiss on
+/// it, with their inner modals/stacks taking priority over the window.
 pub(crate) fn escape_focused(surface: &Rc<Surface>, root: &NshView) -> bool {
-    crate::window::closes_on_escape(surface, root)
+    (focus_in_modal(surface, root) || crate::window::closes_on_escape(surface, root))
         && (go_back_in(surface, root) || crate::window::escape(surface, root))
+}
+
+/// Whether the keyboard focus of `root`'s window is inside the newest modal
+/// presented over `root` (not in a popup over it).
+fn focus_in_modal(surface: &Surface, root: &NshView) -> bool {
+    let Some(focus) = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
+        return false;
+    };
+    let Some(focus) = focus.downcast_ref::<NSView>() else {
+        return false;
+    };
+    surface.nav.try_borrow().is_ok_and(|nav| {
+        nav.newest_in(root)
+            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
+            .is_some_and(|modal| focus.isDescendantOf(modal.ns()))
+    })
 }
 
 thread_local! {
@@ -1645,7 +1666,8 @@ pub(crate) fn current_bare_escape(mtm: MainThreadMarker) -> bool {
 
 /// A key nothing in the window used: Escape, Option+Left and Command+[ go
 /// back. Escape in a focused text field or web view only leaves it unless
-/// the window opts into `closeOnEscape`; the other back keys still go back.
+/// it is in a modal or the window opts into `closeOnEscape`
+/// ([`escape_focused`]); the other back keys still go back.
 pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     const LEFT: u16 = 123;
     let mods = event.modifierFlags()
