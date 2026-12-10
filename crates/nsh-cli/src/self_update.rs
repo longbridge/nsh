@@ -202,22 +202,7 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
 /// The distribution's directory holding `exe` (`<root>/bin/nsh`), or why
 /// `nsh upgrade` leaves this nsh to whatever installed it.
 fn distribution(exe: &Path) -> anyhow::Result<PathBuf> {
-    let text = exe.to_string_lossy().replace('\\', "/");
-    let managers = [
-        (
-            "/Cellar/",
-            "Homebrew installed this nsh: run `brew upgrade nsh`",
-        ),
-        (
-            "/scoop/apps/",
-            "Scoop installed this nsh: run `scoop update nsh`",
-        ),
-        (
-            "/mise/installs/",
-            "mise installed this nsh: run `mise upgrade`",
-        ),
-    ];
-    if let Some((_, hint)) = managers.iter().find(|(part, _)| text.contains(part)) {
+    if let Some(hint) = package_manager(exe) {
         bail!("{hint}");
     }
     let root = exe
@@ -233,6 +218,40 @@ fn distribution(exe: &Path) -> anyhow::Result<PathBuf> {
             ui::path(exe)
         ),
     }
+}
+
+/// How to update `exe` when a package manager installed it, which then owns
+/// its files. Homebrew's tap names the formula `nsh` and homebrew-core
+/// `native-shell`, so the formula is read from the Cellar path, as winget's
+/// package identifier is from its package directory.
+fn package_manager(exe: &Path) -> Option<String> {
+    let text = exe.to_string_lossy().replace('\\', "/");
+    let after = |part: &str| {
+        let start = text.find(part)? + part.len();
+        text[start..]
+            .split('/')
+            .next()
+            .filter(|name| !name.is_empty())
+    };
+    if let Some(formula) = after("/Cellar/") {
+        return Some(format!(
+            "Homebrew installed this nsh: run `brew upgrade {formula}`"
+        ));
+    }
+    if text.contains("/scoop/apps/") {
+        return Some("Scoop installed this nsh: run `scoop update nsh`".to_owned());
+    }
+    if text.contains("/mise/installs/") {
+        return Some("mise installed this nsh: run `mise upgrade`".to_owned());
+    }
+    // `<id>_<source>`, e.g. `Longbridge.NativeShell_Microsoft.Winget.Source_8wekyb3d8bbwe`.
+    if let Some(dir) = after("/Microsoft/WinGet/Packages/") {
+        let id = dir.split('_').next().unwrap_or(dir);
+        return Some(format!(
+            "winget installed this nsh: run `winget upgrade {id}`"
+        ));
+    }
+    None
 }
 
 /// Where [`HOME_ENTRIES`] wait while the distribution `root` is replaced:
@@ -620,13 +639,19 @@ mod tests {
         // A checkout's build.
         assert!(distribution(&dir.join("target/release/nsh")).is_err());
         // Package managers update their own.
-        let brew = Path::new("/opt/homebrew/Cellar/nsh/0.4.0/bin/nsh");
+        let hint = |exe: &str| distribution(Path::new(exe)).unwrap_err().to_string();
+        assert!(hint("/opt/homebrew/Cellar/nsh/0.4.0/bin/nsh").contains("`brew upgrade nsh`"));
         assert!(
-            distribution(brew)
-                .unwrap_err()
-                .to_string()
-                .contains("brew upgrade")
+            hint("/opt/homebrew/Cellar/native-shell/0.9.0/libexec/bin/nsh")
+                .contains("`brew upgrade native-shell`")
         );
+        assert!(
+            hint(
+                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\Longbridge.NativeShell_Microsoft.Winget.Source_8wekyb3d8bbwe\nsh\bin\nsh.exe"
+            )
+            .contains("`winget upgrade Longbridge.NativeShell`")
+        );
+        assert!(hint(r"C:\Users\me\scoop\apps\nsh\current\bin\nsh.exe").contains("scoop update"));
         let _ = fs::remove_dir_all(&dir);
     }
 
