@@ -100,7 +100,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         let view = view.downgrade();
         surface.add_frame_callback(move |surface, now| match view.upgrade() {
             Some(view) => {
-                let (next, landed) = tick(&view, now * 1000.0);
+                let (next, landed) = tick(&view, now * 1000.0, surface.display_frame());
                 if landed {
                     // An image decoded for a frame on the way to its
                     // target checks the size it settled at, once.
@@ -244,8 +244,9 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// One frame (`now` in ms, the frame clock's) of `view`'s animations: what
 /// it has left, its next end in seconds, and whether a layout animation of
-/// its frame landed on this frame.
-fn tick(view: &NshView, now: f64) -> (Next, bool) {
+/// its frame landed on this frame. `drawn`: the frame clock's frame
+/// ([`Live::step_frame`]); a deadline's keeps the real time.
+fn tick(view: &NshView, now: f64, drawn: bool) -> (Next, bool) {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
@@ -269,7 +270,11 @@ fn tick(view: &NshView, now: f64) -> (Next, bool) {
         }
         // Finishing clears `ticking`: returning `Done` removes the
         // callback.
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let step = if drawn {
+            live.step_frame(now, &mut s.frame, &mut s.style)
+        } else {
+            live.step(now, &mut s.frame, &mut s.style)
+        };
         let landed = moving && live.frame_target().is_none();
         let deadline = live.deadline(now);
         let new_extra = live.extra();
@@ -329,5 +334,5 @@ fn tick(view: &NshView, now: f64) -> (Next, bool) {
 
 #[cfg(test)]
 pub(crate) fn step_for_test(view: &NshView, now: f64) -> bool {
-    tick(view, now).1
+    tick(view, now, false).1
 }

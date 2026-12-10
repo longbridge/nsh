@@ -421,6 +421,9 @@ pub(crate) struct Surface {
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
+    /// The frame running now is a display frame, not a deadline's step
+    /// without one ([`Surface::display_frame`]).
+    drawn: Cell<bool>,
     /// The last key's time ([`Surface::event_time`]): keys never go back.
     key_time: Cell<f64>,
     epoch: std::time::Instant,
@@ -547,6 +550,7 @@ impl Surface {
             #[cfg(feature = "dev")]
             held_by: Cell::new(0.0),
             now: Cell::new(0.0),
+            drawn: Cell::new(false),
             key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
@@ -752,6 +756,13 @@ impl Surface {
     /// The current frame's time (seconds, the animation clock).
     pub(crate) fn now(&self) -> f64 {
         self.now.get()
+    }
+
+    /// True while a display frame runs, false while a deadline steps
+    /// without one: what a frame callback starting an animation's clock
+    /// counts as its first frame (`transition::Live::step_frame`).
+    pub(crate) fn display_frame(&self) -> bool {
+        self.drawn.get()
     }
 
     /// Seconds since the surface was made (the animation clock). While a test
@@ -1994,6 +2005,7 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty();
         let now = self.clock();
         self.now.set(now);
+        self.drawn.set(drawn);
         if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
