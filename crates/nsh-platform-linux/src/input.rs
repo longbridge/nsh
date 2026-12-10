@@ -272,6 +272,17 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     // Crossing events do not reach legacy controllers.
     let motion = gtk::EventControllerMotion::new();
     let weak = Rc::downgrade(surface);
+    // A newly mapped window can appear under a stationary pointer. GTK
+    // gives a scroll event no position, so remember the crossing even
+    // when no motion event precedes the first scroll.
+    motion.connect_enter(move |_, x, y| {
+        if let Some(surface) = weak.upgrade()
+            && !surface.testing()
+        {
+            surface.input.last.set(Some((x as f32, y as f32)));
+        }
+    });
+    let weak = Rc::downgrade(surface);
     motion.connect_leave(move |_| {
         if let Some(surface) = weak.upgrade() {
             pointer_left(&surface);
@@ -3814,6 +3825,23 @@ mod tests {
         );
         // Elsewhere views inherit.
         assert_eq!(choose_cursor(Cursor::Auto, false, false, || false), None);
+    }
+
+    #[test]
+    fn a_pointer_entry_positions_a_scroll_before_the_pointer_moves() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let motion = surface
+                .root
+                .observe_controllers()
+                .into_iter()
+                .flatten()
+                .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+                .expect("the root tracks pointer crossings");
+            assert_eq!(last_pointer(&surface), None);
+            motion.emit_by_name::<()>("enter", &[&41.0_f64, &27.0_f64]);
+            assert_eq!(last_pointer(&surface), Some((41.0, 27.0)));
+        });
     }
 
     #[test]
