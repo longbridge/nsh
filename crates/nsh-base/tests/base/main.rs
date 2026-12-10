@@ -61,6 +61,7 @@ mod term_cells;
 mod term_input;
 mod terminal;
 mod text_view;
+mod text_view_search;
 mod time_field;
 mod title_bar;
 mod toast;

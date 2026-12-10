@@ -21,6 +21,7 @@ use super::{
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
+    search::TextViewRange,
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
@@ -61,6 +62,20 @@ pub struct TextViewProps {
     /// a pointer), each block on its own.
     #[prop(default)]
     pub selectable: Prop<bool>,
+    /// Ranges of its plain text (`TextView.plainText`, in UTF-16 code
+    /// units) to show as search matches: a background behind their glyphs
+    /// (the `searchMatch` part, a translucent amber), their text and
+    /// layout as they are. A find bar's results. Ranges in code blocks,
+    /// formulas and images count but are not drawn; overlapping ranges
+    /// keep what the ones before leave. They are the text's they were given
+    /// with: once the text changes they show no more, until new ones are
+    /// given.
+    #[prop(default)]
+    pub search_matches: Prop<Vec<TextViewRange>>,
+    /// The match of `searchMatches` (its place, from 0) the find is on:
+    /// drawn over its others (the `currentSearchMatch` part, a stronger
+    /// amber). `revealSearchMatch` brings it into view.
+    pub current_search_match: Prop<Option<u32>>,
     /// What a press on a link does: `"report"` (the default) reports it
     /// (`onLinkPress`) and opens nothing; `"open"` also opens a link to
     /// another app or site outside the app (`openUrl` of `nsh/device`,
@@ -275,6 +290,7 @@ pub struct TextViewApi {
     document: Memo<Parsed>,
     props: TextViewProps,
     reported: Rc<std::cell::RefCell<Reported>>,
+    found: Found,
 }
 
 #[methods]
@@ -304,7 +320,31 @@ impl TextViewApi {
         self.document
             .with_untracked(|doc| selected(&doc.document(), &source, &reported, format))
     }
+
+    /// Scrolls the scroll views around the view so the paragraph (or
+    /// heading, list item, table cell) holding search match `index` (the
+    /// `currentSearchMatch` when not given) shows in their middle, from the
+    /// next frame on: a `currentSearchMatch` set just before is shown by
+    /// then. Nothing happens for a match that is not drawn.
+    pub fn reveal_search_match(&self, index: Option<u32>) {
+        let (found, current) = (self.found.clone(), self.props.current_search_match);
+        // The blocks a new current match leaves and enters are made again
+        // with the change: their texts are known once that is shown.
+        request_animation_frame(move |_| {
+            let Some(index) = index.or_else(|| current.get_untracked()) else {
+                return;
+            };
+            let target = found.borrow().get(&index).copied();
+            if let Some(target) = target {
+                target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
+            }
+        });
+    }
 }
+
+/// The texts holding each search match a view draws, by the match's place:
+/// what `revealSearchMatch` brings into view.
+type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -437,8 +477,28 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // app document given again, a Markdown text read from its start) takes
     // that one's allocation here, so its row is left as it is.
     let kept = std::cell::RefCell::new(Vec::<SharedBlock>::new());
-    let rows = computed(move || {
+    // The document as it shows: its search matches marked (`search.rs`).
+    // Ranges are of the text they were given for: once the text changes,
+    // they show no more until the app gives new ones.
+    let given = std::cell::RefCell::new(None::<(Vec<TextViewRange>, Parsed)>);
+    let shown_document = computed(move || {
+        let current = props.current_search_match.get();
+        let ranges = props.search_matches.get();
         document.with(|d| {
+            let mut given = given.borrow_mut();
+            if given.as_ref().is_none_or(|(old, _)| *old != ranges) {
+                *given = Some((ranges, d.clone()));
+            }
+            match &*given {
+                Some((ranges, of)) if of == d => super::search::mark(d, ranges, current),
+                _ => d.clone(),
+            }
+        })
+    });
+    let found: Found = Rc::default();
+    let row_found = found.clone();
+    let rows = computed(move || {
+        shown_document.with(|d| {
             let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
             let count = d.blocks.len();
@@ -503,6 +563,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         document,
         props,
         reported: reported.clone(),
+        found: found.clone(),
     });
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there.
@@ -555,6 +616,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             |row: &Row| BlockKey::of(row.index, &row.block),
             move |row, _| {
                 let plugins = row_plugins.clone();
+                let found = row_found.clone();
                 // The runs of a long list this row has shown (`deferred_list`):
                 // kept by the row, so a render of it again keeps them shown.
                 let shown = ShownRuns::default();
@@ -589,7 +651,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
                 });
                 view().__pass_position(true).child(dynamic(move || {
-                    let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+                    let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
                     if !is_terminal()
                         && props.options.get().streaming
                         && cx.caret.is_none()
@@ -619,7 +681,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
             cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
@@ -754,6 +816,8 @@ struct Cx {
     links: TextViewLinks,
     context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
+    /// The texts holding search matches (`revealSearchMatch`).
+    found: Found,
 }
 
 impl Cx {
@@ -762,6 +826,7 @@ impl Cx {
         scope: Scope<TextViewEvent>,
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Signal<bool>,
+        found: Found,
     ) -> Self {
         Self {
             classes: props.classes.get(),
@@ -791,6 +856,7 @@ impl Cx {
             links: props.links.get(),
             context_menu: props.context_menu.get(),
             scope,
+            found,
         }
     }
 
@@ -876,7 +942,45 @@ impl Cx {
         let el = text("")
             .when(self.selectable, |t| t.select_text())
             .children(self.inlines(content, key));
+        let el = self.holding_matches(el, content);
         self.caret_after(el, tail)
+    }
+
+    /// `el`, the text of `content`, kept for `revealSearchMatch` when it
+    /// holds search matches.
+    fn holding_matches<E: Element>(&self, el: E, content: &[Inline]) -> E {
+        fn indices(inlines: &[Inline], out: &mut Vec<u32>) {
+            for inline in inlines {
+                match inline {
+                    Inline::SearchMatch { index, .. } => out.push(*index),
+                    Inline::Strong { content }
+                    | Inline::Emphasis { content }
+                    | Inline::Strikethrough { content }
+                    | Inline::Underline { content }
+                    | Inline::Highlight { content, .. }
+                    | Inline::TextStyle { content, .. }
+                    | Inline::Superscript { content }
+                    | Inline::Subscript { content }
+                    | Inline::Small { content }
+                    | Inline::Link { content, .. } => indices(content, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut held = Vec::new();
+        indices(content, &mut held);
+        if held.is_empty() {
+            return el;
+        }
+        let target = element_ref();
+        let found = self.found.clone();
+        found.borrow_mut().extend(held.iter().map(|&i| (i, target)));
+        cleanup(move || {
+            found
+                .borrow_mut()
+                .retain(|i, t| !(held.contains(i) && *t == target));
+        });
+        el.element_ref(&target)
     }
 
     /// The caret at the end of `el` when it is the last text.
@@ -2328,6 +2432,24 @@ impl Cx {
                 };
                 self.part(span, Part::Highlight).into_element()
             }
+            // A search match: a background behind its glyphs (as the
+            // `Editor`'s: amber, stronger on the current one), its text as
+            // it is.
+            Inline::SearchMatch {
+                content, current, ..
+            } => {
+                let opacity = if *current { 0.55 } else { 0.25 };
+                let span = self
+                    .span(content, key)
+                    .bg(move || SEARCH_MATCH.opacity(opacity))
+                    .rounded(px(2.0));
+                let part = if *current {
+                    Part::CurrentSearchMatch
+                } else {
+                    Part::SearchMatch
+                };
+                self.part(span, part).into_element()
+            }
             // A span in the document's color, which the app's `textStyle`
             // part can override (a theme's own colors in dark appearance).
             Inline::TextStyle { content, color } => {
@@ -2933,6 +3055,10 @@ fn alert_color(alert: Alert) -> AdaptiveColor {
     }
 }
 
+/// Search matches' background (the `Editor`'s amber), at 25%, the
+/// current one's at 55%.
+const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xd97706);
+
 /// Highlighted text's background, at 40% (`==text==`, `<mark>`): a
 /// marker's yellow.
 const HIGHLIGHT: AdaptiveColor = AdaptiveColor::rgb(0xfde047, 0xca8a04);
@@ -3244,6 +3370,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Strikethrough { content }
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
+        | Inline::SearchMatch { content, .. }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
         | Inline::Subscript { content }
