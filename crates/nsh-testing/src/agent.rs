@@ -996,6 +996,9 @@ impl Scene for Model {
             style.background_color = s.background_color;
             style.opacity = s.opacity;
             style.effective_opacity = s.effective_opacity;
+            style.corner_radii = s.corner_radii.map(|r| r.0);
+            style.border_widths = s.border_widths.map(|w| w.0);
+            style.border_colors = s.border_colors;
             style
         }))
     }

@@ -1425,7 +1425,8 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`. The values are those the app set last: while an animation
+/// `#rrggbbaa`; the corner radii and borders are listed only when the view
+/// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1438,6 +1439,18 @@ pub struct ViewStyle {
     pub opacity: f64,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f64,
+    /// The radius of each corner in points: top left, top right, bottom
+    /// right, bottom left. Absent when every corner is square.
+    #[prop(skip_none)]
+    pub corner_radii: Option<Vec<f64>>,
+    /// The width of each border in points: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_widths: Option<Vec<f64>>,
+    /// The color of each border, `#rrggbbaa`: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_colors: Option<Vec<String>>,
 }
 
 impl From<crate::screen::ViewStyle> for ViewStyle {
@@ -1446,8 +1459,20 @@ impl From<crate::screen::ViewStyle> for ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
+            corner_radii: points(style.corner_radii),
+            border_widths: points(style.border_widths),
+            border_colors: points(style.border_widths)
+                .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
         }
     }
+}
+
+/// `values` in points, `None` when all are zero.
+fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .any(|v| v.0 > 0.0)
+        .then(|| values.iter().map(|v| f64::from(v.0)).collect())
 }
 
 /// Where layout placed a view (`app.layout`), in the root's points.
