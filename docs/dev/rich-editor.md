@@ -280,6 +280,9 @@ Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_o
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection (a press inside an inline node view's box
 selects its node without Shift or Mod: `inline_view_at`, after prosemirror-view's `selectClickedLeaf`; an inline
 view's box is the range box the text engine placed its attachment at);
+a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
+prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
+may change the caret's affinity;
 a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
 `data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),

@@ -2383,15 +2383,31 @@ impl Rv {
     }
 
     /// Selects `selection`, which the pointer made: with the `pointer`
-    /// meta.
+    /// meta. A caret it places where the caret is keeps the stored marks.
     pub(crate) fn set_pointer_selection(&self, selection: Selection, scroll: bool) {
         self.select(selection, scroll, true);
     }
 
     fn select(&self, selection: Selection, scroll: bool, pointer: bool) {
         let state = self.session.state();
+        // A press or tap on the caret leaves its position as it is, and the
+        // marks set for the text typed there (a toolbar's italic) stay:
+        // prosemirror-view dispatches no pointer selection equal to the
+        // current one (`updateSelection`), and a selection set clears them.
+        // The press may still change the caret's affinity (past a line's end
+        // after End), which ProseMirror's positions do not have.
+        let current = state.selection();
+        let kept = (pointer
+            && current.cursor().is_some()
+            && selection.cursor().is_some()
+            && current.head() == selection.head())
+        .then(|| state.stored_marks().map(<[Mark]>::to_vec))
+        .flatten();
         let mut tr = state.tr();
         tr.set_selection(selection);
+        if kept.is_some() {
+            tr.set_stored_marks(kept);
+        }
         if scroll {
             tr.scroll_into_view();
         }

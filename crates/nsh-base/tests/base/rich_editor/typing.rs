@@ -201,6 +201,24 @@ fn moving_the_caret_drops_stored_marks() {
     see(&mut app, "Bold 0");
 }
 
+/// A press on the caret leaves it where it is, with the marks set for the
+/// text typed there: ProseMirror dispatches no pointer selection equal to
+/// the one it has.
+#[test]
+fn a_press_on_the_caret_keeps_stored_marks() {
+    let mut app = start(paragraphs(&["ab"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    // Past the line's end, on the caret: End left it at the line's end
+    // (upstream), the press places it before what follows (downstream),
+    // one position in the document.
+    let at = char_point(&app, "ab", 2);
+    app.press_at("text:ab", at).unwrap();
+    see(&mut app, "Sel 3-3");
+    app.type_text("id:editor", "c").unwrap();
+    see(&mut app, &tree(r#"doc(paragraph("ab", bold("c")))"#));
+}
+
 #[test]
 fn stored_marks_combine_in_schema_order() {
     let mut app = start(paragraphs(&[""]));
