@@ -854,11 +854,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
       - run: cargo test                            # Rust 应用的测试
       - run: nsh test --junit test-results.xml     # 它的 TypeScript 测试，或 TSX 应用的测试
 ```
 
-（在 runner 上安装 `nsh` CLI 的方式与本地安装相同；参见[安装](./installation.md)。）
+（[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) 会在 Linux、macOS 和 Windows runner 上安装并缓存 `nsh` CLI；版本固定和其他 CI 系统的安装方式见[安装](./installation.md#github-actions)。）
 
 `--junit <FILE>` 还会把结果写成 JUnit XML 报告，CI 服务（GitHub Actions 的测试报告、GitLab、Jenkins、Azure Pipelines）
 会按测试展示它：每个测试文件一个 `testsuite`，每个测试一个 `testcase`，并附上失败的内容、位置和屏幕上的文字。
