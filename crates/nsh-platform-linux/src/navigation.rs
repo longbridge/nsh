@@ -1606,9 +1606,10 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     view.insert_before(&host, None::<&gtk::Widget>);
     nav.order.push(id);
     nav.scope_focus(surface);
-    nav.size_modal(surface, id);
-    // Animated in at the end of the batch, with the options it brings.
+    // Size the widget now, but report only after the batch decides whether
+    // this root belongs to an app window or to an in-window modal.
     nav.presenting.push(id);
+    nav.size_modal(surface, id);
 }
 
 /// Modal `id` is shown in a window of its own (`Window.open`) instead:
@@ -1925,6 +1926,25 @@ mod tests {
     fn close_modal_by_remove(surface: &Rc<Surface>, id: NodeId) {
         apply(surface, &[MountItem::Remove { id }]);
         end_batch(surface);
+    }
+
+    #[test]
+    fn a_new_modal_reports_its_host_size_only_at_batch_end() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            surface.root.state_mut().frame = frame(0.0, 0.0, 390.0, 844.0);
+            let modal = NshView::new(41, ViewKind::Modal);
+            present(&surface, &modal);
+            assert_eq!(
+                surface.nav.borrow().modals[&41].reported,
+                Reported::default()
+            );
+            end_batch(&surface);
+            assert_ne!(
+                surface.nav.borrow().modals[&41].reported,
+                Reported::default()
+            );
+        });
     }
 
     #[test]
