@@ -309,8 +309,10 @@ pub(crate) fn step_among(order: &[(u32, u32)], at: Option<u32>, by: Move) -> Opt
         }
         (Move::Previous, Some(_)) => before.checked_sub(1).unwrap_or(last),
         (Move::PageDown(n), Some(_)) => {
-            let from = if on { before } else { before.saturating_sub(1) };
-            (from + n.max(1)).min(last)
+            // Off an item, the one before its place is one move back, so
+            // one fewer is left to go (none before the first: `before` is 0).
+            let moves = if on { n.max(1) } else { n.max(1) - 1 };
+            (before + moves).min(last)
         }
         (Move::PageUp(n), Some(_)) => before.min(last).saturating_sub(n.max(1)),
     };
@@ -1682,6 +1684,22 @@ mod tests {
         // From the disabled banana: as from its place.
         assert_eq!(go(Some(1), Move::PageDown(1)), Some(2));
         assert_eq!(go(Some(1), Move::PageUp(1)), Some(0));
+    }
+
+    #[test]
+    fn a_page_down_from_before_the_first_enabled_item_counts_from_its_place() {
+        // A disabled first item: the first enabled one is one move on, as
+        // Next goes to it.
+        let items = vec![
+            item("a", "A").disabled(true),
+            item("b", "B"),
+            item("c", "C"),
+            item("d", "D"),
+        ];
+        let shown = Shown::of(&items, "");
+        assert_eq!(shown.step(Some(0), Move::Next), Some(1));
+        assert_eq!(shown.step(Some(0), Move::PageDown(1)), Some(1));
+        assert_eq!(shown.step(Some(0), Move::PageDown(2)), Some(2));
     }
 
     #[test]
