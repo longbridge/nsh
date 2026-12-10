@@ -264,7 +264,8 @@ reach the slider only while no text input edits.
 
 - Each thumb is an adjustable element (`"adjustable"`, a slider in the browser) with its label, its value and the
   values it can take: a range's start from `min` up to the end, its end from the start up to `max`, so screen readers
-  read and set both. The value is spoken as the number with the step's decimals (`2.5`).
+  read and set both. The value is spoken with the decimals of `min`, `max`, and `step` (`2.5`). When `step` is `0`, 1%
+  of the range sets the step's decimals.
 - A screen reader's increment and decrement actions (VoiceOver's swipe up and down) step the thumb, as the arrow keys
   do.
 - The thumbs are the slider's elements for screen readers, named by `accessibilityLabel` (and a range's start by
