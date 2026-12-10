@@ -41,7 +41,9 @@ const TAB: usize = 4;
 /// numbered.
 pub(crate) struct Side {
     pub(crate) text: String,
-    rope: Rope,
+    /// The text as a rope, made the first time a line of it is highlighted
+    /// (a patch's sides are highlighted by their segments, so they never make one).
+    rope: std::cell::OnceCell<Rope>,
     /// The start of every line.
     starts: Vec<usize>,
     pub(crate) highlighter: Option<Highlighter>,
@@ -61,7 +63,7 @@ pub(crate) struct Side {
 impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
-            rope: Rope::new(),
+            rope: std::cell::OnceCell::new(),
             text: String::new(),
             starts: Vec::new(),
             highlighter: None,
@@ -79,9 +81,14 @@ impl Side {
             return;
         }
         if let Some(highlighter) = &mut self.highlighter {
-            super::highlight::edit(highlighter, &mut self.rope, &self.text, text);
+            if self.rope.get().is_none() {
+                let _ = self.rope.set(Rope::from_str(&self.text));
+            }
+            if let Some(rope) = self.rope.get_mut() {
+                super::highlight::edit(highlighter, rope, &self.text, text);
+            }
         } else {
-            self.rope = Rope::from_str(text);
+            self.rope = std::cell::OnceCell::new();
         }
         self.text.clear();
         self.text.push_str(text);
@@ -513,7 +520,8 @@ impl State {
         self.rows = if self.files.any() {
             let headers =
                 self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files.rows(options.layout, headers)
+            self.files
+                .rows(&self.old.text, &self.new.text, options.layout, headers)
         } else {
             layout::rows(
                 &self.model,
@@ -2061,10 +2069,11 @@ impl Dv {
                         let start = first.saturating_sub(GUESS_CONTEXT);
                         let start_offset = side.starts.get(start).copied().unwrap_or(0);
                         if let Some(h) = &mut side.highlighter {
+                            let rope = side.rope.get_or_init(|| Rope::from_str(&side.text));
                             let guess = (first > h.frontier().saturating_add(GUESS_DISTANCE))
-                                .then(|| h.guess(&side.rope, start, start_offset, last))
+                                .then(|| h.guess(rope, start, start_offset, last))
                                 .flatten();
-                            let job = h.job(&side.rope, last + LOOKAHEAD, SLICE);
+                            let job = h.job(rope, last + LOOKAHEAD, SLICE);
                             if guess.is_some() || job.is_some() {
                                 work.push((index, None, guess, job));
                             }
@@ -2137,7 +2146,11 @@ mod tests {
         let highlighter = side.highlighter.as_mut().unwrap();
         assert!(
             highlighter
-                .highlight(&side.rope, lines, std::time::Duration::MAX)
+                .highlight(
+                    side.rope.get_or_init(|| Rope::from_str(&side.text)),
+                    lines,
+                    std::time::Duration::MAX,
+                )
                 .1
         );
     }
@@ -2188,7 +2201,13 @@ mod tests {
         assert!(!kept.is_empty());
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(1), kept);
-        assert_eq!(state.new.rope, after);
+        assert_eq!(
+            state
+                .new
+                .rope
+                .get_or_init(|| Rope::from_str(&state.new.text)),
+            after
+        );
         assert!(!state.set_texts(before, after, false));
         parse(&mut state.new);
         let fresh = rust_diff(before, after);
@@ -2210,7 +2229,14 @@ mod tests {
         let kept = state.new.tokens(1);
         let worker = state.new.highlighter.as_mut().unwrap();
         let job = worker
-            .job(&state.new.rope, 10, std::time::Duration::MAX)
+            .job(
+                state
+                    .new
+                    .rope
+                    .get_or_init(|| Rope::from_str(&state.new.text)),
+                10,
+                std::time::Duration::MAX,
+            )
             .unwrap();
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(0), kept);
