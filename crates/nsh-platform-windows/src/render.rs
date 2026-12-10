@@ -2344,6 +2344,8 @@ fn with_backdrops(mut rects: Vec<RECT>, readers: &[RECT]) -> Vec<RECT> {
 }
 
 fn device_lost(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) {
+    #[cfg(test)]
+    let _handling = crate::surface::HandlingDeviceLoss::enter();
     // The pages and dialogs changing through a shader drew with the lost
     // device: they end at once.
     crate::navigation::device_lost(surface);
