@@ -879,3 +879,19 @@ fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
 }
+
+#[test]
+fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/DataTableRows.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
