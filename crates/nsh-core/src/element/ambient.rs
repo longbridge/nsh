@@ -2055,8 +2055,9 @@ impl super::ElementRef {
     ///
     /// It listens while the current owner lives, to whatever element
     /// carries the ref, and runs at the end of the commit round the focus
-    /// moved in (what it changes goes out in the same batch). The focus is
-    /// what the platform reports: an input's, or a view's that Tab or
+    /// moved in (what it changes goes out in the same batch). For one
+    /// focus move, watches for the elements it left run before the ones
+    /// it enters. The focus is what the platform reports: an input's, or a view's that Tab or
     /// `focus()` reached where the keyboard moves between views (macOS,
     /// the web).
     pub fn on_focus_in(&self, listener: impl Fn() + 'static) {
