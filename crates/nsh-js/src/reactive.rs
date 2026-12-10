@@ -685,7 +685,6 @@ unsafe extern "C" fn create_user_effect(
 }
 
 /// The owner a handle names (`getOwner()`'s value), `UNOWNED` for others.
-#[cfg(test)]
 fn owner_of(cx: *mut JsContext, handle: JsValue) -> Option<u32> {
     // SAFETY: inline tag checks.
     unsafe {
@@ -707,7 +706,6 @@ fn owner_of(cx: *mut JsContext, handle: JsValue) -> Option<u32> {
     }
 }
 
-#[cfg(test)]
 unsafe extern "C" fn dispose_root(
     cx: *mut JsContext,
     _this: JsValue,
@@ -768,10 +766,49 @@ unsafe extern "C" fn create_root(
 }
 
 /// An owner handle: a number packing the node and its generation.
-#[cfg(test)]
 fn handle_value(cx: *mut JsContext, id: u32) -> JsValue {
     let generation = unsafe { graph(cx) }.generation(id);
     qjs::JS_NewFloat64((((generation as u64) << 32) | id as u64) as f64)
+}
+
+/// `root(fn)`: runs `fn(dispose)` in a new root owner, and gives what it
+/// returns. Effects, memos and cleanups made inside belong to the root and
+/// go when `dispose` is called (again: nothing). The root is the caller's
+/// to dispose: the owner it is made under does not own it.
+pub(crate) unsafe extern "C" fn root(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let id = unsafe { graph(cx) }.root();
+    let mut data = [handle_value(cx, id)];
+    // SAFETY: the handle is a number; the function owns no value.
+    let dispose =
+        unsafe { qjs::JS_NewCFunctionData(cx, Some(dispose_root), 0, 0, 1, data.as_mut_ptr()) };
+    let mut args = [dispose];
+    let result = r::with_owner(Js(cx), id, || call(cx, func, &mut args));
+    unsafe {
+        qjs::JS_FreeValue(cx, func);
+        qjs::JS_FreeValue(cx, dispose);
+    }
+    finish(cx, result.unwrap_or(UNDEFINED))
+}
+
+/// `hasOwner()`: whether a component, effect or root owns what runs now,
+/// so `cleanup(fn)` is kept and runs when it goes.
+pub(crate) unsafe extern "C" fn is_owned(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    if has_owner(cx) {
+        qjs::JS_TRUE
+    } else {
+        qjs::JS_FALSE
+    }
 }
 
 /// `untrack(fn)`.
@@ -1011,12 +1048,14 @@ pub(crate) fn install_globals(cx: &Ctx<'_>) {
     // SAFETY: natives on the global object.
     unsafe {
         let obj = qjs::JS_NewObject(raw);
-        let natives: [(&CStr, Native, c_int); 13] = [
+        let natives: [(&CStr, Native, c_int); 15] = [
             (c"createSignal", create_signal, 2),
             (c"createMemo", create_memo, 3),
             (c"createRenderEffect", create_render_effect, 2),
             (c"createEffect", create_user_effect, 2),
             (c"createRoot", create_root, 2),
+            (c"root", root, 1),
+            (c"hasOwner", is_owned, 0),
             (c"untrack", untrack, 1),
             (c"batch", batch, 1),
             (c"onCleanup", on_cleanup, 1),
@@ -1604,6 +1643,33 @@ mod tests {
             "#),
             // Cleanups read the signal when they run.
             r#"["inner 0","inner cleanup 1","inner 1","inner cleanup 1","outer cleanup","inner 2","inner cleanup 2","outer cleanup"]"#
+        );
+    }
+
+    #[test]
+    fn a_root_is_disposed_by_its_dispose() {
+        assert_eq!(
+            run(r#"
+                const [n, setN] = R.createSignal(0);
+                const log = [R.hasOwner()];
+                let stop;
+                const made = R.root((dispose) => {
+                    stop = dispose;
+                    log.push(R.hasOwner());
+                    R.createRenderEffect(() => {
+                        log.push(`run ${n()}`);
+                        R.onCleanup(() => log.push("cleanup"));
+                    });
+                    return "made";
+                });
+                setN(1);
+                stop();
+                setN(2);
+                stop();
+                log.push(made);
+                return log;
+            "#),
+            r#"[false,true,"run 0","cleanup","run 1","cleanup","made"]"#
         );
     }
 

@@ -170,6 +170,22 @@ const NSH: &[Item] = &[
         ),
     ),
     (
+        "hasOwner",
+        Export::Function(reactive::is_owned, 0),
+        Ts::function(
+            "Whether a component, an effect or a `root` owns the code running now. Only then does\n`cleanup(fn)` keep `fn` to run when the owner goes; with no owner it is dropped.",
+            &["(): boolean"],
+        ),
+    ),
+    (
+        "root",
+        Export::Function(reactive::root, 1),
+        Ts::function(
+            "Runs `fn` in a root of its own and returns what it returns. Effects and cleanups made\ninside belong to the root, and `dispose()` ends them; calling it again does nothing. Nothing\nelse ends a root: not even the component it was made in.",
+            &["<T>(fn: (dispose: () => void) => T): T"],
+        ),
+    ),
+    (
         "resource",
         Export::Function(crate::resource::resource, 3),
         Ts::function(

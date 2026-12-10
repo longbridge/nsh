@@ -144,6 +144,33 @@ function Clock() {
 }
 ```
 
+`cleanup` outside a component or effect (a module's top level, an event handler) has nothing to attach to: `fn` is dropped and never runs. `hasOwner()` says whether there is something to attach to.
+
+## hasOwner
+
+```ts
+function hasOwner(): boolean;
+```
+
+Whether a component, an effect or a [`root`](#root) owns the code running now. An API that leases something for its owner's lifetime when there is one, and otherwise falls back to a timeout, branches on it.
+
+## root
+
+```ts
+function root<T>(fn: (dispose: () => void) => T): T;
+```
+
+Runs `fn` in a root of its own and returns what `fn` returns. Effects and cleanups made inside belong to the root, and `dispose()` ends them (calling it again does nothing). Nothing else ends a root, not even the component it was made in. Use it for an effect made outside any component that has to stop early:
+
+```ts
+const stop = root((dispose) => {
+  effect(() => console.log(count()));
+  return dispose;
+});
+// later
+stop();
+```
+
 ## context
 
 ```ts

@@ -144,6 +144,33 @@ function Clock() {
 }
 ```
 
+在组件或 effect 之外（模块顶层、事件处理函数）调用 `cleanup` 时没有可挂靠的对象：`fn` 会被丢弃，永远不会运行。`hasOwner()` 可以判断是否有可挂靠的对象。
+
+## hasOwner
+
+```ts
+function hasOwner(): boolean;
+```
+
+组件、effect 或 [`root`](#root) 是否拥有当前正在运行的代码。若某个 API 在有所有者时按其生命周期持有资源、否则退回到超时，就用它来分支。
+
+## root
+
+```ts
+function root<T>(fn: (dispose: () => void) => T): T;
+```
+
+在一个独立的 root 中运行 `fn`，并返回 `fn` 的返回值。在其中创建的 effect 和 cleanup 属于该 root，调用 `dispose()` 即可结束它们（再次调用无效）。除此之外没有别的东西会结束 root，包括创建它的组件。用于在组件之外创建、且需要提前停止的 effect：
+
+```ts
+const stop = root((dispose) => {
+  effect(() => console.log(count()));
+  return dispose;
+});
+// later
+stop();
+```
+
 ## context
 
 ```ts
