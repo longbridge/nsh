@@ -5723,6 +5723,7 @@
 				duration: .25
 			},
 			colorScheme: "light",
+			accentColor: null,
 			fontScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
@@ -5789,6 +5790,10 @@
 			windowSize: () => fields.window(),
 			colorScheme: () => fields.colorScheme(),
 			setColorScheme,
+			accentColor: () => {
+				const accent = fields.accentColor();
+				return accent ? accent[fields.colorScheme()] : null;
+			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
 			pixelRatio: () => fields.pixelRatio(),

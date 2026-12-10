@@ -734,6 +734,22 @@ mod tests {
         assert!(resign(&original, &platform, &platform_cert).is_ok());
     }
 
+    /// A minimum runtime this runtime cannot read is not read as 0: the
+    /// package asked for something, and no runtime can say it has it.
+    #[test]
+    fn devices_refuse_minimum_runtimes_they_cannot_read() {
+        let (key, cert, store) = signer();
+        for min in ["abc", "99999999999999999999.0.0"] {
+            let bytes = newer(&contents("com.example.demo"), &key, &cert, |header, _| {
+                header["minRuntime"] = min.into();
+            });
+            assert!(
+                matches!(store.verify(&bytes, "v"), Err(Error::RuntimeTooOld { ref needs, .. }) if needs == min),
+                "{min}"
+            );
+        }
+    }
+
     /// A package for a newer runtime is refused with both versions named.
     #[test]
     fn devices_refuse_packages_for_newer_runtimes() {

@@ -30,6 +30,9 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Dark appearance.
     pub dark: bool,
+    /// The system's accent color, in a shade for each appearance
+    /// ([`crate::platform::Environment::accent_color`]).
+    pub accent_color: Option<super::AdaptiveColor>,
     /// The user's text size relative to the default.
     pub font_scale: f32,
     /// Less motion asked for.
@@ -145,6 +148,7 @@ impl Default for Environment {
             keyboard_height: Points(0.0),
             keyboard_duration: 0.0,
             dark: false,
+            accent_color: None,
             font_scale: 1.0,
             reduce_motion: false,
             screen_reader: false,

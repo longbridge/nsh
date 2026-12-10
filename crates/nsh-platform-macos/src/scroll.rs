@@ -2845,7 +2845,13 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let moved = current(view) != target;
         moved_to(surface, view, target);
+        if moved {
+            emit(surface, view, EventKind::ScrollEnd);
+        }
     }
     report(surface, view);
 }

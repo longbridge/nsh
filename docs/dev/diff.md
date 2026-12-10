@@ -90,7 +90,7 @@ one file's syntax state never runs into the next; a frame's budget is shared amo
 
 ## The view
 
-The view is a vertical `Scroll` over a box of every row's height. In it sit the sides (two side by side for `split`,
+The view is a vertical `Scroll` over a box of every row's height. The `Scroll` fills the view; a spacer in the flow of that height (plus `contentInset`) gives the view its rows' height when the app gives none, up to its `max-h-*`, and any height the app gives sizes it as before. In it sit the sides (two side by side for `split`,
 one for `unified`), each a gutter of line numbers (two columns in `unified`: old and new) beside a horizontal
 `Scroll` of the text, and over them the separators and the app's hunk actions. Only the rows in view are made, plus half
 a viewport (at least 16 rows) on each side, with at least 40 rows' height before the viewport is known, in a window
@@ -167,6 +167,9 @@ their height (one changed line becoming another), which `onScroll`'s values cann
 texts are diffed to counts other than those reported last (new props, a hunk kept or reverted), so an app's "+8 −8 ·
 5 changes" line follows the props with no ref call. The ref's methods that return a value (`hunks()`, `stats()`) give
 Promises in JS, as every component method with a result does (`docs/dev/components.md`).
+
+`DiffView.stats(old, new, options?)` (`#[module] impl DiffView`, as `TextView.parse`) gives the same counts without a view: it runs
+`DiffModel::compute_with` and `DiffStats::of`, the code `Dv::stats` uses, so the two cannot differ.
 
 ## Highlighting
 
