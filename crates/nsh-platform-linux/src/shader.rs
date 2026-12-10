@@ -523,30 +523,6 @@ pub(crate) fn reveal() {
     }
 }
 
-/// Draws `texture` at `rect` (points) on a surface of `scale`. A texture
-/// that maps one to one onto device pixels is drawn with the nearest
-/// filter, so an identity shader gives back the pixels it was given;
-/// otherwise the texture is resampled with GTK's current filter.
-fn append(
-    snapshot: &gtk::Snapshot,
-    texture: &gdk::MemoryTexture,
-    rect: &graphene::Rect,
-    scale: f32,
-) {
-    if maps_one_to_one(texture, rect, scale) {
-        snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
-    } else {
-        snapshot.append_texture(texture, rect);
-    }
-}
-
-/// Whether `texture` has as many pixels as `rect` (points) covers on a
-/// surface of `scale`.
-fn maps_one_to_one(texture: &gdk::MemoryTexture, rect: &graphene::Rect, scale: f32) -> bool {
-    texture.width() == (rect.width() * scale).round() as i32
-        && texture.height() == (rect.height() * scale).round() as i32
-}
-
 /// Where the box and `overflow` points around it fall on the device's
 /// pixels: `rect` is the aligned area in points, in the view's coordinates,
 /// and `viewport` the same area in device pixels of the children's node
@@ -608,7 +584,7 @@ fn aligned(
 
 /// Draws a fill's last frame over the view's box, inside its rounded
 /// corners (an effect draws with its children, [`draw_effect`]).
-pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
+pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     let Some(shader) = state.shader.as_ref() else {
         return;
     };
@@ -625,7 +601,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
     crate::decor::push_clip(snapshot, state);
     let o = shader.view.overflow().0;
     let rect = graphene::Rect::new(-o, -o, size.width.0 + 2.0 * o, size.height.0 + 2.0 * o);
-    append(snapshot, texture, &rect, scale);
+    snapshot.append_texture(texture, &rect);
     snapshot.pop();
 }
 
@@ -703,7 +679,7 @@ pub(crate) fn draw_effect(snapshot: &gtk::Snapshot, view: &NshView) -> bool {
     let Some((rect, _)) = aligned(view, frame, overflow, scale) else {
         return false;
     };
-    append(snapshot, texture, &rect, scale);
+    snapshot.append_texture(texture, &rect);
     true
 }
 
