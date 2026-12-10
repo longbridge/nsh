@@ -1111,6 +1111,16 @@ fn transitions_and_animations() {
         .transition
         .unwrap();
     assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+    // An argument that is not a number is not skipped over: it makes the
+    // curve invalid, even with four numbers around it.
+    for unknown in [
+        "ease-[cubic-bezier(0.4,0,,0.2,1)]",
+        "ease-[cubic-bezier(0.4,0,0.2,1,)]",
+        "ease-[cubic-bezier(0.4,oops,0,0.2,1)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
     let s = styled("animate-spin");
     assert_eq!(s.view.animation.unwrap().keyframes, Keyframes::Spin);
 }
@@ -1896,6 +1906,77 @@ fn groups() {
     };
     child.apply(&context, &theme, &mut style, &mut props, |_| {});
     assert_eq!(style.view.opacity, 0.25);
+}
+
+#[test]
+fn stacked_positional_variants_require_all_positions() {
+    let theme = themed();
+    let opacity_at = |classes: &str, position: u8| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        assert_ne!(list.deps() & deps::POSITION, 0, "{classes}");
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |_| {});
+        style.view.opacity
+    };
+
+    // Stacked positional variants nest selectors in Tailwind v4 (AND), so
+    // `first:last:` matches only when the node is both first and last.
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::ODD,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::LAST | position::EVEN,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::LAST | position::ONLY | position::ODD,
+        ),
+        0.25
+    );
+
+    // Mutually exclusive positional variants never match.
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::EVEN),
+        1.0
+    );
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::ODD),
+        1.0
+    );
+
+    // Single positional variants still match when their bit is set.
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::FIRST),
+        0.25
+    );
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::LAST),
+        1.0
+    );
 }
 
 #[test]

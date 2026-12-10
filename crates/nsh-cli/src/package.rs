@@ -2083,13 +2083,13 @@ fn package_android(
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
-    let runtime = match runtime::android(false, &abis) {
+    let runtime = match runtime::android(false, options.development, &abis) {
         Err(e) if own_runner => {
             crate::rust_app::clear_current();
             ui::warn(format!(
                 "the app's own library did not build, so it has the prebuilt one, with every native feature: {e:#}"
             ));
-            runtime::android(false, &abis)?
+            runtime::android(false, options.development, &abis)?
         }
         runtime => runtime?,
     };

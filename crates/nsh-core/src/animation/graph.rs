@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     driver::{Running, ease},
@@ -158,6 +158,15 @@ const MAX_DEPTH: u32 = 64;
 /// Sentinel for an absent slot index in intrusive lists / animating positions.
 const NONE_SLOT: u32 = u32::MAX;
 
+/// Reusable traversal buffers for [`Graph::any_animating_reachable`] so
+/// recomputation allocates zero heap memory after warm-up.
+#[derive(Debug, Default, Clone)]
+pub struct ReachScratch {
+    seen_slots: FxHashSet<u32>,
+    seen_pending: FxHashSet<NodeId>,
+    stack: Vec<NodeId>,
+}
+
 /// All animation nodes of one surface.
 #[derive(Debug, Default, Clone)]
 pub struct Graph {
@@ -199,6 +208,10 @@ pub struct Graph {
     snap_clamps: Vec<NodeId>,
     /// `diffClamp` nodes settling at a bound.
     snaps: Vec<NodeId>,
+    /// Monotonic stamp of changes to the active driver set (running leaf
+    /// values, composite programs and settling snaps). Steady ticking does
+    /// not change it, so visibility reachability can stay cached.
+    drivers_epoch: u64,
     /// Monotonic stamp incremented for each dirty propagation pass.
     epoch: u64,
     /// Reusable DFS stack for dirty propagation.
@@ -1360,7 +1373,7 @@ impl Graph {
                 == PendingInterrupt::Interrupted
             {
                 finished.push(Finished::new(p.id, false));
-                self.programs.unlink_removed(idx, &p);
+                self.unlink_program(idx, &p);
             } else {
                 self.programs.put_program(idx, p);
             }
@@ -1475,6 +1488,7 @@ impl Graph {
                     first_frame: None,
                     frame_rate: spec.frame_rate(),
                 });
+                self.drivers_epoch += 1;
             }
             AnimationOp::ResetComposite { key } => {
                 if let Some(mut slots) = self.programs.by_key.get(&key).cloned() {
@@ -1485,7 +1499,7 @@ impl Graph {
                     }
                     for idx in slots {
                         if let Some(mut program) = self.programs.take_program(idx) {
-                            self.programs.unlink_removed(idx, &program);
+                            self.unlink_program(idx, &program);
                             program.root.stop(self, PreserveVelocity::None, finished);
                             finished.push(Finished {
                                 animation: program.id,
@@ -1513,7 +1527,7 @@ impl Graph {
                 if let Some(&idx) = self.programs.by_id.get(&animation)
                     && let Some(mut program) = self.programs.take_program(idx)
                 {
-                    self.programs.unlink_removed(idx, &program);
+                    self.unlink_program(idx, &program);
                     program.root.stop(self, PreserveVelocity::None, finished);
                     finished.push(Finished::new(animation, false));
                 }
@@ -1559,6 +1573,11 @@ impl Graph {
         }
     }
 
+    fn unlink_program(&mut self, idx: u32, program: &Program) {
+        self.programs.unlink_removed(idx, program);
+        self.drivers_epoch += 1;
+    }
+
     fn push_animating(&mut self, slot_idx: u32, node: NodeId) {
         let Some(slot) = self.slots[slot_idx as usize].as_mut() else {
             return;
@@ -1566,6 +1585,7 @@ impl Graph {
         if slot.animating_pos == NONE_SLOT {
             slot.animating_pos = self.animating.len() as u32;
             self.animating.push(node);
+            self.drivers_epoch += 1;
         }
     }
 
@@ -1586,6 +1606,7 @@ impl Graph {
 
     fn remove_animating_at(&mut self, pos: usize) {
         self.animating.swap_remove(pos);
+        self.drivers_epoch += 1;
         if let Some(&moved_node) = self.animating.get(pos)
             && let Some(&moved_slot) = self.index.get(&moved_node)
             && let Some(slot) = self.slots[moved_slot as usize].as_mut()
@@ -1914,6 +1935,79 @@ impl Graph {
         !self.animating.is_empty() || !self.programs.is_empty() || !self.snaps.is_empty()
     }
 
+    /// Monotonic stamp of the active driver set: running leaf values,
+    /// composite programs and settling snaps. Steady ticking leaves it
+    /// unchanged; a driver starting or ending increments it.
+    pub fn drivers_epoch(&self) -> u64 {
+        self.drivers_epoch
+    }
+
+    /// Visits every node reachable from currently active animation sources
+    /// (`animating` leaf values, active `programs`' referenced `nodes`, and
+    /// settling `snaps`), following live reverse dependency edges (`dependents`,
+    /// plus `pending_dependents` if an active source is not live in `index`).
+    /// Stops early as soon as `visit(node_id)` returns `true`.
+    pub fn any_animating_reachable(
+        &self,
+        scratch: &mut ReachScratch,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        scratch.seen_slots.clear();
+        scratch.seen_pending.clear();
+        scratch.stack.clear();
+        if !self.is_animating() {
+            return false;
+        }
+        scratch.stack.extend(self.animating.iter().copied());
+        for program in self.programs.iter() {
+            scratch.stack.extend(program.nodes.iter().copied());
+        }
+        scratch.stack.extend(self.snaps.iter().copied());
+        let mut found = false;
+        while let Some(id) = scratch.stack.pop() {
+            if let Some(&slot_idx) = self.index.get(&id) {
+                if !scratch.seen_slots.insert(slot_idx) {
+                    continue;
+                }
+                let Some(slot) = self.slots.get(slot_idx as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if visit(slot.id) {
+                    found = true;
+                    break;
+                }
+                for &dep in &slot.dependents {
+                    if scratch.seen_slots.contains(&dep) {
+                        continue;
+                    }
+                    if let Some(dep_slot) = self.slots.get(dep as usize).and_then(Option::as_ref) {
+                        scratch.stack.push(dep_slot.id);
+                    }
+                }
+                // A derived node can name this live input before the derived
+                // node itself exists; that edge lives in `pending_dependents`.
+                if let Some(deps) = self.pending_dependents.get(&slot.id) {
+                    scratch.stack.extend(deps.iter().copied());
+                }
+            } else {
+                if !scratch.seen_pending.insert(id) {
+                    continue;
+                }
+                if visit(id) {
+                    found = true;
+                    break;
+                }
+                if let Some(deps) = self.pending_dependents.get(&id) {
+                    scratch.stack.extend(deps.iter().copied());
+                }
+            }
+        }
+        scratch.seen_slots.clear();
+        scratch.seen_pending.clear();
+        scratch.stack.clear();
+        found
+    }
+
     /// The highest frame rate the running animations need, in Hz
     /// ([`Driver::frame_rate`]): `None` as soon as one asks for the
     /// screen's highest (or none runs). A composite asks for the highest
@@ -2066,6 +2160,7 @@ impl Graph {
                 self.mark_dirty(i);
                 if !self.snaps.contains(&i) {
                     self.snaps.push(i);
+                    self.drivers_epoch += 1;
                 }
                 started = true;
             }
@@ -2106,6 +2201,7 @@ impl Graph {
     /// Moves the settling `diffClamp` nodes to `now`. True if one moved.
     fn run_snaps(&mut self, now: f64) -> bool {
         let mut moved = Vec::new();
+        let before = self.snaps.len();
         let (index, slots) = (&self.index, &self.slots);
         self.snaps.retain(|&node| {
             let Some(&slot_idx) = index.get(&node) else {
@@ -2133,6 +2229,9 @@ impl Graph {
             snapping.set(Some(snap));
             !snap.done
         });
+        if self.snaps.len() != before {
+            self.drivers_epoch += 1;
+        }
         let changed = !moved.is_empty();
         for slot_idx in moved {
             self.mark_dirty_slot(slot_idx);
@@ -2280,7 +2379,7 @@ impl Graph {
                             finished: done,
                             value: None,
                         });
-                        self.programs.unlink_removed(cur, &p);
+                        self.unlink_program(cur, &p);
                     }
                     None => {
                         self.programs.put_program(cur, p);
@@ -3233,6 +3332,159 @@ mod tests {
             }
         }
         panic!("deadlines did not come to an end: {ticks:?}");
+    }
+
+    #[test]
+    fn drivers_epoch_changes_only_when_the_active_driver_set_changes() {
+        let mut finished = Vec::new();
+        let mut g = graph_of(0.0, []);
+        let idle = g.drivers_epoch();
+        g.apply(
+            AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: timing(1.0, 100.0),
+            },
+            &mut finished,
+        );
+        assert_eq!(g.drivers_epoch(), idle + 1);
+        let running = g.drivers_epoch();
+        g.tick(0.0, &mut finished);
+        g.tick(0.016, &mut finished);
+        g.tick_frame(0.032, &mut finished);
+        assert_eq!(g.drivers_epoch(), running);
+        g.tick(0.15, &mut finished);
+        assert!(!g.is_animating());
+        assert!(g.drivers_epoch() > running);
+
+        // Composite programs count from their start to their stop; steady
+        // ticks of the leaf they started do not rekey the cache.
+        let before_program = g.drivers_epoch();
+        g.apply(
+            AnimationOp::StartComposite {
+                animation: 2,
+                key: 2,
+                spec: Composite::Run {
+                    node: 1,
+                    driver: timing(1.0, 100.0),
+                },
+            },
+            &mut finished,
+        );
+        assert!(g.drivers_epoch() > before_program);
+        g.tick(1.0, &mut finished);
+        let program_running = g.drivers_epoch();
+        g.tick(1.016, &mut finished);
+        g.tick_frame(1.032, &mut finished);
+        assert_eq!(g.drivers_epoch(), program_running);
+        g.apply(AnimationOp::StopAnimation { animation: 2 }, &mut finished);
+        assert!(g.drivers_epoch() > program_running);
+
+        // Settling diffClamps are active drivers too: starting one bumps
+        // the epoch, moving it does not, and settling it does.
+        g.apply(
+            AnimationOp::CreateDiffClamp {
+                node: 2,
+                input: 1,
+                min: Operand::Const(0.0),
+                max: Operand::Const(100.0),
+                snap: true,
+            },
+            &mut finished,
+        );
+        let before_snap = g.drivers_epoch();
+        g.set(1, 80.0, &mut finished);
+        assert!(g.settle(1));
+        assert!(g.drivers_epoch() > before_snap);
+        let snapping = g.drivers_epoch();
+        g.tick(2.0, &mut finished);
+        g.tick(2.1, &mut finished);
+        assert_eq!(g.drivers_epoch(), snapping);
+        g.tick(2.25, &mut finished);
+        assert!(g.drivers_epoch() > snapping);
+    }
+
+    #[test]
+    fn animating_reachability_follows_live_and_pending_dependencies() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        // The interpolation's input is a forward reference: the edge waits
+        // in `pending_dependents` until the input exists.
+        g.apply(
+            AnimationOp::CreateInterpolate {
+                node: 2,
+                input: 99,
+                input_range: vec![0.0, 1.0],
+                output: Output::Numbers(vec![0.0, 1.0]),
+                extrapolate_left: Extrapolate::Clamp,
+                extrapolate_right: Extrapolate::Clamp,
+                easing: Easing::Linear,
+            },
+            &mut f,
+        );
+        assert!(!g.any_animating_reachable(&mut ReachScratch::default(), |_| true));
+        // A composite counts its values even while it is still in a delay.
+        g.apply(
+            AnimationOp::StartComposite {
+                animation: 1,
+                key: 1,
+                spec: Composite::Sequence(vec![
+                    Composite::Delay(100.0),
+                    Composite::Run {
+                        node: 99,
+                        driver: timing(1.0, 100.0),
+                    },
+                ]),
+            },
+            &mut f,
+        );
+        let mut visited = Vec::new();
+        assert!(
+            g.any_animating_reachable(&mut ReachScratch::default(), |node| {
+                visited.push(node);
+                node == 2
+            })
+        );
+        assert_eq!(visited.last(), Some(&2));
+
+        // Once the input exists the edge is live as well; the walk remains
+        // cycle-safe and terminates.
+        g.apply(
+            AnimationOp::CreateValue {
+                node: 99,
+                value: 0.0,
+            },
+            &mut f,
+        );
+        let mut count = 0;
+        assert!(
+            g.any_animating_reachable(&mut ReachScratch::default(), |node| {
+                count += 1;
+                node == 2
+            })
+        );
+        assert!(count <= 20);
+    }
+
+    #[test]
+    fn animating_reachability_covers_settling_snap_nodes() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1]);
+        g.apply(
+            AnimationOp::CreateDiffClamp {
+                node: 2,
+                input: 1,
+                min: Operand::Const(0.0),
+                max: Operand::Const(100.0),
+                snap: true,
+            },
+            &mut f,
+        );
+        g.set(1, 80.0, &mut f);
+        assert!(g.settle(1));
+        assert!(g.is_animating());
+        assert!(g.any_animating_reachable(&mut ReachScratch::default(), |node| node == 2));
     }
 
     #[test]

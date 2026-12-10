@@ -68,6 +68,10 @@ pub(crate) fn runner_registry() -> Registry {
 /// How long a test or a hook may take unless it says (Jest's `timeout`).
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The longest a wait step may last: ten years. A longer one is no wait a
+/// test means, and the platforms differ in how far off a clock can be set.
+const LONGEST_WAIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
 /// A `describe` block, or the file: its tests and blocks in order, and the
 /// hooks that run around them.
 #[derive(Default)]
@@ -1505,6 +1509,10 @@ pub struct AccessibilityNode {
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     #[prop(skip_none)]
     pub pressed: Option<String>,
+    /// The current item in its set: `"true"`, `"page"`, `"step"`,
+    /// `"location"`, `"date"` or `"time"`. Absent when unset.
+    #[prop(skip_none)]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
     /// Its `accessibilityValue.text`.
@@ -1531,6 +1539,7 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
             checked: n.checked,
             expanded: n.expanded,
             pressed: n.pressed,
+            current: n.current,
             busy: n.busy,
             value: n.value,
             level: n.level,
@@ -1551,11 +1560,19 @@ pub enum WaitState {
 }
 
 impl WaitOptions {
-    fn timeout(&self) -> Duration {
-        self.timeout.map_or(crate::headless::WAIT, |ms| {
-            Duration::from_secs_f64(ms.max(0.0) / 1000.0)
-        })
+    fn timeout(&self) -> Result<Duration, JsError> {
+        self.timeout.map_or(Ok(crate::headless::WAIT), wait_time)
     }
+}
+
+/// How long a wait lasts when a test gives `ms` milliseconds: a negative
+/// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
+/// rejects, as it would panic or never end where the wait sets a deadline.
+fn wait_time(ms: f64) -> Result<Duration, JsError> {
+    Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
+        .ok()
+        .filter(|time| *time <= LONGEST_WAIT)
+        .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
 impl From<&nsh_core::AlertDialogRequest> for Dialog {
@@ -2522,7 +2539,7 @@ impl App {
     /// manual clock, moves it by `ms` (`clock.runFor`); on a paused one
     /// (`clock.pause()`) it waits in real time only.
     pub async fn wait(this: Instance<Self>, ms: f64) -> Result<(), JsError> {
-        let time = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        let time = wait_time(ms)?;
         step(&this, move |app| app.wait(time)).await
     }
 
@@ -2539,7 +2556,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
-        let timeout = options.timeout();
+        let timeout = options.timeout()?;
         match options.state.unwrap_or_default() {
             WaitState::Shown => {
                 step(&this, move |app| app.wait_for_within(&selector, timeout)).await
@@ -2561,7 +2578,7 @@ impl App {
         condition: Callback<(), bool>,
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
-        let timeout = options.unwrap_or_default().timeout();
+        let timeout = options.unwrap_or_default().timeout()?;
         let deadline = std::time::Instant::now() + timeout;
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());
@@ -2686,7 +2703,7 @@ impl App {
 
     /// The accessibility tree as assistive technologies read it: the
     /// views on screen with a role or a label, each with `role`, `label`,
-    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `level`,
+    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`,
     /// `description` and the nodes inside it (`children`). With a
     /// selector, from the view it names (`null` when none is on screen);
     /// without, from a root that has no role.

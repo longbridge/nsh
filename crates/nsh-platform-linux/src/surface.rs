@@ -1118,6 +1118,15 @@ impl Surface {
     }
 
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
+        let now = self.now();
+        let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
+        let has_anim_ops = batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Animation(_)));
+        if was_suppressed && has_anim_ops {
+            self.anim.borrow_mut().tick(now);
+        }
         crate::access::prepare(batch);
         use nsh_core::{Command, ViewKind};
 
@@ -1207,6 +1216,13 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        self.anim.borrow().invalidate_visibility();
+        if was_suppressed && self.anim_wants_frames() {
+            self.anim.borrow_mut().mark_bound_dirty();
+            if !has_anim_ops {
+                self.anim.borrow_mut().tick(now);
+            }
+        }
         // Overlays shown beyond their windows get their popups.
         crate::popup::sync(self);
         // Windows whose first frame this was show.
@@ -1260,12 +1276,56 @@ impl Surface {
         monotonic().max(self.last_frame.get())
     }
 
+    /// Whether mounted view `id` is effectively visible in the live tree.
+    /// The walk happens only when animation frame demand is recomputed;
+    /// borrow-blocked trees stay conservatively visible.
+    fn view_visible(&self, id: NodeId) -> bool {
+        let Ok(mounter) = self.mounter.try_borrow() else {
+            return true;
+        };
+        let Some(mut cur) = mounter.views.get(&id).cloned() else {
+            return false;
+        };
+        for _ in 0..256 {
+            {
+                let state = cur.state();
+                if state.style.hidden {
+                    return false;
+                }
+                if state.props.beyond_root && state.props.overlay_anchor.is_some() {
+                    return true;
+                }
+            }
+            if cur.id() == ROOT_ID || crate::window::is_window(self, cur.id()) {
+                return true;
+            }
+            let Some(parent) = cur.parent_view() else {
+                return false;
+            };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Frame demand of the animation graph, using the live mounter tree
+    /// only when the epoch-keyed cache misses.
+    fn anim_wants_frames(&self) -> bool {
+        let Ok(anim) = self.anim.try_borrow() else {
+            return true;
+        };
+        if !anim.animating() {
+            return false;
+        }
+        if let Some(cached) = anim.cached_wants_frames() {
+            return cached;
+        }
+        anim.wants_frames(|id| self.view_visible(id))
+    }
+
     /// Whether anything wants frames: animations of the graph, frame
     /// callbacks, a JS frame request.
     fn wants_frames(&self) -> bool {
-        self.js_frame.get()
-            || self.anim.try_borrow().map_or(true, |a| a.animating())
-            || !self.frame_callbacks.borrow().is_empty()
+        self.js_frame.get() || self.anim_wants_frames() || !self.frame_callbacks.borrow().is_empty()
     }
 
     /// The view ticking now, else the root: where the tick callback stays
@@ -1282,6 +1342,9 @@ impl Surface {
     /// ([`Surface::keep_deadline`]).
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
+            if self.anim.borrow().animating() {
+                self.keep_deadline();
+            }
             return;
         }
         self.keep_deadline();

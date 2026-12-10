@@ -13,6 +13,7 @@ mod measure;
 mod overlay;
 mod pace;
 mod parent_viewport;
+mod phases;
 mod relations;
 mod renders;
 mod resize_anchor;
@@ -44,10 +45,14 @@ use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
 pub use self::components::set_part_requester;
-pub use self::measure::{ListScrollPosition, Measurement};
 use self::{
     layout_tree::LayoutTree,
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
+    phases::{Phase, PhaseClock},
+};
+pub use self::{
+    measure::{ListScrollPosition, Measurement},
+    phases::CommitPhases,
 };
 use crate::{
     animation::AnimationProp,
@@ -1424,6 +1429,10 @@ struct TextContext<P> {
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
+    /// The width of the content box its attachments are laid out in (that
+    /// of its last final layout, [`Core::fit_attachments`]); `None` until
+    /// it has one, when they take their max-content width.
+    attachment_width: Option<f32>,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1574,6 +1583,7 @@ impl<P> TextContext<P> {
             cache: None,
             baseline: None,
             laid_out: None,
+            attachment_width: None,
             metadata_changed: false,
             pretty: None,
         }
@@ -1671,6 +1681,58 @@ pub struct WorkCounts {
     /// Texts the text engine measured: a measurement neither the node nor
     /// the measure cache held.
     pub text_measures: u64,
+    /// Layouts of a node taken from its cache: [`WorkCounts::layouts`]
+    /// are the misses.
+    pub layout_cache_hits: u64,
+    /// Text measurements the node or the measure cache held:
+    /// [`WorkCounts::text_measures`] are the misses.
+    pub text_cache_hits: u64,
+    /// Class styles taken from the resolved style cache.
+    pub style_cache_hits: u64,
+    /// Class styles resolved: not in the cache, or decided by more than
+    /// its key (an inline style, `group-*`, `data-*`, ...).
+    pub style_cache_misses: u64,
+    /// List cells handed out to bind (JS's and the components' lists).
+    pub list_binds: u64,
+}
+
+impl WorkCounts {
+    /// The work done since `earlier`, an earlier reading of the same core.
+    pub fn since(self, earlier: WorkCounts) -> WorkCounts {
+        WorkCounts {
+            ops: self.ops.saturating_sub(earlier.ops),
+            commits: self.commits.saturating_sub(earlier.commits),
+            mount_items: self.mount_items.saturating_sub(earlier.mount_items),
+            layouts: self.layouts.saturating_sub(earlier.layouts),
+            text_measures: self.text_measures.saturating_sub(earlier.text_measures),
+            layout_cache_hits: self
+                .layout_cache_hits
+                .saturating_sub(earlier.layout_cache_hits),
+            text_cache_hits: self.text_cache_hits.saturating_sub(earlier.text_cache_hits),
+            style_cache_hits: self
+                .style_cache_hits
+                .saturating_sub(earlier.style_cache_hits),
+            style_cache_misses: self
+                .style_cache_misses
+                .saturating_sub(earlier.style_cache_misses),
+            list_binds: self.list_binds.saturating_sub(earlier.list_binds),
+        }
+    }
+}
+
+impl std::ops::AddAssign for WorkCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.ops += other.ops;
+        self.commits += other.commits;
+        self.mount_items += other.mount_items;
+        self.layouts += other.layouts;
+        self.text_measures += other.text_measures;
+        self.layout_cache_hits += other.layout_cache_hits;
+        self.text_cache_hits += other.text_cache_hits;
+        self.style_cache_hits += other.style_cache_hits;
+        self.style_cache_misses += other.style_cache_misses;
+        self.list_binds += other.list_binds;
+    }
 }
 
 /// An op referenced a node in an impossible way. This is a renderer bug;
@@ -1755,7 +1817,7 @@ struct ReorderBatch {
 /// the runtime to render more items ([`Core::take_list_binds`]); the engine
 /// runs those and commits again within the same frame.
 pub struct Core<M: TextEngine> {
-    nodes: Slab<Node>,
+    nodes: measure::Nodes,
     /// Node id -> key + 1 (0 = none). Ids are dense, so this is a flat vec.
     slots: crate::id_table::IdTable<Key>,
     /// The extent reached by admitted ids. JS keeps issuing new ids after a page is freed.
@@ -1783,6 +1845,8 @@ pub struct Core<M: TextEngine> {
     resize_settling: bool,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
+    /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
+    phase_clock: PhaseClock,
     /// Text blocks whose final layout must be (re)made after layout.
     pending_text: Vec<Key>,
     /// Text blocks with attachments (checked for attachments laid out
@@ -1863,6 +1927,14 @@ pub struct Core<M: TextEngine> {
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
+    /// Attachments resized to their text's new width in this round
+    /// ([`Core::fit_attachments`]): their texts are built and laid out
+    /// again in another round.
+    attachments_resized: bool,
+    /// The text blocks whose attachments were fitted to their width in
+    /// this commit: once each, as a text sized by its content takes
+    /// another width from attachments sized by its width.
+    attachments_fitted: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
@@ -1883,6 +1955,16 @@ pub struct Core<M: TextEngine> {
     /// The multiline inputs scroll watches follow, sorted
     /// ([`Core::sync_watched_inputs`]).
     watched_inputs: Vec<NodeId>,
+    /// The measure watches as the round looking at them sees them, kept
+    /// for the next round (`watch.rs`).
+    measure_seen: Vec<watch::SeenMeasure>,
+    /// The measure watches whose handlers ran in the last round that
+    /// looked at them (`watch.rs`).
+    measure_ran: Vec<u32>,
+    /// How many times each measure watch's handler ran in this commit, by
+    /// watch: a watch that runs again in every round moves what it
+    /// measures itself (`watch.rs`).
+    measure_runs: Vec<(u32, u32)>,
     /// Canvases fitting a view box into their box
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
@@ -2307,7 +2389,7 @@ impl<M: TextEngine> Core<M> {
         let mut slots = crate::id_table::IdTable::new();
         slots.insert(ROOT_ID as usize, root);
         Self {
-            nodes,
+            nodes: measure::Nodes::new(nodes),
             admitted_id_extent: slots.extent(),
             slots,
             layout,
@@ -2318,6 +2400,7 @@ impl<M: TextEngine> Core<M> {
             resizing_commit: 0,
             resize_settling: false,
             work: WorkCounts::default(),
+            phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
             attachment_blocks: Vec::new(),
             max_nodes: usize::MAX,
@@ -2376,6 +2459,8 @@ impl<M: TextEngine> Core<M> {
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
             placeholders_resized: false,
+            attachments_resized: false,
+            attachments_fitted: Vec::new(),
             containers: Vec::new(),
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -2384,6 +2469,9 @@ impl<M: TextEngine> Core<M> {
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),
             watched_inputs: Vec::new(),
+            measure_seen: Vec::new(),
+            measure_ran: Vec::new(),
+            measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
             decorated: Vec::new(),
             sticky_changed: false,
@@ -2501,6 +2589,8 @@ impl<M: TextEngine> Core<M> {
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
         if self.header_heights != (normal, large) {
             self.header_heights = (normal, large);
+            // Whether a screen's header slot is a root view of its own.
+            self.nodes.invalidate_pages();
             self.needs_layout = true;
         }
     }
@@ -3303,6 +3393,7 @@ impl<M: TextEngine> Core<M> {
                 keep
             });
         }
+        self.work.list_binds += (cells - left) as u64;
         // Those not reached this time go first next time.
         lists.rotate_left(served);
         self.paced_lists = lists;
@@ -3617,14 +3708,75 @@ impl<M: TextEngine> Core<M> {
         {
             return self.apply_op(op);
         }
-        match self.intercept(op)? {
+        // JS moves a node by inserting it elsewhere: the host it was a
+        // child of hears it leave first, as if JS had removed it (#5306).
+        let tracked = match op {
+            Op::Insert { parent, child, .. } => {
+                if let Some(&host) = self.components.js_child_hosts.get(&child)
+                    && host != parent
+                {
+                    self.components.js_child_hosts.remove(&child);
+                    if self
+                        .components
+                        .instances
+                        .get(&host)
+                        .is_some_and(|inst| inst.js_children.contains(&child))
+                    {
+                        self.intercept(Op::Remove {
+                            parent: host,
+                            child,
+                        })?;
+                    }
+                }
+                self.is_host(parent).then_some((parent, child))
+            }
+            Op::Remove { parent, child } => {
+                if !self.components.js_child_hosts.is_empty()
+                    && self.components.js_child_hosts.get(&child) == Some(&parent)
+                {
+                    self.components.js_child_hosts.remove(&child);
+                }
+                None
+            }
+            Op::Release { id } => {
+                if !self.components.js_child_hosts.is_empty() {
+                    self.components.js_child_hosts.remove(&id);
+                }
+                if !self.components.left_each.is_empty() {
+                    self.components.left_each.remove(&id);
+                }
+                None
+            }
+            _ => None,
+        };
+        let applied = match self.intercept(op)? {
             Some(op) => self.apply_op(op),
             None => Ok(()),
+        };
+        if let Some((host, child)) = tracked
+            && self
+                .components
+                .instances
+                .get(&host)
+                .is_some_and(|inst| inst.js_children.contains(&child))
+        {
+            self.components.js_child_hosts.insert(child, host);
         }
+        applied
     }
 
     /// Applies one op as is (also for the nodes components expand).
     fn apply_op(&mut self, op: Op) -> Result<(), ApplyError> {
+        // A drawing its canvas shows already (a component recording the
+        // same drawing again, an app drawing the same again) changes
+        // nothing, so nothing below runs for it.
+        let op = match op {
+            Op::Draw { id, drawing } => match self.changed_drawing(id, drawing) {
+                Some(drawing) => Op::Draw { id, drawing },
+                None => return Ok(()),
+            },
+            op => op,
+        };
         if !self.detached_parents.is_empty()
             && !matches!(
                 op,
@@ -3823,21 +3975,18 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::Animation(op));
                 Ok(())
             }
-            Op::Draw { id, mut drawing } => {
+            Op::Draw { id, drawing } => {
+                // Checked and compared by `Self::changed_drawing`.
                 let key = self.key(id)?;
                 if self.nodes[key as usize].kind != Kind::Canvas {
                     return Ok(());
                 }
-                self.check_canvas_images(&mut drawing);
                 let node = &mut self.nodes[key as usize];
                 let slots_changed = node
                     .rare()
                     .drawing
                     .as_ref()
                     .map_or(!drawing.slots.is_empty(), |d| d.slots != drawing.slots);
-                if node.rare().drawing.as_deref() == Some(&*drawing) {
-                    return Ok(());
-                }
                 // An empty drawing on a canvas that has drawn nothing shows
                 // nothing new (a component's canvas before its first layout).
                 if node.rare().drawing.is_none()
@@ -3872,7 +4021,7 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
                 let node = &mut self.nodes[key as usize];
-                node.set_rare(Some(Arc::from(drawing)), |r| &mut r.drawing);
+                node.set_rare(Some(drawing), |r| &mut r.drawing);
                 let flags = dirty::CANVAS
                     | if slots_changed { dirty::ANIMATION } else { 0 }
                     | if background_moved { dirty::VIEW } else { 0 };
@@ -4410,6 +4559,9 @@ impl<M: TextEngine> Core<M> {
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
         let batch = self.commit_items();
+        // The hosts the children left have rendered: an entry left (a host
+        // that made no element for the child) must not spare a later one.
+        self.components.left_each.clear();
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
@@ -4422,12 +4574,16 @@ impl<M: TextEngine> Core<M> {
         WorkCounts {
             layouts: self.layout.computed,
             text_measures: self.measure_cache.measures,
+            layout_cache_hits: self.layout.lookups.saturating_sub(self.layout.computed),
+            text_cache_hits: self.measure_cache.hits,
             ..self.work
         }
     }
 
     /// [`Core::commit`] without counting it.
     fn commit_items(&mut self) -> Option<MountBatch> {
+        self.start_laps();
+        self.attachments_fitted.clear();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -4446,6 +4602,7 @@ impl<M: TextEngine> Core<M> {
         for c in &mut self.containers {
             c.seen.clear();
         }
+        self.lap(Phase::Components);
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4453,30 +4610,43 @@ impl<M: TextEngine> Core<M> {
         // page out again, so it settles in this batch.
         // Views watching scroll views they did not make hear what this
         // round moved, and what they change goes out in this batch too.
+        let mut settled = false;
+        self.measure_runs.clear();
         for _ in 0..MAX_VIRTUAL_ROUNDS {
             let watched = self.sync_watches();
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            if !self.bind_virtual_lists()
+            settled = !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
+                // Texts whose attachments took their new width.
+                && !std::mem::take(&mut self.attachments_resized)
                 // Views queried by `@md:` classes that changed size.
                 && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
                 // Rust rows culling asked for are made in this batch.
-                && self.rust_asked.is_empty()
-            {
+                && self.rust_asked.is_empty();
+            self.lap(Phase::Lists);
+            if settled {
                 break;
             }
             self.commit_round();
+        }
+        // Rounds that never settled stop here. A measure watch still
+        // moving its own element (its placing moves it again) takes this
+        // layout as seen, or every later commit would run the rounds again.
+        if !settled {
+            self.settle_measure_watches();
         }
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
         // What mounted in the rounds listens already.
-        if self.sync_quit_requests() {
+        let quit = self.sync_quit_requests();
+        self.lap(Phase::Lists);
+        if quit {
             self.commit_round();
         }
         // Settle relations after late culling, list parking, or overlay unmounts.
@@ -4538,6 +4708,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.end_laps(Phase::Mount);
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
             None
@@ -4580,6 +4751,7 @@ impl<M: TextEngine> Core<M> {
         self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
+        self.lap(Phase::Components);
         self.flush_detached_all();
         // The children that moved, the app's and those the components just
         // placed, styled at their places before anything reads their styles
@@ -4639,6 +4811,7 @@ impl<M: TextEngine> Core<M> {
             self.sync_relations();
         }
         self.flush_dirty();
+        self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
@@ -4675,6 +4848,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.keep_resize_anchors(anchors);
         }
+        self.lap(Phase::Layout);
         // Placeholders sized again are laid out again, in another round,
         // before culling looks at them.
         let sized = relayout && !self.placeholders.is_empty() && self.size_placeholders();
@@ -4684,7 +4858,9 @@ impl<M: TextEngine> Core<M> {
             // The views a scroll view culls that came within its window.
             self.sync_culled();
         }
+        self.lap(Phase::Cull);
         self.update_lists(relayout);
+        self.lap(Phase::Lists);
         // A list gives the views in a cell their frames as it places the
         // cell, after culling looked: a scroll view made in a cell in this
         // round had no frame then, so what it culls waited, and nothing
@@ -4694,6 +4870,7 @@ impl<M: TextEngine> Core<M> {
         if std::mem::take(&mut self.cells_framed) && !sized && !self.culling.is_empty() {
             self.sync_culled();
         }
+        self.lap(Phase::Cull);
         if !self.slop_moved.is_empty() {
             self.update_slop_overflow();
         }
@@ -4713,7 +4890,9 @@ impl<M: TextEngine> Core<M> {
         if !self.fitted_pending.is_empty() {
             self.send_fitted();
         }
+        self.lap(Phase::Layout);
         self.flush_text();
+        self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.
         self.sync_status_bars();
         if let Some(config) = self.components.status_bars.take_changed() {
@@ -5091,6 +5270,7 @@ impl<M: TextEngine> Core<M> {
             self.mount.push(MountItem::Command { id, command });
         }
         self.commands.append(&mut kept);
+        self.lap(Phase::Commands);
     }
 
     #[inline]
@@ -5443,7 +5623,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Tells the layout what its grid takes from node `key`
     /// ([`Self::grid_role`]).
-    fn sync_grid_role(&mut self, key: Key) {
+    pub(super) fn sync_grid_role(&mut self, key: Key) {
         if terminal_layout::Grid::SUPPORTED
             && let Some(layout) = self.nodes[key as usize].layout
         {
@@ -6595,6 +6775,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// `drawing` for canvas `id` with its images checked
+    /// ([`Self::check_canvas_images_shared`]), or `None` when the canvas
+    /// shows it already. Compared once, and the whole drawing only when it
+    /// is not the very one the canvas keeps: `Drawing` holds floats, so
+    /// `Arc`'s `==` never takes that shortcut by itself. Anything but a
+    /// canvas's node is left to [`Op::Draw`]'s own handling.
+    fn changed_drawing(
+        &mut self,
+        id: NodeId,
+        mut drawing: Arc<crate::canvas::Drawing>,
+    ) -> Option<Arc<crate::canvas::Drawing>> {
+        let Ok(key) = self.key(id) else {
+            return Some(drawing);
+        };
+        if self.nodes[key as usize].kind != Kind::Canvas {
+            return Some(drawing);
+        }
+        self.check_canvas_images_shared(&mut drawing);
+        let shown = self.nodes[key as usize].rare().drawing.as_ref();
+        if shown.is_some_and(|d| Arc::ptr_eq(d, &drawing) || **d == *drawing) {
+            return None;
+        }
+        Some(drawing)
+    }
+
     /// The images `drawing` draws as the app may load them
     /// ([`crate::access::Access::media_url`] against [`Core::set_base_url`]'s
     /// URL and the `capabilities.fs.read` roots): one the check grants is
@@ -6605,46 +6810,77 @@ impl<M: TextEngine> Core<M> {
     /// drawing (`Op::Draw`); offscreen renders check the same way before
     /// the platform draws (`canvas_render.rs`).
     fn check_canvas_images(&mut self, drawing: &mut crate::canvas::Drawing) {
-        if self.access.is_unrestricted() {
-            return;
+        if let Some(answers) = self.canvas_image_answers(drawing) {
+            self.apply_canvas_image_answers(drawing, &answers);
         }
-        let access = self.access.clone();
-        let base = self.base_url.clone();
-        let files = self.media_files.clone();
-        let mut refused = Vec::new();
+    }
+
+    /// [`Self::check_canvas_images`] for a drawing shared with whoever
+    /// recorded it: copied only when the check changes an image of it.
+    fn check_canvas_images_shared(&mut self, drawing: &mut Arc<crate::canvas::Drawing>) {
+        if let Some(answers) = self.canvas_image_answers(drawing) {
+            self.apply_canvas_image_answers(Arc::make_mut(drawing), &answers);
+        }
+    }
+
+    /// What the check of [`Self::check_canvas_images`] answers for each
+    /// image `drawing` draws (granted as what URL, or refused); `None`
+    /// when it grants every one as written, so the drawing stays as it is.
+    fn canvas_image_answers(
+        &mut self,
+        drawing: &crate::canvas::Drawing,
+    ) -> Option<rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>>> {
+        if self.access.is_unrestricted() {
+            return None;
+        }
+        let base = self.base_url.as_deref();
         let checked = &mut self.canvas_images;
-        // Each file's answer for this drawing: a drawing names the same
+        // Each image's answer for this drawing: a drawing names the same
         // image many times (a game's map draws thousands of tiles from a
         // few sheets), and resolving a file is disk work, once per image.
-        let mut files_here: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
+        let mut answers: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
             rustc_hash::FxHashMap::default();
+        let mut changes = false;
+        for image in drawing.images() {
+            if answers.contains_key(&image.uri) {
+                continue;
+            }
+            let granted = match checked.get(&image.uri) {
+                Some(granted) => granted.clone(),
+                None => {
+                    let granted = self
+                        .access
+                        .media_url(&image.uri, base, Some(&self.media_files))
+                        .map(|url| match url {
+                            std::borrow::Cow::Owned(url) => Arc::from(url),
+                            std::borrow::Cow::Borrowed(_) => image.uri.clone(),
+                        });
+                    if crate::access::media_capability(&image.uri, base) == "network" {
+                        if checked.len() >= CANVAS_IMAGES {
+                            checked.clear();
+                        }
+                        checked.insert(image.uri.clone(), granted.clone());
+                    }
+                    granted
+                }
+            };
+            changes |= granted.as_ref() != Some(&image.uri);
+            answers.insert(image.uri.clone(), granted);
+        }
+        changes.then_some(answers)
+    }
+
+    /// Rewrites the images of `drawing` to what [`Self::canvas_image_answers`]
+    /// granted and drops the ones it refused, reporting those.
+    fn apply_canvas_image_answers(
+        &mut self,
+        drawing: &mut crate::canvas::Drawing,
+        answers: &rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>>,
+    ) {
+        let mut refused = Vec::new();
         drawing.ops.retain_mut(|op| match op {
             crate::canvas::CanvasOp::DrawImage { image, .. } => {
-                let granted = match checked
-                    .get(&image.uri)
-                    .or_else(|| files_here.get(&image.uri))
-                {
-                    Some(granted) => granted.clone(),
-                    None => {
-                        let granted = access
-                            .media_url(&image.uri, base.as_deref(), Some(&files))
-                            .map(|url| match url {
-                                std::borrow::Cow::Owned(url) => Arc::from(url),
-                                std::borrow::Cow::Borrowed(_) => image.uri.clone(),
-                            });
-                        if crate::access::media_capability(&image.uri, base.as_deref()) == "network"
-                        {
-                            if checked.len() >= CANVAS_IMAGES {
-                                checked.clear();
-                            }
-                            checked.insert(image.uri.clone(), granted.clone());
-                        } else {
-                            files_here.insert(image.uri.clone(), granted.clone());
-                        }
-                        granted
-                    }
-                };
-                match granted {
+                match answers.get(&image.uri).cloned().flatten() {
                     Some(url) => {
                         image.uri = url;
                         true
@@ -7544,6 +7780,13 @@ impl<M: TextEngine> Core<M> {
             // describing it to go.
             Prop::Accessibility(AccessibilityProp::Description(description))
                 if !self.relators.is_empty() && self.set_own_description(key, &description) =>
+            {
+                return Ok(());
+            }
+            // The own label of a view with a `tooltip` waits for the
+            // tooltip to name it or not.
+            Prop::Accessibility(AccessibilityProp::Label(label))
+                if !self.relators.is_empty() && self.set_own_label(key, &label) =>
             {
                 return Ok(());
             }
@@ -12603,8 +12846,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Lays out the attachments of text block `key` (each a layout root
-    /// at its own content size) and keeps their native views inside the
-    /// block's. Returns true if views were inserted (they need placing).
+    /// in the block's width, [`attachment_space`]) and keeps their native
+    /// views inside the block's. Returns true if views were inserted (they
+    /// need placing).
     fn update_attachments(&mut self, key: Key) -> bool {
         let mut keys = Vec::new();
         self.attachments_of(key, &mut keys);
@@ -12612,7 +12856,8 @@ impl<M: TextEngine> Core<M> {
         if keys.is_empty() && block.rare().attached.is_empty() {
             return false;
         }
-        let (block_id, created) = (block.id, block.created);
+        let (block_id, created, block_layout) = (block.id, block.created, block.layout);
+        let space = attachment_space(block_layout.and_then(|l| self.text_cx(l).attachment_width));
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -12634,13 +12879,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_root(
-                    layout,
-                    taffy::Size {
-                        width: AvailableSpace::MaxContent,
-                        height: AvailableSpace::MaxContent,
-                    },
-                );
+                self.layout_root(layout, space);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -12670,6 +12909,66 @@ impl<M: TextEngine> Core<M> {
             _ => {}
         }
         inserted
+    }
+
+    /// Lays out the attachments of text block `key` again in `width`, its
+    /// content box's in its final layout, if they were laid out in another
+    /// (or none yet). Returns true if one of them changed size: the block
+    /// is built again and makes its final layout with them, in another
+    /// round of this commit.
+    fn fit_attachments(&mut self, key: Key, width: f32) -> bool {
+        let Some(l) = self.nodes[key as usize].layout else {
+            return false;
+        };
+        let fitted = self.attachments_fitted.contains(&key);
+        let cx = self.text_cx(l);
+        if fitted {
+            // Fitted once in this commit, the text took another width from
+            // them: sized by its content, its attachments by its width (a
+            // cyclic percentage). That width is the one they settle in, or
+            // each later layout of the text would fit them again and widen
+            // it again.
+            cx.attachment_width = Some(width);
+            return false;
+        }
+        if cx.attachment_width == Some(width) {
+            return false;
+        }
+        cx.attachment_width = Some(width);
+        self.attachments_fitted.push(key);
+        let attached = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .map(|r| std::mem::take(&mut r.attached))
+            .unwrap_or_default();
+        let space = attachment_space(Some(width));
+        let mut resized = false;
+        for &id in &attached {
+            let Ok(a) = self.key(id) else { continue };
+            let Some(layout) = self.nodes[a as usize].layout else {
+                continue;
+            };
+            let before = self.rounded_layout(layout).size;
+            self.layout_root(layout, space);
+            if self.rounded_layout(layout).size == before {
+                // The same size lays its content out as before.
+                continue;
+            }
+            resized = true;
+            if self.nodes[a as usize].created {
+                let children = std::mem::take(&mut self.nodes[a as usize].children);
+                for &child in &children {
+                    self.emit_frames(child);
+                }
+                self.nodes[a as usize].children = children;
+            }
+        }
+        self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        if resized {
+            self.mark(key, dirty::TEXT_BUILD);
+            self.attachments_resized = true;
+        }
+        resized
     }
 
     /// Text blocks whose attachments' content changed are built again.
@@ -13594,6 +13893,14 @@ impl<M: TextEngine> Core<M> {
             let unrounded = (!hidden && self.layout.grid().is_none())
                 .then(|| content_box(self.layout.unrounded_layout(layout)).size);
             let measured_width = unrounded.map(|size| size.width);
+            // Attachments that take another size in this box's width build
+            // the text again: it is laid out with them in another round.
+            if !hidden
+                && !self.nodes[key as usize].rare().attached.is_empty()
+                && self.fit_attachments(key, content.size.width.0)
+            {
+                continue;
+            }
             let ratio = self.frame_ratio().width;
             let engine = &self.text_engine;
             let cache = &mut self.measure_cache;
@@ -14744,6 +15051,7 @@ impl<M: TextEngine> Core<M> {
             ));
         }
         if !binds.is_empty() {
+            self.work.list_binds += binds.len() as u64;
             self.list_binds.push(ListBind { list: id, binds });
         }
         if list.paced && list.has_paced() && !self.paced_lists.contains(&id) {
@@ -15703,6 +16011,7 @@ fn line_height<M: TextEngine>(
     if let Some(line) = cache.line(&span.style, &text.paragraph_strut) {
         return Some(line);
     }
+    let started = cache.timing.then(crate::time::Instant::now);
     let one = AttributedText {
         text: "x".to_owned(),
         spans: vec![crate::text::TextSpan {
@@ -15715,6 +16024,9 @@ fn line_height<M: TextEngine>(
     };
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
+    if let Some(started) = started {
+        cache.typeset += started.elapsed();
+    }
     let size = Size::new(Points::ZERO, height);
     let line = cache.on_cells(size).map_or(height, |s| s.height);
     cache.learn_line(span.style, text.paragraph_strut, line);
@@ -15819,6 +16131,18 @@ fn min_content_width<M: TextEngine>(
     }
     cx.min_content = Some(width);
     width
+}
+
+/// The space an attachment of a text is laid out in, as CSS lays out an
+/// `inline-block` in its containing block: `width`, the text's content
+/// box's, which its percentages are of and which it shrinks to fit (its
+/// own content's width when narrower, its min-content width at least), and
+/// its content's height. Before the text has a width, its max-content.
+fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
+    taffy::Size {
+        width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
+        height: AvailableSpace::MaxContent,
+    }
 }
 
 /// What measures the leaves in every layout pass ([`measure_leaf`]): one
@@ -16111,6 +16435,7 @@ fn measure_text<M: TextEngine>(
     if let Some((w, size)) = cx.cache
         && w == max_width
     {
+        cache.hits += 1;
         return size;
     }
     let typed = max_width.map(Points);
@@ -16118,7 +16443,10 @@ fn measure_text<M: TextEngine>(
     // known (`cull.rs`).
     if cx.deferred {
         let size = match cache.get(cx.layout_hash, typed) {
-            Some(size) => size,
+            Some(size) => {
+                cache.hits += 1;
+                size
+            }
             None => {
                 cx.estimated = true;
                 let line = line_height(engine, cache, &cx.text);
@@ -16132,12 +16460,16 @@ fn measure_text<M: TextEngine>(
         && (same.narrowest..=same.widest).contains(&width)
     {
         cx.cache = Some((max_width, same.size));
+        cache.hits += 1;
         return same.size;
     }
     // A limit on lines cuts the last one to the width.
     let greedy = engine.breaks_lines_greedily() && cx.text.max_lines == 0;
     let size = match cache.get(cx.layout_hash, typed) {
-        Some(size) => size,
+        Some(size) => {
+            cache.hits += 1;
+            size
+        }
         None => {
             // Far from the screen during a resize: it keeps its height for
             // now ([`Core::set_resizing`]).
@@ -16150,6 +16482,7 @@ fn measure_text<M: TextEngine>(
                     last.height,
                 );
             }
+            let started = cache.timing.then(crate::time::Instant::now);
             let prepared = cx
                 .prepared
                 .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
@@ -16190,6 +16523,9 @@ fn measure_text<M: TextEngine>(
                 }
             };
             cache.measures += measures;
+            if let Some(started) = started {
+                cache.typeset += started.elapsed();
+            }
             cache.insert(cx.layout_hash, typed, size);
             if greedy && size.width.0 <= measured {
                 cx.same_lines = Some(SameLines {

@@ -5391,6 +5391,7 @@ expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
 expect Open: true
 expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
+expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor

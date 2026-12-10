@@ -1460,6 +1460,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
+    /// The frame in window coordinates for `app.layout`, including native
+    /// scrolling. Backends that apply visual transforms in `bounds` can
+    /// supply the frame before those transforms here.
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.bounds(id)
+    }
     /// How far scroll view `id` can still scroll along its axis
     /// (`horizontal`): back towards its start and on towards its end.
     /// `None` where the platform does not say: the agent's gestures find
@@ -2492,7 +2498,7 @@ impl Agent {
         if scrollers.is_empty() {
             return Ok(Some(layout));
         }
-        let Some(bounds) = self.native.bounds(id) else {
+        let Some(bounds) = self.native.layout_bounds(id) else {
             return Ok(Some(layout));
         };
         let bounds = Bounds::new(
@@ -2503,7 +2509,7 @@ impl Agent {
         layout.y = bounds.origin.y.0;
         layout.clipped = scrollers.iter().any(|&(scroller, _)| {
             self.native
-                .bounds(scroller)
+                .layout_bounds(scroller)
                 .is_some_and(|b| b.intersect(&bounds) != bounds)
         });
         Ok(Some(layout))
@@ -3608,6 +3614,7 @@ mod tests {
     struct Page {
         offset: Mutex<f32>,
         target: f32,
+        translation_y: f32,
         undone: Vec<usize>,
         /// Where each gesture's finger landed, along the scroll view.
         landed: Arc<Mutex<Vec<f32>>>,
@@ -3643,6 +3650,11 @@ mod tests {
 
     impl Native for Page {
         fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            let mut bounds = self.layout_bounds(id)?;
+            bounds.origin.y += px(self.translation_y);
+            Some(bounds)
+        }
+        fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             let y = match id {
                 2 => 0.0,
                 4 => self.insets.0 + self.target - *self.offset.lock().unwrap(),
@@ -3969,6 +3981,7 @@ mod tests {
             let page = Page {
                 offset: Mutex::new(200.0),
                 target,
+                translation_y: 500.0,
                 ..Page::default()
             };
             let agent = Agent::new(model, Box::new(page));

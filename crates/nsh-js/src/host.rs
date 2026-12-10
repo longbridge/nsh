@@ -143,6 +143,13 @@ pub struct Host {
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
     coverage: RefCell<Option<crate::CoverageSink>>,
+    /// The runtime, for its collection threshold (`JS_GetGCThreshold`).
+    raw_rt: *mut qjs::JSRuntime,
+    /// Calls into JS during which QuickJS collected by itself (its
+    /// allocation threshold was crossed; one per call, however many it
+    /// held) since [`Host::take_auto_gcs`], and the longest such call (an
+    /// upper bound of the pause).
+    auto_gcs: Cell<(u32, Duration)>,
 }
 
 /// How a VM is set up.
@@ -219,7 +226,11 @@ impl Host {
             Ok(())
         })
         .map_err(|e| cx.with(|cx| JsError::from_engine(&cx, e)))?;
+        // SAFETY: the context is live; its runtime outlives it.
+        let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
         Ok(Host {
+            raw_rt,
+            auto_gcs: Cell::new((0, Duration::ZERO)),
             cx,
             rt: RefCell::new(Some(rt)),
             scheduler,
@@ -273,7 +284,27 @@ impl Host {
         }
         self.entry_depth.set(self.entry_depth.get() + 1);
         let running = self.budget.run(phase);
+        let outer = self.entry_depth.get() == 1;
+        let watch = (outer && self.rt.borrow().is_some()).then(|| {
+            // SAFETY: the live runtime of this host.
+            (
+                unsafe { qjs::JS_GetGCThreshold(self.raw_rt) },
+                Instant::now(),
+            )
+        });
         let result = f();
+        if let Some((before, start)) = watch {
+            // QuickJS resets the threshold after each collection it starts
+            // by itself (to 1.5 times the live heap); nothing else in a call
+            // into JS sets it.
+            // SAFETY: as above.
+            if self.rt.borrow().is_some()
+                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != before
+            {
+                let (count, longest) = self.auto_gcs.get();
+                self.auto_gcs.set((count + 1, longest.max(start.elapsed())));
+            }
+        }
         drop(running);
         // The app may have caught running out (it is an `InternalError`):
         // the VM stops all the same.
@@ -1310,6 +1341,12 @@ impl Host {
         })
     }
 
+    /// The collections QuickJS ran by itself since the last call, and the
+    /// longest call into JS that held one (the pause is inside it).
+    pub fn take_auto_gcs(&self) -> (u32, Duration) {
+        self.auto_gcs.take()
+    }
+
     /// Runs the cycle collector. Call when idle so released nodes are
     /// reported promptly.
     pub fn collect_garbage(&self) {
@@ -2047,6 +2084,24 @@ mod tests {
     };
 
     use super::*;
+
+    /// Cyclic garbage made in one call into JS crosses QuickJS's own
+    /// threshold, and the host counts that collection.
+    #[test]
+    fn records_collections_quickjs_runs_by_itself() {
+        let host = Host::new().unwrap();
+        assert_eq!(host.take_auto_gcs().0, 0);
+        host.eval_script(
+            "cycles.js",
+            "for (let i = 0; i < 50000; i++) { const a = {}; const b = { a }; a.b = b; }",
+        )
+        .unwrap();
+        let (count, longest) = host.take_auto_gcs();
+        assert!(count > 0, "no collection recorded");
+        assert!(longest > Duration::ZERO);
+        // Taken: the next call starts from zero.
+        assert_eq!(host.take_auto_gcs().0, 0);
+    }
 
     /// A bundle names the release it is built for; one that names none, or
     /// one the runtime cannot read, is the first compatible release's.
@@ -3736,10 +3791,11 @@ const report = (v) => text(String(v));
     #[test]
     fn large_and_non_finite_timer_delays_do_not_panic() {
         let host = Host::new().unwrap();
+        let start = Instant::now();
         host.eval_source(
             r#"
             globalThis.log = [];
-            const huge = [
+            globalThis.huge = [
                 setTimeout(() => log.push("huge1"), 1e308),
                 setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
                 setTimeout(() => log.push("huge3"), 1e22),
@@ -3749,6 +3805,14 @@ const report = (v) => text(String(v));
             "#,
         )
         .unwrap();
+        // `1e22` ms fits a `Duration`, and the time it is due fits an `Instant`
+        // only where the clock holds one that far: Windows does, Linux and
+        // macOS do not. Where it fits, the timer is queued for that time, and
+        // cancelled here: the loop below waits for every timer left.
+        if let Some(far) = start.checked_add(Duration::from_secs_f64(1e22 / 1000.0)) {
+            assert!(host.next_timer().is_some_and(|at| at >= far));
+            host.eval_source("clearTimeout(huge[2]);").unwrap();
+        }
         // Unrepresentable delays are skipped instead of panicking or waking the loop.
         assert!(host.next_timer().is_none());
         host.eval_source(

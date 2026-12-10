@@ -588,6 +588,7 @@ impl Ctl {
             max: Some(high as f32),
             now: Some(now as f32),
             text: Some(range.format(now).into()),
+            ..Default::default()
         }
     }
 }
