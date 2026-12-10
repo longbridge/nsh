@@ -649,6 +649,14 @@ Things that were found the hard way. Read the section of the area you change bef
   multi-hundred-card home list underneath a pushed detail screen) makes HWUI walk and sync the covered screen on
   every frame the top screen scrolls or animates, trading steady-state smoothness on the active screen for a
   one-time record cost on pop.
+- **Android, the order of `StackBox` screens during a pop**: `reconcile` orders its children like the new stack
+  (top drawn last) before it animates, and a pop's leaving screens are not in that stack, so they ended up under the
+  screen they reveal: an app's `stack.pop()` or a shorter `setRoutes` slid the leaving page away beneath the list
+  (#5298). The back button's `pop` never reorders. On a pop, `reconcile` brings the old top in front again until
+  `settle` removes it; only the old top, as a screen left showing by a slide the change cuts short (a pop during a
+  push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
+  not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
+  a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
