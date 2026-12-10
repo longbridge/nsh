@@ -12857,7 +12857,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
-        let space = attachment_space(block_layout.and_then(|l| self.text_cx(l).attachment_width));
+        let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -12879,7 +12879,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_root(layout, space);
+                self.layout_attachment(layout, width);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -12941,7 +12941,6 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
-        let space = attachment_space(Some(width));
         let mut resized = false;
         for &id in &attached {
             let Ok(a) = self.key(id) else { continue };
@@ -12949,7 +12948,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let before = self.rounded_layout(layout).size;
-            self.layout_root(layout, space);
+            self.layout_attachment(layout, Some(width));
             if self.rounded_layout(layout).size == before {
                 // The same size lays its content out as before.
                 continue;
@@ -12969,6 +12968,23 @@ impl<M: TextEngine> Core<M> {
             self.attachments_resized = true;
         }
         resized
+    }
+
+    /// Lays out attachment `layout` in its text's content width `width`
+    /// ([`attachment_space`]). One whose own width is auto shrinks to fit,
+    /// as an `inline-block` does: its max-content width when that fits in
+    /// `width`, else `width` (its content wraps). A layout root with an auto
+    /// width would otherwise fill all of `width`.
+    fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
+        if let Some(width) = width
+            && self.layout.style(layout).size.width.is_auto()
+        {
+            self.layout_root(layout, attachment_space(None));
+            if self.layout.unrounded_layout(layout).size.width <= width {
+                return;
+            }
+        }
+        self.layout_root(layout, attachment_space(width));
     }
 
     /// Text blocks whose attachments' content changed are built again.
@@ -16196,9 +16212,9 @@ fn min_content_width<M: TextEngine>(
 
 /// The space an attachment of a text is laid out in, as CSS lays out an
 /// `inline-block` in its containing block: `width`, the text's content
-/// box's, which its percentages are of and which it shrinks to fit (its
-/// own content's width when narrower, its min-content width at least), and
-/// its content's height. Before the text has a width, its max-content.
+/// box's, which its percentages are of, and its content's height. Before
+/// the text has a width, its max-content. One with an auto width shrinks
+/// to fit in it ([`Core::layout_attachment`]).
 fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
     taffy::Size {
         width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
