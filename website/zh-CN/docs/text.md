@@ -114,7 +114,7 @@ text("先运行 ")
     .child("。")
 ```
 
-span 上的水平 padding 会在它两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致；垂直 padding 会让背景向文字上下延伸，但不改变行高；边框对 span 不起作用。`fontSize` 用相对值时，span 无论放在哪里都和所在段落保持比例：
+span 上的水平 padding 会在它两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致；padding 与 span 的文字一起换行，一行不会只以 padding 开头或结尾。垂直 padding 会让背景向文字上下延伸，但不改变行高；边框对 span 不起作用。`fontSize` 用相对值时，span 无论放在哪里都和所在段落保持比例：
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
@@ -173,6 +173,14 @@ text("Made with ")
 行内元素在文本内容区的宽度内布局，与 CSS 布局 `inline-block` 的方式一致：百分比宽度（`width: "100%"`）按这个宽度计算，比它宽的内容会换行（例如装着一段长句的卡片），比它窄的元素保持自身尺寸。文本宽度变化时，其中的行内元素会按新宽度重新布局。
 
 样式键 `verticalAlign` 决定行内元素在所在行中的位置，与 CSS 的 `vertical-align` 摆放图片的方式一致：`"baseline"`（默认）让元素底边落在基线上，`"text-top"` 和 `"text-bottom"` 让元素顶边或底边对齐文本字体的顶部或底部，`"middle"` 让元素中心位于基线上方半个 x 高度处。元素超出字体的部分会撑高所在行，设置了固定 `lineHeight` 时也是如此。段首图标若要像 Android 的 `ImageSpan` 那样与文字底部对齐，使用 `"text-bottom"`。对应的类是 `align-baseline`、`align-text-top`、`align-text-bottom` 和 `align-middle`；Rust 中是同名的 `.align_text_bottom()` 等方法。
+
+`"super"` 和 `"sub"` 抬高或降低基线本身，与 CSS 的 `vertical-align` 对 `<sup>` 和 `<sub>` 的作用一致：用在嵌套的 `<Text>` 上时移动其中的字符（周围字号的三分之一或五分之一，再加一点），长度则按该距离移动（`verticalAlign: 4`、`"0.25rem"`，负值向下；百分比相对于该片段的行高）。所在行会撑高以容纳移动后的字符。对应的类是 `align-super`、`align-sub` 和 `align-[4px]`；Rust 中是 `.align_super()` 和 `.align_sub()`。用在行内视图或图片上时，抬高或降低它所站的基线。macOS、iOS、Android 和 Web 会绘制移动后的字符；Linux、Windows 和 GPUI 目前仍把这些字符画在基线上，行内视图则会移动。
+
+```tsx
+<Text style={{ fontSize: 16 }}>
+  E = mc<Text style={{ fontSize: "0.75em", verticalAlign: "super" }}>2</Text>，H<Text style={{ fontSize: "0.75em", verticalAlign: "sub" }}>2</Text>O
+</Text>
+```
 
 ```tsx
 <Text style={{ fontSize: 16 }}>

@@ -88,8 +88,10 @@ text("Run ")
 ```
 
 The Tailwind classes work the same way: `<Text class="bg-gray-100 rounded px-1">`. Horizontal padding takes room in the
-line at the span's two ends and its background covers it, as a CSS inline box's does; vertical padding grows the
-background above and below the text without changing the line's height, and borders leave spans as they are.
+line at the span's two ends and its background covers it, as a CSS inline box's does, and wraps with the span's text;
+vertical padding grows the background above and below the text without changing the line's height, and borders leave
+spans as they are. `verticalAlign: "super"` or `"sub"` (`align-super`, `align-sub`) raises or lowers a span's
+characters, as `<sup>` and `<sub>` do (see [Text](../docs/text.md)).
 
 ### Hidden spans
 
