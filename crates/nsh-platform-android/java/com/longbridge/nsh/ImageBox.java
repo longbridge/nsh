@@ -63,8 +63,11 @@ final class ImageBox extends View implements Node {
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
-    /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
-    int coverWidth, coverHeight;
+    /**
+     * The view the latest source load covers (null: none), as {@link Images#request} takes it: a cropped decode
+     * loads again for another shape or position ({@link CoverDecode#outdated}).
+     */
+    CoverDecode.Box cover;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
@@ -126,8 +129,8 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
-    /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
-    int placeholderCoverWidth, placeholderCoverHeight;
+    /** The view the pending placeholder load covers, as {@link #cover}. */
+    CoverDecode.Box placeholderCover;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
@@ -250,8 +253,7 @@ final class ImageBox extends View implements Node {
      * flags} bit 2) as a fraction of the free space, as CSS's {@code object-position} places it.
      */
     private static float place(float free, float value, int flags) {
-        float d = (flags & 2) != 0 ? value * free : value;
-        return (flags & 1) != 0 ? free - d : d;
+        return CoverDecode.place(free, value, flags);
     }
 
     /**

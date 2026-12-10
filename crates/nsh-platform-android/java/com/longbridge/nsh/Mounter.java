@@ -557,15 +557,10 @@ final class Mounter {
                     int yFlags = b.getInt();
                     float y = b.getFloat();
                     int transientFlags = b.getInt();
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
-                    View iv = views.get(id);
-                    if (iv instanceof ImageBox) {
-                        ImageBox image = (ImageBox) iv;
-                        // Lengths in pixels; fractions stay fractions of the free space.
-                        image.positionX = (xFlags & 2) != 0 ? x : x * density;
-                        image.positionY = (yFlags & 2) != 0 ? y : y * density;
-                        image.positionFlags = (xFlags & 3) | ((yFlags & 3) << 2);
-                    }
+                    // Lengths in pixels; fractions stay fractions of the free space.
+                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0,
+                            (xFlags & 2) != 0 ? x : x * density, (yFlags & 2) != 0 ? y : y * density,
+                            (xFlags & 3) | ((yFlags & 3) << 2));
                     break;
                 }
                 case SCROLL_CONFIG: {
@@ -1355,7 +1350,17 @@ final class Mounter {
             Box.place(v);
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
-        if (v instanceof ImageBox) loadImage((ImageBox) v);
+        if (v instanceof ImageBox) {
+            ImageBox image = (ImageBox) v;
+            int width = to[2] - to[0], height = to[3] - to[1];
+            if (CoverDecode.outdated(image.cover, width, height)) {
+                // For the frame it moves to.
+                cancelImage(image);
+                loadImage(image, Math.max(width, height), width, height);
+            } else {
+                loadImage(image);
+            }
+        }
     }
 
     private Decor decor(View v) {
@@ -2746,14 +2751,19 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder) {
+    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder,
+            float positionX, float positionY, int positionFlags) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
         // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
         boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
+        boolean moved = positionX != image.positionX || positionY != image.positionY || positionFlags != image.positionFlags;
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
+        image.positionX = positionX;
+        image.positionY = positionY;
+        image.positionFlags = positionFlags;
         boolean same = sameDecode
                 && (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
@@ -2761,6 +2771,8 @@ final class Mounter {
                 && transientSource == image.transientSource
                 && transientPlaceholder == image.transientPlaceholder;
         if (same) {
+            // A covering decode is cropped where its position put it.
+            if (moved && image.cover != null) refreshCover(image);
             image.invalidate();
             return;
         }
@@ -2810,24 +2822,31 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
-        // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
-        boolean cover = image.resizeMode == 0 && maxPx > 0;
-        int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
+        loadImage(image, maxPx, f.right - f.left, f.bottom - f.top);
+    }
+
+    /** Loads {@code image} for a box {@code width} × {@code height} pixels, {@code maxPx} on its longer side. */
+    private void loadImage(ImageBox image, int maxPx, int width, int height) {
+        // A covering image fills its box, so it decodes for the box's shape, not just its longer side, and keeps the
+        // part the box shows.
+        CoverDecode.Box cover = image.resizeMode == 0 && maxPx > 0
+                ? new CoverDecode.Box(width, height, image.positionX, image.positionY, image.positionFlags)
+                : null;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
+            // A load for another shape or position replaces the image shown without load events.
+            boolean first = !image.imageShown;
             image.requestedPx = maxPx;
-            image.coverWidth = coverWidth;
-            image.coverHeight = coverHeight;
-            Images.Image cached = images.request(
-                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, !image.transientSource, image.callback);
+            image.cover = cover;
+            Images.Image cached = images.request(image.uri, maxPx, cover, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
                 image.imageShown = true;
                 image.imageSettled = true;
                 image.placeholderSettled = true;
-                loaded(image, cached);
-            } else if (wants(image.id, Native.LOAD_START)) {
+                if (first) loaded(image, cached);
+            } else if (first && wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
         }
@@ -2837,10 +2856,9 @@ final class Mounter {
                 && !image.placeholderSettled
                 && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
-            image.placeholderCoverWidth = coverWidth;
-            image.placeholderCoverHeight = coverHeight;
-            Images.Image cached = images.request(image.placeholderUri, maxPx, coverWidth, coverHeight, 0,
-                    !image.transientPlaceholder, image.placeholderCallback);
+            image.placeholderCover = cover;
+            Images.Image cached = images.request(
+                    image.placeholderUri, maxPx, cover, 0, !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
@@ -2851,11 +2869,10 @@ final class Mounter {
 
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) {
-            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx, image.callback);
+            images.cancel(image.uri, image.requestedPx, image.cover, image.blurPx, image.callback);
         }
         if (image.placeholderUri != null && image.placeholderPx != 0) {
-            images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCoverWidth,
-                    image.placeholderCoverHeight, 0, image.placeholderCallback);
+            images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCover, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
@@ -2868,17 +2885,28 @@ final class Mounter {
         image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
+        // A load for another shape or position ({@link #refreshCover}) replaces the image shown without load events.
+        boolean first = !image.imageShown;
         if (result != null) {
             // React Native fades in images on Android (300 ms by default).
-            image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
+            image.setImage(result, !first ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs);
             image.imageShown = true;
             image.placeholderSettled = true;
-            loaded(image, result);
-        } else {
+            if (first) loaded(image, result);
+        } else if (first) {
             // The placeholder (if any) stays.
             if (wants(id, Native.ERROR)) event(id, Native.ERROR, error, 0, 0, 0);
             if (wants(id, Native.LOAD_END)) event(id, Native.LOAD_END);
         }
+    }
+
+    /**
+     * Loads covering image {@code image} again for its view's shape and position: a cropped decode holds only what
+     * its view showed. The image shown stays until the new one replaces it.
+     */
+    private void refreshCover(ImageBox image) {
+        cancelImage(image);
+        loadImage(image);
     }
 
     private void placeholderDone(ImageBox image, Images.Image result) {

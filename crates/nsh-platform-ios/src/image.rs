@@ -16,8 +16,8 @@
 
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    ImageData, NodeId,
-    geometry::{Points, Size},
+    ImageData, NodeId, ObjectPosition, ResizeMode,
+    geometry::{Point, Points, Size},
     image::{CacheHeaders, DiskCache, Fetched, Lookup},
 };
 use nsh_platform_apple::image_source::{self, source_size};
@@ -337,10 +337,13 @@ impl ImageLoader {
 
     /// Cache key: the same URI decoded at different sizes (or blurred or
     /// filtered differently) is a different image.
-    pub(crate) fn key(uri: &str, max_pixels: u32, cover: Option<(u32, u32)>, look: Look) -> String {
+    pub(crate) fn key(uri: &str, max_pixels: u32, cover: Option<Cover>, look: Look) -> String {
         let mut key = format!("{max_pixels}@");
-        if let Some((width, height)) = cover {
-            key.push_str(&format!("c{width}x{height}@"));
+        if let Some(cover) = cover {
+            key.push_str(&format!("c{}x{}@", cover.width, cover.height));
+            if let Some(position) = cover.crop {
+                key.push_str(&format!("p{position}@"));
+            }
         }
         if look.blur > 0.0 {
             key.push_str(&format!("b{}@", look.blur));
@@ -356,8 +359,9 @@ impl ImageLoader {
     }
 
     /// Requests `uri` for `view`, decoded to at most `max_pixels` on its
-    /// longer side (0 = natural size), or for `cover` large enough to fill a
-    /// view of that pixel size ([`decode_side`]); completions come as
+    /// longer side (0 = natural size), or for `cover` large enough to fill
+    /// that view ([`decode_side`]) and cropped to what it shows
+    /// ([`visible_part`]); completions come as
     /// [`LoadEvent::Decoded`]. `data` is its bytes, when the source carries
     /// them (a `data:` URI, a blob): `uri` is then only the cache key.
     #[allow(clippy::too_many_arguments)]
@@ -367,7 +371,7 @@ impl ImageLoader {
         uri: &str,
         data: Option<&ImageData>,
         max_pixels: u32,
-        cover: Option<(u32, u32)>,
+        cover: Option<Cover>,
         scale: f64,
         look: Look,
     ) -> Request {
@@ -801,13 +805,13 @@ pub(crate) struct Look {
     pub(crate) matrix: Option<[f32; 20]>,
 }
 
-/// How to decode: the longer side in pixels (0: natural), the pixel size
-/// of a `cover` view, the screen scale, the blur radius in pixels, a color
+/// How to decode: the longer side in pixels (0: natural), the view the
+/// image covers, the screen scale, the blur radius in pixels, a color
 /// matrix.
 #[derive(Clone, Copy)]
 struct Decoding {
     max_pixels: u32,
-    cover: Option<(u32, u32)>,
+    cover: Option<Cover>,
     scale: f64,
     blur: f64,
     matrix: Option<[f32; 20]>,
@@ -1169,14 +1173,70 @@ pub(crate) fn display_pixels(side: f64, display_scale: f64, zoom: f64) -> u32 {
     ((side * display_scale * zoom.max(1.0)).ceil() as u32).min(MAX_THUMBNAIL_SIDE)
 }
 
+/// A view an image covers (`objectFit: cover`), in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cover {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// Where the image sits in the view, when it is placed by fractions of
+    /// the free space only: the view then shows the same part of the image
+    /// at any size of its shape, and the decode keeps only that part
+    /// ([`visible_part`]). `None` for a position with lengths, which move
+    /// the image by points: the whole image is decoded.
+    pub(crate) crop: Option<ObjectPosition>,
+}
+
+impl Cover {
+    pub(crate) fn new(width: u32, height: u32, position: ObjectPosition) -> Self {
+        // Content of the box's own size sits at its origin unless a length
+        // moves it.
+        let one = Size {
+            width: Points(1.0),
+            height: Points(1.0),
+        };
+        let relative = position.place(one, one) == Point::default();
+        Self {
+            width,
+            height,
+            crop: relative.then_some(position),
+        }
+    }
+
+    /// A view whose decode keeps the whole image.
+    pub(crate) fn whole(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            crop: None,
+        }
+    }
+}
+
+/// Whether a decode cropped for `cover` no longer fits its view, now
+/// `width` × `height` pixels: a larger view, or one of another shape (by
+/// more than 1%), shows parts the crop does not hold. A smaller view of the
+/// same shape scales the crop down.
+pub(crate) fn crop_outdated(cover: Cover, (width, height): (u32, u32)) -> bool {
+    if cover.crop.is_none() || width == 0 || height == 0 || cover.width == 0 || cover.height == 0 {
+        return false;
+    }
+    let shape =
+        (f64::from(width) * f64::from(cover.height)) / (f64::from(height) * f64::from(cover.width));
+    width > cover.width + 1 || height > cover.height + 1 || (shape - 1.0).abs() > 0.01
+}
+
 /// The longer side to decode an image of `width` × `height` pixels at, for
-/// a view `long` pixels on its longer side. A `cover` view of that pixel
-/// size shows the image scaled until it fills both sides, so an image of
-/// another shape than the view (a tall screenshot in a wide card) needs a
-/// longer side past the view's to stay sharp. [`thumbnail_limit`] still
-/// bounds it by the image's own size and the decoded byte budget.
-fn decode_side(long: u32, cover: Option<(u32, u32)>, (width, height): (u32, u32)) -> u32 {
-    let Some((view_width, view_height)) = cover.filter(|_| long > 0 && width > 0 && height > 0)
+/// a view `long` pixels on its longer side. A `cover` view shows the image
+/// scaled until it fills both sides, so an image of another shape than the
+/// view (a tall screenshot in a wide card) needs a longer side past the
+/// view's to stay sharp. [`thumbnail_limit`] still bounds it by the image's
+/// own size and the decoded byte budget.
+fn decode_side(long: u32, cover: Option<Cover>, (width, height): (u32, u32)) -> u32 {
+    let Some(Cover {
+        width: view_width,
+        height: view_height,
+        ..
+    }) = cover.filter(|_| long > 0 && width > 0 && height > 0)
     else {
         return long;
     };
@@ -1184,6 +1244,105 @@ fn decode_side(long: u32, cover: Option<(u32, u32)>, (width, height): (u32, u32)
         (f64::from(view_width) / f64::from(width)).max(f64::from(view_height) / f64::from(height));
     let side = (f64::from(width.max(height)) * fill).ceil();
     (side.min(f64::from(MAX_THUMBNAIL_SIDE)) as u32).max(long)
+}
+
+/// The part of a decoded image of `width` × `height` pixels that its
+/// `cover` view shows, as `(x, y, width, height)` from the top left, placed
+/// as the view places it ([`ResizeMode::fit`]). `None` when the image is not
+/// cropped: its position has lengths ([`Cover::crop`]), it leaves a gap in
+/// the view (a fraction past 0–100%), or the view shows all of it.
+fn visible_part((width, height): (u32, u32), cover: Cover) -> Option<(u32, u32, u32, u32)> {
+    let position = cover.crop?;
+    if width == 0 || height == 0 || cover.width == 0 || cover.height == 0 {
+        return None;
+    }
+    let pixels = |w: u32, h: u32| Size {
+        width: Points(w as f32),
+        height: Points(h as f32),
+    };
+    let view = pixels(cover.width, cover.height);
+    let fitted = ResizeMode::Cover.fit(pixels(width, height), view, position);
+    let (x, y) = (f64::from(-fitted.origin.x.0), f64::from(-fitted.origin.y.0));
+    let (fitted_w, fitted_h) = (
+        f64::from(fitted.size.width.0),
+        f64::from(fitted.size.height.0),
+    );
+    let (view_w, view_h) = (f64::from(cover.width), f64::from(cover.height));
+    // Half a pixel of rounding either way.
+    if x < -0.5 || y < -0.5 || x + view_w > fitted_w + 0.5 || y + view_h > fitted_h + 0.5 {
+        return None;
+    }
+    // Image pixels per view pixel.
+    let k = f64::from(width) / fitted_w;
+    let clamp = |v: f64, max: u32| (v.round().max(0.0) as u32).min(max);
+    let (left, top) = (clamp(x * k, width), clamp(y * k, height));
+    let part_w = clamp(view_w * k, width - left).max(1);
+    let part_h = clamp(view_h * k, height - top).max(1);
+    (part_w < width || part_h < height).then_some((left, top, part_w, part_h))
+}
+
+/// `part` of `image` in a bitmap of its own: a crop
+/// (`CGImageCreateWithImageInRect`) keeps its source's pixels alive. Its own
+/// pixel format when a bitmap context draws it (wide color, high bit depth,
+/// premultiplied), else 8-bit premultiplied.
+fn copy_part(image: &CGImage, (x, y, w, h): (u32, u32, u32, u32)) -> Option<CFRetained<CGImage>> {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGColorSpaceModel,
+        CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    };
+    let rect = |x: u32, y: u32, w: u32, h: u32| {
+        CGRect::new(
+            CGPoint::new(f64::from(x) as CGFloat, f64::from(y) as CGFloat),
+            CGSize::new(f64::from(w) as CGFloat, f64::from(h) as CGFloat),
+        )
+    };
+    let part = CGImage::with_image_in_rect(Some(image), rect(x, y, w, h))?;
+    let own_space = CGImage::color_space(Some(image));
+    let rgb = own_space
+        .clone()
+        .filter(|s| CGColorSpace::model(Some(s)) == CGColorSpaceModel::RGB);
+    // SAFETY: a constant of CoreGraphics.
+    let srgb = || CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+    // Contexts draw premultiplied alpha only.
+    let info = CGImage::bitmap_info(Some(image)).0;
+    let alpha = match CGImageAlphaInfo(info & 0x1f) {
+        CGImageAlphaInfo::Last => CGImageAlphaInfo::PremultipliedLast,
+        CGImageAlphaInfo::First => CGImageAlphaInfo::PremultipliedFirst,
+        other => other,
+    };
+    let formats = [
+        (
+            CGImage::bits_per_component(Some(image)),
+            own_space,
+            (info & !0x1f) | alpha.0,
+        ),
+        (
+            8,
+            rgb.or_else(srgb),
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+        ),
+    ];
+    for (bits, space, info) in formats {
+        // SAFETY: CoreGraphics allocates the pixels (null data) of a
+        // context of these dimensions.
+        let Some(context) = (unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w as usize,
+                h as usize,
+                bits,
+                0,
+                space.as_deref(),
+                info,
+            )
+        }) else {
+            continue;
+        };
+        CGContext::draw_image(Some(&context), rect(0, 0, w, h), Some(&part));
+        return CGBitmapContextCreateImage(Some(&context));
+    }
+    None
 }
 
 /// Bounds the long edge by decoded byte budget, accounting for CoreGraphics
@@ -1319,12 +1478,21 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
                 true => crate::blur::filtered(&image, blur, matrix).unwrap_or(image),
                 false => image,
             };
+            let decoded = (
+                CGImage::width(Some(&image)) as u32,
+                CGImage::height(Some(&image)) as u32,
+            );
+            let decoded_long = decoded.0.max(decoded.1);
+            // Only the part the covering view shows is kept (blurred with
+            // its surroundings).
+            let image = match cover.and_then(|cover| visible_part(decoded, cover)) {
+                Some(part) => copy_part(&image, part).unwrap_or(image),
+                None => image,
+            };
             let cost = frame_cost(&image);
             if cost > DECODED_BYTES {
                 return None;
             }
-            let decoded_long =
-                CGImage::width(Some(&image)).max(CGImage::height(Some(&image))) as u32;
             Some((
                 UIImage::imageWithCGImage_scale_orientation(
                     &image,
@@ -1677,38 +1845,115 @@ mod tests {
         assert!(decoded.cost <= DECODED_BYTES);
     }
 
+    fn cover(width: u32, height: u32, position: ObjectPosition) -> Option<Cover> {
+        Some(Cover::new(width, height, position))
+    }
+
+    const TOP: ObjectPosition = ObjectPosition::new(
+        nsh_core::PositionAxis::CENTER,
+        nsh_core::PositionAxis::START,
+    );
+
     /// A tall screenshot covering a wide card is decoded wide enough to fill
     /// the card's width, not to the card's longer side (which left it a few
     /// pixels wide and enlarged several times); other modes keep the
     /// longer-side size.
     #[test]
     fn cover_decodes_a_tall_image_to_fill_a_wide_view() {
-        use nsh_core::canvas::render::ImageFormat;
-        use nsh_platform_apple::canvas_image::encode;
-
         // A 156 × 100 pt card at 3x: 468 × 300 px.
-        assert_eq!(decode_side(468, Some((468, 300)), (780, 5064)), 3039);
+        let card = cover(468, 300, ObjectPosition::CENTER);
+        assert_eq!(decode_side(468, card, (780, 5064)), 3039);
         assert_eq!(decode_side(468, None, (780, 5064)), 468);
         // The image's shape matches the view's: the longer side is enough.
-        assert_eq!(decode_side(468, Some((468, 300)), (1560, 1000)), 468);
+        assert_eq!(decode_side(468, card, (1560, 1000)), 468);
         // Bounded like any decode; unknown sizes keep the view's side.
-        assert_eq!(
-            decode_side(468, Some((468, 300)), (100, 90_000)),
-            MAX_THUMBNAIL_SIDE
-        );
-        assert_eq!(decode_side(468, Some((468, 300)), (0, 0)), 468);
-        assert_eq!(decode_side(0, Some((468, 300)), (780, 5064)), 0);
+        assert_eq!(decode_side(468, card, (100, 90_000)), MAX_THUMBNAIL_SIDE);
+        assert_eq!(decode_side(468, card, (0, 0)), 468);
+        assert_eq!(decode_side(0, card, (780, 5064)), 0);
+    }
 
-        let tall = encode(&solid_frame(780, 5064, 1.0), ImageFormat::Png).unwrap();
-        let tall = CFData::from_bytes(&tall);
-        let covering = Decoding {
-            cover: Some((468, 300)),
+    /// A covering decode keeps only the part of the image its view shows,
+    /// placed by `objectPosition` as the view places it, in a bitmap of its
+    /// own; a position with lengths, or one leaving a gap, keeps the whole
+    /// image.
+    #[test]
+    fn cover_keeps_only_the_part_its_view_shows() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::{bitmap_context, encode};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext};
+
+        let card = |position| Cover::new(468, 300, position);
+        assert_eq!(
+            visible_part((468, 3039), card(ObjectPosition::CENTER)),
+            Some((0, 1370, 468, 300))
+        );
+        assert_eq!(visible_part((468, 3039), card(TOP)), Some((0, 0, 468, 300)));
+        // Twice the view's pixels, the same shape: nothing to crop.
+        assert_eq!(visible_part((936, 600), card(ObjectPosition::CENTER)), None);
+        let moved = card(ObjectPosition::parse("10px top").unwrap());
+        assert_eq!(moved.crop, None);
+        assert_eq!(visible_part((468, 3039), moved), None);
+        let gap = card(ObjectPosition::parse("50% 150%").unwrap());
+        assert!(gap.crop.is_some());
+        assert_eq!(visible_part((468, 3039), gap), None);
+
+        // A 780 × 5064 screenshot, red above blue.
+        let context = bitmap_context(780, 5064).unwrap();
+        CGContext::set_rgb_fill_color(Some(&context), 1.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(
+            Some(&context),
+            CGRect::new(CGPoint::ZERO, CGSize::new(780.0, 5064.0)),
+        );
+        CGContext::set_rgb_fill_color(Some(&context), 0.0, 0.0, 1.0, 1.0);
+        CGContext::fill_rect(
+            Some(&context),
+            CGRect::new(CGPoint::ZERO, CGSize::new(780.0, 2532.0)),
+        );
+        let tall = CGBitmapContextCreateImage(Some(&context)).unwrap();
+        let tall = CFData::from_bytes(&encode(&tall, ImageFormat::Png).unwrap());
+        let covering = |position| Decoding {
+            cover: cover(468, 300, position),
             ..decoding(468, 3.0)
         };
-        let filled = cg(&decode(&tall, covering).unwrap());
-        assert!(CGImage::width(Some(&filled)) >= 468);
+        let top = decode(&tall, covering(TOP)).unwrap();
+        let image = cg(&top);
+        assert_eq!(
+            (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
+            (468, 300)
+        );
+        assert_eq!(pixel(&image, 0, 0), [255, 0, 0, 255]);
+        assert!(top.cost <= (468 * 4usize).next_multiple_of(64) * 300);
+        assert!(top.cost <= frame_cost(&image));
+        // The source's size, for `onLoad`.
+        assert_eq!((top.width, top.height), (780, 5064));
+        let bottom =
+            cg(&decode(&tall, covering(ObjectPosition::parse("bottom").unwrap())).unwrap());
+        assert_eq!(pixel(&bottom, 0, 299), [0, 0, 255, 255]);
+        let whole =
+            cg(&decode(&tall, covering(ObjectPosition::parse("10px top").unwrap())).unwrap());
+        assert_eq!(
+            (CGImage::width(Some(&whole)), CGImage::height(Some(&whole))),
+            (468, 3039)
+        );
         let contained = cg(&decode(&tall, decoding(468, 3.0)).unwrap());
         assert_eq!(CGImage::height(Some(&contained)), 468);
+
+        // A view of another shape, or a larger one, needs another crop.
+        let shown = card(TOP);
+        assert!(!crop_outdated(shown, (468, 300)));
+        assert!(!crop_outdated(shown, (234, 150)));
+        assert!(crop_outdated(shown, (468, 400)));
+        assert!(crop_outdated(shown, (936, 600)));
+        assert!(!crop_outdated(moved, (468, 400)));
+
+        // Each position is an image of its own.
+        let key = |cover| ImageLoader::key("a.png", 468, cover, Look::default());
+        assert_ne!(
+            key(cover(468, 300, TOP)),
+            key(cover(468, 300, ObjectPosition::CENTER))
+        );
+        assert_eq!(key(Some(moved)), "468@c468x300@a.png");
     }
 
     #[test]

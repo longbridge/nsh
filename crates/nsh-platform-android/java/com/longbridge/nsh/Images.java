@@ -2,6 +2,8 @@ package com.longbridge.nsh;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
+import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.LruCache;
@@ -183,16 +185,16 @@ final class Images {
     private static final class Inflight {
         final String key;
         final String uri;
-        final int maxPx, coverWidth, coverHeight, blurPx;
+        final int maxPx, blurPx;
+        final CoverDecode.Box cover;
         boolean cacheable;
         final List<Callback> waiters = new ArrayList<>();
 
-        Inflight(String key, String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean cacheable) {
+        Inflight(String key, String uri, int maxPx, CoverDecode.Box cover, int blurPx, boolean cacheable) {
             this.key = key;
             this.uri = uri;
             this.maxPx = maxPx;
-            this.coverWidth = coverWidth;
-            this.coverHeight = coverHeight;
+            this.cover = cover;
             this.blurPx = blurPx;
             this.cacheable = cacheable;
         }
@@ -246,8 +248,8 @@ final class Images {
      */
     static final int UNSIZED = -1;
 
-    static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
-        String size = coverWidth > 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
+    static String key(String uri, int maxPx, CoverDecode.Box cover, int blurPx) {
+        String size = cover != null ? maxPx + cover.key() : String.valueOf(maxPx);
         return blurPx > 0 ? size + "@" + blurPx + "@" + uri : size + "@" + uri;
     }
 
@@ -257,19 +259,20 @@ final class Images {
      * Animated images are not cached (each view plays its own).
      */
     Image request(String uri, int maxPx, int blurPx, Callback callback) {
-        return request(uri, maxPx, 0, 0, blurPx, true, callback);
+        return request(uri, maxPx, null, blurPx, true, callback);
     }
 
     Image request(String uri, int maxPx, int blurPx, boolean cacheable, Callback callback) {
-        return request(uri, maxPx, 0, 0, blurPx, cacheable, callback);
+        return request(uri, maxPx, null, blurPx, cacheable, callback);
     }
 
     /**
-     * As {@link #request(String, int, int, boolean, Callback)}, for a view {@code coverWidth} × {@code coverHeight}
-     * pixels that the image covers (both 0: it does not): decoded large enough to fill it ({@link CoverDecode#side}).
+     * As {@link #request(String, int, int, boolean, Callback)}, for a view the image covers ({@code cover}; null: it
+     * does not): decoded large enough to fill it ({@link CoverDecode#side}) and cropped to the part it shows
+     * ({@link CoverDecode#visiblePart}).
      */
-    Image request(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean cacheable, Callback callback) {
-        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx);
+    Image request(String uri, int maxPx, CoverDecode.Box cover, int blurPx, boolean cacheable, Callback callback) {
+        String key = key(uri, maxPx, cover, blurPx);
         if (cacheable) {
             Image cached = Native.cachedImage(key);
             if (cached != null) return cached;
@@ -280,7 +283,7 @@ final class Images {
             existing.waiters.add(callback);
             return null;
         }
-        Inflight request = new Inflight(key, uri, maxPx, coverWidth, coverHeight, blurPx, cacheable);
+        Inflight request = new Inflight(key, uri, maxPx, cover, blurPx, cacheable);
         request.waiters.add(callback);
         inflight.put(key, request);
         fetch(uri, request, null);
@@ -368,14 +371,14 @@ final class Images {
         boolean unsized = request.maxPx == UNSIZED;
         int svgPx = unsized ? 0 : request.maxPx, blurPx = request.blurPx;
         int maxPx = unsized ? displayPx() : request.maxPx;
-        int coverWidth = unsized ? 0 : request.coverWidth, coverHeight = unsized ? 0 : request.coverHeight;
+        CoverDecode.Box cover = unsized ? null : request.cover;
         POOL.submit(() -> {
             Image image = null;
             String error = null;
             try {
                 image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx) : null;
-                if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx, coverWidth, coverHeight);
-                if (image == null) image = decode(bytes, maxPx, coverWidth, coverHeight, blurPx);
+                if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx, cover);
+                if (image == null) image = decode(bytes, maxPx, cover, blurPx);
                 if (image == null) error = "cannot decode " + uri;
             } catch (Exception | OutOfMemoryError e) {
                 error = String.valueOf(e);
@@ -460,7 +463,7 @@ final class Images {
      * An animated drawable, downsampled like bitmaps: GIFs below API 30 from
      * a Movie, the rest from API 28 (null before it: the first frame shows).
      */
-    private static Image decodeAnimated(byte[] bytes, int maxPx, int coverWidth, int coverHeight)
+    private static Image decodeAnimated(byte[] bytes, int maxPx, CoverDecode.Box cover)
             throws java.io.IOException {
         // Android 9 aborts on a GIF played as an AnimatedImageDrawable (docs/dev/pitfalls.md, "Android 9, GIFs"):
         // a Movie decodes on the thread that draws it, so a GIF below API 30 is played from a movie of its own.
@@ -477,9 +480,15 @@ final class Images {
         android.graphics.drawable.Drawable d = android.graphics.ImageDecoder.decodeDrawable(source, (decoder, info, src) -> {
             size[0] = info.getSize().getWidth();
             size[1] = info.getSize().getHeight();
-            int[] exact = CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight);
-            if (exact != null) decoder.setTargetSize(exact[0], exact[1]);
-            else decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, coverWidth, coverHeight));
+            int[] exact = CoverDecode.size(size[0], size[1], maxPx, cover);
+            if (exact != null) {
+                decoder.setTargetSize(exact[0], exact[1]);
+                // Only the part the covering view shows, in the scaled image's pixels.
+                int[] part = CoverDecode.visiblePart(exact[0], exact[1], cover);
+                if (part != null) decoder.setCrop(new Rect(part[0], part[1], part[0] + part[2], part[1] + part[3]));
+            } else {
+                decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, cover));
+            }
         });
         return d instanceof android.graphics.drawable.AnimatedImageDrawable ? new Image(d, size[0], size[1]) : null;
     }
@@ -602,12 +611,12 @@ final class Images {
 
     /** `callback` no longer wants `uri`; cancels the load if nobody does. */
     void cancel(String uri, int maxPx, int blurPx, Callback callback) {
-        cancel(uri, maxPx, 0, 0, blurPx, callback);
+        cancel(uri, maxPx, null, blurPx, callback);
     }
 
     /** As {@link #cancel(String, int, int, Callback)}, for a load requested for a covering view. */
-    void cancel(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, Callback callback) {
-        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx);
+    void cancel(String uri, int maxPx, CoverDecode.Box cover, int blurPx, Callback callback) {
+        String key = key(uri, maxPx, cover, blurPx);
         Inflight request = inflight.get(key);
         if (request == null) return;
         request.waiters.remove(callback);
@@ -805,22 +814,69 @@ final class Images {
         return Math.max(1, Math.max(metrics.widthPixels, metrics.heightPixels));
     }
 
-    private static Image decode(byte[] bytes, int maxPx, int coverWidth, int coverHeight, int blurPx) {
+    private static Image decode(byte[] bytes, int maxPx, CoverDecode.Box cover, int blurPx) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        int width = bounds.outWidth, height = bounds.outHeight;
+        // A covering image keeps only the part its view shows, decoded alone (a blurred one below: blurred with its
+        // surroundings first).
+        int[] part = blurPx > 0 ? null : CoverDecode.visiblePart(width, height, cover);
+        if (part != null) {
+            Bitmap shown = decodePart(bytes, part, cover);
+            if (shown != null) return new Image(shown, width, height);
+        }
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = CoverDecode.sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        options.inSampleSize = CoverDecode.sample(width, height, maxPx, cover);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
         // A covering decode, past the view's longer side, is scaled from its power-of-two sample to the size it needs.
-        int[] exact = CoverDecode.size(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        int[] exact = CoverDecode.size(width, height, maxPx, cover);
         if (exact != null && exact[0] < bitmap.getWidth() && exact[1] < bitmap.getHeight()) {
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, exact[0], exact[1], true);
-            if (scaled != bitmap) bitmap.recycle();
-            bitmap = scaled;
+            bitmap = replace(bitmap, Bitmap.createScaledBitmap(bitmap, exact[0], exact[1], true));
         }
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
-        return new Image(bitmap, bounds.outWidth, bounds.outHeight);
+        // A copy of the part its view shows: a format without a region decoder, or a blurred image.
+        int[] shown = CoverDecode.visiblePart(bitmap.getWidth(), bitmap.getHeight(), cover);
+        if (shown != null) bitmap = replace(bitmap, Bitmap.createBitmap(bitmap, shown[0], shown[1], shown[2], shown[3]));
+        return new Image(bitmap, width, height);
+    }
+
+    /** {@code next}, made from {@code bitmap}, which nothing else holds yet. */
+    private static Bitmap replace(Bitmap bitmap, Bitmap next) {
+        if (next != bitmap) bitmap.recycle();
+        return next;
+    }
+
+    /**
+     * {@code part} ({@link CoverDecode#visiblePart}) of an image decoded alone, sampled and scaled to its view's
+     * pixels ({@link CoverDecode#partSize}). Null for a format {@link BitmapRegionDecoder} cannot read.
+     */
+    @SuppressWarnings("deprecation")
+    private static Bitmap decodePart(byte[] bytes, int[] part, CoverDecode.Box cover) {
+        BitmapRegionDecoder decoder;
+        try {
+            decoder = android.os.Build.VERSION.SDK_INT >= 31
+                    ? BitmapRegionDecoder.newInstance(bytes, 0, bytes.length)
+                    : BitmapRegionDecoder.newInstance(bytes, 0, bytes.length, false);
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
+        if (decoder == null) return null;
+        try {
+            int[] size = CoverDecode.partSize(part, cover);
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = CoverDecode.partSample(part, size);
+            Bitmap bitmap = decoder.decodeRegion(new Rect(part[0], part[1], part[0] + part[2], part[1] + part[3]), options);
+            if (bitmap == null) return null;
+            if (size[0] < bitmap.getWidth() && size[1] < bitmap.getHeight()) {
+                bitmap = replace(bitmap, Bitmap.createScaledBitmap(bitmap, size[0], size[1], true));
+            }
+            return bitmap;
+        } catch (RuntimeException e) {
+            return null;
+        } finally {
+            decoder.recycle();
+        }
     }
 }

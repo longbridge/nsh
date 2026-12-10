@@ -251,10 +251,11 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         int maxPx = Math.max(getWidth(), getHeight());
         if (maxPx <= 0) return;
         String uri = posterSource;
-        // A cropped poster fills the view, so it decodes for the view's shape (`CoverDecode.side`).
+        // A covering poster fills the view, so it decodes for the view's shape (`CoverDecode.side`). It is not
+        // cropped: the poster does not load again when the video's shape changes.
         boolean cover = resizeMode == 0;
-        int coverWidth = cover ? getWidth() : 0, coverHeight = cover ? getHeight() : 0;
-        Images.Image cached = mounter.images.request(uri, maxPx, coverWidth, coverHeight, 0, true, (image, error) -> {
+        CoverDecode.Box box = cover ? CoverDecode.Box.whole(getWidth(), getHeight()) : null;
+        Images.Image cached = mounter.images.request(uri, maxPx, box, 0, true, (image, error) -> {
             if (!posterVisible || !Objects.equals(uri, posterSource) || image == null) return;
             setPoster(image);
         });

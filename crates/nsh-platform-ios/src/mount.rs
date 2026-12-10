@@ -648,6 +648,10 @@ struct Slot {
     image_key: Option<String>,
     /// Long edge in pixels of the latest requested image decode (0: natural).
     image_pixels: u32,
+    /// The view the latest requested decode covers, cropped to what it
+    /// shows ([`crate::image::Cover`]): another shape or position decodes
+    /// again.
+    image_cover: Option<crate::image::Cover>,
     /// Whether re-decoding at a larger pixel size can produce sharper pixels.
     image_can_sharpen: bool,
     /// Placeholder, blur and fade of the image.
@@ -720,6 +724,7 @@ impl Slot {
             image: None,
             image_key: None,
             image_pixels: 0,
+            image_cover: None,
             image_can_sharpen: false,
             image_options: nsh_core::ImageOptions::default(),
             placeholder_key: None,
@@ -1798,6 +1803,9 @@ impl Mounter {
                     self.layout_shader(id);
                 }
                 self.layout_gpu(id);
+                if self.cover_outdated(id) {
+                    self.refresh_cover(id);
+                }
             }
             MountItem::TrackStates { id, states } => self.track_states(id, states),
             MountItem::Overflow { id, extent } => {
@@ -3789,8 +3797,13 @@ impl Mounter {
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
         let same_look = s.image_options.placeholder == options.placeholder
             && s.image_options.blur_radius == options.blur_radius;
+        let moved = s.image_options.position != options.position;
         s.image_options = options;
         if same_source && same_look {
+            // A covering decode is cropped where its position put it.
+            if moved && s.image_cover.is_some() {
+                self.refresh_cover(id);
+            }
             return;
         }
         s.decor.set_image(None, 0.0);
@@ -3860,6 +3873,34 @@ impl Mounter {
         self.start_image_loads();
     }
 
+    /// Whether covering image `id` was cropped for another view than its
+    /// bounds now make ([`crate::image::crop_outdated`]).
+    fn cover_outdated(&self, id: NodeId) -> bool {
+        let Some(s) = self.slot(id) else {
+            return false;
+        };
+        let (Native::Image(view), Some(cover)) = (&s.native, s.image_cover) else {
+            return false;
+        };
+        let size = view.bounds().size;
+        let pixels = |side| crate::image::display_pixels(side, self.image_scale, 1.0);
+        crate::image::crop_outdated(cover, (pixels(size.width), pixels(size.height)))
+    }
+
+    /// Decodes covering image `id` again for its view's shape and
+    /// position; the image shown stays until the new one replaces it.
+    fn refresh_cover(&mut self, id: NodeId) {
+        let Some(s) = self.slot_mut(id) else { return };
+        s.image_cover = None;
+        let keys = [s.image_key.take(), s.placeholder_key.take()];
+        for key in keys.into_iter().flatten() {
+            self.images.cancel(id, &key);
+        }
+        if !self.pending_images.contains(&id) {
+            self.pending_images.push(id);
+        }
+    }
+
     /// Sharpen inline images from their existing encoded bytes. Don't refetch
     /// a remote URI on pinch, or replace a larger image when zooming back out.
     fn queue_sharper_image(&mut self, id: NodeId) -> bool {
@@ -3923,11 +3964,12 @@ impl Mounter {
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
             // `cover` fills the view: an image of another shape decodes
-            // past its longer side.
+            // past its longer side, then keeps what the view shows.
             let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
-                (
+                crate::image::Cover::new(
                     crate::image::display_pixels(size.width, scale, zoom),
                     crate::image::display_pixels(size.height, scale, zoom),
+                    s.image_options.position,
                 )
             });
             let first_load = !s.image_shown;
@@ -3951,6 +3993,7 @@ impl Mounter {
             if let Some((uri, data)) = source {
                 if let Some(s) = self.slot_mut(id) {
                     s.image_pixels = max_pixels;
+                    s.image_cover = cover;
                 }
                 match self
                     .images
@@ -5848,9 +5891,11 @@ impl Mounter {
         };
         let scale = self.display_scale();
         let max_pixels = (size.width.max(size.height) * scale).ceil() as u32;
-        // A covering poster fills the video, as a covering image does.
+        // A covering poster fills the video, as a covering image does. It
+        // is not cropped: the poster is not decoded again when the video's
+        // shape changes.
         let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
-            (
+            crate::image::Cover::whole(
                 crate::image::display_pixels(size.width, scale, 1.0),
                 crate::image::display_pixels(size.height, scale, 1.0),
             )
