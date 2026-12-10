@@ -53949,14 +53949,46 @@ mod built_in_scrollbars {
         });
         let cells = sticky.expect("the bar is pinned");
         assert_eq!(cells.len(), 1);
-        assert_eq!((cells[0].cell, cells[0].start), (bar, Points(0.0)));
-        assert!(cells[0].end.0 > 1000.0, "across all of the content");
+        assert_eq!(cells[0].cell, bar);
+        assert_eq!((cells[0].start, cells[0].end), (Points::ZERO, Points::ZERO));
+        assert_eq!(cells[0].offset, None);
+        assert!(cells[0].pinned, "the bar anchors to the viewport");
         // Out of the content's layout: the content size is the child's.
         let content = batch.items.iter().rev().find_map(|i| match i {
             MountItem::ScrollContent { id: 2, size, .. } => Some(*size),
             _ => None,
         });
         assert_eq!(content, Some(size_pt(300.0, 1000.0)));
+    }
+
+    #[test]
+    fn a_zoomable_scroll_view_keeps_its_platform_indicator() {
+        let (mut c, _) = scroll_view(true, None);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(ScrollProp::MaxZoom(2.0)),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(indicator(&batch), Some(true));
+        let sticky = batch.items.iter().find_map(|i| match i {
+            MountItem::StickyCells { id: 2, cells } => Some(cells.clone()),
+            _ => None,
+        });
+        assert_eq!(sticky, Some(vec![]));
+
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(ScrollProp::MaxZoom(1.0)),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(indicator(&batch), Some(false));
+        assert!(bars_in(&batch).len() == 1);
     }
 
     #[test]

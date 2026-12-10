@@ -340,6 +340,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(c.cell as i32);
                     e.float(c.start.0);
                     e.float(c.end.0);
+                    e.bool(c.pinned);
                 }
                 // Animated offsets are the UI thread's graph's (`animation.rs`).
                 e.animation.push(MountItem::StickyCells { id, cells });
