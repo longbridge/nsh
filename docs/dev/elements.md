@@ -377,6 +377,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   right-to-left horizontal lists (scaleX −1). The answer settles the promise from the core's events
   (`JsEvent::Reply`), like a module call's (`nsh-js` `components.rs`). There is no `measureInWindow`: the root view is the window for a full-screen surface, and
   an embedding app knows where it put the surface.
+- **`onPagePosition`** (`EventKind::PagePosition`, Rust `Interactive::on_page_position`) tells a view its
+  `pagePosition`, as `Core::measure` gives it, whenever it changed. The core keeps the views listening with the
+  position each was last told (`Core::page_watchers`); the pass (`Core::report_page_positions`) runs once per commit,
+  after followers, scroll bars and overlays are placed, when the commit laid out or a frame (`set_frame`, culled
+  frames) or a scroll report changed since. Nothing runs while no view listens: the pass returns at once and the
+  frame and scroll paths note nothing. A view out of the tree is told nothing and is told again once back.
 - **Touch** (React Native semantics): the `pointerEvents` style key (`none` inherited as CSS's, `box-none` / `box-only`
   React Native's, for the view alone), `hitSlop`, `delayLongPress`, `android={{ ripple }}`
   (`{ color, borderless, radius, foreground }`, Android only); press-in waits ~130ms inside scroll views; only the innermost

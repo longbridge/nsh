@@ -284,6 +284,7 @@ events! {
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
     Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
+    PagePosition = "onPagePosition": "The view's top left corner moved in its root view, as `measure()` gives it: by its own layout, an ancestor's, a scroll or a resize (payload: `pagePosition`; raised by the core after layout, for the views listening only).",
 }
 
 /// What an input holds, for the system's autofill and suggestions

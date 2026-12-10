@@ -551,6 +551,7 @@ view().on_press(open_page).child(
 | Prop | Rust | Type | Description |
 |---|---|---|---|
 | `onLayout` | `.on_layout(\|frame: &Bounds<Points>\| ..)` | `(e: { bounds: Bounds }) => void` | `bounds` is the view's frame relative to its parent, `{ origin, size }`, after each layout that changes it. |
+| `onPagePosition` | `.on_page_position(\|p: &Point<Points>\| ..)` | `(e: { pagePosition: Point }) => void` | `pagePosition` is the view's top left corner in the root view, as `measure()` gives it, after each layout, scroll or resize that moves it, including a move of an ancestor that `onLayout` does not report. Only views that listen are measured. |
 | `ref` | `.element_ref(&handle)` | `ViewRef \| (node: ViewRef) => void` | The element's ref (see [ref methods](#ref-methods)): `ViewRef`, or the element's own type over it. `ref={el}` assigns a variable, `ref={fn}` calls a function. |
 | `nativeID` | `.native_id(id)` | `string` | Names the view for others, e.g. the `InputAccessoryView` an input refers to. |
 | `testID` | `.test_id(id)` | `string` | An identifier for UI tests (on Android, the view's resource id). |

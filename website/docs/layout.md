@@ -231,6 +231,20 @@ view()
 
 The frame is in points: `Bounds<Points>` in Rust, `{ bounds }` in TSX, a `Bounds` (`{ origin: { x, y }, size: { width, height } }`). For the whole surface, read `window()` in Rust or `windowSize()` from [`nsh`](../modules/nsh.md#device) in TSX; both follow rotation and resizing, and a style that reads them changes with the surface. On the desktops the host is invisible: a window's own size is its `WindowRef.state()?.contentBounds` (Rust `WindowRef::state()`), which follows that window's resizes:
 
+`onLayout` reports a move in the parent only: a view whose ancestor moves, or whose scroll view scrolls, keeps its frame and hears nothing. `onPagePosition` (`.on_page_position(..)`) reports the view's top left corner in the root view, the `pagePosition` of [`measure()`](./touch-and-gestures.md), after each layout, scroll or resize that moves it, whatever moved it. It is told after the layout the turn runs anyway, and never makes one; transforms do not count, as for `measure()`. Only the views that listen are measured:
+
+```tsx tabs
+const top = signal(0);
+
+<View onPagePosition={({ pagePosition }) => top.set(pagePosition.y)} />
+```
+
+```rust tabs
+let top = signal(0.0_f32);
+
+view().on_page_position(move |p: &Point<Points>| top.set(p.y.0))
+```
+
 ```tsx tabs
 import { View } from "nsh";
 import { windowSize } from "nsh";

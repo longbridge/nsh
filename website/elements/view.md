@@ -183,6 +183,7 @@ view()
 | `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
+| `onPagePosition` | `.on_page_position` | `{ pagePosition }` (`Point<Points>`) | The top left corner moved in the root view, as `measure()` gives it: by the view's own layout or an ancestor's, a scroll of the scroll views and lists around it, or a resize. Told after the layout that moves it, never forcing one; transforms do not count. |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | A drag bound with `pan` started / ended; `cancelled` is true when the system cancels it. |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | A pinch bound with `pinch` started / ended. |
 | `onRotationStart` / `onRotationEnd` | `.on_rotation_start` / `.on_rotation_end` | `{ rotation, velocity }` | A rotation bound with `rotation` started / ended. |

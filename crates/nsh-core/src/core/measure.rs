@@ -616,6 +616,46 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// View `key` listens to `onPagePosition` (`on`), or no longer does.
+    /// Listening, it is told where it is after the next commit's layout.
+    pub(super) fn watch_page_position(&mut self, key: Key, on: bool) {
+        self.page_watchers.retain(|&(k, _)| k != key);
+        if on {
+            self.page_watchers.push((key, None));
+            self.page_moved = true;
+        }
+    }
+
+    /// Tells the views listening to `onPagePosition` whose page position
+    /// ([`Measurement::page`], what `measure()` gives) changed since they
+    /// were last told, after a layout (`relayout`) or once a frame or a
+    /// scroll offset changed. Nothing runs while no view listens: the pass
+    /// returns at once, and `set_frame` and scroll reports note nothing.
+    /// A view out of the tree or not laid out is told nothing, and is told
+    /// again once it is back.
+    pub(super) fn report_page_positions(&mut self, relayout: bool) {
+        if self.page_watchers.is_empty() || !(relayout || self.page_moved) {
+            return;
+        }
+        self.page_moved = false;
+        for i in 0..self.page_watchers.len() {
+            let (key, told) = self.page_watchers[i];
+            let id = self.nodes[key as usize].id;
+            let page = self.measure(id).map(|m| m.page);
+            if page == told {
+                continue;
+            }
+            self.page_watchers[i].1 = page;
+            if let Some(page) = page {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    crate::EventKind::PagePosition,
+                    EventPayload::Map(vec![("pagePosition", PayloadValue::Point(page))]),
+                ));
+            }
+        }
+    }
+
     /// Inline attachments get their positions from their text's final layout.
     /// A reveal must make a culled text first, as other commands make their view,
     /// so its attachment can be measured before reveal expands into scrolls.

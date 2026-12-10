@@ -1953,6 +1953,12 @@ pub struct Core<M: TextEngine> {
     sticky_changed: bool,
     /// Views whose frame follows an element's ([`Core::place_followers`]).
     followers: Vec<Key>,
+    /// Views listening to `onPagePosition`, each with the page position it
+    /// was last told ([`Core::report_page_positions`]).
+    page_watchers: Vec<(Key, Option<Point<Points>>)>,
+    /// A frame or a scroll offset changed since they were told, while
+    /// there are some.
+    page_moved: bool,
     /// The shared elements released and keyed in this commit (`shared.rs`).
     shared: shared::SharedElements,
     /// Views naming other elements for assistive technologies
@@ -2448,6 +2454,8 @@ impl<M: TextEngine> Core<M> {
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
+            page_watchers: Vec::new(),
+            page_moved: false,
             shared: shared::SharedElements::default(),
             relators: relations::Relators::default(),
             follow_changed: false,
@@ -3087,6 +3095,7 @@ impl<M: TextEngine> Core<M> {
         // Views that follow an element in what it scrolls go with it
         // (`follow.rs`).
         self.follow_changed |= moved && !self.followers.is_empty();
+        self.page_moved |= moved && !self.page_watchers.is_empty();
         // A link's hint placed where the pointer came over it would be left
         // behind by the content (`Core::overlay_scrolled`).
         if moved && !self.overlays.is_empty() {
@@ -3799,6 +3808,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
+                }
+                if event == EventKind::PagePosition && enabled != before.contains(event) {
+                    self.watch_page_position(key, enabled);
                 }
                 let node = &self.nodes[key as usize];
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
@@ -4802,6 +4814,8 @@ impl<M: TextEngine> Core<M> {
         self.sync_orientations();
         // Each window's attributes, once per commit.
         self.flush_windows();
+        // Once every frame and offset of the commit is known.
+        self.report_page_positions(relayout);
         // The components' measurements, with this commit's layout as JS's.
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
@@ -10068,6 +10082,9 @@ impl<M: TextEngine> Core<M> {
         if node.rare().follow.is_some() {
             self.release_follower(key);
         }
+        if node.events.contains(EventKind::PagePosition) {
+            self.watch_page_position(key, false);
+        }
         if node.positional.has(Positional::CHILDREN) {
             self.positional_parents.remove(&key);
         }
@@ -14264,8 +14281,9 @@ impl<M: TextEngine> Core<M> {
             }
             self.cull_epoch += 1;
             self.note_resized(key, resized);
-            // What views follow may have moved.
+            // What views follow may have moved, and the views in it.
             self.follow_changed |= !self.followers.is_empty();
+            self.page_moved |= !self.page_watchers.is_empty();
             let node = &self.nodes[key as usize];
             let (id, is_text) = (node.id, node.kind == Kind::Text);
             if node.events.contains(EventKind::Layout) {

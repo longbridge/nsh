@@ -49,6 +49,7 @@ mod net;
 mod notifications;
 mod open_url;
 mod package;
+mod page_position;
 mod parity;
 mod platform;
 mod process;

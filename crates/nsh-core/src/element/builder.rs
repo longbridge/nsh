@@ -14,7 +14,7 @@ use crate::{
     ContextMenuEvent, EdgeInsets, EventKind, EventPayload, Hsla, ImageSource, KeyCapture, KeyEvent,
     ListContentStyle, LiveRegion, MouseEvent, NativeProp, NodeId, PanActivation, PinchEvent,
     PointerEvents, Points, PressEvent, Prop, Size, Tag, TouchEvent, WheelEvent,
-    geometry::{Axis, DevicePixels, Radians},
+    geometry::{Axis, DevicePixels, Point, Radians},
     style::Color,
 };
 
@@ -2209,6 +2209,18 @@ pub trait Interactive: Element {
         self.on(
             EventKind::Layout,
             events::typed(listener.into_listener(), events::layout),
+        )
+    }
+
+    /// Its top left corner moved in its root view (the surface, or its
+    /// modal), as [`super::ElementRef::measure`] gives it (`page`): by its own
+    /// layout or an ancestor's, a scroll of the scroll views and lists
+    /// around it, or a resize. Told after the layout that moves it, never
+    /// forcing one; transforms do not count, as for `measure`.
+    fn on_page_position<M>(self, listener: impl IntoListener<Point<Points>, M>) -> Self {
+        self.on(
+            EventKind::PagePosition,
+            events::typed(listener.into_listener(), events::page_point),
         )
     }
 

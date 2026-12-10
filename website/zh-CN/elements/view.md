@@ -165,6 +165,7 @@ view()
 | `onFileDragLeave` | `.on_file_drag_leave` | 无 | 本地文件或网页链接离开当前拖放目标。 |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
 | `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。 |
+| `onPagePosition` | `.on_page_position` | `{ pagePosition }`（`Point<Points>`） | 左上角在根视图中的位置（即 `measure()` 给出的 `pagePosition`）发生变化：视图自身或祖先的布局、外层滚动视图与列表的滚动、尺寸变化都会引起。在移动它的那次布局之后报告，不会触发额外布局；不计 transform。 |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | 通过 `pan` 绑定的拖动开始 / 结束；系统取消时 `cancelled` 为 true。 |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | 通过 `pinch` 绑定的捏合开始 / 结束。 |
 | `onRotationStart` / `onRotationEnd` | `.on_rotation_start` / `.on_rotation_end` | `{ rotation, velocity }` | 通过 `rotation` 绑定的旋转开始 / 结束。 |

@@ -870,6 +870,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "(e: { bounds: Bounds }) => void",
         "The frame changed: its bounds in the parent.",
     ),
+    (
+        EventKind::PagePosition,
+        on::ALL,
+        "(e: { pagePosition: Point }) => void",
+        "Its top left corner moved in the root view (the surface, or its dialog), as `measure()` gives it: by its own layout or an ancestor's, a scroll of the scroll views and lists around it, or a resize. Told after the layout that moves it, never forcing one; transforms do not count, as for `measure()`. `onLayout` tells only a move in the parent.",
+    ),
     (EventKind::PanStart, on::ALL, "(e: PanEvent) => void", ""),
     (
         EventKind::PanEnd,

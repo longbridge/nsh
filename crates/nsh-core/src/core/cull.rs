@@ -298,6 +298,7 @@ impl<M: TextEngine> Core<M> {
             let has_fractions = node.view_style.transform.has_fractions();
             node.frame = frame;
             self.cull_epoch += 1;
+            self.page_moved |= !self.page_watchers.is_empty();
             if node.events.contains(EventKind::Layout) {
                 self.events.push(crate::element::JsEvent::Event(
                     node.id,

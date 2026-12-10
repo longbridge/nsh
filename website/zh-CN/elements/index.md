@@ -446,6 +446,7 @@ view().on_press(open_page).child(
 | 属性 | Rust | 类型 | 说明 |
 |---|---|---|---|
 | `onLayout` | `.on_layout(\|frame: &Bounds<Points>\| ..)` | `(e: { bounds: Bounds }) => void` | 每次布局改变视图位置尺寸后，`bounds` 给出相对父视图的 frame `{ origin, size }`。 |
+| `onPagePosition` | `.on_page_position(\|p: &Point<Points>\| ..)` | `(e: { pagePosition: Point }) => void` | 每次布局、滚动或尺寸变化使视图移动后，`pagePosition` 给出它的左上角在根视图中的位置（与 `measure()` 一致），包括 `onLayout` 不报告的祖先移动。只测量挂了处理函数的视图。 |
 | `ref` | `.element_ref(&handle)` | `ViewRef \| (node: ViewRef) => void` | 元素的 ref（参见 [ref 方法](#ref-方法)）：`ViewRef`，或元素自己基于它的类型。`ref={el}` 赋值给变量，`ref={fn}` 调用函数。 |
 | `nativeID` | `.native_id(id)` | `string` | 为视图命名，供其他元素引用，例如输入框引用的 `InputAccessoryView`。 |
 | `testID` | `.test_id(id)` | `string` | UI 测试使用的标识（在 Android 上是视图的 resource id）。 |

@@ -19731,6 +19731,63 @@ mod components {
         assert!(shown.iter().any(|t| t == "given width 320"), "{shown:?}");
     }
 
+    /// A view 20 high in a wrapper, under a bar whose press makes it
+    /// taller: the wrapper moves, the view stays where it is in it.
+    #[component]
+    fn PagePlaced() -> impl IntoElement {
+        let tall = signal(false);
+        let y = signal(-1.0_f32);
+        let layouts = signal(0_u32);
+        view()
+            .child(
+                view()
+                    .h(move || px(if tall.get() { 50.0 } else { 10.0 }))
+                    .on_press(move || tall.set(true)),
+            )
+            .child(
+                view().child(
+                    view()
+                        .h(px(20.0))
+                        .on_layout(move |_: &Bounds<Points>| layouts.update(|n| *n += 1))
+                        .on_page_position(move |p: &Point<Points>| y.set(p.y.0)),
+                ),
+            )
+            .child(text(move || {
+                format!("page y {} layouts {}", y.get(), layouts.get())
+            }))
+    }
+
+    /// `on_page_position` hears a move of an ancestor, which its own
+    /// `on_layout` does not.
+    #[test]
+    fn a_page_position_listener_hears_an_ancestor_move() {
+        let mut c = mount_host::<PagePlaced>();
+        let settle = |c: &mut Core<FakeEngine>| {
+            let mut shown = Vec::new();
+            for _ in 0..4 {
+                for (id, kind, payload) in js_events(c) {
+                    c.component_event(id, kind, &payload);
+                }
+                if let Some(batch) = c.commit() {
+                    shown.extend(texts(&batch));
+                }
+            }
+            shown
+        };
+        let shown = settle(&mut c);
+        assert!(
+            shown.iter().any(|t| t == "page y 10 layouts 1"),
+            "{shown:?}"
+        );
+        let bar = child_ids(&c, 2)[0];
+        c.component_event(bar, EventKind::Press, &EventPayload::None);
+        let shown = settle(&mut c);
+        assert!(
+            shown.iter().any(|t| t == "page y 50 layouts 1"),
+            "{shown:?}"
+        );
+    }
+
     #[component]
     fn SlotLayoutRerun(props: PanelProps) -> impl IntoElement {
         let count = signal(0_u32);
@@ -77905,4 +77962,322 @@ fn work_counts_tell_cache_hits_from_misses() {
     let (mut next_id, mut cells) = (100, Vec::new());
     let bound = render_binds(&mut c, &mut next_id, &mut cells, 50.0);
     assert_eq!(c.work_counts().since(before).list_binds, bound as u64);
+}
+
+/// The `pagePosition`s `onPagePosition` told view `id` in `events`.
+fn told_pages(events: &[(NodeId, EventKind, EventPayload)], id: NodeId) -> Vec<(f32, f32)> {
+    events
+        .iter()
+        .filter_map(|(at, kind, payload)| match payload {
+            EventPayload::Map(m) if *at == id && *kind == EventKind::PagePosition => {
+                m.iter().find_map(|(k, v)| match (k, v) {
+                    (&"pagePosition", PayloadValue::Point(p)) => Some((p.x.0, p.y.0)),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A spacer filling the root (11) over a scroll view (20, 200 high, at
+/// the bottom) with view 21 (20 high, 10 down) in it, which listens to
+/// `onPagePosition` (and `onLayout`).
+fn page_watched(c: &mut Core<FakeEngine>) {
+    use StyleValue::Number;
+    add(c, 11, Tag::View, ROOT_ID, &[("flexGrow", Number(1.0))]);
+    add(c, 20, Tag::Scroll, ROOT_ID, &[("height", Number(200.0))]);
+    add(
+        c,
+        21,
+        Tag::View,
+        20,
+        &[("height", Number(20.0)), ("marginTop", Number(10.0))],
+    );
+    add(c, 22, Tag::View, 20, &[("height", Number(600.0))]);
+    apply(
+        c,
+        vec![
+            Op::Listen {
+                id: 21,
+                event: EventKind::PagePosition,
+                enabled: true,
+            },
+            Op::Listen {
+                id: 21,
+                event: EventKind::Layout,
+                enabled: true,
+            },
+        ],
+    );
+}
+
+#[test]
+fn a_view_is_told_its_page_position_as_scrolls_ancestors_and_resizes_move_it() {
+    let mut c = core();
+    page_watched(&mut c);
+    c.commit().unwrap();
+    // Laid out: told where it is, as `measure()` gives it.
+    let events = js_events(&mut c);
+    assert_eq!(told_pages(&events, 21), vec![(0.0, 290.0)]);
+    assert_eq!(c.measure(21).unwrap().page.y.0, 290.0);
+
+    // Nothing moved: nothing told.
+    apply(
+        &mut c,
+        vec![style_op(22, &[("height", StyleValue::Number(600.0))])],
+    );
+    c.commit();
+    assert!(told_pages(&js_events(&mut c), 21).is_empty());
+
+    // Its scroll view scrolled: its frame in its parent is as it was, so
+    // `onLayout` says nothing; `onPagePosition` tells the move.
+    c.set_scroll_offset(20, point(px(0.0), px(15.0)), u32::MAX);
+    c.commit();
+    let events = js_events(&mut c);
+    assert_eq!(told_pages(&events, 21), vec![(0.0, 275.0)]);
+    assert!(
+        !events
+            .iter()
+            .any(|(id, kind, _)| *id == 21 && *kind == EventKind::Layout),
+        "{events:?}"
+    );
+
+    // An ancestor moved (a margin under the scroll view lifts it).
+    apply(
+        &mut c,
+        vec![style_op(
+            20,
+            &[
+                ("height", StyleValue::Number(200.0)),
+                ("marginBottom", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    c.commit().unwrap();
+    let events = js_events(&mut c);
+    assert_eq!(told_pages(&events, 21), vec![(0.0, 265.0)]);
+    assert!(
+        !events
+            .iter()
+            .any(|(id, kind, _)| *id == 21 && *kind == EventKind::Layout),
+        "{events:?}"
+    );
+
+    // The window grew: the scroll view stays at the bottom.
+    c.set_viewport(size_pt(320.0, 600.0));
+    c.commit().unwrap();
+    assert_eq!(told_pages(&js_events(&mut c), 21), vec![(0.0, 385.0)]);
+
+    // A transform moves no page position, as for `measure()`.
+    apply(
+        &mut c,
+        vec![style_op(
+            21,
+            &[
+                ("height", StyleValue::Number(20.0)),
+                ("marginTop", StyleValue::Number(10.0)),
+                ("transform", StyleValue::Str("translateY(30px)")),
+            ],
+        )],
+    );
+    c.commit();
+    // The transform did apply: only its page position stays.
+    let key = c.key(21).unwrap();
+    assert!(!c.nodes[key as usize].view_style.transform.ops().is_empty());
+    assert!(told_pages(&js_events(&mut c), 21).is_empty());
+
+    // Not listening any more: told nothing.
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 21,
+            event: EventKind::PagePosition,
+            enabled: false,
+        }],
+    );
+    c.set_scroll_offset(20, point(px(0.0), px(0.0)), u32::MAX);
+    c.commit();
+    assert!(told_pages(&js_events(&mut c), 21).is_empty());
+    assert!(c.page_watchers.is_empty());
+}
+
+#[test]
+fn a_view_out_of_the_tree_is_told_its_page_position_again_once_back() {
+    let mut c = core();
+    page_watched(&mut c);
+    c.commit().unwrap();
+    js_events(&mut c);
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 20,
+            child: 21,
+        }],
+    );
+    c.commit();
+    assert!(told_pages(&js_events(&mut c), 21).is_empty());
+    // Back where it was: told again, the same place included.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 20,
+            child: 21,
+            before: Some(22),
+        }],
+    );
+    c.commit().unwrap();
+    assert_eq!(told_pages(&js_events(&mut c), 21), vec![(0.0, 290.0)]);
+    // Released: forgotten.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 20,
+                child: 21,
+            },
+            Op::Release { id: 21 },
+        ],
+    );
+    c.commit();
+    assert!(c.page_watchers.is_empty());
+}
+
+#[test]
+fn nothing_is_measured_while_no_view_listens_to_its_page_position() {
+    // The pass (`Core::report_page_positions`) returns at once on an empty
+    // list, and `set_frame` and scroll reports note nothing.
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        20,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(200.0))],
+    );
+    add(&mut c, 21, Tag::View, 20, &[("height", Number(600.0))]);
+    c.commit().unwrap();
+    c.set_scroll_offset(20, point(px(0.0), px(15.0)), u32::MAX);
+    c.set_viewport(size_pt(200.0, 300.0));
+    assert!(!c.page_moved);
+    c.commit().unwrap();
+    assert!(c.page_watchers.is_empty());
+    assert!(!c.page_moved);
+}
+
+/// What `onPagePosition` adds to a commit: 1000 rows of three nested
+/// views in a scroll view under a header, with 0, 1, 100 and 1000 of the
+/// innermost views listening. Timed: a commit that lays out (the header's
+/// height changes, so every row moves in the root view, not in its
+/// parent, and every listener is told), a commit after a scroll report
+/// (every listener told), and the pass alone when nothing moved (each
+/// listener measured, none told). The median of 7 rounds.
+///
+/// `cargo test --release -p nsh-core bench_page_positions -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_page_positions() {
+    use std::time::{Duration, Instant};
+
+    use StyleValue::Number;
+    const ROWS: u32 = 1000;
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+    for listening in [0, 1, 100, 1000] {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(390.0, 800.0));
+        add_page_rows(&mut c, ROWS);
+        let leaf = |i: u32| 10 + 3 * i + 2;
+        let ops = (0..listening)
+            .map(|i| Op::Listen {
+                id: leaf(i),
+                event: EventKind::PagePosition,
+                enabled: true,
+            })
+            .collect();
+        apply(&mut c, ops);
+        c.commit();
+        let mut sink = Vec::new();
+        c.take_events(&mut sink);
+        let n = 500;
+        let (mut layout, mut scroll, mut pass) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..7 {
+            let start = Instant::now();
+            for i in 0..n {
+                let h = if i % 2 == 0 { 50.0 } else { 40.0 };
+                apply(&mut c, vec![style_op(2, &[("height", Number(h))])]);
+                c.commit();
+                sink.clear();
+                c.take_events(&mut sink);
+            }
+            layout.push(start.elapsed() / n);
+            let start = Instant::now();
+            for i in 0..n {
+                let y = if i % 2 == 0 { 30.0 } else { 0.0 };
+                c.set_scroll_offset(3, point(px(0.0), px(y)), u32::MAX);
+                c.commit();
+                sink.clear();
+                c.take_events(&mut sink);
+            }
+            scroll.push(start.elapsed() / n);
+            let start = Instant::now();
+            for _ in 0..n {
+                c.report_page_positions(true);
+            }
+            pass.push(start.elapsed() / n);
+        }
+        eprintln!(
+            "page positions, {listening} listening: {:?} per laid out commit, {:?} per scroll report, {:?} per pass with nothing moved",
+            median(layout),
+            median(scroll),
+            median(pass)
+        );
+    }
+}
+
+/// A header (2, 40 high) over a scroll view (3) of `rows` rows (`10 + 3i`)
+/// each holding a view holding a 20 high view (`10 + 3i + 2`).
+fn add_page_rows<M: TextEngine>(c: &mut Core<M>, rows: u32) {
+    use StyleValue::Number;
+    let mut ops = Vec::new();
+    let put = |ops: &mut Vec<Op>, id, tag, parent, s: &[(&str, StyleValue<'_>)]| {
+        ops.push(Op::Create { id, tag });
+        ops.push(style_op(id, s));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    };
+    put(&mut ops, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    put(
+        &mut ops,
+        3,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("flexGrow", Number(1.0))],
+    );
+    for i in 0..rows {
+        let row = 10 + 3 * i;
+        put(&mut ops, row, Tag::View, 3, &[("padding", Number(4.0))]);
+        put(
+            &mut ops,
+            row + 1,
+            Tag::View,
+            row,
+            &[("paddingLeft", Number(8.0))],
+        );
+        put(
+            &mut ops,
+            row + 2,
+            Tag::View,
+            row + 1,
+            &[("height", Number(20.0))],
+        );
+    }
+    for op in ops {
+        c.apply(op).unwrap();
+    }
 }
