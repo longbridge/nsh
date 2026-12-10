@@ -8,8 +8,22 @@
 //! caret and took no press. The pad belongs next to the overlay in the
 //! panel (or back in its input once the entrance ends), where it draws in
 //! the box and takes presses there.
+//!
+//! A field the app focuses as the popover opens (`on_open`) is edited in
+//! the main window's field editor until its overlay moves to the panel.
+//! AppKit begins its editing again there, with the panel's field editor
+//! and its whole text selected, and leaves the window's editor in no
+//! window. The focus went to that detached editor, so the keyboard stayed
+//! with the main window and typing reached nothing (#5397). The field
+//! keeps the focus, its caret and the keyboard in the panel.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use nsh_base::{input, popover};
 use nsh_core::prelude::*;
@@ -71,6 +85,43 @@ fn Translated() -> impl IntoElement {
 #[component]
 fn Entering() -> impl IntoElement {
     page(true)
+}
+
+/// Whether the focused popover is open (the page follows it).
+static FIND_OPEN: AtomicBool = AtomicBool::new(false);
+/// The focused popover's field as last changed.
+static FIND_TEXT: Mutex<String> = Mutex::new(String::new());
+
+/// A popover the test opens, whose field the app focuses as it opens.
+#[component]
+fn Focused() -> impl IntoElement {
+    let open = signal(false);
+    let find = element_ref();
+    set_interval(Duration::from_millis(5), move || {
+        let next = FIND_OPEN.load(Ordering::SeqCst);
+        if open.get_untracked() != next {
+            open.set(next);
+        }
+    });
+    view().size_full().p(px(20.0)).justify_end().child(
+        popover()
+            .open(move || Some(open.get()))
+            .placement(Placement::Bottom)
+            .on_open(move || find.focus())
+            .trigger(view().w(px(80.0)).h(px(24.0)).child(text("Find")))
+            .child(
+                view().p(px(12.0)).bg(rgb(0xffffff)).child(
+                    input()
+                        .element_ref(&find)
+                        .test_id("find")
+                        .default_value("Find")
+                        .w(px(200.0))
+                        .h(px(30.0))
+                        .p(px(6.0))
+                        .on_change(|text: &str| *FIND_TEXT.lock().unwrap() = text.to_owned()),
+                ),
+            ),
+    )
 }
 
 /// The first view under `view` (itself included) that `matches`.
@@ -231,6 +282,78 @@ fn check(case: &str, failures: &mut Vec<String>) {
     }
 }
 
+/// Types `chars` (virtual key `code`) as the keyboard does: to the key
+/// window.
+fn type_key(chars: &str, code: u16) -> Result<(), String> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let window = app.keyWindow().ok_or("no key window")?;
+    let s = NSString::from_str(chars);
+    for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(),
+            None,
+            &s,
+            &s,
+            false,
+            code,
+        )
+        .ok_or("no key event")?;
+        app.sendEvent(&event);
+    }
+    Ok(())
+}
+
+/// Opens the focused popover: its field edits in the panel with the caret
+/// at the end, and a typed key reaches it.
+fn check_focused(round: u32, failures: &mut Vec<String>) {
+    let case = format!("focused popup, opening {round}");
+    FIND_TEXT.lock().unwrap().clear();
+    FIND_OPEN.store(true, Ordering::SeqCst);
+    until(&format!("{case}: the input"), || {
+        view_with_id("find").is_some_and(|v| v.frame().size.width > 0.0)
+    });
+    until(&format!("{case}: the editor"), || editor().is_some());
+    pump(300);
+    let input = view_with_id("find").expect("the input view");
+    let field = editor().expect("the editor");
+    if field.currentEditor().is_none() {
+        failures.push(format!("{case}: the field is not edited"));
+    }
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let key = app.keyWindow();
+    if key.is_none() || key != input.window() {
+        failures.push(format!(
+            "{case}: the popup's window does not have the keyboard (the key window is {:?})",
+            key.map(|w| w.title().to_string())
+        ));
+    }
+    match type_key("g", 5) {
+        Ok(()) => {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while FIND_TEXT.lock().unwrap().as_str() != "Findg" && Instant::now() < deadline {
+                pump(10);
+            }
+            let text = FIND_TEXT.lock().unwrap().clone();
+            if text != "Findg" {
+                failures.push(format!(
+                    "{case}: typing `g` made `{text}` (the field holds `{}`), not `Findg`",
+                    field.stringValue()
+                ));
+            }
+        }
+        Err(e) => failures.push(format!("{case}: {e}")),
+    }
+    FIND_OPEN.store(false, Ordering::SeqCst);
+    until(&format!("{case}: closing"), || {
+        view_with_id("find").is_none()
+    });
+    pump(100);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -268,8 +391,16 @@ pub(super) fn run() {
     pump(100);
     check("entering popup", &mut failures);
 
+    surface.load(platform::App::Rust(platform::Root::of::<Focused>()));
+    pump(100);
+    for round in 1..=2 {
+        check_focused(round, &mut failures);
+    }
+
     surface.stop();
     window.close();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    println!("popover_input: an input in a transformed popover draws and edits in its panel");
+    println!(
+        "popover_input: an input in a transformed popover draws and edits in its panel, and one focused as it opens takes the keys"
+    );
 }
