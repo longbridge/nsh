@@ -1042,12 +1042,6 @@ impl RichEditorSession {
         self.session.blur();
     }
 
-    /// Asks the views showing the editor to end an input method's
-    /// composition as the user's commit would.
-    pub(crate) fn commit_composition(&self) {
-        self.session.commit_composition();
-    }
-
     /// The state of the `suggestion` plugin keyed `key` (`suggestion` by
     /// default), `null` without one. Read it on `update` /
     /// `selectionUpdate` / `transaction` to show the app's list.

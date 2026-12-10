@@ -346,12 +346,6 @@ impl RichEditorApi {
         self.rv.blur();
     }
 
-    /// Ends an input method's composition as the user's commit would: what
-    /// was composed stays in the document. Does nothing when none is going.
-    pub fn commit_composition(&self) {
-        self.rv.commit_composition();
-    }
-
     /// The document, as ProseMirror's JSON.
     pub fn doc_json(&self) -> Value {
         self.rv.session.state().doc().to_json()
