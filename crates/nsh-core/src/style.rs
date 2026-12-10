@@ -88,6 +88,14 @@ pub enum TextAlign {
 /// replaced inline box. The font it is measured against is the text's
 /// around the attachment; the line grows to hold the attachment wherever
 /// it reaches past that font (`TextAttachment::extent`).
+///
+/// On a nested `<Text>` (a span) only the values that move a baseline
+/// apply: [`Self::Sub`], [`Self::Super`], [`Self::Length`] and
+/// [`Self::Percent`] raise or
+/// lower the span's characters from its parent's baseline
+/// ([`crate::text::ResolvedTextStyle::baseline_shift`]), as CSS shifts an
+/// inline box. A span takes the others as the baseline, as CSS aligns an
+/// inline box by the line's strut it does not have here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VerticalAlign {
     /// `baseline`: its bottom on the baseline.
@@ -99,6 +107,20 @@ pub enum VerticalAlign {
     TextBottom,
     /// `middle`: its middle half the font's x height above the baseline.
     Middle,
+    /// `sub`: its baseline lowered to a subscript's, a fifth of the
+    /// parent's font size and a point below the parent's baseline (rounded
+    /// down to whole points, as browsers lower it).
+    Sub,
+    /// `super`: its baseline raised to a superscript's, a third of the
+    /// parent's font size and a point above the parent's baseline (rounded
+    /// down to whole points, as browsers raise it).
+    Super,
+    /// A length (`verticalAlign: 4`, `"0.25rem"`): its baseline that far
+    /// above the parent's (negative: below).
+    Length(Points),
+    /// A percentage (`"-20%"`): its baseline raised by that fraction of
+    /// the line height of what it is set on, as CSS's (`0.5` is 50%).
+    Percent(Percentage),
 }
 
 impl VerticalAlign {
@@ -109,7 +131,27 @@ impl VerticalAlign {
             "text-top" => Self::TextTop,
             "text-bottom" => Self::TextBottom,
             "middle" => Self::Middle,
+            "sub" => Self::Sub,
+            "super" => Self::Super,
             _ => return None,
+        })
+    }
+
+    /// How far it raises the baseline of what it is set on above its
+    /// parent's (negative: lowers it): `parent_font_size` is the font size
+    /// around it (what [`Self::Sub`] and [`Self::Super`] are measured in),
+    /// `line_height` its own line height (what a percentage is of).
+    /// `None` for the values that place by the font's edges instead
+    /// (`text-top`, `text-bottom`, `middle`); zero for `baseline`.
+    pub fn baseline_shift(self, parent_font_size: Points, line_height: Points) -> Option<Points> {
+        Some(match self {
+            Self::Baseline => Points::ZERO,
+            Self::TextTop | Self::TextBottom | Self::Middle => return None,
+            // Blink's and WebKit's offsets, in whole points.
+            Self::Super => Points((parent_font_size.0 / 3.0).floor() + 1.0),
+            Self::Sub => Points(-((parent_font_size.0 / 5.0).floor() + 1.0)),
+            Self::Length(l) => l,
+            Self::Percent(p) => p.of(line_height),
         })
     }
 }
@@ -2234,7 +2276,7 @@ style_keys! {
     TextOverflow = "textOverflow": Text "\"ellipsis\" | \"clip\" | \"ellipsis-start\" | \"ellipsis-middle\"" "CSS's `text-overflow`: how a clamped `<Text>` is cut, with an ellipsis at its end (the default), clipped, or with the ellipsis at its start or in its middle.",
     UserSelect = "userSelect": View "\"auto\" | \"none\" | \"text\"" "CSS's `user-select`: whether a `<Text>` can be selected (`\"text\"`) or not (`\"none\"`); a view's reaches the texts in it; `\"auto\"` leaves it to the view around it, else to the platform.",
     PointerEvents = "pointerEvents": View "\"auto\" | \"none\" | \"box-none\" | \"box-only\"" "CSS's `pointer-events`: `\"none\"` takes no touches, for the view and the views in it unless one says `\"auto\"`; `\"box-none\"` takes none on the view itself, only on the views in it; `\"box-only\"` takes them on the view itself, never on the views in it.",
-    VerticalAlign = "verticalAlign": View "\"baseline\" | \"text-top\" | \"text-bottom\" | \"middle\"" "Where a view or image inside a `<Text>` sits in its line (CSS `vertical-align`, `align-*`): on the baseline (the default; a view with text in it by the baseline of its first line of text, as an `inline-flex` box, else by its bottom edge, as an image), its top or bottom at the top or bottom of the text's font, or its middle half the font's x height above the baseline. The line grows to hold it.",
+    VerticalAlign = "verticalAlign": View "\"baseline\" | \"text-top\" | \"text-bottom\" | \"middle\" | \"sub\" | \"super\" | number | `${number}px` | `${number}rem` | `${number}%`" "Where a view or image inside a `<Text>` sits in its line (CSS `vertical-align`, `align-*`): on the baseline (the default; a view with text in it by the baseline of its first line of text, as an `inline-flex` box, else by its bottom edge, as an image), its top or bottom at the top or bottom of the text's font, or its middle half the font's x height above the baseline. `\"sub\"`, `\"super\"` and a length (points; a percentage is of the line height) move the baseline it stands on down or up from the text's: on a nested `<Text>` they shift its characters (`<sup>`, `<sub>`), which take no other value. The line grows to hold it.",
 }
 
 /// A style property value as read from JS.
@@ -3554,9 +3596,17 @@ impl StyleKey {
             | K::BorderRightWidth
             | K::BorderBottomWidth
             | K::BorderLeftWidth => PropertyValue::Points(px(number(value, 0.0)?.max(0.0))),
-            K::VerticalAlign => PropertyValue::VerticalAlign(match keyword(value)? {
-                None => VerticalAlign::Baseline,
-                Some(k) => VerticalAlign::parse(k).ok_or(StyleError::InvalidValue)?,
+            K::VerticalAlign => PropertyValue::VerticalAlign(match value {
+                StyleValue::Null => VerticalAlign::Baseline,
+                StyleValue::Number(n) if n.is_finite() => VerticalAlign::Length(px(n)),
+                StyleValue::Number(_) => return Err(StyleError::InvalidValue),
+                StyleValue::Str(s) => match VerticalAlign::parse(s) {
+                    Some(align) => align,
+                    None => match css::length_or_percent(s).ok_or(StyleError::InvalidValue)? {
+                        DefiniteLength::Absolute(a) => VerticalAlign::Length(a.to_points(REM_SIZE)),
+                        DefiniteLength::Fraction(f) => VerticalAlign::Percent(f),
+                    },
+                },
             }),
             K::Direction => PropertyValue::OptBool(match keyword(value)? {
                 None | Some("inherit") => None,
@@ -4650,6 +4700,48 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_align_takes_baseline_shifts() {
+        use super::{StyleKey, StyleValue, VerticalAlign};
+        use crate::geometry::{percentage, px};
+        let parse = |v: StyleValue<'_>| match StyleKey::VerticalAlign.parse_value(v) {
+            Ok(super::PropertyValue::VerticalAlign(a)) => Some(a),
+            _ => None,
+        };
+        assert_eq!(parse(StyleValue::Str("super")), Some(VerticalAlign::Super));
+        assert_eq!(parse(StyleValue::Str("sub")), Some(VerticalAlign::Sub));
+        assert_eq!(
+            parse(StyleValue::Number(-3.0)),
+            Some(VerticalAlign::Length(px(-3.0)))
+        );
+        assert_eq!(
+            parse(StyleValue::Str("0.25rem")),
+            Some(VerticalAlign::Length(px(4.0)))
+        );
+        assert_eq!(
+            parse(StyleValue::Str("-20%")),
+            Some(VerticalAlign::Percent(percentage(-0.2)))
+        );
+        // `top` and `bottom` (the line box's) and other words are refused.
+        assert_eq!(parse(StyleValue::Str("top")), None);
+        assert_eq!(parse(StyleValue::Str("up")), None);
+        assert_eq!(parse(StyleValue::Number(f32::NAN)), None);
+
+        // Super and sub are of the parent's font size, in whole points; a
+        // percentage of the line height; the font's edges shift nothing.
+        let (font, line) = (px(16.0), px(20.0));
+        let shift = |a: VerticalAlign| a.baseline_shift(font, line);
+        assert_eq!(shift(VerticalAlign::Super), Some(px(6.0)));
+        assert_eq!(shift(VerticalAlign::Sub), Some(px(-4.0)));
+        assert_eq!(
+            shift(VerticalAlign::Percent(percentage(0.5))),
+            Some(px(10.0))
+        );
+        assert_eq!(shift(VerticalAlign::Length(px(-2.0))), Some(px(-2.0)));
+        assert_eq!(shift(VerticalAlign::Baseline), Some(px(0.0)));
+        assert_eq!(shift(VerticalAlign::Middle), None);
+    }
+
     #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};

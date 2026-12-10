@@ -770,6 +770,11 @@ frame id:icon-top 7.7 0 4 12
 frame id:icon-bottom 7.7 4.8 4 12
 frame id:icon-middle 7.7 7.3 4 12
 frame id:icon-class 7.7 0 4 12
+# `sub` lowers the baseline it stands on a fifth of the 14 pt font and a
+# point (3 pt), a length by itself, and a view in a lowered span with it.
+frame id:icon-sub 7.7 7.8 4 12
+frame id:icon-lowered 7.7 6.8 4 12
+frame id:icon-in-shifted-span 7.7 8.8 4 12
 covers [styles] verticalAlign
 # A box 20 pt tall with no text stands on its bottom edge: it fills the
 # line from its top. A chip as tall whose label's baseline is 14 pt below
