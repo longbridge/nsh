@@ -3680,10 +3680,61 @@ impl<M: TextEngine> Core<M> {
         {
             return self.apply_op(op);
         }
-        match self.intercept(op)? {
+        // JS moves a node by inserting it elsewhere: the host it was a
+        // child of hears it leave first, as if JS had removed it (#5306).
+        let tracked = match op {
+            Op::Insert { parent, child, .. } => {
+                if let Some(&host) = self.components.js_child_hosts.get(&child)
+                    && host != parent
+                {
+                    self.components.js_child_hosts.remove(&child);
+                    if self
+                        .components
+                        .instances
+                        .get(&host)
+                        .is_some_and(|inst| inst.js_children.contains(&child))
+                    {
+                        self.intercept(Op::Remove {
+                            parent: host,
+                            child,
+                        })?;
+                    }
+                }
+                self.is_host(parent).then_some((parent, child))
+            }
+            Op::Remove { parent, child } => {
+                if !self.components.js_child_hosts.is_empty()
+                    && self.components.js_child_hosts.get(&child) == Some(&parent)
+                {
+                    self.components.js_child_hosts.remove(&child);
+                }
+                None
+            }
+            Op::Release { id } => {
+                if !self.components.js_child_hosts.is_empty() {
+                    self.components.js_child_hosts.remove(&id);
+                }
+                if !self.components.left_each.is_empty() {
+                    self.components.left_each.remove(&id);
+                }
+                None
+            }
+            _ => None,
+        };
+        let applied = match self.intercept(op)? {
             Some(op) => self.apply_op(op),
             None => Ok(()),
+        };
+        if let Some((host, child)) = tracked
+            && self
+                .components
+                .instances
+                .get(&host)
+                .is_some_and(|inst| inst.js_children.contains(&child))
+        {
+            self.components.js_child_hosts.insert(child, host);
         }
+        applied
     }
 
     /// Applies one op as is (also for the nodes components expand).
@@ -4473,6 +4524,9 @@ impl<M: TextEngine> Core<M> {
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
         let batch = self.commit_items();
+        // The hosts the children left have rendered: an entry left (a host
+        // that made no element for the child) must not spare a later one.
+        self.components.left_each.clear();
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
