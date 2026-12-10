@@ -145,6 +145,9 @@ pub(crate) struct Hooks {
     pub(crate) outer: ElementRef,
     /// The rows' box.
     pub(crate) rows: ElementRef,
+    /// The text area's box (past the gutter) while the text wraps; with no
+    /// wrap it is the horizontal scroll view.
+    pub(crate) wrapped_text: ElementRef,
     place: Rc<RefCell<Option<Place>>>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
@@ -156,6 +159,7 @@ impl Hooks {
         Hooks {
             outer: element_ref(),
             rows: element_ref(),
+            wrapped_text: element_ref(),
             place: Rc::default(),
             placed: signal(0),
             hover: Rc::default(),
@@ -366,22 +370,35 @@ impl Ed {
     pub(crate) fn measure_place(&self) {
         let ed = self.clone();
         self.spawn(async move {
+            let wrap = ed.props.soft_wrap.get_untracked();
             let outer = ed.hooks.outer.measure();
             let rows = ed.hooks.rows.measure();
-            let (Some(outer), Some(rows)) = (outer.await, rows.await) else {
+            let vertical = ed.vscroll.measure();
+            let horizontal = if wrap {
+                ed.hooks.wrapped_text.measure()
+            } else {
+                ed.hscroll.measure()
+            };
+            let (Some(outer), Some(rows), Some(vertical), Some(horizontal)) =
+                (outer.await, rows.await, vertical.await, horizontal.await)
+            else {
                 return;
             };
-            // The rows' place in the editor is where the scroll view really
-            // has them, so the scroll is the one that put them there: the
-            // rows' top left in the scroll content (laid out with them)
-            // less that place. The scroll signal can run ahead of the view
-            // (`set_scroll_offset`), so it is not read here.
+            // The rows' place in the editor is where the scroll views really
+            // have them, so the scroll is the one that put them there: the
+            // rows' top left in the scroll content (laid out with them, in
+            // the content part: `rows_left`, `rows_top`) plus where the
+            // scroll content's viewport starts in the editor (past the
+            // gutter, inside a border), less that place. The scroll signal
+            // can run ahead of the view (`set_scroll_offset`), so it is not
+            // read here.
             let rows_in_editor = rows.page - outer.page;
+            let viewport = Point::new(horizontal.page.x, vertical.page.y) - outer.page;
             let content = Point::new(ed.rows_left.get_untracked(), ed.rows_top.get_untracked());
             *ed.hooks.place.borrow_mut() = Some(Place {
                 page: outer.page,
                 rows: rows_in_editor,
-                scroll: content - rows_in_editor,
+                scroll: viewport + content - rows_in_editor,
             });
             ed.hooks.placed.update(|n| *n += 1);
         });

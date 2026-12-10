@@ -1304,6 +1304,16 @@ fn row_top(app: &Headless, text: &str) -> f32 {
         .unwrap_or_else(|| panic!("no row reads {text:?}"))
 }
 
+/// The left of the row drawn as `text`, in the root view.
+fn row_left(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == text))
+        .map(|n| n.bounds.origin.x.0)
+        .unwrap_or_else(|| panic!("no row reads {text:?}"))
+}
+
 /// The rows grow with the user's text size, as the texts drawn in them do:
 /// measured in the app's font alone, a row drawn larger would run over the
 /// next one.
@@ -2204,11 +2214,13 @@ fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
                                 nsh_base::EditorPosition::new(130, 0),
                                 nsh_base::EditorPosition::new(130, 4),
                             );
-                            let y = api
+                            let at = api
                                 .range_bounds(line)
                                 .first()
-                                .map_or(f32::NAN, |b| b.page_bounds.origin.y.0);
-                            box_y.set(format!("{y}"));
+                                .map_or((f32::NAN, f32::NAN), |b| {
+                                    (b.page_bounds.origin.x.0, b.page_bounds.origin.y.0)
+                                });
+                            box_y.set(format!("{} {}", at.0, at.1));
                         }
                     }),
             )
@@ -2231,13 +2243,22 @@ fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Box -").unwrap();
-    app.wait(Duration::from_millis(300)).unwrap();
+    // The restored offset is applied once the rows are laid out at it.
+    app.wait_until("line 130 drawn", Duration::from_secs(5), |s| {
+        s.layout_nodes()
+            .iter()
+            .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "line 130"))
+    })
+    .unwrap();
     app.press("id:read").unwrap();
-    let boxed: f32 = app
+    let (boxed_x, boxed): (f32, f32) = app
         .screen()
         .texts()
         .iter()
-        .find_map(|t| t.trim().strip_prefix("Box ")?.parse().ok())
+        .find_map(|t| {
+            let (x, y) = t.trim().strip_prefix("Box ")?.split_once(' ')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        })
         .expect("the box reads");
     // Line 130 is in view at the restored offset: its drawn row and its box
     // are at the same place in the root view.
@@ -2245,5 +2266,11 @@ fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
     assert!(
         (boxed - drawn).abs() < 1.0,
         "the box is at {boxed}, the row is drawn at {drawn}"
+    );
+    // And past the gutter: line numbers are on, so the text starts right of 0.
+    let drawn_x = row_left(&app, "line 130");
+    assert!(
+        drawn_x > 0.0 && (boxed_x - drawn_x).abs() < 1.0,
+        "the box is at x {boxed_x}, the row is drawn at x {drawn_x}"
     );
 }

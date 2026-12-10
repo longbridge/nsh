@@ -790,8 +790,15 @@ fn text_area(ed: Ed) -> impl IntoElement {
     let b = ed.clone();
     when(wrap, move || {
         let ed = a.clone();
-        part(view().flex_1().pl(px(4.0)), props, EditorPart::Content)
-            .child(rows_box(ed, Layer::Hit))
+        part(
+            view()
+                .flex_1()
+                .pl(px(4.0))
+                .element_ref(&ed.hooks.wrapped_text),
+            props,
+            EditorPart::Content,
+        )
+        .child(rows_box(ed, Layer::Hit))
     })
     .otherwise(move || {
         let ed = b.clone();
