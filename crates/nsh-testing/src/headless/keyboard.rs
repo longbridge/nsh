@@ -423,7 +423,7 @@ impl Headless {
     /// at its bottom-start corner (left to right: the screen keeps no
     /// direction), with no pointer.
     fn keyboard_context_menu(&mut self, from: NodeId, modifiers: nsh_core::keymap::Modifiers) {
-        let Some(id) = self.screen.context_menu_target(from) else {
+        let Some(id) = self.screen.context_menu_listener(from) else {
             return;
         };
         let Some(bounds) = self.screen.bounds_in_root(id) else {
