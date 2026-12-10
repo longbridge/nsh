@@ -249,6 +249,7 @@ impl Mounter {
                 crate::shader::ui_changed(&view);
                 crate::shader::shown(&view);
                 crate::gpu_view::shown(&view);
+                crate::transition::shown(&view);
             }
         }
         true

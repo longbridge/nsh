@@ -242,6 +242,8 @@ fn tag_picker() -> impl IntoElement {
 
 ## 键盘
 
+输入框聚焦时，Home 和 End 用于文本编辑，即使查询为空也是如此。Page Up 和 Page Down 按页移动列表高亮。
+
 输入框保持焦点时，按键与选择框的相同（见[键盘](./select.md#keyboard)），区别在于：字母和数字输入到输入框中并筛选列表，而不是输入跳转；Down 和 Up 打开关闭着的列表；在 `multiple` 时，Return 切换高亮的条目并保持列表打开；Mac 上的 Cmd+Return（其他平台为 Ctrl+Return）关闭列表并确认。Tab 和 Shift+Tab 关闭打开的列表，焦点移到下一个或上一个控件。在桌面平台上列表以其他方式关闭时，焦点留在输入框，除非选择的 `onChange` 把它移到了别的视图。
 
 <a id="accessibility"></a>
