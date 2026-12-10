@@ -1593,10 +1593,12 @@ impl WaitOptions {
 /// How long a wait lasts when a test gives `ms` milliseconds: a negative
 /// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
 /// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
 fn wait_time(ms: f64) -> Result<Duration, JsError> {
     Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
         .ok()
-        .filter(|time| *time <= LONGEST_WAIT)
+        .filter(|time| !ms.is_nan() && *time <= LONGEST_WAIT)
         .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
