@@ -547,7 +547,11 @@ a test matches the code:
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
 ```
 
-`app.viewStyle("id:card")` checks that a view is dimmed or highlighted without a screenshot. It reads the values the app set: while an animation runs it reports the animation’s end value, not the frame on screen. Backgrounds a native control paints by itself are not reported; check those with `app.screenshot`.
+`app.viewStyle("id:card")` checks that a view is dimmed or highlighted without a screenshot. Its `boxShadow` field
+lists the view's resolved shadow layers in CSS order, and is absent for a view with no layers. Each layer has `x`,
+`y`, `blur` and `spread` in points, a resolved `color` in `#rrggbbaa`, and `inset`.
+
+It reads the values the app set: while an animation runs it reports the animation’s end value, not the frame on screen. Backgrounds a native control paints by itself are not reported; check those with `app.screenshot`.
 
 A headless run draws no native component, but keeps its registered name and last props, so a screen that uses one can be tested without a device:
 

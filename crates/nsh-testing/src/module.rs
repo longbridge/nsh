@@ -1437,7 +1437,7 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`; the corner radii and borders are listed only when the view
+/// `#rrggbbaa`; corner radii, borders and shadows are listed only when the view
 /// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
@@ -1463,28 +1463,71 @@ pub struct ViewStyle {
     /// Absent without a border.
     #[prop(skip_none)]
     pub border_colors: Option<Vec<String>>,
+    /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
+    #[prop(skip_none)]
+    pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
+        Self::from(nsh_dev::protocol::ViewStyle::from(style))
+    }
+}
+
+impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
+    fn from(style: nsh_dev::protocol::ViewStyle) -> Self {
+        let borders = points(style.border_widths);
         ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
             corner_radii: points(style.corner_radii),
-            border_widths: points(style.border_widths),
-            border_colors: points(style.border_widths)
+            border_colors: borders
+                .as_ref()
                 .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
+            border_widths: borders,
+            box_shadow: (!style.box_shadow.is_empty()).then(|| {
+                style
+                    .box_shadow
+                    .into_iter()
+                    .map(|layer| ResolvedBoxShadow {
+                        x: f64::from(layer.x),
+                        y: f64::from(layer.y),
+                        blur: f64::from(layer.blur),
+                        spread: f64::from(layer.spread),
+                        color: format!("#{:08x}", layer.color),
+                        inset: layer.inset,
+                    })
+                    .collect()
+            }),
         }
     }
 }
 
+/// One resolved shadow layer as `app.viewStyle` reports it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ResolvedBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f64,
+    /// Vertical offset in points.
+    pub y: f64,
+    /// Blur radius in points.
+    pub blur: f64,
+    /// Spread in points.
+    pub spread: f64,
+    /// Resolved color as `#rrggbbaa`.
+    pub color: String,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
+}
+
 /// `values` in points, `None` when all are zero.
-fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
+fn points(values: [f32; 4]) -> Option<Vec<f64>> {
     values
         .iter()
-        .any(|v| v.0 > 0.0)
-        .then(|| values.iter().map(|v| f64::from(v.0)).collect())
+        .any(|&value| value > 0.0)
+        .then(|| values.into_iter().map(f64::from).collect())
 }
 
 /// A registered native component a view hosts (`app.nativeProps`): its
@@ -2753,7 +2796,8 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it); `null` when none matches. The values are
+    /// every view's around it), borders, corner radii and resolved
+    /// `boxShadow` layers; `null` when none matches. The values are
     /// those the app set last, an animation's end value while it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))

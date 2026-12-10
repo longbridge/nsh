@@ -11,7 +11,7 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestStep};
+use nsh_dev::protocol::{ClockChange, TestStep, ViewStyle};
 use serde_json::Value;
 
 use crate::{
@@ -213,7 +213,7 @@ pub(crate) trait Driver: Send {
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
     fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
     fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String>;
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String>;
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String>;
     /// The registered native component the view `selector` names hosts
     /// (`app.nativeProps`). A real platform runs the component itself.
     fn native_component(
@@ -499,9 +499,9 @@ impl Driver for Headless {
         self.catch_up();
         self.screen().span_style(selector)
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
         self.catch_up();
-        self.screen().view_style(selector)
+        self.screen().protocol_view_style(selector)
     }
     fn native_component(
         &mut self,
@@ -1014,18 +1014,10 @@ impl Driver for Remote {
             selector: selector.into(),
         })
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
-        let style: Option<nsh_dev::protocol::ViewStyle> = self.query(TestStep::ViewStyle {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        self.query(TestStep::ViewStyle {
             selector: selector.into(),
-        })?;
-        Ok(style.map(|s| crate::screen::ViewStyle {
-            background_color: s.background_color,
-            opacity: s.opacity,
-            effective_opacity: s.effective_opacity,
-            corner_radii: s.corner_radii.map(nsh_core::Points),
-            border_widths: s.border_widths.map(nsh_core::Points),
-            border_colors: s.border_colors,
-        }))
+        })
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.query(TestStep::Layout {
