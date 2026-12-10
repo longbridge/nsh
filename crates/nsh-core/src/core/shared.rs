@@ -82,6 +82,8 @@ struct Leaving {
     taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
+    /// The layout root it was in ([`Core::shared_root`]).
+    root: NodeId,
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -208,6 +210,7 @@ impl<M: TextEngine> Core<M> {
                     inside.extend(node.children.iter().rev());
                 }
                 let style = self.mounted_view_style(k);
+                let root = self.shared_root(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
@@ -216,6 +219,7 @@ impl<M: TextEngine> Core<M> {
                     subtree,
                     taken,
                     style,
+                    root,
                 });
             }
         }
@@ -268,7 +272,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let Some(name) = s.key.as_ref() else { continue };
-            let Some(at) = leaving.iter().position(|l| &l.name == name) else {
+            // Only within one layout root: a modal is placed by the
+            // platform, so frames in two roots do not compare.
+            let root = self.shared_root(key);
+            let Some(at) = leaving
+                .iter()
+                .position(|l| &l.name == name && l.root == root)
+            else {
                 continue;
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
@@ -656,9 +666,23 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The layout root `key` is in (a modal, an overlay, ...), or the
+    /// window's root view. A page (`Screen`) is not one here: pages are
+    /// laid out where their stack puts them.
+    fn shared_root(&self, key: Key) -> NodeId {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY && k != self.root {
+            let n = &self.nodes[k as usize];
+            if n.kind.is_root() && n.kind != super::Kind::Screen {
+                return n.id;
+            }
+            k = n.parent;
+        }
+        self.nodes[self.root as usize].id
+    }
+
     /// Where `key` shows in the window: `None` when it does not (not laid
-    /// out, a spare list cell, scrolled out of its viewport, in or on a
-    /// modal or another layout root the core does not place).
+    /// out, a spare list cell, scrolled out of its viewport).
     fn window_frame(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, true)
     }
@@ -698,8 +722,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Where `key`'s frame lies in the window, its viewports not cutting
-    /// it (the coordinates its children are placed in). `None` as for
-    /// [`Self::window_frame`].
+    /// it (the coordinates its children are placed in).
     pub(super) fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, false)
     }
@@ -709,20 +732,12 @@ impl<M: TextEngine> Core<M> {
         if !node.created || node.spare || !valid(&node.frame) {
             return None;
         }
-        // A root other than a page (a modal, an overlay) is not placed in
-        // its parent's coordinates: the platform decides where it sits
-        // (`frame_in`'s rule, which also stops at a page: pages are laid
-        // out where their stack puts them). Nothing in or on one pairs.
-        let outside = |n: &super::Node| n.kind.is_root() && n.kind != super::Kind::Screen;
-        if outside(node) {
-            return None;
-        }
         let mut frame = node.frame;
         let mut k = node.parent;
         // The window's root is at its origin.
         while k != NO_KEY && k != self.root {
             let n = &self.nodes[k as usize];
-            if outside(n) || n.spare || !valid(&n.frame) {
+            if n.spare || !valid(&n.frame) {
                 return None;
             }
             if let Some(scroll) = n.scroll.as_deref()
