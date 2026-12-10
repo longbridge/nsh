@@ -2168,3 +2168,82 @@ fn triple_click_on_the_last_line_excludes_the_previous_newline() {
     keys(&mut app, &["backspace"]);
     see(&mut app, &value("alpha\nbeta\n"));
 }
+
+/// A scroll offset the app sets as the editor opens, before its first
+/// layout, is where the editor's text is: a box of a line reads where the
+/// line is drawn once the editor shows it. The offset must not be read
+/// ahead of the scroll view that shows it.
+#[test]
+fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
+    #[component]
+    fn Restored() -> impl IntoElement {
+        let box_y = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        nsh_core::element::after_render(move || {
+            let Some(api) = ed.api::<EditorApi>() else {
+                return;
+            };
+            api.set_scroll_offset(point(px(0.0), px(2400.0)));
+        });
+        let source = (0..300)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view()
+            .w(px(400.0))
+            .h(px(340.0))
+            .child(text(move || format!("Box {}", box_y.get())))
+            .child(
+                view()
+                    .test_id("read")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            let line = nsh_base::EditorRange::new(
+                                nsh_base::EditorPosition::new(130, 0),
+                                nsh_base::EditorPosition::new(130, 4),
+                            );
+                            let y = api
+                                .range_bounds(line)
+                                .first()
+                                .map_or(f32::NAN, |b| b.page_bounds.origin.y.0);
+                            box_y.set(format!("{y}"));
+                        }
+                    }),
+            )
+            .child(
+                view().w(px(400.0)).h(px(300.0)).child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(source)
+                        .read_only(true)
+                        .size_full(),
+                ),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(340.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Restored>(|| ()))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Box -").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.press("id:read").unwrap();
+    let boxed: f32 = app
+        .screen()
+        .texts()
+        .iter()
+        .find_map(|t| t.trim().strip_prefix("Box ")?.parse().ok())
+        .expect("the box reads");
+    // Line 130 is in view at the restored offset: its drawn row and its box
+    // are at the same place in the root view.
+    let drawn = row_top(&app, "line 130");
+    assert!(
+        (boxed - drawn).abs() < 1.0,
+        "the box is at {boxed}, the row is drawn at {drawn}"
+    );
+}

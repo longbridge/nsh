@@ -371,10 +371,17 @@ impl Ed {
             let (Some(outer), Some(rows)) = (outer.await, rows.await) else {
                 return;
             };
+            // The rows' place in the editor is where the scroll view really
+            // has them, so the scroll is the one that put them there: the
+            // rows' top left in the scroll content (laid out with them)
+            // less that place. The scroll signal can run ahead of the view
+            // (`set_scroll_offset`), so it is not read here.
+            let rows_in_editor = rows.page - outer.page;
+            let content = Point::new(ed.rows_left.get_untracked(), ed.rows_top.get_untracked());
             *ed.hooks.place.borrow_mut() = Some(Place {
                 page: outer.page,
-                rows: rows.page - outer.page,
-                scroll: ed.scroll_offset(),
+                rows: rows_in_editor,
+                scroll: content - rows_in_editor,
             });
             ed.hooks.placed.update(|n| *n += 1);
         });
