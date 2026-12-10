@@ -98,8 +98,8 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     if start {
         // Weak: a deleted view's callback does not keep it.
         let view = view.downgrade();
-        surface.add_frame_callback(move |_, now| match view.upgrade() {
-            Some(view) => tick(&view, now * 1000.0),
+        surface.add_frame_callback(move |surface, now| match view.upgrade() {
+            Some(view) => tick(&view, now * 1000.0, surface.display_frame()),
             None => Next::Done,
         });
     }
@@ -229,8 +229,9 @@ fn ancestor_dying(view: &NshView) -> bool {
 }
 
 /// One frame (`now` in ms, the frame clock's) of `view`'s animations: what
-/// it has left, its next end in seconds.
-fn tick(view: &NshView, now: f64) -> Next {
+/// it has left, its next end in seconds. `drawn`: the frame clock's frame
+/// ([`Live::step_frame`]); a deadline's keeps the real time.
+fn tick(view: &NshView, now: f64, drawn: bool) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
@@ -253,7 +254,11 @@ fn tick(view: &NshView, now: f64) -> Next {
         }
         // Finishing clears `ticking`: returning `Done` removes the
         // callback.
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let step = if drawn {
+            live.step_frame(now, &mut s.frame, &mut s.style)
+        } else {
+            live.step(now, &mut s.frame, &mut s.style)
+        };
         let deadline = live.deadline(now);
         let new_extra = live.extra();
         if !live.idle() {
@@ -310,5 +315,5 @@ fn tick(view: &NshView, now: f64) -> Next {
 
 #[cfg(test)]
 pub(crate) fn step_for_test(view: &NshView, now: f64) {
-    let _ = tick(view, now);
+    let _ = tick(view, now, false);
 }

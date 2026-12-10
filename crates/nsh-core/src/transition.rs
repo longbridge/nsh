@@ -8,11 +8,12 @@
 //! frame callback while it has something to do; other views carry
 //! nothing and cost nothing. The backend tells [`Live`] what changed
 //! ([`Live::appear`], [`Live::disappear`], [`Live::move_frame`],
-//! [`restyle`], [`recolor`]) and calls [`Live::step`] on every frame with the view's
-//! frame and style, which it writes the in-between values into: everything
-//! that draws reads the current value without knowing about transitions,
-//! and a change that arrives mid-animation starts from where the view is,
-//! as UIKit's `beginFromCurrentState`.
+//! [`restyle`], [`recolor`]) and calls [`Live::step_frame`] on every
+//! display frame (and [`Live::step`] at a deadline while none is drawn)
+//! with the view's frame and style, which it writes the in-between values
+//! into: everything that draws reads the current value without knowing
+//! about transitions, and a change that arrives mid-animation starts from
+//! where the view is, as UIKit's `beginFromCurrentState`.
 //!
 //! A text's color is not in its style but in its typeset runs, which a
 //! new color replaces (laid out again, not measured again): while its
@@ -320,6 +321,37 @@ impl Live {
         self.dying = false;
     }
 
+    /// [`Live::step`] for a display frame: a transition whose first step
+    /// came long before this frame (the UI thread held right after it, as
+    /// by laying out the change that started it) counts from about this
+    /// frame instead of having its beginning gone by unseen, as an
+    /// animated value does ([`Graph::tick_frame`]). Steps at a deadline
+    /// while no frames are drawn ([`Live::deadline`]) use [`Live::step`]:
+    /// they keep the real time, so a transition ends on time whatever
+    /// another one's deadline stepped it at. Keyframes count from their
+    /// first step either way.
+    ///
+    /// [`Graph::tick_frame`]: crate::animation::Graph::tick_frame
+    pub fn step_frame(
+        &mut self,
+        now: f64,
+        frame: &mut Bounds<Points>,
+        style: &mut Box<ViewStyle>,
+    ) -> Step {
+        for timing in [
+            self.frame.as_mut().map(|t| &mut t.timing),
+            self.style.as_mut().map(|t| &mut t.timing),
+            self.color.0.as_mut().map(|t| &mut t.timing),
+            self.presence.as_mut().map(|p| &mut p.timing),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            timing.commit_first_frame(now);
+        }
+        self.step(now, frame, style)
+    }
+
     /// One frame at `now` (ms): writes the animated frame and style into
     /// `frame` and `style` and updates [`Live::opacity`] and
     /// [`Live::extra`].
@@ -549,6 +581,16 @@ impl TextColor {
         }
     }
 
+    /// [`TextColor::step`] for a display frame: a transition whose first
+    /// step came long before it counts from about this frame
+    /// ([`Live::step_frame`]).
+    pub fn step_frame(&mut self, now: f64) -> bool {
+        if let Some(track) = &mut self.0 {
+            track.timing.commit_first_frame(now);
+        }
+        self.step(now)
+    }
+
     /// One frame at `now` (ms, any clock that only goes forward; the
     /// first frame starts the transition): true if [`TextColor::value`]
     /// changed, the text is drawn again. A transition that ends stops
@@ -745,8 +787,7 @@ fn spring(damping: f32, x: f32) -> f32 {
 struct Timing {
     /// Frame time (ms) of the first step.
     start: Option<f64>,
-    /// Its start is its own first step, and no frame has followed it yet
-    /// ([`Timing::at`]).
+    /// Its only step so far is its first ([`Timing::commit_first_frame`]).
     first_frame: bool,
     delay: f32,
     duration: f32,
@@ -782,34 +823,27 @@ impl Timing {
             .map_or(now, |start| start + (self.delay + self.duration) as f64)
     }
 
+    /// A display frame at `now` (ms) comes after its first step: when that
+    /// took long ([`first_frame_stall`]), it counts from about this frame
+    /// ([`Live::step_frame`]). Only the display frame right after the
+    /// first step does: one that follows a deadline's step goes by the
+    /// clock.
+    fn commit_first_frame(&mut self, now: f64) {
+        if std::mem::take(&mut self.first_frame)
+            && let Some(start) = self.start
+            && let Some(by) = first_frame_stall(start / 1000.0, now / 1000.0, None)
+        {
+            self.start = Some(start + by * 1000.0);
+        }
+    }
+
     /// Eased progress at `now` (ms): `None` while delayed, then the value
-    /// and whether it finished.
-    ///
-    /// The first step starts it. When the frame after it comes long after
-    /// ([`first_frame_stall`]: the UI thread was held by the work committed
-    /// with the change, a layout pass among it), it starts from that frame
-    /// instead, as an animated value does ([`Graph::tick_frame`]), so the
-    /// first frame anyone sees is not already along the curve. A step that
-    /// finds it ended (a hidden window's deadline) keeps the real time.
-    ///
-    /// [`Graph::tick_frame`]: crate::animation::Graph::tick_frame
+    /// and whether it finished. The first step starts it.
     fn at(&mut self, now: f64) -> Option<(f32, bool)> {
-        let start = match self.start {
-            None => {
-                self.start = Some(now);
-                self.first_frame = true;
-                now
-            }
-            Some(start) => {
-                if std::mem::take(&mut self.first_frame)
-                    && now - start < f64::from(self.delay + self.duration)
-                    && let Some(by) = first_frame_stall(start / 1000.0, now / 1000.0, None)
-                {
-                    self.start = Some(start + by * 1000.0);
-                }
-                self.start.unwrap_or(start)
-            }
-        };
+        let start = *self.start.get_or_insert(now);
+        // A step at its start's time (the same frame again) leaves it its
+        // first.
+        self.first_frame = start == now;
         progress(self.curve, self.delay, self.duration, (now - start) as f32)
     }
 }
@@ -1212,8 +1246,24 @@ mod tests {
         geometry::{point, size},
     };
 
+    /// Most tests step with [`Live::step`] and [`Timing::at`], which keep
+    /// the real time (a deadline's steps), so a first step followed by one
+    /// far later times by the clock; [`Live::step_frame`]'s first-frame
+    /// stall has tests of its own.
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// A 100 pt glide to the right over `ms`, linear, and where it starts.
+    fn glide(ms: f32) -> (Live, Bounds<Points>) {
+        let from = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let to = Bounds::new(point(Points(100.0), Points(0.0)), from.size);
+        let mut live = Live::default();
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, ms));
+        (live, from)
     }
 
     fn foreground_style(filter: &str) -> Box<ViewStyle> {
@@ -1240,7 +1290,6 @@ mod tests {
         let mut frame = Bounds::default();
         assert_eq!(blur_radius(&style), Some(Points(18.0)));
         live.step(0.0, &mut frame, &mut style);
-        live.step(16.0, &mut frame, &mut style);
         live.step(140.0, &mut frame, &mut style);
         assert!(close(blur_radius(&style).unwrap().0, 9.0));
         assert!(live.step(280.0, &mut frame, &mut style).finished);
@@ -1255,13 +1304,11 @@ mod tests {
         live.restyle(restyle(&old, &mut style, false).unwrap());
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut style);
-        live.step(16.0, &mut frame, &mut style);
         live.step(140.0, &mut frame, &mut style);
         let mut reversed = foreground_style("blur(18px)");
         live.restyle(restyle(&style, &mut reversed, false).unwrap());
         assert!(close(blur_radius(&reversed).unwrap().0, 9.0));
         live.step(140.0, &mut frame, &mut reversed);
-        live.step(156.0, &mut frame, &mut reversed);
         live.step(280.0, &mut frame, &mut reversed);
         assert!(close(blur_radius(&reversed).unwrap().0, 13.5));
         assert!(live.step(420.0, &mut frame, &mut reversed).finished);
@@ -1314,7 +1361,6 @@ mod tests {
         live.restyle(restyle(&from.view, &mut style, false).unwrap());
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut style);
-        live.step(16.0, &mut frame, &mut style);
         live.step(100.0, &mut frame, &mut style);
         assert!(close(blur_radius(&style).unwrap().0, 8.0));
         let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
@@ -1516,7 +1562,6 @@ mod tests {
             assert_eq!(transition.run_ms(), settle);
             let mut t = Timing::layout(&transition);
             t.at(0.0);
-            t.at(16.0);
             assert!(
                 close(t.at(100.0).unwrap().0, FAST_SPATIAL.progress(100.0)),
                 "{duration}"
@@ -1641,7 +1686,6 @@ mod tests {
         assert_eq!(style.clip_path(), Some(&shut));
         let mut frame = Bounds::default();
         live.step(1000.0, &mut frame, &mut style);
-        live.step(1016.0, &mut frame, &mut style);
         live.step(1075.0, &mut frame, &mut style);
         let half = style.clip_path().copied().unwrap();
         assert_eq!(half.fractions.left, percentage(0.5));
@@ -1703,7 +1747,6 @@ mod tests {
         assert_eq!(masks(&style), masks(&old));
         let mut frame = Bounds::default();
         live.step(1000.0, &mut frame, &mut style);
-        live.step(1016.0, &mut frame, &mut style);
         live.step(1075.0, &mut frame, &mut style);
         let half = &mask_images(&style)[0];
         let at = |i: usize| match half.stops[i].position {
@@ -1795,12 +1838,10 @@ mod tests {
     fn presets_time_as_configured() {
         let mut t = Timing::layout(&LayoutAnimation::EASE_IN_EASE_OUT.update.unwrap());
         assert_eq!(t.at(1000.0), Some((0.0, false)));
-        t.at(1016.0);
         assert!(close(t.at(1150.0).unwrap().0, 0.5));
         assert_eq!(t.at(1300.0), Some((1.0, true)));
         let mut t = Timing::layout(&LayoutAnimation::LINEAR.create.unwrap());
         t.at(0.0);
-        t.at(16.0);
         assert!(close(t.at(125.0).unwrap().0, 0.25));
         assert_eq!(t.at(500.0), Some((1.0, true)));
         let spring = LayoutAnimation::SPRING;
@@ -2018,7 +2059,6 @@ mod tests {
         assert_eq!(live.opacity(), 0.0);
         let (mut frame, mut style) = (Bounds::default(), Box::default());
         live.step(0.0, &mut frame, &mut style);
-        live.step(16.0, &mut frame, &mut style);
         let step = live.step(250.0, &mut frame, &mut style);
         assert!(!step.finished && close(live.opacity(), 0.5));
         live.disappear(t);
@@ -2110,7 +2150,6 @@ mod tests {
         let (mut frame, mut shown) = (Bounds::default(), Box::default());
         live.step(1000.0, &mut frame, &mut shown);
         assert_eq!(live.text_color(), Some(red));
-        live.step(1016.0, &mut frame, &mut shown);
         let step = live.step(1060.0, &mut frame, &mut shown);
         assert!(step.restyled && !step.finished);
         assert_eq!(live.text_color(), Some(Color::rgba(153, 0, 102, 255)));
@@ -2123,7 +2162,6 @@ mod tests {
         ));
         assert_eq!(live.text_color(), Some(Color::rgba(153, 0, 102, 255)));
         live.step(2000.0, &mut frame, &mut shown);
-        live.step(2016.0, &mut frame, &mut shown);
         live.step(2060.0, &mut frame, &mut shown);
         assert_eq!(live.text_color(), Some(Color::rgba(194, 0, 61, 255)));
         // New content in the color it is heading to: it goes on.
@@ -2224,7 +2262,6 @@ mod tests {
         );
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut to_style);
-        live.step(16.0, &mut frame, &mut to_style);
         live.step(100.0, &mut frame, &mut to_style);
         assert_eq!(
             live.pure_translation(&to_style),
@@ -2275,55 +2312,73 @@ mod tests {
 
     #[test]
     fn a_stalled_first_frame_moves_a_layout_animation_start_up() {
-        let from = Bounds::new(
-            point(Points(0.0), Points(0.0)),
-            size(Points(100.0), Points(50.0)),
-        );
-        let to = Bounds::new(
-            point(Points(100.0), Points(0.0)),
-            size(Points(100.0), Points(50.0)),
-        );
-        let (mut frame, mut style) = (from, Box::default());
-        let mut live = Live::default();
-        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 200.0));
-        live.step(0.0, &mut frame, &mut style);
-        assert_eq!(frame, from);
-        // The UI thread was held 200 ms: it counts from about this frame
+        let mut style = Box::default();
+        let (mut live, mut frame) = glide(200.0);
+        live.step_frame(0.0, &mut frame, &mut style);
+        assert_eq!(frame.origin.x.0, 0.0);
+        // The UI thread was held 100 ms: it counts from about this frame
         // (one 60 Hz frame along), not from the first step.
-        live.step(200.0, &mut frame, &mut style);
-        assert!(close(frame.origin.x.0, 100.0 * (1000.0 / 60.0) / 200.0));
+        live.step_frame(100.0, &mut frame, &mut style);
+        let one = 1000.0 / 60.0;
+        assert!(close(frame.origin.x.0, 100.0 * one / 200.0));
         // Only the first frame: the next goes by the clock.
-        live.step(300.0, &mut frame, &mut style);
-        assert!(close(
-            frame.origin.x.0,
-            100.0 * (100.0 + 1000.0 / 60.0) / 200.0
-        ));
-        // A frame on time moves nothing.
-        let (mut frame, mut live) = (from, Live::default());
-        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 200.0));
-        live.step(0.0, &mut frame, &mut style);
-        live.step(16.0, &mut frame, &mut style);
-        live.step(100.0, &mut frame, &mut style);
+        live.step_frame(150.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 100.0 * (50.0 + one) / 200.0));
+        // Frames on time move nothing.
+        let (mut live, mut frame) = glide(200.0);
+        live.step_frame(0.0, &mut frame, &mut style);
+        live.step_frame(16.0, &mut frame, &mut style);
+        live.step_frame(100.0, &mut frame, &mut style);
         assert!(close(frame.origin.x.0, 50.0));
     }
 
     #[test]
-    fn a_first_step_after_the_end_is_not_a_stall() {
-        let from = Bounds::new(
-            point(Points(0.0), Points(0.0)),
-            size(Points(100.0), Points(50.0)),
-        );
-        let to = Bounds::new(
-            point(Points(100.0), Points(0.0)),
-            size(Points(100.0), Points(50.0)),
-        );
-        let (mut frame, mut style) = (from, Box::default());
-        let mut live = Live::default();
-        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 200.0));
-        live.step(0.0, &mut frame, &mut style);
-        // A hidden window's deadline: it ends on time.
-        let step = live.step(201.0, &mut frame, &mut style);
-        assert!(step.finished);
-        assert_eq!(frame, to);
+    fn a_first_frame_stalled_past_the_duration_still_animates() {
+        let one = 1000.0 / 60.0;
+        for stall in [200.0, 500.0] {
+            let mut style = Box::default();
+            let (mut live, mut frame) = glide(200.0);
+            live.step_frame(0.0, &mut frame, &mut style);
+            let step = live.step_frame(stall, &mut frame, &mut style);
+            assert!(!step.finished, "{stall}");
+            assert!(close(frame.origin.x.0, 100.0 * one / 200.0), "{stall}");
+        }
+        // A text's color the same.
+        let mut color = TextColor::default();
+        let (red, blue) = (Color::rgba(255, 0, 0, 255), Color::rgba(0, 0, 255, 255));
+        color.recolor(Recolor(Recoloring::Start {
+            from: red,
+            to: blue,
+            timing: Timing::new(0.0, 100.0, Curve::Linear),
+        }));
+        color.step_frame(0.0);
+        assert!(color.step_frame(300.0));
+        assert!(color.running());
+    }
+
+    #[test]
+    fn a_deadline_step_is_not_a_frame() {
+        let mut style = Box::default();
+        // A 300 ms glide beside a 100 ms fade-in: the view's deadline (and
+        // so a hidden window's step) is the fade's end.
+        let (mut live, mut frame) = glide(300.0);
+        live.appear(LayoutTransition::new(LayoutCurve::Linear, 100.0));
+        live.step_frame(0.0, &mut frame, &mut style);
+        let at = live.deadline(0.0).unwrap();
+        assert_eq!(at, 101.0);
+        live.step(at, &mut frame, &mut style);
+        assert_eq!(live.opacity(), 1.0);
+        assert!(close(frame.origin.x.0, 100.0 * 101.0 / 300.0));
+        // The window shows again: its frames go by the clock, and the
+        // glide ends on time.
+        live.step_frame(150.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 50.0));
+        assert!(live.step(301.0, &mut frame, &mut style).finished);
+        assert_eq!(frame.origin.x.0, 100.0);
+        // A deadline at its own end ends it on time.
+        let (mut live, mut frame) = glide(200.0);
+        live.step_frame(0.0, &mut frame, &mut style);
+        assert!(live.step(201.0, &mut frame, &mut style).finished);
+        assert_eq!(frame.origin.x.0, 100.0);
     }
 }
