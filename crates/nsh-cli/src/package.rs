@@ -1461,6 +1461,9 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_lowercase();
+        // A name without ASCII letters or digits would leave an empty,
+        // invalid last segment.
+        let slug = if slug.is_empty() { "app" } else { &slug };
         format!("com.example.{slug}")
     });
     (name, id)
@@ -5691,6 +5694,15 @@ mod tests {
             release_name_and_id(entry, &config(Some("com.acme.orders"))).unwrap(),
             ("Orders".to_owned(), "com.acme.orders".to_owned())
         );
+    }
+
+    #[test]
+    fn a_name_without_ascii_letters_still_makes_an_id() {
+        let config = AppConfig::default();
+        for dir in ["apps/应用/App.tsx", "apps/---/App.tsx"] {
+            let id = name_and_id(Path::new(dir), &config).1;
+            assert_eq!(id, "com.example.app", "{dir}");
+        }
     }
 
     #[test]
