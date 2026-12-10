@@ -314,8 +314,10 @@ expect Label alt: ⌥↩
 expect Invalid: refused
 expect Kept: refused
 expect Bound: not bound
+expect Keys: 0
 tap id:bind
 expect Bound: function function
+expect Keys: cmd+k
 covers [nsh] keymap
 # mod-mobile
 tap id:case-mod-mobile

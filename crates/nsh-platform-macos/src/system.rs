@@ -93,8 +93,9 @@ use dispatch2::{
     dispatch_source_memorypressure_flags_t,
 };
 use nsh_core::{
-    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Hsla, NodeId,
-    PayloadValue, ROOT_ID, Rgba, element::AdaptiveColor, geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Haptic,
+    HapticNotification, Hsla, NodeId, PayloadValue, ROOT_ID, Rgba, element::AdaptiveColor,
+    geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -115,11 +116,12 @@ use objc2_app_kit::{
     NSApplicationOcclusionState, NSAttributedStringAppKitDocumentFormats,
     NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep, NSColor,
     NSColorSpace, NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
-    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
-    NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSSystemColorsDidChangeNotification,
-    NSTextField, NSView, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
-    NSWorkspaceDidWakeNotification,
+    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
+    NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
+    NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
+    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWorkspace,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCalendar, NSCurrentLocaleDidChangeNotification, NSData,
@@ -979,6 +981,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 ]),
             );
         }
+        Command::Haptic(haptic) => perform_haptic(*haptic),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp => {
             // Closing calls the window delegate synchronously, which stops
@@ -1005,6 +1008,20 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
+}
+
+/// Plays `haptic` on the trackpad. A selection is the alignment tick, a
+/// level change marks a success, and every other haptic is the generic
+/// tap. The system plays nothing without a Force Touch trackpad under the
+/// user's finger, nor when "Force Click and haptic feedback" is off.
+fn perform_haptic(haptic: Haptic) {
+    let pattern = match haptic {
+        Haptic::Selection => NSHapticFeedbackPattern::Alignment,
+        Haptic::Notification(HapticNotification::Success) => NSHapticFeedbackPattern::LevelChange,
+        _ => NSHapticFeedbackPattern::Generic,
+    };
+    NSHapticFeedbackManager::defaultPerformer()
+        .performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
 }
 
 /// A batch was applied.

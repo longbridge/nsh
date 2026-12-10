@@ -2163,7 +2163,7 @@ final class Mounter {
                 if (!shown) {
                     look.held |= 1 << prop;
                     if (held.get(id) == null) held.put(id, look);
-                    listenForHeld();
+                    listenForHeld(v);
                     continue;
                 }
                 look.held &= ~(1 << prop);
@@ -2234,6 +2234,13 @@ final class Mounter {
     private final android.graphics.Rect sight = new android.graphics.Rect();
     /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
     private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
+    /**
+     * The root views of the windows {@link #heldListener} listens to: the activity's and each dialog window a held
+     * view is in. A modal's dialog window has its own tree observer, and a modal shown in the batch that sets its
+     * views' values is not laid out yet as the batch ends (its views not in sight): its first frame would draw them
+     * with their static look, the next one where the animation starts (a sheet drew once fully open, #5263).
+     */
+    private final java.util.ArrayList<View> heldRoots = new java.util.ArrayList<>();
 
     /**
      * Whether `v` may show: its parent is shown and partly on screen. The
@@ -2246,13 +2253,26 @@ final class Mounter {
         return parent.isShown() && parent.getGlobalVisibleRect(sight);
     }
 
-    private void listenForHeld() {
-        if (heldListener != null) return;
-        heldListener = () -> {
-            showHeld();
-            return true;
-        };
-        host.getViewTreeObserver().addOnPreDrawListener(heldListener);
+    /** Sets the held values before the next frame of the activity's window and of `v`'s. */
+    private void listenForHeld(View v) {
+        if (heldListener == null) {
+            heldListener = () -> {
+                showHeld();
+                return true;
+            };
+            listenForHeldIn(host);
+        }
+        listenForHeldIn(v.getRootView());
+    }
+
+    private void listenForHeldIn(View root) {
+        // Window roots only (a `ViewRootImpl` parents them from `addView` on, before their first frame), and the
+        // host's own window once: a detached subtree's top would leave the listener on whatever window it joins.
+        if (root != host && (root.getParent() == null || root == host.getRootView())) return;
+        if (heldRoots.contains(root)) return;
+        heldRoots.add(root);
+        // A window not drawn yet hands out a floating observer, merged into its own as it is attached.
+        root.getViewTreeObserver().addOnPreDrawListener(heldListener);
     }
 
     /** Sets the held values of the views now in sight. */
@@ -2270,9 +2290,18 @@ final class Mounter {
                 if ((mask & (1 << prop)) != 0) animated(v, id, prop, h.values[prop]);
             }
         }
+        // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
+        // the activity. Its observer went with it.
+        for (int i = heldRoots.size() - 1; i >= 0; i--) {
+            View root = heldRoots.get(i);
+            if (root != host && root.getParent() == null) heldRoots.remove(i);
+        }
         if (held.size() == 0 && heldListener != null) {
-            android.view.ViewTreeObserver observer = host.getViewTreeObserver();
-            if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
+            for (View root : heldRoots) {
+                android.view.ViewTreeObserver observer = root.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
+            }
+            heldRoots.clear();
             heldListener = null;
         }
     }
@@ -4381,13 +4410,15 @@ final class Mounter {
 
     /**
      * Press event {@code kind} of node {@code id} (view {@code v}, or a text span of it), with
-     * where the touch is in {@code v} and in its root view.
+     * where the touch is in {@code v} and in its root view. A {@code PRESS} plays the click sound.
      */
     void press(int id, int kind, View v, PressAt at) {
         if (kind == Native.LONG_PRESS) longPressed = true;
         if (kind == Native.PRESS && tapScroll != null) return;
         long handle = handle();
         if (handle == 0) return;
+        // As a `View`'s own click does: the system plays it only when "Touch sounds" is on.
+        if (kind == Native.PRESS) v.playSoundEffect(android.view.SoundEffectConstants.CLICK);
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] rootAt = new int[2];

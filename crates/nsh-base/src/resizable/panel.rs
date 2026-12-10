@@ -774,6 +774,7 @@ impl Model {
             max: entry.props.max().map(|max| max.0),
             now: Some(size.0.round()),
             text: None,
+            ..Default::default()
         })
     }
 
