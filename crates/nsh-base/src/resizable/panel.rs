@@ -364,11 +364,7 @@ pub fn ResizablePanel(
     };
     view()
         .style_with(move |s| flex.get().apply(s))
-        .on_layout(move |frame: &Bounds<Points>| {
-            group.edit(|m| m.set_frame(id, *frame));
-            // What it holds moves with it: a title bar in it measures again.
-            crate::title_bar::bars_may_have_moved();
-        })
+        .on_layout(move |frame: &Bounds<Points>| group.edit(|m| m.set_frame(id, *frame)))
         .child(props.children)
         .into_element()
 }
@@ -778,6 +774,7 @@ impl Model {
             max: entry.props.max().map(|max| max.0),
             now: Some(size.0.round()),
             text: None,
+            ..Default::default()
         })
     }
 

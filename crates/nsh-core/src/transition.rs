@@ -406,14 +406,12 @@ impl Live {
     }
 }
 
-/// How long what `style` animates on its own runs, delays
-/// included: its `transition` (a spring's settle time,
-/// [`Transition::run_ms`]) and a keyframe `animation` with an end, whichever
-/// ends last; zero with neither (an endless keyframe animation never ends, so
-/// it counts none). What a view leaving with its exit look waits for
-/// before it goes (`<Presence>`, `nsh-base`'s popups:
-/// [`crate::element::ElementRef::transition_time`]).
-pub fn settle_time(style: &ViewStyle) -> std::time::Duration {
+/// How long what `style` animates on its own runs, delays included: its
+/// `transition` (a spring's settle time, [`Transition::run_ms`]) and a
+/// keyframe `animation` with an end, whichever ends last; zero with neither.
+/// An endless keyframe animation counts none. What a view leaving with its
+/// exit look waits for ([`crate::element::ElementRef::transition_time`]).
+pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
     let transition = style
         .transition
         .filter(|t| t.properties.0 != 0)

@@ -694,13 +694,21 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   inline and class styles without replacing them: frames animate `left` / `top` / `width` / `height` from where the
   view shows (a running animation's frame, so an interruption continues from there), never a view's first frame;
   views created in the batch appear (opacity from 0 to their own, or a scale added to their transform), removed and
-  deleted ones disappear and are detached at the end (a view inside one that disappears goes with it; one inserted
-  again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
+  deleted ones disappear and are detached at the end (each keeps the `create` or `delete` transition active when it
+  was created or removed across multi-`op_la` batches such as `sharedBounds`; a view inside one that disappears goes
+  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
   (`spring_easing`). Navigation's views (stacks, pages, dialogs, header items) are left out.
+- **Restacking and reparenting** (`placeChild`): connected views moving within the same root (such as `zIndex` /
+  `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
+  reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves
+  focus first and otherwise moves non-focused, non-iframe siblings around an iframe-bearing view.
 - **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
   200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
   cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
-  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. NSH draws no header: a
+  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. A back whose `popstate`
+  says the browser showed its own motion (`hasUAVisualTransition`: iOS Safari's edge swipe) takes the page away at
+  once (`browserMoved`), since a slide of the player's would move the page under it, already in place, again. NSH
+  draws no header: a
   page's `header` (the app's view, which the core places at its top, full width, with the content below it) is
   appended to the page above its content (`placeHeader`, class `nsh-page-header`), and the page's content insets
   drop the safe area's top while it has one (`screenInsets`).

@@ -7,7 +7,9 @@
   its first strong character's, as CoreText resolves a natural direction), so the beginning of the text stays in view;
   such a right-to-left line's box starts left of the content box, and `onTextLayout` reports its negative `x`),
   `fontFamily` (system or imported fonts:
-  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself, `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight`,
+  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself,
+  `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight` (on Apple,
+  the native UI faces selected for the nine standard weights keep their calibrated CJK fallback metrics; only intermediate weights and explicitly named variable faces receive an OpenType `wght` override),
   `fontStyle` (italic runs leave color emoji upright, in runs of their own: `AttributedText::push`, as WebKit does;
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
@@ -30,7 +32,13 @@
   On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
   `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
   larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
-  larger font there as on any line. A box too short for the text keeps such a line below the line above too.
+  larger font there as on any line (if either the set or shown line's font ascent exceeds `MaximumLineHeight`,
+  yielding negative clamped descent in CoreText, zero growth is reported symmetrically rather than clamping
+  one side alone or depending on a `+1 pt` frame-height margin). Even a uniform CJK run can be shorter than the ellipsis in its Latin UI
+  font. Measuring skips truncating only when both the rest of the text and the token's ascent, descent and
+  leading fit the line set in its place. The token is typeset only if needed (or if its metrics require a fallback
+  font or attachment delegate), and its construction is shared with final layout. A box too short for the text
+  keeps such a line below the line above too.
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
@@ -245,8 +253,16 @@
   `SelectionTexts::copied`. Android marks the runs with a span of their own in the laid out text, which its drawing,
   copies and TalkBack read; the web gives the runs `visibility: hidden`.
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
-  layout root at its content size (`update_attachments`), it becomes an object replacement character (U+FFFC,
-  `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
+  layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
+  in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
+  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
+  when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
+  final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the
+  text is sent once, with its attachments' sizes. A text sized by its content whose attachment is sized by its width
+  (a cyclic percentage) fits them once per commit (`attachments_fitted`) and keeps the width it then takes as theirs,
+  so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
+  character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
   it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
   box, `align-*` classes; a node field like `zIndex`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and

@@ -28,12 +28,23 @@
 //! `on_focus_in` / `on_focus_out` of a focus handle): the core knows
 //! which views are in `focus-within`, so such a watch costs nothing until
 //! the focus moves, and its handler runs at the end of that commit round.
+//!
+//! Views also watch where an element is ([`super::watch_measure`]): what
+//! `ref.measure()` answers, in the commit that moved it. A view whose look
+//! depends on where it sits in its window (`nsh-base`'s `TitleBar`, which
+//! keeps clear of the window controls) follows its ancestors' moves this
+//! way: its own `on_layout` hears only a change of its frame in its
+//! parent, and a `measure()` it starts from there answers after the batch
+//! went out, so the platform would draw a frame of the old place first.
+//! Such a watch costs a walk up its element's ancestors at the end of each
+//! commit round.
 
 use std::{cell::Cell, rc::Rc};
 
 use crate::{
-    NodeId,
+    Measurement, NodeId,
     element::{ElementRef, events::ScrollEvent},
+    geometry::{Points, Size},
 };
 
 /// A scroll watch's handler.
@@ -89,6 +100,22 @@ pub(crate) struct FocusWatch {
     pub(crate) last: Option<bool>,
 }
 
+/// A measure watch's handler: where its element is now, and the size of
+/// the root view its page position is in.
+pub(crate) type MeasureHandler = Rc<dyn Fn(&Measurement, Size<Points>)>;
+
+/// One view's watch of where an element is.
+pub(crate) struct MeasureWatch {
+    pub(crate) id: u32,
+    /// The element watched, resolved again whenever the core looks.
+    pub(crate) target: Rc<dyn Fn() -> Option<NodeId>>,
+    /// Hears where the element is, when first found and on every change.
+    pub(crate) handler: MeasureHandler,
+    /// What it last reported; `None` before the core found the element
+    /// and while it is not laid out, so the next element found is heard.
+    pub(crate) last: Option<(Measurement, Size<Points>)>,
+}
+
 /// The views' watches, oldest first.
 #[derive(Default)]
 pub(crate) struct Watches {
@@ -96,6 +123,7 @@ pub(crate) struct Watches {
     pub(crate) list: Vec<Watch>,
     pub(crate) orders: Vec<Order>,
     pub(crate) focus: Vec<FocusWatch>,
+    pub(crate) measures: Vec<MeasureWatch>,
 }
 
 impl Watches {
@@ -181,6 +209,30 @@ impl Watches {
     /// Whether a focus watch has not found its element yet.
     pub(crate) fn focus_unresolved(&self) -> bool {
         self.focus.iter().any(|w| w.last.is_none())
+    }
+
+    /// Adds a measure watch; its id.
+    pub(crate) fn add_measure(
+        &mut self,
+        target: Rc<dyn Fn() -> Option<NodeId>>,
+        handler: MeasureHandler,
+    ) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        self.measures.push(MeasureWatch {
+            id,
+            target,
+            handler,
+            last: None,
+        });
+        id
+    }
+
+    /// Removes measure watch `id`; returns it so it is dropped outside the
+    /// borrow.
+    pub(crate) fn remove_measure(&mut self, id: u32) -> Option<MeasureWatch> {
+        let i = self.measures.iter().position(|w| w.id == id)?;
+        Some(self.measures.remove(i))
     }
 }
 

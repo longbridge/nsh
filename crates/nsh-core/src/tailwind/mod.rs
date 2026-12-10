@@ -276,7 +276,7 @@ pub(crate) struct Condition {
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
-    /// Allowed [`position`] bits (any of them).
+    /// Required [`position`] bits (all of them).
     position: u8,
     /// Applies to an input's placeholder.
     placeholder: bool,
@@ -304,7 +304,7 @@ impl Condition {
         {
             return false;
         }
-        if self.position != 0 && cx.position & self.position == 0 {
+        if cx.position & self.position != self.position {
             return false;
         }
         if !self.data.iter().all(|d| (data.data)(None, d)) {

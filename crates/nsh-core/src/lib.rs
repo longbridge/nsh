@@ -127,12 +127,14 @@ pub use text::ApproxPrepared;
 #[doc(hidden)]
 pub use text::woff;
 
+#[doc(hidden)]
+pub use crate::ops::PresencePhase;
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
     core::{
-        ApplyError, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement, WorkCounts,
-        set_part_requester,
+        ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
+        WorkCounts, set_part_requester,
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
@@ -158,12 +160,12 @@ pub use crate::{
         KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment,
         ListContentStyle, ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton,
         MouseEvent, NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile,
-        PayloadValue, PinchEvent, PinchPhase, PointerType, PresencePhase, PressEvent, Prop,
-        ROOT_ID, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp,
-        ScrollAlignment, ScrollProp, ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig,
-        StatusBarSetting, StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase,
-        TouchPoint, TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad,
-        WebSource, WheelDelta, WheelEvent, dialog_default_button,
+        PayloadValue, PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode,
+        ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp,
+        ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
+        StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
+        TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
+        WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,

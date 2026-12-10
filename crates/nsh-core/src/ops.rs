@@ -2357,7 +2357,7 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
-    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI, and the web; ignored
     /// elsewhere): the opaque background in the window's color under the
     /// page's content, which hides the page below it. Off, the page has no
     /// background but its own, so what is under the stack (a window's glass
@@ -3151,6 +3151,7 @@ pub enum Command {
     /// (`<Presence>` waiting for a child's exit): answered by the core in
     /// its events for promise `call` (a number; 0 for a view with none,
     /// or gone); never mounted.
+    #[doc(hidden)]
     TransitionTime {
         /// The call to answer.
         call: u32,
@@ -3664,6 +3665,7 @@ pub fn dialog_default_button(buttons: &[DialogButton]) -> Option<usize> {
 
 /// Where a child of `<Presence>` is in its life ([`Prop::Presence`]), as
 /// Base UI's `data-starting-style` / `data-ending-style`.
+#[doc(hidden)]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PresencePhase {
@@ -4119,6 +4121,7 @@ pub enum Prop {
     /// `data-ending-style:` classes read (and `group-data-*` inside it
     /// when it is a group), and, while it leaves out of flow, where the
     /// layout keeps it. Set by the renderer, never by an app's props.
+    #[doc(hidden)]
     Presence(PresencePhase),
     /// `headerStyle` of a page: `backgroundColor`, `color` (the title's) and
     /// `tintColor` (the buttons') of its header.
@@ -4518,8 +4521,9 @@ pub enum Op {
     Draw {
         /// The canvas.
         id: NodeId,
-        /// The recorded operations.
-        drawing: Box<crate::canvas::Drawing>,
+        /// The recorded operations, shared with whoever recorded them: the
+        /// core keeps this drawing as it is, without copying it.
+        drawing: std::sync::Arc<crate::canvas::Drawing>,
     },
     /// Creates a detached element node.
     Create {
