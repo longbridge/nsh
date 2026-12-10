@@ -3279,7 +3279,14 @@ fn is_own_nshm_copy(c: &AppCrate) -> bool {
 /// local crates that use nsh at their retargeted manifests.
 fn retargeted_dependency(dep: &serde_json::Value, nsh: &Nsh, local: Option<&Path>) -> String {
     let name = dep["name"].as_str().unwrap_or_default();
-    let mut extra = format!(", package = {name:?}");
+    // Only a renamed dependency needs `package`: with it, Cargo names the
+    // crate after the key instead of its library, so `nsh-platform-android`
+    // (`[lib] name = "nsh"`) would stop being `nsh` (#5281).
+    let mut extra = if dep["rename"].is_string() {
+        format!(", package = {name:?}")
+    } else {
+        String::new()
+    };
     if dep["uses_default_features"].as_bool() == Some(false) {
         extra.push_str(", default-features = false");
     }
@@ -3807,7 +3814,7 @@ impl RustApp {
             ("macos-app", "nsh-macos-app"),
             ("windows-app", "nsh-windows-app"),
         ] {
-            self.write_host(&self.workspace, dir, lib, "release runner")?;
+            self.write_host(&self.workspace, dir, lib, "release runner", true)?;
         }
         Ok(())
     }
@@ -3932,7 +3939,14 @@ incremental = false
             ("windows-host", "nsh-windows-host", "development host"),
             ("windows-app", "nsh-windows-app", "release runner"),
         ] {
-            self.write_host(ws, dir, lib, what)?;
+            // A release runner's `main.rs` names the parts of `nsh/base` it
+            // registers, which `nsh package` chooses after this
+            // ([`set_runner_parts`]): an existing one stays as the last
+            // package wrote it, and [`Self::host`] writes it before each
+            // build. Rewriting it here would move its mtime every package
+            // (full sets, then the chosen ones), and Cargo would relink the
+            // fat-LTO runner each time (#5362).
+            self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
         self.write_web(ws)?;
         if let Some(root) = &self.root {
@@ -4812,7 +4826,7 @@ opt-level = \"s\"
              [workspace]\nresolver = \"3\"\nmembers = [\"gpui-host\"]\n",
             true,
         )?;
-        self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host")?;
+        self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
         self.follow_nsh_patches(&ws);
         Ok(ws)
     }
@@ -4986,7 +5000,15 @@ opt-level = \"s\"
 
     /// Writes the crate `<ws>/<dir>`: the development host or release runner
     /// `lib` (`nsh-linux-host`, ...) with `nsh/base` and the app's set.
-    fn write_host(&self, ws: &Path, dir: &str, lib: &str, what: &str) -> anyhow::Result<()> {
+    /// Without `main`, an existing `main.rs` is kept as it is.
+    fn write_host(
+        &self,
+        ws: &Path,
+        dir: &str,
+        lib: &str,
+        what: &str,
+        main: bool,
+    ) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
         let sets = if dir.ends_with("-app") {
@@ -5100,17 +5122,25 @@ opt-level = \"s\"
             ),
             None => (String::new(), String::new()),
         };
+        let main_rs = ws.join(dir).join("main.rs");
+        if !main && main_rs.exists() {
+            return self.write_link_script(ws, dir);
+        }
         write(
-            &ws.join(dir).join("main.rs"),
+            &main_rs,
             &format!(
                 "//! The {name} {what} with `nsh/base` and the app's Rust components.\n{subsystem}\n\
                  fn main(){exit} {{\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{components_fn}{root_fn}{hack_use}",
                 self.app_sets(&cfg)
             ),
         )?;
-        // The app's crates' linker arguments and simulator entitlements are
-        // written before each build ([`RustApp::build_with`]); leave an
-        // existing script in place so repeated builds keep its mtime.
+        self.write_link_script(ws, dir)
+    }
+
+    /// The app's crates' linker arguments and simulator entitlements are
+    /// written before each build ([`RustApp::build_with`]); leave an
+    /// existing script in place so repeated builds keep its mtime.
+    fn write_link_script(&self, ws: &Path, dir: &str) -> anyhow::Result<()> {
         if dir.starts_with("ios") && !ws.join(dir).join("build.rs").exists() {
             write_link_args(&ws.join(dir), &[], false)?;
         }
@@ -5433,6 +5463,16 @@ opt-level = \"s\"
             Platform::Tui => (self.tui_workspace()?, &[][..]),
             _ => (self.workspace.clone(), &trimmed[..]),
         };
+        if runner {
+            // Its `main.rs` with the parts chosen now ([`Self::write_host`]).
+            self.write_host(
+                &workspace,
+                name,
+                &format!("nsh-{name}"),
+                "release runner",
+                true,
+            )?;
+        }
         let package = self.bin(name);
         let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
         // A shared workspace's development host is optimized as a release
@@ -5538,14 +5578,16 @@ opt-level = \"s\"
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`
     /// with the app's `libnsh.so` for each of `abis` (empty: each ABI of the
-    /// prebuilt runtime).
+    /// prebuilt runtime). `development`: built for a session that rebuilds it
+    /// on every change (`nsh run`), which is no release runner.
     pub(crate) fn android(
         &self,
         prebuilt: &Path,
         dev: bool,
+        development: bool,
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
-        self.android_runtime(prebuilt, dev, self.root.is_some(), abis)
+        self.android_runtime(prebuilt, dev, development, self.root.is_some(), abis)
     }
 
     /// The Android runtime `nsh test --target android` runs the app in: the
@@ -5553,7 +5595,7 @@ opt-level = \"s\"
     /// when the test session says so), for each of `abis` (empty: each ABI
     /// of the prebuilt runtime).
     pub(crate) fn test_android(&self, prebuilt: &Path, abis: &[String]) -> anyhow::Result<PathBuf> {
-        self.android_runtime(prebuilt, true, false, abis)
+        self.android_runtime(prebuilt, true, true, false, abis)
     }
 
     /// [`Self::android`]; `rust`: a Rust app's runner library, with no
@@ -5562,16 +5604,14 @@ opt-level = \"s\"
         &self,
         prebuilt: &Path,
         dev: bool,
+        development: bool,
         rust: bool,
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
-        let out = self.workspace.join(match (rust, dev) {
-            (true, true) => "android-rust-dev",
-            (true, false) => "android-rust-release",
-            (false, true) => "android-dev",
-            (false, false) => "android-release",
-        });
+        let out = self
+            .workspace
+            .join(android_runtime_dir(rust, dev, development));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
         for entry in fs::read_dir(prebuilt.join("lib"))? {
@@ -5612,7 +5652,10 @@ opt-level = \"s\"
                 // A release library is a runner like the desktop ones: fat
                 // LTO over one codegen unit. `release` alone has neither, and
                 // made an app's library far larger than its desktop runner.
-                profile: (!dev).then_some(RUNNER_PROFILE),
+                // A development session (`nsh run --target android`, which
+                // rebuilds this library on every change) links `release`
+                // alone: minutes of LTO per edit is not worth the size there.
+                profile: android_lib_profile(dev, development),
                 extra: features,
                 artifact: &artifact,
                 what: &match self.packages() {
@@ -6140,9 +6183,13 @@ fn check_specifiers(
     Ok(())
 }
 
-/// Copies `from` to `to` when it is newer.
+/// Copies `from` to `to` unless `to` already holds the same bytes. File
+/// times cannot tell: an installed runtime component keeps its archive's
+/// times (the release build's), older than a copy taken from another
+/// runtime (#5333).
 fn install(from: &Path, to: &Path) -> anyhow::Result<()> {
-    if up_to_date(to, from) {
+    let len = |p: &Path| fs::metadata(p).map(|m| m.len()).ok();
+    if len(to).is_some() && len(to) == len(from) && fs::read(to).ok() == fs::read(from).ok() {
         return Ok(());
     }
     fs::copy(from, to).with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
@@ -6615,7 +6662,32 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with fat LTO over one codegen unit.
 const RUNNER_PROFILE: &str = "runner";
+/// The directory an Android runtime is written to: a Rust app's library
+/// (`rust`) has no development support, and a development session rebuilds
+/// it on every change, so it gets a directory of its own — `nsh run` and
+/// `nsh package` never invalidate each other's build.
+fn android_runtime_dir(rust: bool, dev: bool, development: bool) -> &'static str {
+    match (rust, dev, development) {
+        // A debug build (`dev`) and a development session's plain-release one
+        // never share a directory: alternating them would swap a debug library
+        // and a release one in place, rebuilding both each time.
+        (true, true, _) => "android-rust-dev",
+        (true, false, true) => "android-rust-run",
+        (true, false, false) => "android-rust-release",
+        // The prebuilt runtime's own library, with development support or not.
+        (false, true, _) => "android-dev",
+        (false, false, _) => "android-release",
+    }
+}
 
+/// The profile an Android runtime's library builds with. `nsh package` links
+/// a release runner (fat LTO over one codegen unit, minutes to link); a
+/// development session rebuilds it on every Rust change, so it builds as
+/// plain `release` (`--profile` none), as it did before the runner profile
+/// reached Android.
+fn android_lib_profile(dev: bool, development: bool) -> Option<&'static str> {
+    (!dev && !development).then_some(RUNNER_PROFILE)
+}
 /// The crates whose code runs on loads and one-off events, not every
 /// frame (highlighting a code block, drawing an SVG, decoding an image,
 /// checking a signature, a TLS handshake, parsing HTML, translating a
@@ -6696,6 +6768,24 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retargeted_dependency_keeps_library_name() {
+        let dep = serde_json::json!({
+            "name": "nsh-platform-android", "req": "^0.8", "rename": null,
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "uses_default_features": false, "optional": false, "features": [],
+        });
+        let line = super::retargeted_dependency(&dep, &super::Nsh::Registry, None);
+        assert!(!line.contains("package"), "{line}");
+        assert!(line.contains("default-features = false"), "{line}");
+        let renamed = serde_json::json!({
+            "name": "serde", "req": "^1", "rename": "serde1",
+            "uses_default_features": true, "optional": false, "features": [],
+        });
+        let line = super::retargeted_dependency(&renamed, &super::Nsh::Registry, None);
+        assert!(line.contains("package = \"serde\""), "{line}");
+    }
+
     /// An executable is moved aside to the first free `.old<n>` name, older
     /// copies go, and a failed build puts it back.
     #[test]
@@ -7210,6 +7300,33 @@ mod tests {
             .unwrap();
         super::install_stripped(&source, &dest, &symbols, strip).unwrap();
         assert!(super::up_to_date(&symbols, &source));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #5333: an app's copy of the runtime's classes.dex follows a replaced
+    /// runtime even when the new file is dated before the copy.
+    #[test]
+    fn a_replaced_runtimes_dex_replaces_the_apps_copy() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("nsh-dex-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("runtime.dex");
+        let copy = dir.join("classes.dex");
+        fs::write(&runtime, b"0.8.1 classes").unwrap();
+        super::install(&runtime, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"0.8.1 classes");
+        // `nsh component add` unpacks the release's file with its build time.
+        fs::write(&runtime, b"0.9.0 classes").unwrap();
+        let release = SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&runtime)
+            .unwrap()
+            .set_modified(release)
+            .unwrap();
+        super::install(&runtime, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"0.9.0 classes");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9409,7 +9526,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(&format!("\"nsh-base\" = {{ version = \"={this}\", package = \"nsh-base\", default-features = false")),
+            text.contains(&format!(
+                "\"nsh-base\" = {{ version = \"={this}\", default-features = false"
+            )),
             "{text}"
         );
         assert!(text.contains("features = [\"rc\"]"), "{text}");
@@ -9987,7 +10106,83 @@ panic = \"abort\"
         assert!(!manifest.contains("[profile.release]"), "{manifest}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_development_session_links_the_android_library_without_the_runner_profile() {
+        // `nsh run --target android`: rebuilt on every Rust change.
+        assert_eq!(super::android_lib_profile(false, true), None);
+        assert_eq!(super::android_lib_profile(true, true), None);
+        // `nsh package`: the release runner, fat LTO over one codegen unit.
+        assert_eq!(
+            super::android_lib_profile(false, false),
+            Some(super::RUNNER_PROFILE)
+        );
+        // A development host's library (`nsh test`, a TSX app's dev session).
+        assert_eq!(super::android_lib_profile(true, false), None);
+    }
 
+    #[test]
+    fn a_development_session_writes_the_android_runtime_where_packaging_will_not() {
+        assert_eq!(
+            super::android_runtime_dir(true, false, true),
+            "android-rust-run"
+        );
+        assert_eq!(
+            super::android_runtime_dir(true, false, false),
+            "android-rust-release"
+        );
+        assert_eq!(
+            super::android_runtime_dir(true, true, true),
+            "android-rust-dev"
+        );
+        assert_eq!(super::android_runtime_dir(false, true, true), "android-dev");
+        assert_eq!(
+            super::android_runtime_dir(false, false, false),
+            "android-release"
+        );
+    }
+    #[test]
+    fn writing_the_workspace_again_keeps_the_release_runners_main() {
+        // `nsh package` writes a release runner's `main.rs` with the parts of
+        // `nsh/base` it chose: the workspace written again on the next run,
+        // before that choice, keeps it, so Cargo does not relink (#5362).
+        let dir = std::env::temp_dir().join(format!("nsh-rust-app-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = app(&dir, &[("app-native", dir.join("native"))], None);
+        app.write_workspace().unwrap();
+        let runner = app.workspace.join("macos-app/main.rs");
+        let host = app.workspace.join("macos-host/main.rs");
+        assert!(
+            std::fs::read_to_string(&runner)
+                .unwrap()
+                .contains("set_ui_sets")
+        );
+        std::fs::write(&runner, "// chosen parts\n").unwrap();
+        let before = std::fs::metadata(&runner).unwrap().modified().unwrap();
+        std::fs::write(&host, "// stale\n").unwrap();
+        app.write_workspace().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&runner).unwrap(),
+            "// chosen parts\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&runner).unwrap().modified().unwrap(),
+            before
+        );
+        // A development host's is generated anew, and the runner's too when
+        // it is written for its build.
+        assert!(
+            std::fs::read_to_string(&host)
+                .unwrap()
+                .contains("set_ui_sets")
+        );
+        app.write_release_runners().unwrap();
+        assert!(
+            std::fs::read_to_string(&runner)
+                .unwrap()
+                .contains("set_ui_sets")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn the_generated_code_calls_the_entry_of_the_crate() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-app-ws-{}", std::process::id()));

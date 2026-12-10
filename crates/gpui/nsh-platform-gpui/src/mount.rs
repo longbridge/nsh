@@ -25,6 +25,14 @@ impl Views {
         self.0.borrow().get(&id).cloned()
     }
 
+    /// The view of node `id`, `None` outer while the tree is borrowed.
+    pub(crate) fn try_get(&self, id: NodeId) -> Option<Option<NshView>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .map(|views| views.get(&id).cloned())
+    }
+
     fn insert(&self, id: NodeId, view: NshView) {
         self.0.borrow_mut().insert(id, view);
     }

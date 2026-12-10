@@ -457,7 +457,7 @@ pub struct ScreenConfig {
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
     /// The opaque background in the window's color under the page's content
-    /// (the desktops; on by default).
+    /// (the desktops and the web; on by default).
     pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,

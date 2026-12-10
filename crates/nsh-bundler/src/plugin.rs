@@ -249,19 +249,31 @@ fn css_animates(css: &str) -> bool {
         }
         piece.split_once(':').is_some_and(|(property, value)| {
             let property = property.trim().trim_start_matches("-webkit-");
-            matches!(property, "animation" | "animation-name") && value.trim() != "none"
+            // `none !important` (a reduced-motion rule) still plays nothing.
+            let value = match value.rsplit_once('!') {
+                Some((value, flag)) if flag.trim() == "important" => value,
+                _ => value,
+            }
+            .trim();
+            matches!(property, "animation" | "animation-name") && value != "none"
         })
     })
 }
 
-/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name.
+/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name; 1
+/// unless it is positive and finite, as `nsh_core::image::density` reads it
+/// (a size divided by 0 is infinite).
 fn density(path: &Path) -> f64 {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     match stem.rsplit_once('@').and_then(|(_, d)| d.strip_suffix('x')) {
-        Some(d) => d.parse().unwrap_or(1.0),
+        Some(d) => d
+            .parse()
+            .ok()
+            .filter(|d: &f64| d.is_finite() && *d > 0.0)
+            .unwrap_or(1.0),
         None => 1.0,
     }
 }
@@ -1255,6 +1267,25 @@ mod tests {
         );
     }
 
+    /// A file name's `@<n>x` is a density only when positive and finite, as
+    /// the core reads it; else the image is sized at its pixels. Dividing
+    /// by 0 wrote `width: inf` into the image module.
+    #[test]
+    fn a_density_suffix_that_is_not_positive_leaves_the_size_in_pixels() {
+        for suffix in ["0", "-2", "inf", "nan"] {
+            let file = format!("flag@{suffix}x.png");
+            let dir = app("badscale", &file, &[(&file, (40, 30))]);
+            let bundle = bundled(&dir);
+            let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                code.contains("size: { width: 40, height: 30 }"),
+                "{file}: {}",
+                bundle.code
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn variant_probe_leaves_an_nx_import_as_it_was() {
         let dir = app(
@@ -1433,6 +1464,8 @@ mod tests {
             r#"<rect class="animation" width="5" height="5" style="fill: red"/>"#,
             r#"<rect id="animate" width="5" height="5"/>"#,
             r#"<rect width="5" height="5" style="animation: none"/>"#,
+            "<style>@media (prefers-reduced-motion: reduce) { rect { animation: none !important } }</style>",
+            r#"<rect width="5" height="5" style="animation-name: NONE ! important"/>"#,
         ] {
             assert!(warnings(still).is_empty(), "{still}");
         }

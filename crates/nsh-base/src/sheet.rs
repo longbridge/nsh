@@ -931,6 +931,7 @@ impl Detents {
                     max: Some((count - 1) as f32),
                     now: at.map(|at| at as f32),
                     text: None,
+                    ..Default::default()
                 })
             })
             .accessibility_actions(vec![action("increment"), action("decrement")])
