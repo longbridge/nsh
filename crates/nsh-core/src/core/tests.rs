@@ -22563,6 +22563,119 @@ mod components {
         assert_eq!(shown.last().unwrap(), "read:Open recent file|");
     }
 
+    #[component]
+    fn KeyframeExits() -> impl IntoElement {
+        let finite = element_ref();
+        let endless = element_ref();
+        let both = element_ref();
+        let animation_longer = element_ref();
+        let shown = signal(String::new());
+        view()
+            .child(
+                view()
+                    .element_ref(&finite)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .animation(
+                        KeyframeAnimation::new(Keyframes::Spin)
+                            .duration(200.0)
+                            .delay(50.0)
+                            .iterations(1),
+                    ),
+            )
+            .child(
+                view()
+                    .element_ref(&endless)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .animation(KeyframeAnimation::new(Keyframes::Spin).duration(200.0)),
+            )
+            .child(
+                view()
+                    .element_ref(&both)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .transition()
+                    .duration(300.0)
+                    .animation(
+                        KeyframeAnimation::new(Keyframes::Spin)
+                            .duration(200.0)
+                            .delay(50.0)
+                            .iterations(1),
+                    ),
+            )
+            .child(
+                view()
+                    .element_ref(&animation_longer)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .transition()
+                    .duration(100.0)
+                    .animation(
+                        KeyframeAnimation::new(Keyframes::Spin)
+                            .duration(200.0)
+                            .iterations(2),
+                    ),
+            )
+            .child(text(move || shown.get()))
+            .child(view().w(px(5.0)).h(px(5.0)).on_press(move |_: &()| {
+                let answers = (
+                    finite.transition_time(),
+                    endless.transition_time(),
+                    both.transition_time(),
+                    animation_longer.transition_time(),
+                );
+                let ms = |d: std::time::Duration| (d.as_secs_f64() * 1000.0).round() as u32;
+                spawn(async move {
+                    let (a, b, c, d) = (
+                        answers.0.await,
+                        answers.1.await,
+                        answers.2.await,
+                        answers.3.await,
+                    );
+                    shown.set(format!("{}|{}|{}|{}", ms(a), ms(b), ms(c), ms(d)));
+                });
+            }))
+    }
+
+    #[test]
+    fn transition_time_answers_the_longest_of_transitions_and_finite_keyframes() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<KeyframeExits>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<KeyframeExits>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the button listens to presses");
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains('|')));
+        assert_eq!(shown.last().unwrap(), "250|0|300|400");
+    }
+
     #[derive(Clone, PartialEq, Debug)]
     struct Accent(u32);
 
