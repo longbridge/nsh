@@ -383,14 +383,12 @@ define_class!(
         #[unsafe(method(textViewDidBeginEditing:))]
         fn text_view_did_begin(&self, view: &UITextView) {
             input::began_editing(view);
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, true));
+            input::text_view_focused(self, view, true);
         }
 
         #[unsafe(method(textViewDidEndEditing:))]
         fn text_view_did_end(&self, view: &UITextView) {
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, false));
+            input::text_view_focused(self, view, false);
         }
 
         #[unsafe(method(textView:shouldChangeTextInRange:replacementText:))]
