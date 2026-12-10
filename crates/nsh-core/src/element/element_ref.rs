@@ -610,6 +610,14 @@ impl ElementRef {
         self.send(Command::Reveal(options));
     }
 
+    /// Scrolls the innermost scroll view under `at` (a point in the root
+    /// view the element is in, as a pointer's) one step toward the edge
+    /// `at` is near, as a drag held there does: a drag calls it about once
+    /// a frame. Nothing scrolls away from the edges.
+    pub fn auto_scroll(&self, at: Point<Points>) {
+        self.send(Command::AutoScroll { at });
+    }
+
     /// Zooms a scroll view to `scale`, around `center` (in the content) or
     /// keeping the middle.
     pub fn zoom_to(&self, scale: f32, center: Option<Point<Points>>, animated: bool) {

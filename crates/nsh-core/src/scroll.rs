@@ -2578,10 +2578,66 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
     Points(to - base)
 }
 
+/// How far inside a viewport's edges a drag starts scrolling it on its own
+/// ([`edge_speed`]), so that it scrolls in a window filling the screen,
+/// where the pointer cannot leave the viewport.
+pub const AUTOSCROLL_INNER_ZONE: Points = Points(16.0);
+/// Points scrolled per period at the edge.
+const AUTOSCROLL_MIN_SPEED: f32 = 12.0;
+/// Points scrolled per period at the end of the ramp.
+const AUTOSCROLL_MAX_SPEED: f32 = 64.0;
+/// How far past the inner zone the speed ramps up to its most.
+const AUTOSCROLL_OUTER_RAMP: f32 = 80.0;
+
+/// How far a drag at `position` along an axis of a viewport `length` long
+/// scrolls it per period (about a frame): toward the end past `length -
+/// inner`, toward the start before `inner`, faster the farther out (none
+/// inside). What a text selection dragged past an editor's edge and a
+/// drag and drop near a scroll view's edge ([`Command::AutoScroll`]) move.
+pub fn edge_speed(position: Points, length: Points, inner: Points) -> Points {
+    if length.0 <= 0.0 {
+        return Points(0.0);
+    }
+    let inner = inner.0.min(length.0 / 4.0);
+    let ramp = |past: f32| {
+        let t = (past / (inner + AUTOSCROLL_OUTER_RAMP)).min(1.0);
+        AUTOSCROLL_MIN_SPEED + t * (AUTOSCROLL_MAX_SPEED - AUTOSCROLL_MIN_SPEED)
+    };
+    let end = length.0 - inner;
+    if position.0 > end {
+        Points(ramp(position.0 - end))
+    } else if position.0 < inner {
+        Points(-ramp(inner - position.0))
+    } else {
+        Points(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::EdgeInsets;
+
+    #[test]
+    fn a_drag_scrolls_faster_the_farther_past_the_edge() {
+        let px = Points;
+        let (min, max) = (AUTOSCROLL_MIN_SPEED, AUTOSCROLL_MAX_SPEED);
+        let (length, inner) = (px(400.0), px(16.0));
+        assert_eq!(edge_speed(px(200.0), length, inner), px(0.0));
+        // In the inner zone: the slowest speed at its start.
+        assert!((edge_speed(px(384.05), length, inner).0 - min).abs() < 0.2);
+        let near = edge_speed(px(410.0), length, inner);
+        let far = edge_speed(px(450.0), length, inner);
+        assert!(near.0 > min && far.0 > near.0);
+        assert_eq!(edge_speed(px(1000.0), length, inner), px(max));
+        assert_eq!(edge_speed(px(-1000.0), length, inner), px(-max));
+        assert!(edge_speed(px(-10.0), length, inner).0 < -min);
+        // Without an inner zone only past the edges.
+        assert_eq!(edge_speed(px(0.0), length, px(0.0)), px(0.0));
+        assert_eq!(edge_speed(px(400.0), length, px(0.0)), px(0.0));
+        assert!(edge_speed(px(-1.0), length, px(0.0)).0 < 0.0);
+        assert_eq!(edge_speed(px(5.0), px(0.0), inner), px(0.0));
+    }
 
     #[test]
     fn content_is_read_in_the_order_it_is_on_screen() {

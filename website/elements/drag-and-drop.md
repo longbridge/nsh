@@ -112,6 +112,14 @@ and asked whether it takes the value. While it moves, the smallest target under 
 the one it is over. Releasing over it drops; releasing anywhere else, pressing Escape, or the system taking the gesture
 away cancels, and nothing is dropped.
 
+## Scrolling
+
+While a drag is held near the edge of a scroll view, the scroll view scrolls toward that edge, faster the closer the
+pointer is to it, so an item reaches a target out of view in a long sidebar or list. It is the innermost scroll view
+under the pointer that can still move, wherever the source is. The targets are measured again as it scrolls, so what
+comes under the pointer is what the drag is over. Rust code can do the same for its own gestures with
+`ElementRef::auto_scroll(point)`.
+
 ## Draggable
 
 | Prop | Rust | Type | Default | Description |

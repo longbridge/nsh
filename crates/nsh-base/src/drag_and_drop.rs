@@ -21,6 +21,14 @@
 //! the system takes away cancels. The source hears `onDragStart` and
 //! `onDragEnd` (`dropped`), and its `data-dragging` flag is set meanwhile.
 //!
+//! # Scrolling
+//!
+//! While it drags, about once a frame, the innermost scroll view under
+//! the pointer (in the source's window or modal) scrolls toward the edge
+//! the pointer is near ([`ElementRef::auto_scroll`], as an editor's
+//! selection does past its edge), whichever list the source is in. When that moves the view, the targets are measured again and
+//! the pointer is over what is under it now.
+//!
 //! # The preview
 //!
 //! With `renderPreview`, the app's view follows the pointer in an overlay
@@ -291,6 +299,11 @@ struct Zones {
     /// Each target's frame and whether it takes the value (`None`: not
     /// answered yet).
     targets: Vec<(Rc<Target>, Bounds<Points>, Option<bool>)>,
+    /// Where the source was when the drag started, and how far scrolling
+    /// has carried it since (the view itself following the pointer takes
+    /// it back).
+    source: Option<Point<Points>>,
+    shift: Point<Points>,
 }
 
 impl Drag {
@@ -360,14 +373,17 @@ pub fn Draggable(props: DraggableProps, cx: Scope<DraggableEvent>) -> impl IntoE
         .with_untracked(Option::is_none)
         .then(|| (animated_value(0.0), animated_value(0.0)));
     let preview_at = stored(None::<(AnimatedValue, AnimatedValue)>);
+    let me = element_ref();
+    let ticker = stored(None::<Spawned<()>>);
     let follow = move |drag: &Drag| {
         if let Some((x, y)) = preview_at.get() {
             x.set(drag.pointer.x.0);
             y.set(drag.pointer.y.0);
         }
         if let Some((dx, dy)) = own {
-            dx.set((drag.pointer.x - drag.start.x).0);
-            dy.set((drag.pointer.y - drag.start.y).0);
+            let shift = drag.zones.borrow().shift;
+            dx.set((drag.pointer.x - drag.start.x - shift.x).0);
+            dy.set((drag.pointer.y - drag.start.y - shift.y).0);
         }
     };
     let end = move |dropped: bool| {
@@ -378,6 +394,9 @@ pub fn Draggable(props: DraggableProps, cx: Scope<DraggableEvent>) -> impl IntoE
             return;
         }
         session.set(Session(None));
+        if let Some(t) = ticker.replace(None) {
+            t.cancel();
+        }
         if !dropped && let Some((target, _)) = drag.over.and_then(|o| drag.target(o)) {
             (target.emit)(DropTargetEvent::DragLeave(drag.value.clone()));
         }
@@ -465,6 +484,7 @@ pub fn Draggable(props: DraggableProps, cx: Scope<DraggableEvent>) -> impl IntoE
                     .targets
                     .push((target, bounds, Some(takes)));
             }
+            zones.borrow_mut().source = me.measure().await.map(|m| m.page);
             // The pointer may be over a target already.
             let pointer = session.with_untracked(|s| {
                 s.0.as_ref()
@@ -475,6 +495,63 @@ pub fn Draggable(props: DraggableProps, cx: Scope<DraggableEvent>) -> impl IntoE
                 move_to(pointer);
             }
         });
+        let tick = move || {
+            let Some(drag) = session.with_untracked(|s| s.0.clone()) else {
+                return;
+            };
+            if drag.source != id {
+                return;
+            }
+            me.auto_scroll(drag.pointer);
+            // Measured with the scroll's commit: whatever moved, the
+            // targets are measured again and the pointer is over what is
+            // under it now.
+            spawn(async move {
+                let Some(source) = me.measure().await.map(|m| m.page) else {
+                    return;
+                };
+                let moved = {
+                    let mut z = drag.zones.borrow_mut();
+                    let Some(start) = z.source else { return };
+                    let shift = Point::new(source.x - start.x, source.y - start.y);
+                    let moved = shift != z.shift;
+                    z.shift = shift;
+                    moved
+                };
+                let targets: Vec<_> = drag
+                    .zones
+                    .borrow()
+                    .targets
+                    .iter()
+                    .map(|(t, ..)| t.clone())
+                    .collect();
+                let mut changed = moved;
+                for target in targets {
+                    let Some(m) = target.view.measure().await else {
+                        continue;
+                    };
+                    let mut z = drag.zones.borrow_mut();
+                    if let Some(entry) = z.targets.iter_mut().find(|(t, ..)| t.id == target.id)
+                        && entry.1.origin != m.page
+                    {
+                        entry.1.origin = m.page;
+                        changed = true;
+                    }
+                }
+                let pointer = session.with_untracked(|s| {
+                    s.0.as_ref()
+                        .filter(|d| Rc::ptr_eq(&d.zones, &drag.zones))
+                        .map(|d| d.pointer)
+                });
+                if changed && let Some(pointer) = pointer {
+                    move_to(pointer);
+                }
+            });
+        };
+        let period = std::time::Duration::from_millis(16);
+        if let Some(old) = ticker.replace(Some(set_interval(period, tick))) {
+            old.cancel();
+        }
     };
     // A view taken away mid-drag ends its drag.
     cleanup(move || {
@@ -484,6 +561,7 @@ pub fn Draggable(props: DraggableProps, cx: Scope<DraggableEvent>) -> impl IntoE
     });
     let dragging = move || mine.with(Option::is_some);
     view()
+        .element_ref(&me)
         .project_data("dragging", dragging)
         .when_some(own, |v, (dx, dy)| {
             v.z_index(move || i32::from(dragging()))

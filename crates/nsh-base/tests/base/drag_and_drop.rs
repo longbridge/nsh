@@ -154,3 +154,78 @@ fn a_click_is_a_press_and_no_drag() {
     app.wait_for("text:/pressed/").unwrap();
     assert_eq!(log(&app), "Log: pressed");
 }
+
+/// A bot above a scroll view 200 high holding rows past its end, the last
+/// a group that takes the bot.
+#[component]
+fn LongList() -> impl IntoElement {
+    let log = signal(String::from("none"));
+    view()
+        .child(
+            draggable()
+                .test_id("bot")
+                .h(px(40.0))
+                .value(DragValue::new("bot"))
+                .render_preview(|_: &DragValue| text("Moving bot"))
+                .child(text("Bot")),
+        )
+        .child(
+            scroll()
+                .test_id("list")
+                .h(px(200.0))
+                .child(view().h(px(560.0)).child(text("Rows")))
+                .child(
+                    drop_target()
+                        .test_id("last")
+                        .h(px(40.0))
+                        .on_drop(move |_: &DropTargetEvent| log.set("dropped on last".into()))
+                        .child(text("Last")),
+                ),
+        )
+        .child(text(move || format!("Log: {}", log.get())))
+}
+
+#[test]
+fn a_drag_held_near_a_scroll_view_s_edge_scrolls_it_to_what_is_past_it() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<LongList>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let top = |app: &Headless| {
+        app.screen()
+            .layout("id:last")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let before = top(&app);
+    // The list's viewport is 40 to 240: hold the bot 8 points above its
+    // bottom edge, in the edge's zone.
+    let bot = app.screen().layout("id:bot").unwrap().unwrap().bounds;
+    let from = bot.origin.y + bot.size.height * 0.5;
+    app.drag_and_hold(
+        "id:bot",
+        point(px(0.0), px(232.0) - from),
+        DragOptions::default(),
+    )
+    .unwrap();
+    // The list scrolls on its own until the last row is under the pointer
+    // (its end: 600 of content in 200 of viewport).
+    app.wait_until(
+        "the list at its end",
+        std::time::Duration::from_secs(5),
+        |screen| {
+            let last = screen.layout("id:last").unwrap().unwrap().bounds;
+            last.origin.y + last.size.height <= px(240.5)
+        },
+    )
+    .unwrap();
+    assert!(top(&app) < before);
+    app.drop_held().unwrap();
+    app.wait_for("text:Log: dropped on last").unwrap();
+}

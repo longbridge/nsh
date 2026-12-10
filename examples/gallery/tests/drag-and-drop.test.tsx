@@ -49,3 +49,16 @@ test("a category dropped on the lower half of another moves after it", async () 
   await app.drag("id:header-Support", by);
   await app.waitFor("Support moved after Archive");
 });
+
+test("a drag held near the bottom of a short window scrolls the page", async () => {
+  const short = await open("../App.tsx", { platform: "macos", width: 1200, height: 420, storage: { lastDemo: "Drag and drop" } });
+  await short.waitFor("id:bot-scout");
+  const before = short.layout("id:category-Archive")!.y;
+  const bot = short.layout("id:bot-scout")!;
+  // 6 points above the window's bottom edge, in its scroll zone.
+  await short.dragAndHold("id:bot-scout", { x: 0, y: 414 - (bot.y + bot.height / 2) });
+  await short.waitUntil(() => short.layout("id:category-Archive")!.y < before - 40);
+  await short.keyboard.press("escape");
+  await short.drop();
+  await short.waitFor("Scout stayed");
+});

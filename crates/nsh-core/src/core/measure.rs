@@ -515,6 +515,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The root view view `key`'s page position is in: a root view of its
+    /// own (a modal, a view UIKit places), an overlay's host (a window's
+    /// content, else the surface), or the surface.
+    fn root_view_of(&self, key: Key) -> Key {
+        let mut k = key;
+        while k != NO_KEY {
+            if self.own_root_view(k) {
+                break;
+            }
+            let n = &self.nodes[k as usize];
+            if n.is_overlay() {
+                return self
+                    .overlay(k)
+                    .and_then(|o| o.host)
+                    .and_then(|host| self.key(host).ok())
+                    .unwrap_or(self.root);
+            }
+            if n.parent == NO_KEY {
+                break;
+            }
+            k = n.parent;
+        }
+        k
+    }
+
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     ///
@@ -540,28 +565,7 @@ impl<M: TextEngine> Core<M> {
         if !origin.in_tree {
             return None;
         }
-        // The root view the page position is in: a root view of its own
-        // (a modal, a view UIKit places), an overlay's host (a window's
-        // content, else the surface), or the surface.
-        let mut k = key;
-        while k != NO_KEY {
-            if self.own_root_view(k) {
-                break;
-            }
-            let n = &self.nodes[k as usize];
-            if n.is_overlay() {
-                k = self
-                    .overlay(k)
-                    .and_then(|o| o.host)
-                    .and_then(|host| self.key(host).ok())
-                    .unwrap_or(self.root);
-                break;
-            }
-            if n.parent == NO_KEY {
-                break;
-            }
-            k = n.parent;
-        }
+        let k = self.root_view_of(key);
         // The surface's root is the viewport; a modal's (a window's
         // content) is as large as its layout made it.
         let root = if k == self.root {
@@ -781,6 +785,93 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         scrolls
+    }
+
+    /// The `ScrollTo` of [`Command::AutoScroll`]: of the scroll views in
+    /// view `id`'s root view whose viewport holds `at`, the innermost that
+    /// can move toward the edge `at` is near, one step
+    /// ([`crate::scroll::edge_speed`]) from where it is headed
+    /// (`projected`, as [`Self::reveal_scrolls`]). None away from the
+    /// edges. Lists and the root view's own scrolling are left alone.
+    pub(super) fn auto_scrolls(
+        &self,
+        id: NodeId,
+        at: Point<Points>,
+        projected: &[(NodeId, (f32, f32))],
+    ) -> Vec<(NodeId, Command)> {
+        use crate::scroll::{AUTOSCROLL_INNER_ZONE, edge_speed};
+        let Ok(key) = self.key(id) else {
+            return Vec::new();
+        };
+        let root = self.root_view_of(key);
+        let inside = |p: Points, start: Points, len: Points| p >= start && p <= start + len;
+        // The scroll views under `at`, innermost (smallest) first.
+        let mut under: Vec<(f32, NodeId, Point<Points>)> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.kind == Kind::Scroll && n.scroll.is_some() && valid(&n.frame))
+            .filter_map(|(k, n)| {
+                let m = self.measure(n.id)?;
+                let size = n.frame.size;
+                let holds =
+                    inside(at.x, m.page.x, size.width) && inside(at.y, m.page.y, size.height);
+                (holds && self.root_view_of(k as Key) == root).then_some((
+                    size.width.0 * size.height.0,
+                    n.id,
+                    m.page,
+                ))
+            })
+            .collect();
+        under.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, scroll_id, page) in under {
+            let Ok(k) = self.key(scroll_id) else { continue };
+            let n = &self.nodes[k as usize];
+            let Some(scroll) = n.scroll.as_deref() else {
+                continue;
+            };
+            let viewport = n.frame.size;
+            let offset = projected
+                .iter()
+                .rfind(|(s, _)| *s == scroll_id)
+                .map(|&(_, to)| to)
+                .or(scroll.target.map(|(_, to)| to))
+                .unwrap_or(scroll.offset);
+            let (along, length, content, now) = if scroll.horizontal {
+                (
+                    at.x - page.x,
+                    viewport.width,
+                    scroll.content.map(|c| c.width),
+                    offset.0,
+                )
+            } else {
+                (
+                    at.y - page.y,
+                    viewport.height,
+                    scroll.content.map(|c| c.height),
+                    offset.1,
+                )
+            };
+            let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
+            let most = content.map_or(0.0, |c| (c - length).0.max(0.0));
+            let to = (now + step).clamp(0.0, most);
+            if step == 0.0 || (to - now).abs() < 0.5 {
+                continue;
+            }
+            let (x, y) = if scroll.horizontal {
+                (to, offset.1)
+            } else {
+                (offset.0, to)
+            };
+            return vec![(
+                scroll_id,
+                Command::ScrollTo {
+                    x: Points(x),
+                    y: Points(y),
+                    animated: false,
+                },
+            )];
+        }
+        Vec::new()
     }
 
     /// The offset `command` scrolls scroll view `id` to, when it does.
