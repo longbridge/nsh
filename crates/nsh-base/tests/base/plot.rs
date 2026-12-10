@@ -760,10 +760,10 @@ mod dense {
 
     /// Of each device pixel column, the first, the last, the lowest and
     /// the highest y of `points` (in order along x).
-    fn columns(points: &[(f32, f32)]) -> Vec<(i64, [f32; 4])> {
+    fn columns(points: &[(f32, f32)], ratio: f32) -> Vec<(i64, [f32; 4])> {
         let mut out: Vec<(i64, [f32; 4])> = Vec::new();
         for &(x, y) in points {
-            let at = (x * RATIO).floor() as i64;
+            let at = (x * ratio).floor() as i64;
             match out.last_mut() {
                 Some((c, [_, last, low, high])) if *c == at => {
                     *last = y;
@@ -777,7 +777,11 @@ mod dense {
     }
 
     fn assert_same_columns(drawn: &[(f32, f32)], source: &[(f32, f32)]) {
-        let (drawn, source) = (columns(drawn), columns(source));
+        assert_same_columns_at(drawn, source, RATIO);
+    }
+
+    fn assert_same_columns_at(drawn: &[(f32, f32)], source: &[(f32, f32)], ratio: f32) {
+        let (drawn, source) = (columns(drawn, ratio), columns(source, ratio));
         assert_eq!(drawn.len(), source.len(), "the same columns");
         for ((c, d), (s_c, s)) in drawn.iter().zip(&source) {
             assert_eq!(c, s_c);
@@ -832,6 +836,34 @@ mod dense {
             // Smooth only between columns: a cubic per column at most.
             assert!(cubics <= 512, "{curve:?}: {cubics} cubics");
         }
+    }
+
+    /// A dense line draws again for a new pixel ratio (its window moved to
+    /// another screen): as finely as the new screen shows it.
+    #[test]
+    fn a_dense_line_follows_the_pixel_ratio() {
+        let n = 65_537;
+        let case = Case {
+            n,
+            curve: Curve::Natural,
+            area: false,
+            both: false,
+        };
+        let (mut core, _) = start(case, |_| {});
+        core.set_environment(Environment {
+            window: Size::new(px(390.0), px(844.0)),
+            pixel_ratio: 1.0,
+            ..Environment::default()
+        });
+        let mut drawn = None;
+        pump(&mut core, |item| {
+            if let MountItem::Canvas { drawing, .. } = item {
+                drawn = Some((**drawing).clone());
+            }
+        });
+        let (vertices, _) = path(&drawn.expect("the line draws again"));
+        assert_same_columns_at(&vertices, &source(n, false), 1.0);
+        assert!(vertices.len() <= 4 * 257, "{} points", vertices.len());
     }
 
     /// A band of 2^16 + 1 rows: both its edges keep each column's first,
@@ -951,13 +983,13 @@ mod dense {
 
     /// `cargo test --release -p nsh-base --test base bench_plot_dense --
     /// --ignored --nocapture`: the data update turn of a 256 pt wide plot
-    /// on a 2x screen with a smooth line and a smooth area over 1,000 to
+    /// on a 2x screen with a smooth line and a smooth area over 200 to
     /// 100,000 rows, and the operations of the drawings it mounts.
     #[test]
     #[ignore = "a benchmark; run it in release with --ignored --nocapture"]
     fn bench_plot_dense() {
         println!("rows | median ms / mean ms per update | drawing ops per update");
-        for (n, updates) in [(1_000, 200), (10_000, 100), (100_000, 30)] {
+        for (n, updates) in [(200, 400), (1_000, 200), (10_000, 100), (100_000, 30)] {
             let (mut times, ops) = bench_updates(n, updates);
             let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
             let mean = times.iter().map(ms).sum::<f64>() / times.len() as f64;
