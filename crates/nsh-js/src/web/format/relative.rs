@@ -2,15 +2,18 @@
 //! and "in 2 days", from CLDR 49's relative time patterns for each
 //! language. The number in a pattern is formatted by [`super::number`],
 //! and the pattern is chosen by the plural category the language uses for
-//! it. Only the categories the shipped languages need are selected
-//! (`one`, `other`, and `few` / `many` for Russian and Polish), so
-//! `Intl.PluralRules` stays out of the runtime.
+//! it ([`super::plural`]).
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::{Part, locale::Locale, number};
+use super::{
+    Part,
+    locale::Locale,
+    number,
+    plural::{self, Forms},
+};
 
 /// A unit of relative time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,97 +155,6 @@ pub(crate) struct UnitPatterns {
     pub(crate) relative: BTreeMap<i32, String>,
 }
 
-/// A unit's forms by plural category. A language without a category's
-/// own form uses its `other` form.
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Forms {
-    #[serde(default)]
-    pub(crate) one: Option<String>,
-    #[serde(default)]
-    pub(crate) few: Option<String>,
-    #[serde(default)]
-    pub(crate) many: Option<String>,
-    pub(crate) other: String,
-}
-
-impl Forms {
-    fn get(&self, category: Category) -> &str {
-        match category {
-            Category::One => self.one.as_deref().unwrap_or(&self.other),
-            Category::Few => self.few.as_deref().unwrap_or(&self.other),
-            Category::Many => self.many.as_deref().unwrap_or(&self.other),
-            Category::Other => &self.other,
-        }
-    }
-}
-
-/// The plural categories the shipped languages' relative time patterns
-/// use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Category {
-    One,
-    Few,
-    Many,
-    Other,
-}
-
-/// The category of `value` in `language`: the CLDR cardinal rules of the
-/// shipped languages. A fraction is `other`, except where the rule reads
-/// the integer part: French and Portuguese count 0 and 1 (`i = 0,1`),
-/// Hindi and Persian count 0 (`i = 0`), fractions included.
-fn category(language: &str, value: f64) -> Category {
-    let value = value.abs();
-    if value.fract() != 0.0 {
-        return match language {
-            "fr" | "pt" if value < 2.0 => Category::One,
-            "fa" | "hi" if value < 1.0 => Category::One,
-            _ => Category::Other,
-        };
-    }
-    let n = value as u64;
-    match language {
-        // One ends in 1 but not 11; few ends in 2 to 4 but not 12 to 14.
-        "ru" => {
-            let (ten, hundred) = (n % 10, n % 100);
-            if ten == 1 && hundred != 11 {
-                Category::One
-            } else if (2..=4).contains(&ten) && !(12..=14).contains(&hundred) {
-                Category::Few
-            } else {
-                Category::Many
-            }
-        }
-        // Polish has one only for exactly 1.
-        "pl" => {
-            let (ten, hundred) = (n % 10, n % 100);
-            if n == 1 {
-                Category::One
-            } else if (2..=4).contains(&ten) && !(12..=14).contains(&hundred) {
-                Category::Few
-            } else {
-                Category::Many
-            }
-        }
-        // These count 0 as one.
-        "fa" | "fr" | "hi" | "pt" => {
-            if n <= 1 {
-                Category::One
-            } else {
-                Category::Other
-            }
-        }
-        // These have one form for every number.
-        "id" | "ja" | "ko" | "th" | "vi" | "zh" => Category::Other,
-        _ => {
-            if n == 1 {
-                Category::One
-            } else {
-                Category::Other
-            }
-        }
-    }
-}
-
 /// The parts of `value` in `unit`: the named time when `numeric` is
 /// `auto` and the language names it, else the count in its pattern.
 pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -> Vec<Part> {
@@ -262,8 +174,10 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
     } else {
         &patterns.future
     };
-    let language = locale.tag.as_str().split(['-', '_']).next().unwrap_or("en");
-    let pattern = forms.get(category(language, value));
+    let pattern = forms.get(plural::category(
+        locale.tag.as_str(),
+        plural::Operands::of_f64(value),
+    ));
     let number = number::Value::from_f64(value.abs());
     let number_format = number::Format {
         style: number::Style::Decimal,
