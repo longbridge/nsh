@@ -1119,11 +1119,19 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     let config_dir = nsh_bundler::app_dir::config_dir_of(entry);
     let dir = config_dir.as_path();
     let path = dir.join("nsh.json");
-    let Ok(text) = nsh_bundler::app_dir::read(&path) else {
-        return Ok(AppConfig {
-            localizations: app_localizations(dir, None),
-            ..AppConfig::default()
-        });
+    let text = match nsh_bundler::app_dir::read(&path) {
+        Ok(text) => text,
+        // An app without an `nsh.json` has the defaults.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AppConfig {
+                localizations: app_localizations(dir, None),
+                ..AppConfig::default()
+            });
+        }
+        // One that exists but does not read (not UTF-8, no permission) is
+        // not an absent one: its id, name and signing would silently be
+        // the defaults'.
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let (mut config, mut ignored) =
         parse_config(&text).with_context(|| format!("invalid {}", path.display()))?;
@@ -3832,6 +3840,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// An `nsh.json` that is not text is an error, not an app without one.
+    #[test]
+    fn unreadable_nsh_json_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-config-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        assert!(read_config(&entry).unwrap().id.is_none());
+        // Latin-1: `"name": "Café"` saved by an editor that is not UTF-8.
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = read_config(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `watch.ignore` reads as the watcher's skip list; without it there
     /// is nothing to skip.
