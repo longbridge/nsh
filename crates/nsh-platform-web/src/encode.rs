@@ -1757,6 +1757,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 ScreenAnimation::Fade => "fade",
                 ScreenAnimation::None => "none",
             })
+            .bool(config.content_background)
             .end();
         }
         MountItem::ModalConfig { id, config } => {
