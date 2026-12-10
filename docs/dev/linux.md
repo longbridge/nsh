@@ -33,7 +33,8 @@ The Linux binaries are built for the machine itself, so the CLI finds them in `t
 clippy and tests of the Linux crates, the CLI, `nsh-dev` and xtask). The backend's tests that make GTK widgets all run
 on one thread of their own (`gtk_test.rs`: GTK keeps the thread that initialized it as its main thread, and each test
 runs on a thread of its own), in a window where they need GTK to lay out and draw; without a display they do not run,
-and CI runs them on Xvfb.
+and CI runs them on Xvfb. They run on X11 only (Xwayland on a Wayland desktop): a Wayland session without Xwayland
+fails them rather than leaving GTK blocked in a popup's configure, so run them under `xvfb-run -a` there.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS), `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`) and `webview` (web views with WebKitGTK 6.0, the `webkit6`
