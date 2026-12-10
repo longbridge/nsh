@@ -1814,7 +1814,13 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let from = host.scroll(|s, _| s.pos());
         moved_to(host, target);
+        if from.is_some_and(|from| from != target) {
+            emit(host, EventKind::ScrollEnd);
+        }
     }
     report(host);
 }
@@ -3279,6 +3285,7 @@ mod tests {
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
+        settles: std::cell::Cell<u32>,
     }
 
     impl TestHost {
@@ -3294,6 +3301,7 @@ mod tests {
                 reports: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
+                settles: std::cell::Cell::new(0),
             }
         }
 
@@ -3329,6 +3337,9 @@ mod tests {
         fn key_scrolled(&self, key_move: KeyMove) {
             self.key_moves.borrow_mut().push(key_move);
         }
+        fn settled(&self) {
+            self.settles.set(self.settles.get() + 1);
+        }
         fn moved(&self, _: Point<Points>) {}
         fn pulled(&self, _: Points) {}
         fn relayout(&self) {}
@@ -3348,6 +3359,24 @@ mod tests {
             self.wakes.borrow_mut().push(ms);
             true
         }
+    }
+
+    #[test]
+    fn an_instant_scroll_to_ends_and_settles_when_the_offset_changed() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        let to = |y: f32| Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(y),
+            animated: false,
+        };
+        command(&host, &to(100.0));
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        // The same offset again changes nothing and ends nothing.
+        command(&host, &to(100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
     }
 
     #[test]

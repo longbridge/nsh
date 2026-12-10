@@ -8,9 +8,27 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
+
+test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
+  const appended = [];
+  const doc = {
+    documentElement: { append: node => appended.push(node) },
+    createElement: () => {
+      const node = { style: {}, remove: () => appended.splice(appended.indexOf(node), 1) };
+      return node;
+    },
+  };
+  const shades = { light: "rgb(0, 95, 184)", dark: "rgb(96, 205, 255)" };
+  const computed = node => ({ color: node.style.color === "AccentColor" ? shades[node.style.colorScheme] : "" });
+  assert.deepEqual(webAccent(doc, () => true, computed), { light: "#005FB8", dark: "#60CDFF" });
+  // The probe is gone again.
+  assert.equal(appended.length, 0);
+  assert.equal(webAccent(doc, () => false, computed), null);
+  assert.equal(webAccent(undefined, () => true, computed), null);
+});
 
 test("the network is the browser's link, none while it is offline", () => {
   const network = (onLine, connection) => webNetwork({ onLine, connection });
@@ -7217,6 +7235,9 @@ test("a selectable view's selection carries the box around it", (t) => {
         }
         return false;
       },
+      // No scroll view in it: a press finds no cells to put in order.
+      querySelectorAll: () => [],
+      matches,
       _matches: matches,
     };
     return node;
