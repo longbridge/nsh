@@ -183,6 +183,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         source_map: built.source_map,
         assets,
         min_runtime: config.min_runtime.clone(),
+        extension: None,
     };
     let bytes = build(&contents, &key, &cert)?;
     let out = options
@@ -429,6 +430,7 @@ mod tests {
             source_map: None,
             assets: Vec::new(),
             min_runtime: None,
+            extension: None,
         };
         let input = dir.join("in.nshpkg");
         write(&input, &build(&contents, &ci, &ci_cert).unwrap()).unwrap();

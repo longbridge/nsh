@@ -634,6 +634,7 @@ mod tests {
             source_map: None,
             assets: Vec::new(),
             min_runtime: Some("0.1.0".into()),
+            extension: None,
         };
         let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
         let path = dir.join(format!("{id}-7.nshpkg"));

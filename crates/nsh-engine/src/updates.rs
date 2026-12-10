@@ -458,6 +458,7 @@ mod tests {
                 source_map: None,
                 assets: vec![("a.txt".into(), build_number.to_string().into_bytes())],
                 min_runtime: None,
+                extension: None,
             };
             let cert = if id == ID {
                 self.cert.clone()

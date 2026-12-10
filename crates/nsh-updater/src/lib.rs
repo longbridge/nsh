@@ -114,6 +114,10 @@ pub struct Config {
     /// Signed packages the app takes over the air; `None`: it takes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Packages>,
+    /// Extension packages the app runs on top of its own code; `None`: it
+    /// runs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Extensions>,
     /// HTTP permission for the manifest selected by this check only.
     #[serde(skip)]
     runtime_http: Option<RuntimeHttp>,
@@ -158,6 +162,24 @@ pub struct Packages {
     pub allow_http: bool,
 }
 
+/// `nsh.json`'s `"extensions"`: the extension API the app offers, and the
+/// roots whose certified release keys may sign its extensions (which need
+/// not be the roots of its own packages).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Extensions {
+    /// The API the app offers: an extension built for the same major and a
+    /// minor up to this one runs.
+    pub api: nsh_package::ApiVersion,
+    /// The root public keys (base64, as [`Packages::roots`]). At least one.
+    pub roots: Vec<String>,
+    /// Where newer extension builds are checked for; `None`: each
+    /// extension's own feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PackageSource>,
+}
+
 /// `nsh.json`'s `"updater": { "packages": { "source" } }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +221,7 @@ impl Config {
             ));
         }
         match (&self.github, &self.url) {
-            (None, None) if runtime || self.runtime_packages() => {}
+            (None, None) if runtime || self.runtime_packages() || self.runtime_extensions() => {}
             (Some(repo), None) => {
                 let mut parts = repo.split('/');
                 let valid = |part: Option<&str>| {
@@ -273,7 +295,29 @@ impl Config {
                 decode32(root, "packages.roots")?;
             }
         }
+        if let Some(extensions) = &self.extensions {
+            if extensions.source == Some(PackageSource::Runtime) && self.public_key.is_none() {
+                return Err(Error::Config(
+                    "extensions.source: a runtime feed needs publicKey (`nsh keygen`'s .pub), as                      url does"
+                        .into(),
+                ));
+            }
+            if extensions.roots.is_empty() {
+                return Err(Error::Config(
+                    "extensions.roots: name at least one root key (`nsh keygen`'s root.pub)".into(),
+                ));
+            }
+            for root in &extensions.roots {
+                decode32(root, "extensions.roots")?;
+            }
+        }
         Ok(())
+    }
+
+    /// The roots extensions are verified against; empty when the app runs
+    /// no extensions.
+    pub fn extension_roots(&self) -> &[String] {
+        self.extensions.as_ref().map_or(&[], |e| &e.roots)
     }
 
     /// The roots packages are verified against; empty when the app takes
@@ -287,6 +331,13 @@ impl Config {
         self.packages
             .as_ref()
             .is_some_and(|p| p.source == Some(PackageSource::Runtime))
+    }
+
+    /// Whether extensions' feeds are [`PackageSource::Runtime`].
+    pub fn runtime_extensions(&self) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|e| e.source == Some(PackageSource::Runtime))
     }
 
     /// Whether the configuration names a default or selected manifest.
@@ -1283,6 +1334,43 @@ mod tests {
             },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn extensions_are_read_from_the_packaged_file() {
+        let mut json = serde_json::to_value(config()).unwrap();
+        json["extensions"] = serde_json::json!({ "api": "1.4", "roots": [public()] });
+        let parsed = Config::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let extensions = parsed.extensions.as_ref().unwrap();
+        assert_eq!(extensions.api, nsh_package::ApiVersion::new(1, 4));
+        assert_eq!(parsed.extension_roots(), [public()]);
+        assert!(!parsed.runtime_extensions());
+        // It round-trips.
+        let bytes = serde_json::to_vec(&parsed).unwrap();
+        assert_eq!(Config::parse(&bytes).unwrap(), parsed);
+        // A runtime source needs the manifest key; no roots, a root that is
+        // not a key, an API that is not MAJOR.MINOR or an unknown field are
+        // refused.
+        json["extensions"]["source"] = "runtime".into();
+        assert!(Config::parse(&serde_json::to_vec(&json).unwrap()).is_err());
+        json["publicKey"] = public().into();
+        let parsed = Config::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(parsed.runtime_extensions());
+        for bad in [
+            serde_json::json!({ "api": "1.4", "roots": [] }),
+            serde_json::json!({ "api": "1.4", "roots": ["not a key"] }),
+            serde_json::json!({ "api": "1", "roots": [public()] }),
+            serde_json::json!({ "api": "1.4", "roots": [public()], "x": 1 }),
+            serde_json::json!({ "roots": [public()] }),
+        ] {
+            json["extensions"] = bad.clone();
+            assert!(
+                Config::parse(&serde_json::to_vec(&json).unwrap()).is_err(),
+                "{bad}"
+            );
+        }
+        // No extensions: none.
+        assert!(config().extension_roots().is_empty());
     }
 
     #[test]
