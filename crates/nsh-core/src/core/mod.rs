@@ -13948,21 +13948,6 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Lays out the tree under `root` within `available`.
-    /// Lays out attachment `layout` as CSS lays out an `inline-block` in a
-    /// containing block `width` wide: an auto width shrinks to fit (its
-    /// max-content width, or `width` when that is narrower), as a root
-    /// with an auto width laid out in a definite space would fill it.
-    fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
-        let auto = self.layout.style(layout).size.width.is_auto();
-        if auto && let Some(w) = width {
-            self.layout_root(layout, attachment_space(None));
-            if self.rounded_layout(layout).size.width <= w {
-                return;
-            }
-        }
-        self.layout_root(layout, attachment_space(width));
-    }
-
     fn layout_root(&mut self, root: LayoutId, available: taffy::Size<AvailableSpace>) {
         if self.text_engine.prepares_in_batches() {
             self.prepare_new_texts(&[root]);
