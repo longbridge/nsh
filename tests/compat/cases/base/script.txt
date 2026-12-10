@@ -1188,6 +1188,8 @@ tap id:case-base-switch
 # The switch role and its value for screen readers, on the switch alone;
 # the track (2 + 20 + 2 wide, a margin of 8) puts the label at 32.
 expect Changes: 0
+# The app's mark inside the thumb, shown by the value it owns.
+expect Thumb: off
 prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
@@ -1198,6 +1200,7 @@ listens id:wifi onPress
 # `checked:` of the track (12 on the left) and thumb (30 wide).
 tap text:Wi-Fi
 expect Changes: 1
+expect Thumb: on
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
 frame text:Wi-Fi 52 4 39 16
@@ -1251,6 +1254,7 @@ covers [props] Switch.trackClass
 covers [props] Switch.trackStyle
 covers [props] Switch.thumbClass
 covers [props] Switch.thumbStyle
+covers [props] Switch.thumb
 covers [events] onChange
 # base-checkbox
 tap id:case-base-checkbox
