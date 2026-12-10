@@ -1492,8 +1492,9 @@ impl Overlay {
     }
 
     /// Escape or the Android back button, while it is the top overlay
-    /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// listening in its window (it takes them from those below, the pages
+    /// and [`super::on_back_press`]; Escape pressed in another window goes
+    /// to that window's). A dialog shown above it takes them first:
     /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)
