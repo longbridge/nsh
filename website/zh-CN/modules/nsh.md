@@ -978,7 +978,7 @@ view()
 设备 API 向应用提供设备及其环境的信息。Rust 代码调用 `nsh_core::prelude` 中的函数（`window()`、`dark()`、`font_scale()`、`locale()`、`locale_settings()`、`lifecycle()`、`os()`、`idiom()`、`pixel_ratio()`、`set_color_scheme()` 等）；TSX 从 `nsh` 导入它们。窗口尺寸、配色方案、字体缩放、像素密度、区域设置、语言与地区设置和应用状态是响应式的：在绑定（Rust 中传给元素的闭包，TSX 中的 JSX）、`computed` 或 `effect` 中读取它们，平台报告变化（旋转、窗口缩放、切换深色模式、修改文字大小、语言或地区设置、移到另一个时区、移到另一种像素密度的屏幕、离开应用再回来）时，读取它们的地方会随之更新。
 
 ```tsx tabs
-import { colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
+import { accentColor, colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
 ```
 
 ```rust tabs
@@ -1044,6 +1044,31 @@ const dark = () => colorScheme() === "dark";
 
 ```rust tabs
 view().flex_1().bg(move || if dark() { black() } else { white() })
+```
+
+### accentColor
+
+```ts
+const accentColor: Accessor<string | null>;
+```
+
+用户在系统设置中选择的强调色，以当前显示外观下的色调给出 `#RRGGBB`（随 [`colorScheme`](#colorscheme) 变化）；系统没有强调色时为 `null`。响应式：实时跟随设置。Rust：`accent_color() -> Option<AdaptiveColor>`，每种外观一个色调，样式可以像主题颜色一样直接使用。
+
+- macOS：“系统设置 > 外观”中的强调色，即 AppKit 在每种外观下绘制的颜色（`NSColor.controlAccentColor`）。
+- Windows：“设置 > 个性化 > 颜色”中的强调色，取 Windows 11 自己的强调色按钮在浅色和深色背景上使用的色调。
+- Linux：通过设置门户读取桌面的 `accent-color`（GNOME 47 及以上、KDE Plasma），两种外观相同；没有门户时为 `null`。
+- Android：动态配色的主色（Android 12 及以上）；更早的版本为 `null`。
+- Web：浏览器的 `AccentColor` 系统颜色，不支持它的浏览器为 `null`。浏览器可能给出自己的颜色而不是用户的。
+- iOS 和终端没有强调色设置：`null`。GPUI 也为 `null`。
+
+跟随系统强调色的应用，在没有强调色时使用自己的颜色：
+
+```tsx tabs
+<View style={{ borderWidth: 2, borderColor: accentColor() ?? "#2563eb" }} />
+```
+
+```rust tabs
+view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::rgb(0x2563eb, 0x60a5fa)))
 ```
 
 ### fontScale

@@ -685,6 +685,32 @@ function webNetwork(nav = typeof navigator === "undefined" ? undefined : navigat
   return { kind, expensive: kind === "cellular", constrained: connection?.saveData === true };
 }
 
+/**
+ * The user's accent color as the browser shows it, the CSS `AccentColor`
+ * system color in light and in dark (`accentColor()`): `null` where the
+ * browser has no such color. A browser may give a color of its own instead
+ * of the user's, to keep the setting private; the page sees the same.
+ */
+function webAccent(
+  doc = typeof document === "undefined" ? undefined : document,
+  supports = globalThis.CSS?.supports?.bind(globalThis.CSS),
+  computed = globalThis.getComputedStyle,
+) {
+  if (!doc?.documentElement || !supports?.("color", "AccentColor")) return null;
+  const probe = doc.createElement("span");
+  probe.style.display = "none";
+  probe.style.color = "AccentColor";
+  doc.documentElement.append(probe);
+  const shade = scheme => {
+    probe.style.colorScheme = scheme;
+    const rgb = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(computed(probe).color);
+    return rgb && `#${rgb.slice(1, 4).map(c => Number(c).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+  };
+  const accent = { light: shade("light"), dark: shade("dark") };
+  probe.remove();
+  return accent.light && accent.dark ? accent : null;
+}
+
 /** The browser's time zone (`Asia/Shanghai`), Intl's default; "" when unknown. */
 function timeZoneName() {
   return new Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
@@ -3098,6 +3124,8 @@ class Player {
       regional: regional(locale),
       rtl: dir === "rtl" || dir === "ltr" ? dir === "rtl" : rightToLeft(locale),
       reduceMotion: this.reducedMotion.matches,
+      // Pages hear of no change of it; it is read again with the rest.
+      accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,
       pixelRatio: devicePixelRatio || 1,
       safeArea: this.safeArea(),

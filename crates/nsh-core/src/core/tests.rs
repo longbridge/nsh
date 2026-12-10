@@ -30759,6 +30759,45 @@ mod views {
     }
 
     thread_local! {
+        static ACCENT_RUNS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[component]
+    fn Accent() -> impl IntoElement {
+        effect(move || {
+            accent_color();
+            ACCENT_RUNS.with(|n| n.set(n.get() + 1));
+        });
+        text(move || match accent_color() {
+            Some(accent) => format!("{} {}", accent.light.to_hex(), accent.dark.to_hex()),
+            None => "none".into(),
+        })
+    }
+
+    #[test]
+    fn the_accent_color_follows_the_system_and_notifies_only_its_readers() {
+        ACCENT_RUNS.with(|n| n.set(0));
+        let mut c = core();
+        c.mount_root(&Root::new::<Accent>(|| ()));
+        assert_eq!(texts(&c.commit().unwrap()), ["none"]);
+        let mut environment = crate::element::Environment {
+            accent_color: Some(AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+            ..Default::default()
+        };
+        c.set_environment(environment);
+        assert_eq!(texts(&c.commit().unwrap()), ["#005FB8 #60CDFF"]);
+        assert_eq!(ACCENT_RUNS.with(Cell::get), 2);
+        // Another part of the environment leaves its readers be.
+        environment.font_scale = 1.5;
+        c.set_environment(environment);
+        c.commit();
+        assert_eq!(ACCENT_RUNS.with(Cell::get), 2);
+        environment.accent_color = None;
+        c.set_environment(environment);
+        assert_eq!(texts(&c.commit().unwrap()), ["none"]);
+    }
+
+    thread_local! {
         static SIZE_CLASS_RUNS: Cell<u32> = const { Cell::new(0) };
     }
 
