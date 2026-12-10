@@ -153,7 +153,7 @@ pub use crate::{
         AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,
         CoalescedSample, Command, ContextMenuEvent, DialogButton, DialogButtonStyle, DialogInput,
         EditAction, EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic,
-        HapticImpact, HapticNotification, HeaderBadge, HeaderItem, HeaderItemContent, HeaderSlot,
+        HapticImpact, HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot,
         HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource,
         KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment,
         ListContentStyle, ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton,

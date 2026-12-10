@@ -14,7 +14,7 @@ test("a badged bar button stays pressable as its badge changes", async () => {
   await app.waitFor("text:Bell presses: 2");
 });
 
-test("a count badge follows its count", async () => {
+test("a text badge follows its count", async () => {
   const app = await open("./Badge.tsx");
   await app.press("id:mail");
   await app.waitFor("text:Mail: 4");

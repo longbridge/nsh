@@ -21,11 +21,11 @@ use std::{
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
-    Color, EdgeInsets, EventKind, EventPayload, HeaderBadge, HeaderItem, HeaderItemContent,
-    HeaderSystemItem, ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId,
-    PayloadValue, Points, ScreenAnimation, ScreenConfig, SheetDetent, Size,
+    Color, EdgeInsets, EventKind, EventPayload, HeaderItem, HeaderItemContent, HeaderSystemItem,
+    ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
+    ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, badge_symbol, same_buttons},
+    element::header::{KeptContent, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -1815,7 +1815,7 @@ fn make_header_item_content(
     mtm: MainThreadMarker,
     content: &HeaderItemContent,
     fallback_title: &str,
-    badge: Option<HeaderBadge>,
+    badge: Option<&str>,
     enabled: bool,
 ) -> Retained<UIBarButtonItem> {
     match content {
@@ -1983,24 +1983,37 @@ fn set_shares_background(button: &UIBarButtonItem, shares: bool) {
     }
 }
 
-/// Whether bar buttons draw a badge of their own (`UIBarButtonItem.badge`,
-/// iOS 26's).
+/// Whether bar buttons draw a badge of their own (iOS 26's
+/// `UIBarButtonItemBadge` and `UIBarButtonItem.badge`).
 fn bar_buttons_have_badges() -> bool {
-    UIBarButtonItem::class().responds_to(objc2::sel!(setBadge:))
+    AnyClass::get(c"UIBarButtonItemBadge").is_some()
+        && UIBarButtonItem::class().responds_to(objc2::sel!(setBadge:))
 }
 
-/// The system's badge on `button` (`None` takes the one set before away).
-/// Earlier iOS versions have no such badge: there [`header_symbol`] shows a
-/// symbol's badge variant instead.
-fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<HeaderBadge>) {
+/// The system's badge on `button`: `""` a dot, other text as given (`None`
+/// takes the one set before away). Earlier iOS versions have no such badge:
+/// there [`header_symbol`] shows a symbol's badge variant instead.
+fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<&str>) {
     if !bar_buttons_have_badges() {
         return;
     }
-    let badge = badge.map(|badge| match badge {
-        HeaderBadge::Count(count) => UIBarButtonItemBadge::badgeWithCount(count as usize, mtm),
-        _ => UIBarButtonItemBadge::indicatorBadge(mtm),
+    let badge = badge.map(|text| match text {
+        "" => UIBarButtonItemBadge::indicatorBadge(mtm),
+        text => UIBarButtonItemBadge::badgeWithString(&NSString::from_str(text), mtm),
     });
     button.setBadge(badge.as_deref());
+}
+
+/// The SF Symbol that draws `name` with a badge, for a badged symbol
+/// button where bar buttons have no badge of their own (before iOS 26):
+/// `.badge` goes before a trailing `.fill`, as SF Symbols names them
+/// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`). The caller
+/// keeps `name` when SF Symbols has no such symbol.
+fn badge_symbol(name: &str) -> String {
+    match name.strip_suffix(".fill") {
+        Some(base) => format!("{base}.badge.fill"),
+        None => format!("{name}.badge"),
+    }
 }
 
 /// The SF Symbol `name` on a bar button with `badge`. Where bar buttons
@@ -2010,11 +2023,7 @@ fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<Head
 /// buttons' images as templates, in one color, so the image keeps its own
 /// colors, which a disabled button does not dim: there the variant is a
 /// template like the other buttons, dimmed with its badge.
-fn header_symbol(
-    name: &str,
-    badge: Option<HeaderBadge>,
-    enabled: bool,
-) -> Option<Retained<UIImage>> {
+fn header_symbol(name: &str, badge: Option<&str>, enabled: bool) -> Option<Retained<UIImage>> {
     if badge.is_some()
         && !bar_buttons_have_badges()
         && let Some(image) = system_image(&badge_symbol(name))
@@ -2069,7 +2078,13 @@ fn make_header_item(
         HeaderItemContent::Symbol(s) => s.as_ref(),
         _ => "",
     });
-    let button = make_header_item_content(mtm, &item.content, fallback, item.badge, !item.disabled);
+    let button = make_header_item_content(
+        mtm,
+        &item.content,
+        fallback,
+        item.badge.as_deref(),
+        !item.disabled,
+    );
     let custom = custom_button(&button);
     // On every button, as a later binding can give it a menu
     // (`update_header_item`).
@@ -2112,7 +2127,7 @@ fn make_header_item(
     }
     button.setEnabled(!item.disabled);
     set_shares_background(&button, item.shares_background);
-    set_badge(mtm, &button, item.badge);
+    set_badge(mtm, &button, item.badge.as_deref());
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
@@ -3468,4 +3483,16 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
         responder = r.nextResponder();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::badge_symbol;
+
+    #[test]
+    fn the_badge_symbol_goes_before_fill() {
+        assert_eq!(badge_symbol("bell"), "bell.badge");
+        assert_eq!(badge_symbol("bell.fill"), "bell.badge.fill");
+        assert_eq!(badge_symbol("envelope.open"), "envelope.open.badge");
+    }
 }

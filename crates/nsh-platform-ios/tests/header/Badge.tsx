@@ -1,5 +1,6 @@
 // Bar buttons with badges (`badge` of `ios.headerRightItems` /
-// `ios.headerLeftItems` items): a dot, a count and a symbol with a title.
+// `ios.headerLeftItems` items): a dot (`""`), a count as text and a symbol
+// with a title badged "New".
 // Pressing the bell takes its dot away; "Mark unread" brings it back.
 import { mount, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
@@ -29,7 +30,7 @@ function App() {
                 symbol: "sparkles",
                 title: "New",
                 sharesBackground: false,
-                badge: {},
+                badge: "New",
                 onPress: () => {},
               },
             ],
@@ -38,7 +39,7 @@ function App() {
                 key: "bell",
                 symbol: "bell",
                 label: "Notifications",
-                badge: unread() ? {} : undefined,
+                badge: unread() ? "" : undefined,
                 onPress: () => {
                   presses.set(presses() + 1);
                   unread.set(false);
@@ -48,7 +49,7 @@ function App() {
                 key: "mail",
                 symbol: "envelope",
                 label: "Mail",
-                badge: count() > 0 ? { count: count() } : undefined,
+                badge: count() > 0 ? String(count()) : undefined,
                 onPress: () => count.set(count() + 1),
               },
             ],
