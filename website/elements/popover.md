@@ -145,13 +145,23 @@ with inline styles. When the user asks for less motion, it appears and goes at o
 `onPosition({ placement, bounds, available })` says where the popup went: the side of the trigger (the other one when
 `placement` had no room), its frame and the room on that side, so an arrow or an entrance can point at the trigger.
 
-A popup taller than that room overflows it. `fitHeight` keeps it to the room instead: the popup stops at `available`
-and its content scrolls, as a [Menu](./menu.md)'s items do. It is read as the popover opens and takes the place of a
-`maxHeight` of `popupStyle`.
+A popup taller than that room overflows it. Hold it to `available.height` with `popupStyle` and put the content in a
+[`Scroll`](./scroll.md): the core measures a popup whose `maxHeight` is the room it was told at its natural size, so
+it still picks the side that fits, and a flip hands the app the other side's room. Take the smaller of the room and a
+`maxHeight` of your own, so it follows the room as the window or the keyboard changes:
 
 ```tsx
-<Popover fitHeight popupClass="w-64 rounded-lg bg-white shadow-lg" trigger={<Text>Filters</Text>}>
-  <FilterList />
+const room = signal<number | undefined>(undefined);
+
+<Popover
+  onPosition={({ available }) => room.set(available.height)}
+  popupClass="w-64 rounded-lg bg-white shadow-lg"
+  popupStyle={{ maxHeight: Math.min(room() ?? Infinity, 480) }}
+  trigger={<Text>Filters</Text>}
+>
+  <Scroll>
+    <FilterList />
+  </Scroll>
 </Popover>
 ```
 
@@ -165,7 +175,6 @@ and its content scrolls, as a [Menu](./menu.md)'s items do. It is read as the po
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the trigger along that side. |
 | `offset` | `.offset(..)` | `number` | `0` | The gap between the trigger and the popup. |
 | `margin` | `.margin(..)` | `number` | `0` | The distance it keeps from the edges of the safe area. |
-| `fitHeight` | `.fit_height(..)` | `boolean` | `false` | Keeps the popup within the room on its side of the trigger; its content scrolls past it. |
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape and the Android back button close it. |
 | `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | A press outside closes it. |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the popup, the box the content is in. |

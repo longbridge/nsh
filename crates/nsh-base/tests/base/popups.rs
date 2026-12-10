@@ -296,42 +296,6 @@ fn a_popover_reports_the_side_it_went_on() {
 }
 
 #[test]
-fn a_popover_with_fit_height_keeps_to_the_room_it_reports() {
-    #[component]
-    fn FitPopover() -> impl IntoElement {
-        let fits = signal(String::new());
-        view()
-            .pl(px(40.0))
-            .child(text(move || fits.get()))
-            .child(view().h(px(300.0)))
-            .child(
-                popover()
-                    .fit_height(true)
-                    .on_position(move |e: &PopoverEvent| {
-                        if let PopoverEvent::Position(_, bounds, available) = e {
-                            fits.set(format!(
-                                "fits:{}",
-                                bounds.size.height.0 <= available.height.0 + 0.5
-                            ));
-                        }
-                    })
-                    .trigger(
-                        view()
-                            .test_id("trigger")
-                            .w(px(100.0))
-                            .h(px(30.0))
-                            .child(text("Details")),
-                    )
-                    .child(view().h(px(3000.0)).child(text("Tall"))),
-            )
-    }
-
-    let mut app = start(nsh_testing::windowed_root::<FitPopover>(), true);
-    app.app.press("id:trigger").unwrap();
-    app.app.wait_for("fits:true").unwrap();
-}
-
-#[test]
 fn on_a_phone_a_popover_is_above_its_backdrop() {
     let mut app = start_on(
         nsh_testing::windowed_root_with::<PopoverScreen>(|| PopoverProps {

@@ -133,11 +133,20 @@ popover()
 
 `onPosition({ placement, bounds, available })` 说明弹出层放在了哪里：它位于触发元素的哪一侧（`placement` 那一侧空间不够时是另一侧）、它的框以及那一侧的空间，方便箭头或出现动画指向触发元素。
 
-弹出层比那一侧的空间更高时会溢出。`fitHeight` 让它停在 `available` 之内，内容改为滚动，与 [Menu](./menu.md) 的菜单项一样。它在弹出层打开时读取，并取代 `popupStyle` 里的 `maxHeight`。
+弹出层比那一侧的空间更高时会溢出。用 `popupStyle` 把它限制在 `available.height` 之内，并把内容放进 [`Scroll`](./scroll.md)：核心会按自然大小测量 `maxHeight` 等于所告知空间的弹出层，因此仍会选择放得下的一侧，翻转到另一侧时应用会收到那一侧的空间。取该空间与自己设定的 `maxHeight` 中较小的一个，它就会随窗口或键盘的变化而变化：
 
 ```tsx
-<Popover fitHeight popupClass="w-64 rounded-lg bg-white shadow-lg" trigger={<Text>Filters</Text>}>
-  <FilterList />
+const room = signal<number | undefined>(undefined);
+
+<Popover
+  onPosition={({ available }) => room.set(available.height)}
+  popupClass="w-64 rounded-lg bg-white shadow-lg"
+  popupStyle={{ maxHeight: Math.min(room() ?? Infinity, 480) }}
+  trigger={<Text>Filters</Text>}
+>
+  <Scroll>
+    <FilterList />
+  </Scroll>
 </Popover>
 ```
 
@@ -153,7 +162,6 @@ popover()
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | 它沿这一侧如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 触发元素与弹出层之间的间距。 |
 | `margin` | `.margin(..)` | `number` | `0` | 它与安全区边缘保持的距离。 |
-| `fitHeight` | `.fit_height(..)` | `boolean` | `false` | 让弹出层保持在触发元素那一侧的空间之内，内容超出时滚动。 |
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape 和 Android 返回键会关闭它。 |
 | `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | 外部按压会关闭它。 |
 | `popupClass`、`popupStyle` | `popup_class`、`popup_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层（装着内容的盒子）的外观。 |
