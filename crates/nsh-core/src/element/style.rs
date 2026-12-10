@@ -4417,7 +4417,6 @@ pub trait Styled: Sized {
         self
     }
 
-
     /// Extra space between letters.
     fn letter_spacing(mut self, spacing: impl IntoReactive<AbsoluteLength>) -> Self {
         self.style()
