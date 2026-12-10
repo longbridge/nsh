@@ -3234,6 +3234,7 @@ class Player {
     // After the removals: what the batch took out of the page shows no class.
     if (CLASSES.unused.size >= CLASSES.sweepAt) sweepClasses();
     if (this.readingHosts?.size) this.orderReading();
+    if (this.selectingHosts?.size) this.orderSelecting();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
     if (this.focusing?.size) {
@@ -3385,12 +3386,79 @@ class Player {
   }
 
   /** `el` was placed or added in `parent`: when that is a scroll view's
-   * content, its reading order is set again after the batch. */
+   * content, its reading order is set again after the batch, and its
+   * order for the selection (`orderSelecting`). */
   readingChanged(parent) {
-    if (!READING_ORDER || !parent) return;
+    // Nothing to order: no `reading-flow`, and no selectable view yet.
+    if (!parent || !(READING_ORDER || this.hasAreas)) return;
     // A sticky cell is in a track among the other cells.
     const host = parent._list ? parent.parentNode : parent;
-    if (host && (host._kind === "scroll" || host._screenOrder || host.classList.contains("nsh-layer"))) (this.readingHosts ??= new Set()).add(host);
+    if (!host || !(host._kind === "scroll" || host._screenOrder || host.classList.contains("nsh-layer"))) return;
+    if (READING_ORDER) (this.readingHosts ??= new Set()).add(host);
+    if (this.hasAreas) (this.selectingHosts ??= new Set()).add(host);
+  }
+
+  /** The browser's selection, and the copy of it, follow the DOM, so in a
+   * selectable view (`.nsh-area`) a scroll view's content is put there in
+   * the order it is on screen (as `orderReading` reads it): a list's
+   * recycled cells are not in their rows' order otherwise, and a drag
+   * over them selected rows out of order. Only the children out of place
+   * move (`placeChild`, which keeps a focused field, and a frame and
+   * running animations where the browser has `moveBefore`). Left as it
+   * is: content a selection reaches into (a move would cut the
+   * selection's range), and content with children that overlap, which
+   * paint in the DOM's order (a list's cells never do). */
+  orderSelecting() {
+    const selection = document.getSelection();
+    const range = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : null;
+    for (const host of this.selectingHosts) {
+      if (!host.closest(".nsh-area") || range?.intersectsNode(host)) continue;
+      const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
+      const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
+      // Each child's start and end along the axis, then across it, and
+      // its place among them in the DOM.
+      const kids = [];
+      for (const child of host.children) {
+        const f = (child._list ? child.firstElementChild : child)?._frame;
+        if (!f || (child._id === undefined && !child._list)) continue;
+        const at = kids.length;
+        kids.push(horizontal ? [f[0], f[0] + f[2], f[1], f[1] + f[3], child, at] : [f[1], f[1] + f[3], f[0], f[0] + f[2], child, at]);
+      }
+      if (kids.length < 2) continue;
+      const after = kids[kids.length - 1][4].nextSibling;
+      kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+      if (kids.every((k, i) => k[5] === i)) continue;
+      // Sorted along the axis, a child overlaps only those that start
+      // before it ends.
+      const overlap = kids.some((k, i) => {
+        for (let j = i + 1; j < kids.length && kids[j][0] < k[1]; j++) {
+          if (kids[j][2] < k[3] && k[2] < kids[j][3]) return true;
+        }
+        return false;
+      });
+      if (overlap) continue;
+      // The most children already in order among themselves stay (the
+      // longest increasing run of their places): a scroll moves the cells
+      // it recycled, whichever way it went, not the cells around them.
+      const ends = [];
+      const before = [];
+      for (let i = 0; i < kids.length; i++) {
+        let lo = 0, hi = ends.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (kids[ends[mid]][5] < kids[i][5]) lo = mid + 1;
+          else hi = mid;
+        }
+        before[i] = lo ? ends[lo - 1] : -1;
+        ends[lo] = i;
+      }
+      const stays = new Set();
+      for (let i = ends[ends.length - 1]; i >= 0; i = before[i]) stays.add(i);
+      for (let i = kids.length - 1; i >= 0; i--) {
+        if (!stays.has(i)) this.placeChild(host, kids[i][4], i + 1 < kids.length ? kids[i + 1][4] : after);
+      }
+    }
+    this.selectingHosts.clear();
   }
 
   /** Tab and screen readers go through a scroll view's content in the
@@ -3399,7 +3467,8 @@ class Player {
    * made in the DOM, which is also the order they paint in, so the DOM is
    * not in their rows' order: `reading-order` gives the rows' order
    * without moving them (a move would blur a focused field, restart
-   * animations and reload frames inside them). */
+   * animations and reload frames inside them). In a selectable view they
+   * are moved all the same, for the selection (`orderSelecting`). */
   orderReading() {
     for (const host of this.readingHosts) {
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
@@ -4392,6 +4461,8 @@ class Player {
     el.classList.toggle("nsh-inert", pe === "none");
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
+    // The content of scroll views in one is kept in order (`orderSelecting`).
+    if (props.selectableView) this.hasAreas = true;
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
     const [top, right, bottom, left] = (props.hitSlop ?? [0, 0, 0, 0]).map((v) => Math.max(0, v));
     const slop = top || right || bottom || left ? `${-top}px ${-right}px ${-bottom}px ${-left}px` : null;
