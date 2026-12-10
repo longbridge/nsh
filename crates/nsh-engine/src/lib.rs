@@ -298,8 +298,74 @@ pub struct Bundle {
     /// `app.json`, the dev server's app info): the engine sets the quit
     /// policy before the app's code runs.
     pub application: Option<nsh_core::desktop::ApplicationOptions>,
+    /// The extensions that run beside the app's code, in id order
+    /// (`updates::launch`): each one's code is the module `ext/<id>.js`,
+    /// which the app activates (`nsh/extensions`).
+    #[cfg(feature = "js-core")]
+    pub extensions: Vec<LaunchedExtension>,
+    /// Extensions installed but not run (another host API, a newer
+    /// runtime, more capabilities than the app's): `nsh/extensions` lists
+    /// them.
+    #[cfg(feature = "js-core")]
+    pub unloaded_extensions: Vec<UnloadedExtension>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
+}
+
+/// The code of an extension: as a bundle's.
+#[cfg(feature = "js-core")]
+pub type ExtensionCode = BundleCode;
+
+/// An extension the app runs ([`Bundle::extensions`]): verified for this
+/// app, its host API and this runtime.
+#[cfg(feature = "js-core")]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct LaunchedExtension {
+    /// Its id (one path segment): its module is `ext/<id>.js`, its assets
+    /// `asset:/ext/<id>/…`.
+    pub id: String,
+    /// Its version.
+    pub version: String,
+    /// Its build.
+    pub build: u64,
+    /// The host API it was built for.
+    pub api: nsh_package::ApiVersion,
+    /// Its code: bytecode from a verified package, or source.
+    pub code: ExtensionCode,
+    /// Its source map, for stack traces.
+    pub source_map: Option<Arc<str>>,
+    /// A directory holding its assets as `ext/<id>/…`, to look in after
+    /// the app's own (`AssetBase::Directories`); `None`: it has none.
+    pub assets: Option<std::path::PathBuf>,
+    /// Set while it has not proved it runs: told `healthy` when the app
+    /// is, `failed` when its activation throws or a fatal error is its.
+    /// Either acts on this extension's files only.
+    pub trial: Option<Arc<dyn Trial>>,
+}
+
+#[cfg(feature = "js-core")]
+impl Default for BundleCode {
+    fn default() -> Self {
+        BundleCode::Source(String::new())
+    }
+}
+
+/// Why an installed extension does not run ([`Bundle::unloaded_extensions`]).
+#[cfg(feature = "js-core")]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct UnloadedExtension {
+    /// Its id.
+    pub id: String,
+    /// Its version.
+    pub version: String,
+    /// Its build.
+    pub build: u64,
+    /// The host API it was built for.
+    pub api: nsh_package::ApiVersion,
+    /// Why it does not run.
+    pub reason: String,
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
@@ -447,6 +513,10 @@ impl Bundle {
             trial: None,
             main_window: None,
             application: None,
+            #[cfg(feature = "js-core")]
+            extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            unloaded_extensions: Vec::new(),
         }
     }
 
@@ -469,6 +539,10 @@ impl Bundle {
             trial: None,
             main_window: None,
             application: None,
+            #[cfg(feature = "js-core")]
+            extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            unloaded_extensions: Vec::new(),
         }
     }
 
@@ -480,6 +554,14 @@ impl Bundle {
         paths.plugin_dir = trusted_directory(paths.plugin_dir);
         paths.home_dir = trusted_directory(paths.home_dir);
         self.system_paths = paths;
+        self
+    }
+
+    /// The extensions that run beside the app's code
+    /// ([`Bundle::extensions`]).
+    #[cfg(feature = "js-core")]
+    pub fn with_extensions(mut self, extensions: Vec<LaunchedExtension>) -> Self {
+        self.extensions = extensions;
         self
     }
 
@@ -667,6 +749,12 @@ impl Bundle {
     /// know (header fields, files, capabilities) is logged and left out: an
     /// unknown capability is not granted.
     pub fn from_package(package: &nsh_package::VerifiedPackage) -> Result<Bundle, String> {
+        if let Some(extension) = &package.extension {
+            return Err(format!(
+                "{} is an extension of {}, not an app",
+                package.app.id, extension.host
+            ));
+        }
         for ignored in &package.ignored {
             log::warn!("package {}: ignored {ignored}", package.app.id);
         }
