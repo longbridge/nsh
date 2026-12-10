@@ -1735,8 +1735,6 @@ final class Mounter {
     private void mouse(int id, int kind, View v, android.view.MotionEvent e) {
         long handle = handle();
         if (handle == 0) return;
-        // As a `View`'s own click does: the system plays it only when "Touch sounds" is on.
-        if (kind == Native.PRESS) v.playSoundEffect(android.view.SoundEffectConstants.CLICK);
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] at = new int[2], rootAt = new int[2];
@@ -4390,6 +4388,8 @@ final class Mounter {
         if (kind == Native.PRESS && tapScroll != null) return;
         long handle = handle();
         if (handle == 0) return;
+        // As a `View`'s own click does: the system plays it only when "Touch sounds" is on.
+        if (kind == Native.PRESS) v.playSoundEffect(android.view.SoundEffectConstants.CLICK);
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] rootAt = new int[2];
