@@ -2147,6 +2147,43 @@ pub fn watch_order(
     super::OrderWatch::new(dirty)
 }
 
+/// Watches where the element `target` names is while the current owner
+/// lives: `handler` hears what [`super::ElementRef::measure`] would answer
+/// (its frame in its parent and its place in its root view, scroll offsets
+/// applied, transforms not) and the size of that root view (a window's
+/// content, a modal, the surface) from the same layout, when the element
+/// is first laid out and whenever any of them changes, also when only an
+/// ancestor moved it. A view whose look depends on where it sits in its
+/// window (`nsh-base`'s `TitleBar`, keeping clear of the window controls)
+/// follows its place this way, in the batch that moves it: `on_layout`
+/// hears only its frame in its parent, a `measure()` started from it
+/// answers after the batch went out, and the window's reported state may
+/// arrive before or after the layout of its new size.
+///
+/// `target` is asked again whenever the core looks (untracked), so a ref
+/// set later in the same render is found when its element is mounted;
+/// while it names no laid out element, nothing is heard. The core looks at
+/// the end of every commit round, walking up the element's ancestors; the
+/// handler runs there, and what it changes goes out in the same batch.
+#[doc(hidden)]
+pub fn watch_measure(
+    target: impl Fn() -> Option<NodeId> + 'static,
+    handler: impl Fn(&crate::Measurement, Size<Points>) + 'static,
+) {
+    let owner = Owner::current();
+    let handler =
+        Rc::new(move |m: &crate::Measurement, root: Size<Points>| owner.run(|| handler(m, root)));
+    let watches = executor().watches.clone();
+    let id = watches.borrow_mut().add_measure(Rc::new(target), handler);
+    let weak = Rc::downgrade(&watches);
+    cleanup(move || {
+        if let Some(watches) = weak.upgrade() {
+            let removed = watches.borrow_mut().remove_measure(id);
+            drop(removed);
+        }
+    });
+}
+
 fn add_watch(target: Rc<dyn Fn() -> Option<NodeId>>, handler: super::watch::ScrollHandler) {
     let watches = executor().watches.clone();
     let id = watches.borrow_mut().add(target, handler);
