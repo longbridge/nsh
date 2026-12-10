@@ -323,10 +323,13 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
         };
-        let h = angle(c[2])
-            .or_else(|| number(c[2]))
-            .unwrap_or(0.0)
-            .to_radians();
+        // `none` is a missing component, which CSS Color 4 reads as 0.
+        let h = if c[2].eq_ignore_ascii_case("none") {
+            0.0
+        } else {
+            angle(c[2]).or_else(|| number(c[2]))?
+        }
+        .to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
@@ -1496,6 +1499,21 @@ mod tests {
         );
         assert_eq!(color("oklab(1 0 0)"), Some(Color(0xffff_ffff)));
         assert_eq!(color("nope"), None);
+    }
+
+    #[test]
+    fn oklch_rejects_an_invalid_hue() {
+        for bad in [
+            "oklch(0.7 0.1 banana)",
+            "oklch(0.7 0.1 30foo)",
+            "oklch(0.7 0.1 45%)",
+        ] {
+            assert_eq!(color(bad), None, "{bad}");
+        }
+        assert!(color("oklch(0.7 0.1 0.5turn)").is_some());
+        assert_eq!(color("oklch(0.7 0.1 none)"), color("oklch(0.7 0.1 0)"));
+        assert_eq!(color("oklch(0.7 0.1 NONE)"), color("oklch(0.7 0.1 0)"));
+        assert!(color("oklch(0.7 0.1 none)").is_some());
     }
 
     /// Whether two packed colors differ by at most one step per channel:
