@@ -3255,6 +3255,43 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.NumberFormat`'s units are written in the language's words,
+    /// with its plural, and join as browsers join them (#5484).
+    #[test]
+    fn units_use_other_languages() {
+        let host = host_with_languages(&["zh", "ja", "de", "ru"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const unit = (tag, unit, unitDisplay = "long") =>
+              new Intl.NumberFormat(tag, {{ style: "unit", unit, unitDisplay }});
+            const join = (tag, style, items) =>
+              new Intl.ListFormat(tag, {{ type: "unit", style }}).format(items);
+            report(join("zh-CN", "long", [unit("zh-CN", "hour").format(1), unit("zh-CN", "minute").format(5)]));
+            report(join("ja", "narrow", [
+              unit("ja", "hour", "narrow").format(1),
+              unit("ja", "minute", "narrow").format(5),
+              unit("ja", "second", "narrow").format(30),
+            ]));
+            report([1, 2].map((n) => unit("de", "hour").format(n)).join(" | "));
+            report([1, 2, 5, 1.5].map((n) => unit("ru", "hour").format(n)).join(" | "));
+            report(JSON.stringify(unit("zh-CN", "hour").formatToParts(1)));
+            report(JSON.stringify(unit("ru", "hour").formatToParts(-5)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1小时5分钟",
+                "1h5m30s",
+                "1 Stunde | 2 Stunden",
+                "1 час | 2 часа | 5 часов | 1,5 часа",
+                r#"[{"type":"integer","value":"1"},{"type":"unit","value":"小时"}]"#,
+                r#"[{"type":"minusSign","value":"-"},{"type":"integer","value":"5"},{"type":"literal","value":" "},{"type":"unit","value":"часов"}]"#,
+            ]
+        );
+    }
+
     /// The shipped languages write their own patterns and plural forms.
     #[test]
     fn relative_times_use_other_languages() {
