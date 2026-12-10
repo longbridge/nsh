@@ -480,9 +480,8 @@ fn fold_hit(
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
-            ed.marks_rev.get();
             let row = slot.get().1;
-            props.folding.get() && ed.st.borrow_mut().gutter_row(row).fold.is_some()
+            props.folding.get() && ed.st.borrow().row_has_fold(row)
         })
     };
     let row = move || slot.get_untracked().1;
@@ -552,7 +551,7 @@ fn gutter_row(
             ed.sel_rev.get();
             ed.marks_rev.get();
             let row = slot.get().1;
-            ed.st.borrow_mut().gutter_row(row)
+            ed.st.borrow().gutter_row(row)
         })
     };
     let row = move || slot.get_untracked().1;

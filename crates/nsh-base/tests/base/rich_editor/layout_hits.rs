@@ -180,3 +180,83 @@ fn presses_and_carets_stay_aligned_with_an_inline_image_and_padded_mark() {
     app.hold_keys("shift", false).unwrap();
     see(&mut app, "Sel 5-7");
 }
+
+/// A padded `details` frames its summary line inside views of its own (the
+/// marker's row, then the content): the caret at the summary's start is
+/// where its text is drawn, padding and holder included.
+#[component]
+fn PaddedDetails(props: MixedProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let asked = session.clone();
+    let measured = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .classes({
+                        let mut classes = RichEditorClasses::default();
+                        classes.nodes =
+                            Some([("details".into(), "pl-[40px] pt-[30px]".into())].into());
+                        classes
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    let at = asked.coords_at_pos(2).map(|b| b.origin);
+                    measured.set(format!("At {:?}", at.map(|p| (p.x.0, p.y.0))));
+                })
+                .child(text("Measure")),
+        )
+        .child(text(move || measured.get()))
+        .child(text("Ready"))
+}
+
+/// A padded `details` frames its summary inside its padding: the caret's
+/// place at the summary's start is where its text is drawn.
+#[test]
+fn a_padded_details_summary_has_its_caret_on_its_text() {
+    let doc = json!({"type": "doc", "content": [{"type": "details", "attrs": {"open": true}, "content": [
+        {"type": "detailsSummary", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "detailsContent", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "cd"}]}
+        ]}
+    ]}]});
+    let session = session(doc);
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PaddedDetails>(
+            move || MixedProps {
+                session: Some(session.clone()),
+            },
+        ))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let (text_at, editor_at) = {
+        let s = app.screen();
+        let text_at = s
+            .layout_nodes()
+            .into_iter()
+            .find_map(|n| {
+                n.text
+                    .filter(|t| t.text.text.as_str() == "ab")
+                    .map(|t| t.content.origin)
+            })
+            .expect("the summary's text");
+        (
+            text_at,
+            s.layout("id:editor").unwrap().unwrap().bounds.origin,
+        )
+    };
+    app.press("text:Measure").unwrap();
+    let want = format!(
+        "At Some(({:?}, {:?}))",
+        (text_at.x - editor_at.x).0,
+        (text_at.y - editor_at.y).0
+    );
+    app.wait_for(&format!("text:{want}")).unwrap();
+}

@@ -463,8 +463,10 @@ starts a fold that hides them; blank lines inside join it, and the line that end
 indentation (a closing bracket, `end`) stays visible. `foldRanges` replaces them with the app's (`{ startLine, endLine }`,
 an LSP `FoldingRange`'s shape): normalized as the indentation's are (sorted, one per start line, crossing ones
 dropped) and carried through edits (`fold_set::carry`: a range around an edit grows and shrinks with it) until the app sets
-new ones. Where folds can start is computed once per edit, when the gutter first asks, in one pass over the rope's
-chunks (about 4 ms for 200 000 lines).
+new ones. Gutter rendering checks only whether each visible line starts a fold (`fold::can_fold`, peeking ahead to the
+next non-blank line in O(1) without allocating); folding, unfolding, and recursive fold commands scan only the affected
+block (`fold::fold_starting_at`, `fold::fold_for`, `fold::fold_ranges_in`), and only whole-file commands (`foldAll`,
+`foldLevel`) compute `fold::fold_ranges` across the whole rope.
 
 The state keeps every folded range, nested ones included (`State::folded`, as VS Code does); the display map hides the
 outermost ones. Folding a block keeps the folds inside it, so unfolding it shows them folded; an edit that unfolds a
