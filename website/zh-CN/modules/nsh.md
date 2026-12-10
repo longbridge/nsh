@@ -2157,7 +2157,7 @@ async function notifyMe() {
 }
 ```
 
-Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`show_notification`、`close_notification`、`close_all_notifications`、`set_badge` 和 `next_notification_press`。
+Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`show_notification`、`close_notification`、`close_all_notifications`、`set_badge`、`set_badge_label` 和 `next_notification_press`。
 
 | 平台 | 通知 | 角标 |
 | --- | --- | --- |
@@ -2196,6 +2196,14 @@ async function signOut() {
   await Notifications.closeAll();
   Notifications.setBadge(0);
 }
+```
+
+### Notifications.setBadgeLabel
+
+`setBadgeLabel(label)` 在 macOS 的 Dock 角标上显示文字，例如用 `"9!"` 表示九项需要关注的内容，或用 `"99+"` 表示超过 99 项；`""` 清除角标。其他平台的角标只能显示数字，因此在那里不起作用；需要在所有平台上显示数字时使用 `setBadge`。
+
+```tsx
+Notifications.setBadgeLabel(urgent ? `${count}!` : String(count));
 ```
 
 ### Notifications.on

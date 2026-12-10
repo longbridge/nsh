@@ -1136,6 +1136,14 @@ pub fn set_badge(count: u32) {
     )));
 }
 
+/// Shows `label` on the app's icon, "" clears it, where the badge takes text:
+/// the Dock on macOS (TS: `Notifications.setBadgeLabel`).
+pub fn set_badge_label(label: impl Into<String>) {
+    act(Action::Notification(
+        super::NotificationAction::SetBadgeLabel(label.into()),
+    ));
+}
+
 /// The id of the next notification the user presses (TS:
 /// `Notifications.on("press", ...)`), those that started the app first. To
 /// await in a task.

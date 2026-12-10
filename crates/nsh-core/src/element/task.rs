@@ -332,6 +332,8 @@ pub(crate) enum NotificationAction {
     CloseAll,
     /// Sets the app's badge.
     SetBadge(u32),
+    /// Sets the app's badge to a text.
+    SetBadgeLabel(String),
     /// The id of the next notification pressed resolves the slot.
     NextPress(AnswerSlot<String>),
 }

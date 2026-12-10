@@ -435,6 +435,8 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
     }
     match command {
         NotificationCommand::SetBadge(count) => set_badge(*count),
+        #[cfg(target_os = "macos")]
+        NotificationCommand::SetBadgeLabel(label) => set_badge_label(label),
         NotificationCommand::Permission { id, ask } => match center() {
             Some(center) if *ask => ask_permission(&center, control.clone(), *id),
             Some(center) => report_permission(&center, control.clone(), *id),
@@ -660,11 +662,20 @@ fn marked(
 
 #[cfg(target_os = "macos")]
 fn set_badge(count: u32) {
+    set_badge_label(&if count > 0 {
+        count.to_string()
+    } else {
+        String::new()
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn set_badge_label(label: &str) {
     use objc2_app_kit::NSApplication;
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
     };
-    let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
+    let label = (!label.is_empty()).then(|| NSString::from_str(label));
     let app = NSApplication::sharedApplication(mtm);
     // SAFETY: `NSDockTile`'s documented property; nil clears the badge.
     unsafe {

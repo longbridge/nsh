@@ -7955,6 +7955,12 @@ impl<M: TextEngine> Core<M> {
                 }
                 NotificationCommand::SetBadge(count)
             }
+            NotificationAction::SetBadgeLabel(label) => {
+                if !allowed {
+                    return;
+                }
+                NotificationCommand::SetBadgeLabel(label)
+            }
             NotificationAction::NextPress(answer) => {
                 let state = &mut self.components.notifications;
                 if let Some(pressed) = state.presses.pop_front() {

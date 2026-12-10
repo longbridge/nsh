@@ -20,6 +20,7 @@ function App() {
   Notifications.on("press", ({ id }) => say(`pressed:${id}`));
   (async () => {
     await Notifications.setBadge(4);
+    await Notifications.setBadgeLabel("9!");
     await Notifications.close("old");
     await Notifications.closeAll();
     for (const count of [-1, 1.5]) await Notifications.setBadge(count).catch((e) => say(e.name));
@@ -161,6 +162,7 @@ fn the_platform_answers_the_app() {
     assert!(text.contains("shown:true"), "{text}");
     assert!(text.contains("pressed:a"), "{text}");
     assert!(commands.contains(&N::SetBadge(4)));
+    assert!(commands.contains(&N::SetBadgeLabel("9!".into())));
     assert!(commands.contains(&N::Close("old".into())));
     assert!(commands.contains(&N::CloseAll));
     assert!(commands.contains(&N::Listen));

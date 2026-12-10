@@ -109,6 +109,17 @@ impl Notifications {
         Ok(())
     }
 
+    /// Shows `label` on the app's icon, and `""` clears it, where the badge
+    /// takes text: the Dock on macOS (`"9!"`, a count that needs attention; `"99+"`).
+    /// Elsewhere nothing happens: those platforms take a count
+    /// (`setBadge`). Rejects with `ERR_ACCESS_DENIED` when the
+    /// `notifications` capability is not granted.
+    pub(crate) async fn set_badge_label(label: String, sys: System) -> Result<(), JsError> {
+        granted(&sys)?;
+        crate::prelude::set_badge_label(label);
+        Ok(())
+    }
+
     /// Listens to `event`. `press`: the user pressed a notification (the
     /// app comes to the front), the one that started the app included, which
     /// waits for the first listener. Returns a function that stops

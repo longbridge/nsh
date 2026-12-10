@@ -185,6 +185,9 @@ pub enum NotificationCommand {
     /// Shows `count` on the app's icon; 0 clears it. Where the platform has
     /// no badge, nothing happens.
     SetBadge(u32),
+    /// Shows this text on the app's icon; "" clears it. Where the platform's
+    /// badge takes no text (all but the Dock on macOS), nothing happens.
+    SetBadgeLabel(String),
 }
 
 /// The fields of a platform's [`EventKind::Notification`](crate::EventKind::Notification)

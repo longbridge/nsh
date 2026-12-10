@@ -2234,7 +2234,7 @@ async function notifyMe() {
 ```
 
 Rust code calls `request_notification_permission`, `show_notification`, `close_notification`,
-`close_all_notifications`, `set_badge` and `next_notification_press` of `nsh_core::prelude`.
+`close_all_notifications`, `set_badge`, `set_badge_label` and `next_notification_press` of `nsh_core::prelude`.
 
 | Platform | Notifications | Badge |
 | --- | --- | --- |
@@ -2287,6 +2287,16 @@ async function signOut() {
   await Notifications.closeAll();
   Notifications.setBadge(0);
 }
+```
+
+### Notifications.setBadgeLabel
+
+`setBadgeLabel(label)` shows text on the Dock's badge on macOS, such as `"9!"` for nine items that need attention or
+`"99+"` for more than 99; `""` clears it. The other platforms' badges show only a count, so there it does nothing; use
+`setBadge` for a count on every platform.
+
+```tsx
+Notifications.setBadgeLabel(urgent ? `${count}!` : String(count));
 ```
 
 ### Notifications.on
