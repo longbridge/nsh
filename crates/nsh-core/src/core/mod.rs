@@ -13803,6 +13803,7 @@ impl<M: TextEngine> Core<M> {
             // of them when the list's cross size or columns changed.
             let list_state = self.nodes[key as usize].list.as_mut().expect("list");
             let resized = list_state.cells_cross != cross;
+            list_state.resized |= resized;
             list_state.cells_cross = cross;
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
             for &cell in &cells {
@@ -14966,6 +14967,7 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
+        list.resized |= list.viewport > 0.0 && main != list.viewport;
         list.viewport = main;
         list.inset = inset;
         list.offset += anchor;
