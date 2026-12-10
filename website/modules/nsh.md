@@ -3113,6 +3113,7 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  keystrokesFor(name: string): string[];
   bind(keystroke: string, action: string | null, options?: { context?: string }): void;
   load(table: string | KeymapSection[]): void;
   onAction(name: string, handler: (e: ActionEvent) => void): () => void;
@@ -3155,6 +3156,7 @@ keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
 keymap.bind("mod+p", "workspace::Search");  // rebind
 keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
+keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's key, e.g. "⌘P"
 ```
 
 | TS | Rust (`nsh_core::actions`) |
@@ -3162,11 +3164,13 @@ keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
 | `keymap.load(table)` | `ActionKeymap::load_json(json)` |
 | `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
 | `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
+| `keymap.keystrokesFor(name)` | `ActionKeymap::keystrokes_for(name, &[])` |
 
 - **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows (which also accepts `ctrl+shift+z`) and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust. [`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) lists every default action with its keys on the three platforms side by side.
 - **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
 - **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
 - **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
+- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"cmd+shift+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
 - **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
 
 > [!NOTE]
