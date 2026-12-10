@@ -10,9 +10,12 @@
 //! `contentOffset`) and is shown by its container's layer's
 //! `sublayerTransform` while it moves; the container's bounds origin (as
 //! `NSClipView` scrolls) takes it once the view and the display link rest
-//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Scroll
-//! views containing inputs, and zoomable ones, instead update the bounds
-//! each frame: AppKit draws newly visible fields at the live offset, and a
+//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Inputs
+//! at rest ride the transform too (fields draw whole, and a text area lays
+//! out what its own scroll view shows, not only what the window does).
+//! Scroll views around an input being edited (or a pad hosted above
+//! transforms), and zoomable ones, instead update the bounds each frame:
+//! the caret and the input method's window follow AppKit's geometry, and a
 //! zoom is the bounds' size (the frame's over the zoom scale, which AppKit
 //! shows as the container layer's scale), so AppKit draws, hit tests and
 //! converts the zoomed children as they show. AppKit's geometry (hit
@@ -137,6 +140,8 @@ const WHEEL_SNAP: f32 = 0.6;
 const INDICATOR_MARGIN: f32 = 2.0;
 /// The indicator's thickness.
 const INDICATOR_THICK: f32 = 6.0;
+/// Space between the indicator and the edge it runs along.
+const INDICATOR_EDGE: f32 = 2.0;
 /// How close to its edge (points) a mouse press grabs the indicator,
 /// which is thinner than a pointer is precise...
 const THUMB_GRAB: f32 = 12.0;
@@ -1247,9 +1252,13 @@ const COMMIT_MS: u64 = 140;
 /// hosted views sync their remote state, per scroll step, which is the
 /// jank on long lists). The bounds commit once it settles ([`commit`])
 /// puts AppKit's model right for the price of one walk per scroll.
-/// Inputs need live bounds instead: AppKit clips their drawing by its
-/// visible rectangles, which do not follow the layer transform; so does a
-/// zoomable view, whose zoom is the bounds' size.
+/// An input being edited needs live bounds instead: its caret, the input
+/// method's candidate window and AppKit's reveal of the selection read the
+/// views' geometry, which the layer transform does not move; so does an
+/// input whose pad is hosted above transforms outside this view (it does
+/// not ride this view's layer), and a zoomable view, whose zoom is the
+/// bounds' size. Inputs at rest ride the transform like any other view:
+/// they are drawn whole, so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
@@ -1257,10 +1266,14 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     if view.has_waiting() {
         crate::sight::moved();
     }
-    let live = {
+    let (inputs, zooms) = {
         let state = view.state();
-        state.input_count != 0 || state.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
+        (
+            state.input_count != 0,
+            state.scroll.as_ref().is_some_and(|s| s.behavior.zooms()),
+        )
     };
+    let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
     if live {
         view.commit_bounds(origin.0, origin.1);
     } else {
@@ -2112,7 +2125,6 @@ fn overlay_layer(
 /// The indicator's frame in a `w` × `h` scroll view and how far it can
 /// travel along its track, or `None` when the content fits.
 fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
-    const EDGE: f32 = 2.0;
     // Zoomed content pans both ways, without a bar (as on the web).
     if s.behavior.zooms() {
         return None;
@@ -2155,13 +2167,13 @@ fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
         let x = if s.mirrored { w - start - len } else { start };
         rect(
             x,
-            h - bar.bottom - INDICATOR_THICK - EDGE,
+            h - bar.bottom - INDICATOR_THICK - INDICATOR_EDGE,
             len,
             INDICATOR_THICK,
         )
     } else {
         rect(
-            w - bar.right - INDICATOR_THICK - EDGE,
+            w - bar.right - INDICATOR_THICK - INDICATOR_EDGE,
             start,
             INDICATOR_THICK,
             len,
@@ -3033,7 +3045,8 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
 }
 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
-/// indicator, faded out or not: on the desktop it is a scroll bar.
+/// indicator: on the desktop it is a scroll bar, faded out or not with
+/// legacy scrollers, only while it shows with overlay ones.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     let state = view.state();
     let Some(s) = &state.scroll else {
@@ -3042,19 +3055,28 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     if !s.indicator || !s.behavior.enabled {
         return false;
     }
+    // An overlay scroller that is not showing takes no clicks (AppKit's
+    // pass to the content under them): nothing is drawn there, and in a
+    // short strip the band covers its controls. Legacy scrollers are always
+    // there, and the indicator shows while the pointer is over the view
+    // ([`hovered`]).
+    if s.live.alpha <= 0.0 && overlay_scrollers(view) {
+        return false;
+    }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let Some((frame, _)) = thumb(s, w, h) else {
         return false;
     };
     // The edge the indicator runs along, moved in by its inset.
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
-    let (along, across, start, len, edge) = if s.horizontal {
+    let (along, across, start, len, edge, size) = if s.horizontal {
         (
             x,
             y,
             frame.origin.x as f32,
             frame.size.width as f32,
             h - bar.bottom,
+            h,
         )
     } else {
         (
@@ -3063,10 +3085,19 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             frame.origin.y as f32,
             frame.size.height as f32,
             w - bar.right,
+            w,
         )
     };
-    (edge - THUMB_GRAB..=edge).contains(&across)
+    (edge - grab_band(size)..=edge).contains(&across)
         && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along)
+}
+
+/// How close to its edge (points) a press grabs the indicator of a view
+/// `size` points across it: [`THUMB_GRAB`], but no more than a third of a
+/// short strip (a row of chips keeps most of its height for them), and
+/// never less than the drawn indicator and the gap under it.
+fn grab_band(size: f32) -> f32 {
+    THUMB_GRAB.min((size / 3.0).max(INDICATOR_THICK + INDICATOR_EDGE))
 }
 
 /// Whether the system shows scrollers only while scrolling (the overlay
@@ -3765,6 +3796,18 @@ mod tests {
             rest_at(Offset::new(0.0, -50.0), short),
             Some(Offset::new(0.0, 0.0))
         );
+    }
+
+    /// A press grabs the indicator within 12 pt of its edge, but a short
+    /// strip (a 24 pt row of chips, #5209) keeps all but the drawn
+    /// indicator and its gap for its controls.
+    #[test]
+    fn a_short_strip_keeps_its_controls_out_of_the_grab_band() {
+        assert_eq!(grab_band(200.0), THUMB_GRAB);
+        assert_eq!(grab_band(36.0), THUMB_GRAB);
+        assert_eq!(grab_band(30.0), 10.0);
+        assert_eq!(grab_band(24.0), INDICATOR_THICK + INDICATOR_EDGE);
+        assert_eq!(grab_band(12.0), INDICATOR_THICK + INDICATOR_EDGE);
     }
 
     /// A scroll view of `content` points in a 300 x 200 viewport.
