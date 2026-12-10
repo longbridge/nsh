@@ -403,9 +403,14 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             app_id,
             url_schemes,
             limits,
+            extensions,
             window,
             application,
         } => {
+            // Extension packages (`nsh run --extension`) load once the engine takes them.
+            if !extensions.is_empty() {
+                log::warn!("this host does not run extension packages yet");
+            }
             hide_status(ui);
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the

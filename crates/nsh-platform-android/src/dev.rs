@@ -175,7 +175,12 @@ fn handle(host: &Arc<Host>, state: &Mutex<DevState>, event: DevEvent) {
             window,
             application,
             limits,
+            extensions,
         } => {
+            // Extension packages (`nsh run --extension`) load once the engine takes them.
+            if !extensions.is_empty() {
+                log::warn!("this host does not run extension packages yet");
+            }
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to.

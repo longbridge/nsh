@@ -580,9 +580,14 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
             app_id,
             url_schemes,
             limits,
+            extensions,
             window,
             application,
         } => {
+            // Extension packages (`nsh run --extension`) load once the engine takes them.
+            if !extensions.is_empty() {
+                log::warn!("this host does not run extension packages yet");
+            }
             // A bundle reached through a hot update keeps its "Updated".
             if dev.running != Some((session, version)) {
                 dev.hide_status();

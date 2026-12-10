@@ -140,7 +140,12 @@ impl DevSession {
                 window,
                 application,
                 limits,
+                extensions,
             } => {
+                // Extension packages (`nsh run --extension`) load once the engine takes them.
+                if !extensions.is_empty() {
+                    log::warn!("this host does not run extension packages yet");
+                }
                 let result = (|| -> Result<_, String> {
                     let mut bundle = match format {
                         // SAFETY: the connected developer's server compiled this for the
