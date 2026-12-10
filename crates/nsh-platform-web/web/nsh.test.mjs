@@ -7172,6 +7172,9 @@ test("a selectable view's selection carries the box around it", (t) => {
         }
         return false;
       },
+      // No scroll view in it: a press finds no cells to put in order.
+      querySelectorAll: () => [],
+      matches,
       _matches: matches,
     };
     return node;
