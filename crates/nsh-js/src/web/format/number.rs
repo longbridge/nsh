@@ -568,20 +568,28 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> 
             }
         }
         Style::Unit { unit, display } => {
-            let pattern = unit_pattern(numbers, unit, *display, operands);
-            let (before, after) = pattern.split_once("{0}").unwrap_or(("", pattern));
-            // A short or narrow percent is written as a percent is: its
-            // sign before the unit (Turkish `-%5`); other units keep the
-            // pattern's text first (`攝氏 -5 度`, `yüzde -5`).
             if unit == "percent" && *display != UnitDisplay::Long {
+                // A short or narrow percent is written as a percent is, with
+                // the language's percent sign and spacing (`5\u{a0}%`,
+                // Turkish `-%5`), the sign as a `unit` part.
                 sign(&mut parts);
-                push_unit(&mut parts, before);
+                if numbers.percent_before {
+                    push_unit(&mut parts, &numbers.percent);
+                    parts.append(&mut body);
+                } else {
+                    parts.append(&mut body);
+                    push_unit(&mut parts, &numbers.percent);
+                }
             } else {
+                // Other units keep the pattern's text first (`攝氏 -5 度`,
+                // `yüzde -5`).
+                let pattern = unit_pattern(numbers, unit, *display, operands);
+                let (before, after) = pattern.split_once("{0}").unwrap_or(("", pattern));
                 push_unit(&mut parts, before);
                 sign(&mut parts);
+                parts.append(&mut body);
+                push_unit(&mut parts, after);
             }
-            parts.append(&mut body);
-            push_unit(&mut parts, after);
         }
     }
     numbers.write_digits(&mut parts);
@@ -1253,7 +1261,8 @@ mod tests {
             ("de-DE", "hour", Short, 2.0, "2 Std."),
             ("de-DE", "day", Long, 1.0, "1 Tag"),
             ("de-DE", "day", Long, 4.0, "4 Tage"),
-            ("de-DE", "percent", Short, 5.0, "5 %"),
+            ("de-DE", "percent", Short, 5.0, "5\u{a0}%"),
+            ("ru-RU", "percent", Narrow, 5.0, "5\u{a0}%"),
             ("ru-RU", "hour", Long, 1.0, "1 час"),
             ("ru-RU", "hour", Long, 2.0, "2 часа"),
             ("ru-RU", "hour", Long, 5.0, "5 часов"),
