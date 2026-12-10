@@ -3814,7 +3814,7 @@ impl RustApp {
             ("macos-app", "nsh-macos-app"),
             ("windows-app", "nsh-windows-app"),
         ] {
-            self.write_host(&self.workspace, dir, lib, "release runner")?;
+            self.write_host(&self.workspace, dir, lib, "release runner", true)?;
         }
         Ok(())
     }
@@ -3939,7 +3939,14 @@ incremental = false
             ("windows-host", "nsh-windows-host", "development host"),
             ("windows-app", "nsh-windows-app", "release runner"),
         ] {
-            self.write_host(ws, dir, lib, what)?;
+            // A release runner's `main.rs` names the parts of `nsh/base` it
+            // registers, which `nsh package` chooses after this
+            // ([`set_runner_parts`]): an existing one stays as the last
+            // package wrote it, and [`Self::host`] writes it before each
+            // build. Rewriting it here would move its mtime every package
+            // (full sets, then the chosen ones), and Cargo would relink the
+            // fat-LTO runner each time (#5362).
+            self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
         self.write_web(ws)?;
         if let Some(root) = &self.root {
@@ -4819,7 +4826,7 @@ opt-level = \"s\"
              [workspace]\nresolver = \"3\"\nmembers = [\"gpui-host\"]\n",
             true,
         )?;
-        self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host")?;
+        self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
         self.follow_nsh_patches(&ws);
         Ok(ws)
     }
@@ -4993,7 +5000,15 @@ opt-level = \"s\"
 
     /// Writes the crate `<ws>/<dir>`: the development host or release runner
     /// `lib` (`nsh-linux-host`, ...) with `nsh/base` and the app's set.
-    fn write_host(&self, ws: &Path, dir: &str, lib: &str, what: &str) -> anyhow::Result<()> {
+    /// Without `main`, an existing `main.rs` is kept as it is.
+    fn write_host(
+        &self,
+        ws: &Path,
+        dir: &str,
+        lib: &str,
+        what: &str,
+        main: bool,
+    ) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
         let sets = if dir.ends_with("-app") {
@@ -5107,17 +5122,25 @@ opt-level = \"s\"
             ),
             None => (String::new(), String::new()),
         };
+        let main_rs = ws.join(dir).join("main.rs");
+        if !main && main_rs.exists() {
+            return self.write_link_script(ws, dir);
+        }
         write(
-            &ws.join(dir).join("main.rs"),
+            &main_rs,
             &format!(
                 "//! The {name} {what} with `nsh/base` and the app's Rust components.\n{subsystem}\n\
                  fn main(){exit} {{\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{components_fn}{root_fn}{hack_use}",
                 self.app_sets(&cfg)
             ),
         )?;
-        // The app's crates' linker arguments and simulator entitlements are
-        // written before each build ([`RustApp::build_with`]); leave an
-        // existing script in place so repeated builds keep its mtime.
+        self.write_link_script(ws, dir)
+    }
+
+    /// The app's crates' linker arguments and simulator entitlements are
+    /// written before each build ([`RustApp::build_with`]); leave an
+    /// existing script in place so repeated builds keep its mtime.
+    fn write_link_script(&self, ws: &Path, dir: &str) -> anyhow::Result<()> {
         if dir.starts_with("ios") && !ws.join(dir).join("build.rs").exists() {
             write_link_args(&ws.join(dir), &[], false)?;
         }
@@ -5440,6 +5463,16 @@ opt-level = \"s\"
             Platform::Tui => (self.tui_workspace()?, &[][..]),
             _ => (self.workspace.clone(), &trimmed[..]),
         };
+        if runner {
+            // Its `main.rs` with the parts chosen now ([`Self::write_host`]).
+            self.write_host(
+                &workspace,
+                name,
+                &format!("nsh-{name}"),
+                "release runner",
+                true,
+            )?;
+        }
         let package = self.bin(name);
         let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
         // A shared workspace's development host is optimized as a release
@@ -10106,6 +10139,49 @@ panic = \"abort\"
             super::android_runtime_dir(false, false, false),
             "android-release"
         );
+    }
+    #[test]
+    fn writing_the_workspace_again_keeps_the_release_runners_main() {
+        // `nsh package` writes a release runner's `main.rs` with the parts of
+        // `nsh/base` it chose: the workspace written again on the next run,
+        // before that choice, keeps it, so Cargo does not relink (#5362).
+        let dir = std::env::temp_dir().join(format!("nsh-rust-app-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = app(&dir, &[("app-native", dir.join("native"))], None);
+        app.write_workspace().unwrap();
+        let runner = app.workspace.join("macos-app/main.rs");
+        let host = app.workspace.join("macos-host/main.rs");
+        assert!(
+            std::fs::read_to_string(&runner)
+                .unwrap()
+                .contains("set_ui_sets")
+        );
+        std::fs::write(&runner, "// chosen parts\n").unwrap();
+        let before = std::fs::metadata(&runner).unwrap().modified().unwrap();
+        std::fs::write(&host, "// stale\n").unwrap();
+        app.write_workspace().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&runner).unwrap(),
+            "// chosen parts\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&runner).unwrap().modified().unwrap(),
+            before
+        );
+        // A development host's is generated anew, and the runner's too when
+        // it is written for its build.
+        assert!(
+            std::fs::read_to_string(&host)
+                .unwrap()
+                .contains("set_ui_sets")
+        );
+        app.write_release_runners().unwrap();
+        assert!(
+            std::fs::read_to_string(&runner)
+                .unwrap()
+                .contains("set_ui_sets")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn the_generated_code_calls_the_entry_of_the_crate() {
