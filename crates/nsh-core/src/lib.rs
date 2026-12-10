@@ -29,6 +29,7 @@ pub mod fake;
 pub mod file_dialog;
 pub mod file_type;
 pub mod filesystem;
+pub mod flatten;
 pub mod geometry;
 pub mod gpu;
 mod grid;

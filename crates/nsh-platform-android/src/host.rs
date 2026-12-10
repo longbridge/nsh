@@ -90,6 +90,9 @@ pub(crate) struct Host {
     /// The bytes of the in-memory images (`data:` URIs, blobs) the app
     /// shows, by URI, for `Images.java` (`Native.imageBytes`).
     inline_images: Mutex<nsh_core::image::InlineImages>,
+    /// The current engine's mount rewrite (`nsh_core::flatten`): which nodes
+    /// have no `View`, for lookups by node id outside batches.
+    pub(crate) flattener: Arc<Mutex<nsh_core::flatten::Flattener>>,
     /// Where loaded apps keep their caches (`NshView.setCacheOptions`).
     cache: Mutex<nsh_engine::CacheOptions>,
     /// What [`nsh_engine::CacheLocation::System`] is here: `nsh` in the
@@ -270,6 +273,8 @@ impl Host {
             login_item: None,
         };
         let density = self.density.clone();
+        // A new core numbers its nodes afresh.
+        *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let sink = Sink(self.clone(), web_generation);
         // A test session's app: the test's storage, network and trace.
         #[cfg(feature = "dev")]
@@ -444,7 +449,8 @@ fn register_inline_images(host: &Host, batch: &MountBatch) {
 }
 
 /// Hands commits to the UI thread: one `NshView.submit(bytes, objects, seq)`
-/// call per batch.
+/// call per batch. Layout-only nodes get no `View` (`nsh_core::flatten`):
+/// the batch is rewritten after the test model saw the logical tree.
 struct Sink(Arc<Host>, u64);
 
 impl MountSink for Sink {
@@ -454,6 +460,10 @@ impl MountSink for Sink {
         if let Some(model) = &*host.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.apply(&batch);
         }
+        host.flattener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rewrite(&mut batch);
         register_inline_images(host, &batch);
         let seq = host.seq.fetch_add(1, Ordering::Relaxed) + 1;
         crate::component::extract_batch_steps(host, seq, &mut batch);
@@ -707,6 +717,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         url_schemes: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
+        flattener: Arc::default(),
         cache: Mutex::default(),
         system_cache_dir: cache_dir,
         image_cache: Mutex::new(None),
@@ -2362,7 +2373,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_runMainThreadTasks(
     if let Some(task) = task {
         // A module's UI-thread function: this surface is current while it
         // runs (`crate::native_view`, `crate::presenting_activity`).
-        crate::presenting::run_for(host.view.clone(), || task.run());
+        crate::presenting::run_for(host.view.clone(), host.flattener.clone(), || task.run());
     }
 }
 
