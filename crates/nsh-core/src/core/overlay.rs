@@ -1238,6 +1238,7 @@ impl<M: TextEngine> Core<M> {
             }
             if is_hint {
                 self.dirty_overlay_hints();
+                self.set_hint_name(key, in_view);
             }
         }
     }
@@ -2058,10 +2059,22 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The element element `id` shows as its `tooltip` (the hint overlay
-    /// itself for `nsh-base`'s `Tooltip`), while it has one.
+    /// itself for `nsh-base`'s `Tooltip`), while it has one: its `tooltip`
+    /// prop's, or else a hint overlay among its children (Rust's
+    /// `.tooltip(..)`).
     pub(super) fn tooltip_content(&self, id: NodeId) -> Option<Key> {
-        let content = self.overlay_state.tooltips.get(&id)?.content?;
-        self.key(content).ok()
+        if let Some(tooltip) = self.overlay_state.tooltips.get(&id) {
+            return self.key(tooltip.content?).ok();
+        }
+        let key = self.key(id).ok()?;
+        self.nodes[key as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| {
+                self.nodes[c as usize].is_overlay()
+                    && self.overlay(c).is_some_and(|s| s.config.hint.is_some())
+            })
     }
 
     /// A hint overlay inside element `id`, above it, for its `tooltip`.

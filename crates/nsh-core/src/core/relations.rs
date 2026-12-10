@@ -261,6 +261,25 @@ impl<M: TextEngine> Core<M> {
         self.drop_cleared(key);
     }
 
+    /// Hint overlay `key` joined the view (`in_view`) or left it: the
+    /// element it is a child of (Rust's `.tooltip(..)`, which puts the
+    /// hint inside the element rather than setting its `tooltip`) has a
+    /// tooltip, which may name it, while it is there.
+    pub(super) fn set_hint_name(&mut self, key: Key, in_view: bool) {
+        let parent = self.nodes[key as usize].parent;
+        if parent == super::NO_KEY
+            || !self.nodes[key as usize].is_overlay()
+            // A `tooltip` prop names its element itself.
+            || self
+                .overlay_state
+                .tooltips
+                .contains_key(&self.nodes[parent as usize].id)
+        {
+            return;
+        }
+        self.set_tooltip_name(parent, in_view);
+    }
+
     /// View `key`'s own `accessibilityLabel`: kept apart while it has a
     /// `tooltip` (false: it has none, the label is set as it is).
     pub(super) fn set_own_label(&mut self, key: Key, label: &Option<Arc<str>>) -> bool {
