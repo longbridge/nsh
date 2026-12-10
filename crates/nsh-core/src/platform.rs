@@ -448,6 +448,12 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Light or dark appearance.
     pub color_scheme: ColorScheme,
+    /// The accent color the user chose in the system's settings, in a
+    /// shade for each appearance (macOS's accent color, Windows' accent
+    /// color, the desktop portal's `accent-color`, Android's dynamic
+    /// colors); `None` where the system has none (iOS, the terminal) or
+    /// does not say (a browser without the `AccentColor` system color).
+    pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
     /// The user's language is written right to left.
@@ -659,6 +665,7 @@ impl Default for Environment {
             keyboard_height: Points(0.0),
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
+            accent_color: None,
             font_scale: 1.0,
             rtl: false,
             reduce_motion: false,

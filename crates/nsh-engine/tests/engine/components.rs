@@ -2563,6 +2563,37 @@ fn the_apps_appearance_overrides_the_systems() {
     assert_eq!(background(&later), Some(nsh_core::Color(0xffff_ffff)));
 }
 
+const ACCENT: &str = r#"import { accentColor, mount, setColorScheme, Text } from "nsh";
+
+setTimeout(() => setColorScheme("light"), 20);
+
+mount(() => <Text>{`accent ${accentColor()}`}</Text>);
+"#;
+
+#[test]
+fn the_accent_color_is_the_shade_of_the_appearance_shown() {
+    let accent = Environment {
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_with(ACCENT, accent, None, Some(r#"{ "appearance": "dark" }"#));
+    // The app's dark appearance over the system's light, then light again.
+    let first = until(&rx, |b| shows(b, "accent #60CDFF"));
+    assert!(
+        first.iter().any(|b| shows(b, "accent #60CDFF")),
+        "{first:?}"
+    );
+    let later = until(&rx, |b| shows(b, "accent #005FB8"));
+    assert!(
+        later.iter().any(|b| shows(b, "accent #005FB8")),
+        "{later:?}"
+    );
+    // A system without one.
+    let (_engine, rx) = start_with(ACCENT, Environment::default(), None, None);
+    let none = until(&rx, |b| shows(b, "accent null"));
+    assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
+}
+
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
 mount(() => (
