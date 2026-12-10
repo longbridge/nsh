@@ -1420,7 +1420,16 @@ pub(crate) fn key_now_raw(
         }
         // The source's own release reaches the focused view, whatever went
         // down on it (GPUI sends no synthetic releases).
-        let captured = raw.as_ref().is_some_and(|raw| notify_raw(surface, raw));
+        // A focused field lets on only the releases of the keys it does
+        // not use, as it does their presses.
+        let field = crate::text_input::focused(surface);
+        let captured = raw.as_ref().is_some_and(|raw| match &field {
+            Some(view) => {
+                crate::text_input::passes_key(surface, view, raw.stroke())
+                    && notify_raw(surface, raw, Some(view.clone()))
+            }
+            None => notify_raw(surface, raw, None),
+        });
         // `DefWindowProc` opens the window menu when Alt is released after
         // it saw no other key: swallow the release once Alt + key was ours.
         return (event.vk == VK_MENU && input.alt_combo.replace(false)) || captured;
@@ -1449,7 +1458,7 @@ pub(crate) fn key_now_raw(
             .as_ref()
             .is_none_or(|view| crate::text_input::passes_key(surface, view, raw.stroke()))
     {
-        handled = notify_raw(surface, raw);
+        handled = notify_raw(surface, raw, field.clone());
     }
     handled = handled
         || crate::chrome::shortcut(surface, &event)
@@ -1531,13 +1540,19 @@ fn hears_chain(surface: &Surface, mut current: Option<NshView>) -> bool {
 }
 
 /// Reports a key as the source reported it to the focused view of the
-/// window it came in (`EventKind::KeyDown` / `KeyUp`): the core bubbles it
+/// window it came in (or to `field`, the focused text field letting it on) (`EventKind::KeyDown` / `KeyUp`): the core bubbles it
 /// to the view's enabled ancestors. The capture rules mounted over that
 /// view, and their canonical shortcut keystrokes, decide
 /// `default_prevented` for this transition, anew. True when the policy
 /// took it: no native default follows.
-pub(crate) fn notify_raw(surface: &Surface, raw: &crate::keys::RawKey) -> bool {
-    let Some(view) = crate::key_focus::focused(surface) else {
+pub(crate) fn notify_raw(
+    surface: &Surface,
+    raw: &crate::keys::RawKey,
+    field: Option<NshView>,
+) -> bool {
+    // A focused field is no stop of `key_focus`: the key it lets on is
+    // reported at it.
+    let Some(view) = field.or_else(|| crate::key_focus::focused(surface)) else {
         return false;
     };
     let window = crate::window::entered(surface).unwrap_or(ROOT_ID);

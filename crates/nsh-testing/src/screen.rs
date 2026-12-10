@@ -3496,13 +3496,6 @@ impl Screen {
             .is_some_and(|v| v.events.contains(event))
     }
 
-    /// Whether `id` or an enabled view around it captures `stroke`
-    /// (`capture_keys`), as the platform's capture policy reads it off the
-    /// mounted props: the key is the platform's then, so it types nothing
-    /// and runs no default. The walk stops at the root of the window `id`
-    /// is in, as a window of the app's own is a window of its own on a
-    /// platform: the views around that root capture nothing. A view that
-    /// was unmounted, or is disabled, captures nothing.
     /// Whether the text input `id` lets the key of `stroke` go on to its
     /// ancestors' raw key listeners and capture rules: a function key, or
     /// Tab on a single-line input, outside a composition
@@ -3518,6 +3511,13 @@ impl Screen {
         )
     }
 
+    /// Whether `id` or an enabled view around it captures `stroke`
+    /// (`capture_keys`), as the platform's capture policy reads it off the
+    /// mounted props: the key is the platform's then, so it types nothing
+    /// and runs no default. The walk stops at the root of the window `id`
+    /// is in, as a window of the app's own is a window of its own on a
+    /// platform: the views around that root capture nothing. A view that
+    /// was unmounted, or is disabled, captures nothing.
     pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
         let window = self.window_of(id);
         let mut current = Some(id);
