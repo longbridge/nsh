@@ -452,8 +452,17 @@ impl State {
                     self.style = saved.style;
                 }
             }
-            (_, primary) => self.primary = primary,
+            (_, primary) => {
+                self.primary = primary;
+                return;
+            }
         }
+        // Reset scroll margins to the full screen and clear any pending wrap
+        // on buffer switches (matching xterm, VTE and Alacritty), so neither
+        // screen leaks scroll regions or wrap state into the other.
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.wrap_pending = false;
     }
 }
 
@@ -791,6 +800,57 @@ mod tests {
         let mut t = term(5, 2);
         t.feed(b"shell\x1b[?1049h\x1b[2Jvim\x1b[?1049l");
         assert_eq!(screen(&t)[0], "shell");
+    }
+
+    #[test]
+    fn exiting_alternate_screen_resets_scroll_region_and_restores_scrollback() {
+        let mut t = term(6, 4);
+        t.feed(b"row0\r\nrow1\r\nrow2");
+        t.feed(b"\x1b[?1049h\x1b[2;3r\x1b[?1049l");
+        t.feed(b"\r\nrow3\r\nrow4\r\nrow5");
+        assert_eq!(screen(&t), ["row2", "row3", "row4", "row5"]);
+        assert_eq!(t.line_count(), 6);
+        assert_eq!(t.line(0).text(), "row0");
+        assert_eq!(t.line(1).text(), "row1");
+    }
+
+    #[test]
+    fn exiting_alternate_screen_1047_resets_scroll_region_and_wrap_pending() {
+        let mut t = term(4, 4);
+        t.feed(b"a0\r\na1\r\na2\r\na3");
+        // Enter via ?1047h, set a restricted scroll region, leave wrap_pending
+        // set at the end of row 1, then leave via ?1047l (no cursor restore).
+        t.feed(b"\x1b[?1047h\x1b[2;3r\x1b[2;1HWXYZ\x1b[?1047l");
+        // wrap_pending must be cleared so printing stays on row 1 column 3.
+        t.feed(b"!");
+        assert_eq!(screen(&t), ["a0", "a1 !", "a2", "a3"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 1 }));
+        // Scroll margins must be back to full screen so row 0 scrolls into
+        // scrollback once output reaches the bottom.
+        t.feed(b"\r\n\n\na4");
+        assert_eq!(screen(&t), ["a1 !", "a2", "a3", "a4"]);
+        assert_eq!(t.line_count(), 5);
+        assert_eq!(t.line(0).text(), "a0");
+    }
+
+    #[test]
+    fn entering_alternate_screen_clears_wrap_pending_and_scroll_region() {
+        // Pending wrap at the end of a primary row does not leak into the
+        // alternate screen.
+        let mut t = term(4, 2);
+        t.feed(b"abcd\x1b[?1049hX");
+        assert_eq!(screen(&t), ["   X", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["abcd", ""]);
+
+        // A scroll region set on the primary screen does not leak into the
+        // alternate screen.
+        let mut t = term(6, 4);
+        t.feed(b"\x1b[2;3r\x1b[?1049h");
+        t.feed(b"a0\r\na1\r\na2\r\na3\r\na4");
+        assert_eq!(screen(&t), ["a1", "a2", "a3", "a4"]);
+        assert_eq!(t.line_count(), 4);
     }
 
     #[test]
