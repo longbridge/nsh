@@ -248,11 +248,7 @@ impl Item {
         } else {
             self.tray.tooltip.clone()
         };
-        for (to, from) in data
-            .szTip
-            .iter_mut()
-            .zip(tip.encode_utf16().take(MAX_TIP - 1))
-        {
+        for (to, from) in data.szTip.iter_mut().zip(tip_units(&tip)) {
             *to = from;
         }
         if self.added.get() && notify(NIM_MODIFY, &data) {
@@ -390,6 +386,21 @@ fn app_icon(hwnd: HWND) -> Icon {
     }
 }
 
+/// `tip` in UTF-16 units, cut to fit [`MAX_TIP`] with its NUL: whole
+/// characters only, as a pair of surrogates cut in two shows as garbage.
+fn tip_units(tip: &str) -> Vec<u16> {
+    let mut units = Vec::new();
+    let mut buffer = [0u16; 2];
+    for c in tip.chars() {
+        let encoded = c.encode_utf16(&mut buffer);
+        if units.len() + encoded.len() > MAX_TIP - 1 {
+            break;
+        }
+        units.extend_from_slice(encoded);
+    }
+    units
+}
+
 /// The tooltip when the app gives none: the app's name, else the window's
 /// title.
 fn app_name(hwnd: HWND) -> String {
@@ -473,6 +484,18 @@ fn unpremultiply(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_tooltip_is_cut_between_characters() {
+        let short = "a".repeat(MAX_TIP - 1);
+        assert_eq!(tip_units(&short), short.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(tip_units(&"a".repeat(300)).len(), MAX_TIP - 1);
+        // The emoji is two units; the one at the limit would be cut in two.
+        let tip = format!("{}\u{1F600}b", "a".repeat(MAX_TIP - 2));
+        let units = tip_units(&tip);
+        assert_eq!(units.len(), MAX_TIP - 2);
+        assert!(String::from_utf16(&units).is_ok());
+    }
 
     #[test]
     fn unpremultiplies() {
