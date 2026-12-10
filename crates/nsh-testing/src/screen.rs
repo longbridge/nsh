@@ -667,6 +667,8 @@ pub(crate) struct Scroll {
     pub(crate) locked: bool,
     /// How it scrolls (where a pull refreshes).
     pub(crate) behavior: nsh_core::ScrollBehavior,
+    /// The cells it pins while it scrolls (`StickyCells`).
+    sticky: Vec<nsh_core::StickyCell>,
 }
 
 impl Screen {
@@ -910,6 +912,11 @@ impl Screen {
             MountItem::ScrollConfig { id, horizontal, .. } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.horizontal = *horizontal;
+                }
+            }
+            MountItem::StickyCells { id, cells } => {
+                if let Some(scroll) = self.scroll_mut(*id) {
+                    scroll.sticky = cells.clone();
                 }
             }
             MountItem::ScrollContent { id, size } => {
@@ -1496,7 +1503,10 @@ impl Screen {
             } else {
                 origin
             };
-            let bounds = Bounds::new(origin + view.frame.origin, view.frame.size);
+            let bounds = Bounds::new(
+                origin + view.frame.origin + self.sticky_shift(id),
+                view.frame.size,
+            );
             let mut content = bounds.origin;
             if let Some(scroll) = &view.scroll {
                 content -= Point::new(scroll.x, scroll.y);
@@ -1593,7 +1603,10 @@ impl Screen {
             } else {
                 (origin, clip)
             };
-            let bounds = Bounds::new(origin + view.frame.origin, view.frame.size);
+            let bounds = Bounds::new(
+                origin + view.frame.origin + self.sticky_shift(id),
+                view.frame.size,
+            );
             let placed = matches!(
                 view.kind,
                 Some(
@@ -2964,12 +2977,15 @@ impl Screen {
             // Header items are in the bar the platform draws over a
             // screen's content (a large title's header included), wherever
             // they are among its children: they are on top.
+            // A list's sticky cells draw over its other cells.
             let placed = |c: &NodeId| self.kind(*c) == Some(ViewKind::HeaderItem);
+            let pinned = |c: &NodeId| !placed(c) && self.is_sticky(*c);
             let order = children
                 .iter()
                 .rev()
                 .filter(|c| placed(c))
-                .chain(children.iter().rev().filter(|c| !placed(c)));
+                .chain(children.iter().rev().filter(|c| pinned(c)))
+                .chain(children.iter().rev().filter(|c| !placed(c) && !pinned(c)));
             for &child in order {
                 // A span has its text's bounds here, not its characters':
                 // the pointer reaches the text, or the last span would
@@ -3286,6 +3302,49 @@ impl Screen {
         )
     }
 
+    /// How far the list around `id` moves it from its frame to pin it, as
+    /// the platforms do (`ScrollState::sticky_shifts_with`): zero unless it
+    /// is one of the list's sticky cells. An animated sticky offset
+    /// (`stickyHeaderOffset`) counts as zero: no animation graph runs here.
+    fn sticky_shift(&self, id: NodeId) -> Point<Points> {
+        let scroll = self
+            .nodes
+            .get(&id)
+            .and_then(|v| v.parent)
+            .and_then(|p| self.nodes.get(&p))
+            .and_then(|p| p.scroll.as_ref());
+        let Some(scroll) = scroll.filter(|s| !s.sticky.is_empty()) else {
+            return Point::default();
+        };
+        let Some(cell) = scroll.sticky.iter().find(|c| c.cell == id) else {
+            return Point::default();
+        };
+        // Its offset is already the core's `offset() - lead()`: the runner
+        // keeps it in content points, the content inset aside.
+        let offset = if scroll.horizontal {
+            scroll.x
+        } else {
+            scroll.y
+        };
+        let t = nsh_core::scroll::sticky_shift(offset, cell.start, cell.end);
+        if scroll.horizontal {
+            Point::new(t, Points::ZERO)
+        } else {
+            Point::new(Points::ZERO, t)
+        }
+    }
+
+    /// Whether `id` is a sticky cell of the scroll view it is in: the
+    /// platforms draw those over the other cells.
+    fn is_sticky(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(&id)
+            .and_then(|v| v.parent)
+            .and_then(|p| self.nodes.get(&p))
+            .and_then(|p| p.scroll.as_ref())
+            .is_some_and(|s| s.sticky.iter().any(|c| c.cell == id))
+    }
+
     /// View `id`'s bounds in the root's points: its frame moved by those
     /// of the views around it and the offsets of the scroll views around
     /// it (transforms aside).
@@ -3294,7 +3353,7 @@ impl Screen {
             return self.bounds_in_root(text);
         }
         let view = self.nodes.get(&id)?;
-        let mut origin = view.frame.origin;
+        let mut origin = view.frame.origin + self.sticky_shift(id);
         // A modal (a window of the app's own too) is placed over its
         // window, wherever it is in the tree: what it holds is where it
         // is in it, in that window's points.
