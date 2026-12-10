@@ -239,7 +239,7 @@
   word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
   DirectWrite, the web's `wrap::glue`), so a line breaks before the leading padding and after the trailing one as
   around the span's characters, never between them and their padding: no orphan padding box at a line's start or end
-  (One's inline boxes use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
+  (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
   before it, the space before a padded span, so an engine that breaks only between clusters could not break after
   that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:
   `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen

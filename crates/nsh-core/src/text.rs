@@ -597,6 +597,7 @@ impl AttachmentAlignments {
     /// above the line's (negative: lowered): its `verticalAlign`'s `sub`,
     /// `super` or length, resolved by the core
     /// ([`VerticalAlign::baseline_shift`]). Zero when it has none.
+    #[doc(hidden)]
     pub fn shift(&self, index: u32) -> Points {
         self.shifts
             .binary_search_by_key(&index, |v| v.0)
@@ -605,7 +606,7 @@ impl AttachmentAlignments {
 
     /// Sets the attachment's baseline shift ([`Self::shift`]); zero clears
     /// it.
-    pub fn set_shift(&mut self, index: u32, shift: Points) {
+    pub(crate) fn set_shift(&mut self, index: u32, shift: Points) {
         let shift = (shift != Points::ZERO && shift.0.is_finite()).then_some(shift);
         match (self.shifts.binary_search_by_key(&index, |v| v.0), shift) {
             (Ok(i), Some(s)) => self.shifts[i].1 = s.0.to_bits(),
@@ -1163,6 +1164,7 @@ impl AttributedText {
     /// ([`Self::visible_text`], [`Self::text_without_attachments`]) leave
     /// it out, and a platform mapping offsets in those back into the text
     /// skips it.
+    #[doc(hidden)]
     pub fn is_padding_glue(&self, at: u32, c: char) -> bool {
         let empty = |index: u32| {
             self.attachments

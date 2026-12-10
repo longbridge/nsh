@@ -147,7 +147,7 @@ impl VerticalAlign {
         Some(match self {
             Self::Baseline => Points::ZERO,
             Self::TextTop | Self::TextBottom | Self::Middle => return None,
-            // Blink's and WebKit's (and One's) offsets, in whole points.
+            // Blink's and WebKit's offsets, in whole points.
             Self::Super => Points((parent_font_size.0 / 3.0).floor() + 1.0),
             Self::Sub => Points(-((parent_font_size.0 / 5.0).floor() + 1.0)),
             Self::Length(l) => l,

@@ -172,7 +172,7 @@ text("Made with ")
 
 样式键 `verticalAlign` 决定行内元素在所在行中的位置，与 CSS 的 `vertical-align` 摆放图片的方式一致：`"baseline"`（默认）让元素底边落在基线上，`"text-top"` 和 `"text-bottom"` 让元素顶边或底边对齐文本字体的顶部或底部，`"middle"` 让元素中心位于基线上方半个 x 高度处。元素超出字体的部分会撑高所在行，设置了固定 `lineHeight` 时也是如此。段首图标若要像 Android 的 `ImageSpan` 那样与文字底部对齐，使用 `"text-bottom"`。对应的类是 `align-baseline`、`align-text-top`、`align-text-bottom` 和 `align-middle`；Rust 中是同名的 `.align_text_bottom()` 等方法。
 
-`"super"` 和 `"sub"` 抬高或降低基线本身，与 CSS 的 `vertical-align` 对 `<sup>` 和 `<sub>` 的作用一致：用在嵌套的 `<Text>` 上时移动其中的字符（周围字号的三分之一或五分之一，再加一点），长度则按该距离移动（`verticalAlign: 4`、`"0.25rem"`，负值向下；百分比相对于该片段的行高）。所在行会撑高以容纳移动后的字符。对应的类是 `align-super`、`align-sub` 和 `align-[4px]`；Rust 中是 `.align_super()`、`.align_sub()` 和 `.align_shift(px(4.0))`。用在行内视图或图片上时，抬高或降低它所站的基线。macOS、iOS、Android 和 Web 会绘制移动后的字符；Linux、Windows 和 GPUI 目前仍把这些字符画在基线上，行内视图则会移动。
+`"super"` 和 `"sub"` 抬高或降低基线本身，与 CSS 的 `vertical-align` 对 `<sup>` 和 `<sub>` 的作用一致：用在嵌套的 `<Text>` 上时移动其中的字符（周围字号的三分之一或五分之一，再加一点），长度则按该距离移动（`verticalAlign: 4`、`"0.25rem"`，负值向下；百分比相对于该片段的行高）。所在行会撑高以容纳移动后的字符。对应的类是 `align-super`、`align-sub` 和 `align-[4px]`；Rust 中是 `.align_super()` 和 `.align_sub()`。用在行内视图或图片上时，抬高或降低它所站的基线。macOS、iOS、Android 和 Web 会绘制移动后的字符；Linux、Windows 和 GPUI 目前仍把这些字符画在基线上，行内视图则会移动。
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
