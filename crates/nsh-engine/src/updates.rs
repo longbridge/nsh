@@ -407,6 +407,53 @@ pub fn verify_download(
     Ok(package.app)
 }
 
+/// Verifies a downloaded extension as [`launch`] will (`nsh/updater`'s
+/// `downloadExtension`): signed by a release key one of `roots` (the app's
+/// `extensions.roots`) certifies, extension `id` of the app whose update
+/// configuration is `config`, for an API it offers, this runtime and
+/// capabilities within `policy` (the running app's), newer than
+/// `newer_than` (the installed build) and the builds of `id` accepted
+/// before. Accepts nothing and extracts nothing; `dir` is the app's
+/// [`updates_dir`]. Returns its app.
+pub fn verify_extension_download(
+    file: &Path,
+    dir: &Path,
+    id: &str,
+    config: &[u8],
+    policy: &Policy,
+    roots: &[String],
+    newer_than: u64,
+) -> Result<nsh_package::App, String> {
+    let config = nsh_updater::Config::parse(config).map_err(|e| e.to_string())?;
+    let extensions = config
+        .extensions
+        .as_ref()
+        .ok_or("the app runs no extensions")?;
+    let roots = roots
+        .iter()
+        .map(|root| PublicKey::from_base64(root).map_err(|e| format!("extension root: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if roots.is_empty() {
+        return Err("the app trusts no extension roots".into());
+    }
+    let host = Host {
+        app_id: config.id.clone(),
+        api: extensions.api,
+        roots,
+        policy: policy.clone(),
+    };
+    let trust = host.trust(dir)?;
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let package = verify_extension(&trust, &bytes, Some(id), &host).map_err(|e| e.to_string())?;
+    if package.app.build <= newer_than {
+        return Err(format!(
+            "build {} is not newer than the installed build {newer_than}",
+            package.app.build
+        ));
+    }
+    Ok(package.app)
+}
+
 /// The trial of `trying.nshpkg`: healthy, it becomes `current.nshpkg` and
 /// its build is accepted; failed, it is deleted.
 #[derive(Debug)]
@@ -1606,6 +1653,53 @@ mod tests {
         put(&dir, CURRENT, &tampered);
         assert!(choose_ext(&keys, &updates).is_none());
         assert!(!dir.join(CURRENT).exists());
+    }
+
+    #[test]
+    fn a_downloaded_extension_is_verified_as_a_launch_will() {
+        let keys = Keys::new();
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let dir = temp("ext-download");
+        let config = serde_json::json!({
+            "id": ID, "version": "1.0.0", "github": "o/r",
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let roots = [ext_keys.root.public().to_base64()];
+        let verify = |bytes: &[u8], newer_than| {
+            let file = dir.join("download.nshpkg");
+            std::fs::write(&file, bytes).unwrap();
+            verify_extension_download(
+                &file,
+                &dir,
+                EXT,
+                config.as_bytes(),
+                &Policy::default(),
+                &roots,
+                newer_than,
+            )
+        };
+        let tools = ext_keys.extension(Ext::default());
+        assert_eq!(verify(&tools, 1).unwrap().build, 2);
+        // Not newer than the installed build, another extension, another
+        // API major, an app's package, a key the extension roots do not
+        // certify.
+        assert!(verify(&tools, 2).is_err());
+        let other = ext_keys.extension(Ext {
+            id: "com.example.app.more",
+            ..Ext::default()
+        });
+        assert!(verify(&other, 1).is_err());
+        let newer_api = ext_keys.extension(Ext {
+            api: (2, 0),
+            ..Ext::default()
+        });
+        assert!(verify(&newer_api, 1).is_err());
+        assert!(verify(&keys.package(ID, 5), 1).is_err());
+        let foreign = extension_keys(&["com.example.app.*"]).extension(Ext::default());
+        assert!(verify(&foreign, 1).is_err());
+        // Nothing was accepted: the same build verifies again.
+        assert!(verify(&tools, 1).is_ok());
     }
 
     #[test]

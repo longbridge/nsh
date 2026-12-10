@@ -54,7 +54,13 @@ fn public_api_is_typed() {
     unit_scan::check(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), &[]);
 }
 
-use std::{io, mem::ManuallyDrop, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    io,
+    mem::ManuallyDrop,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub use app_directory::app_dir_name;
 use crossbeam_channel::{Receiver, Sender};
@@ -1049,6 +1055,54 @@ struct UpdaterOverNetwork {
     config: Option<Arc<[u8]>>,
     /// [`Bundle::package`].
     running: Option<Arc<PackageInfo>>,
+    /// The run's extensions ([`ExtensionStates`]).
+    extensions: ExtensionStates,
+    /// [`Bundle::policy`]: what an extension may declare at most.
+    #[cfg_attr(
+        not(all(feature = "js-core", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    policy: Option<Policy>,
+}
+
+/// The extensions of a run and how they stand (`nsh/extensions`'
+/// `Extensions.list()`, `nsh/updater`'s `installedExtensions()`): the
+/// launcher's choice ([`Bundle::extensions`], [`Bundle::unloaded_extensions`]),
+/// marked failed as their activation throws. Shared by the VM and its
+/// updater.
+pub(crate) type ExtensionStates = Arc<Mutex<Vec<nsh_core::runtime::ExtensionInfo>>>;
+
+/// The extensions of `bundle` as the launcher chose them, by id: those it
+/// loaded (on trial or running) and those it did not (incompatible).
+pub(crate) fn extension_states(bundle: &Bundle) -> ExtensionStates {
+    #[cfg(feature = "js-core")]
+    let mut infos: Vec<nsh_core::runtime::ExtensionInfo> = {
+        use nsh_core::runtime::{ExtensionInfo, ExtensionState};
+        let launched = bundle.extensions.iter().map(|e| {
+            let state = match e.trial {
+                Some(_) => ExtensionState::Trial,
+                None => ExtensionState::Running,
+            };
+            ExtensionInfo::new(&e.id, &e.version, e.build, e.api.to_string(), state)
+        });
+        let unloaded = bundle.unloaded_extensions.iter().map(|e| {
+            ExtensionInfo::new(
+                &e.id,
+                &e.version,
+                e.build,
+                e.api.to_string(),
+                ExtensionState::Incompatible,
+            )
+        });
+        launched.chain(unloaded).collect()
+    };
+    #[cfg(not(feature = "js-core"))]
+    let mut infos: Vec<nsh_core::runtime::ExtensionInfo> = {
+        let _ = bundle;
+        Vec::new()
+    };
+    infos.sort_by(|a, b| a.id.cmp(&b.id));
+    Arc::new(Mutex::new(infos))
 }
 
 impl UpdaterOverNetwork {
@@ -1058,6 +1112,7 @@ impl UpdaterOverNetwork {
         network: Option<Arc<dyn Network>>,
         assets: Option<Arc<dyn Assets>>,
         bundle: &Bundle,
+        extensions: ExtensionStates,
     ) -> Option<Arc<dyn nsh_core::runtime::UpdaterHost>> {
         if assets.is_none() && bundle.updater_config.is_none() {
             return None;
@@ -1067,6 +1122,8 @@ impl UpdaterOverNetwork {
             assets,
             config: bundle.updater_config.clone(),
             running: bundle.package.clone(),
+            extensions,
+            policy: Some(bundle.policy.clone()),
         }))
     }
 }
@@ -1082,6 +1139,8 @@ impl UpdaterOverNetwork {
             assets: Some(assets?),
             config: None,
             running: None,
+            extensions: ExtensionStates::default(),
+            policy: None,
         }))
     }
 }
@@ -1117,6 +1176,34 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
         newer_than: u64,
     ) -> Result<nsh_core::runtime::PackageVersion, String> {
         let app = updates::verify_download(file, updates, app_id, roots, newer_than)?;
+        let mut version = nsh_core::runtime::PackageVersion::default();
+        version.version = app.version;
+        version.build = app.build;
+        Ok(version)
+    }
+
+    fn installed_extensions(&self) -> Vec<nsh_core::runtime::ExtensionInfo> {
+        self.extensions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn verify_extension(
+        &self,
+        file: &std::path::Path,
+        updates: &std::path::Path,
+        id: &str,
+        roots: &[String],
+        newer_than: u64,
+    ) -> Result<nsh_core::runtime::PackageVersion, String> {
+        let config = nsh_core::runtime::UpdaterHost::config(self)
+            .ok_or("the app has no update configuration")?;
+        let policy = self.policy.as_ref().ok_or("the app runs no extensions")?;
+        let app = updates::verify_extension_download(
+            file, updates, id, &config, policy, roots, newer_than,
+        )?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
         version.build = app.build;
@@ -3057,9 +3144,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // What a Rust app's `prompt_for_update` checks with; a JS app's VM
         // gets its own below.
         core.set_updater(match &config.app {
-            App::Js(bundle) => {
-                UpdaterOverNetwork::host(config.network.clone(), config.assets.clone(), bundle)
-            }
+            App::Js(bundle) => UpdaterOverNetwork::host(
+                config.network.clone(),
+                config.assets.clone(),
+                bundle,
+                extension_states(bundle),
+            ),
             App::Rust(_) => UpdaterOverNetwork::of(config.network.clone(), config.assets.clone()),
         });
         core.set_clipboard(config.clipboard.clone());
@@ -3276,6 +3366,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             App::Js(bundle) => {
                 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
                 let system = {
+                    let extensions = extension_states(bundle);
                     script::SystemConfig {
                         access: (*access).clone(),
                         websocket: config.websocket.clone(),
@@ -3285,7 +3376,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                             config.network.clone(),
                             config.assets.clone(),
                             bundle,
+                            extensions.clone(),
                         ),
+                        extensions,
                         app_url: app_url.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
@@ -6414,6 +6507,8 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            extensions: ExtensionStates::default(),
+            policy: None,
         };
         (net, host)
     }
@@ -6465,6 +6560,8 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            extensions: ExtensionStates::default(),
+            policy: None,
         };
         let mut body = Vec::new();
         let err = host
@@ -6735,6 +6832,8 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            extensions: ExtensionStates::default(),
+            policy: None,
         };
         let url = format!("http://127.0.0.1:{redirect_port}/latest/app.tar.gz");
 
