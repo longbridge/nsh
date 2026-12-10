@@ -125,6 +125,12 @@ final class StackBox extends FrameLayout implements Node {
         boolean pushing = !shown.isEmpty() && desired.size() >= shown.size() && !shown.contains(newTop);
         List<ScreenBox> leaving = new ArrayList<>(shown);
         leaving.removeAll(desired);
+        // A pop slides the old top off over the screen it reveals (as the
+        // back button's `pop` does), so it stays drawn above it until
+        // `settle` removes it (#5298). Only the old top: another leaving
+        // screen still showing from a slide this change cuts short stays
+        // under the revealed one.
+        if (!pushing && oldTop != null && leaving.contains(oldTop)) oldTop.bringToFront();
         shown.clear();
         shown.addAll(desired);
         if (transition != null) transition.cancel();

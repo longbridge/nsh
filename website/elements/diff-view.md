@@ -58,7 +58,7 @@ fn review() -> impl IntoElement {
 }
 ```
 
-The view fills the box the app gives it (`flex-1`, a height) and scrolls inside: vertically through the rows, and
+Without a height of its own the view is as tall as its rows, plus the `contentInset`, up to its `max-h-*` (`class="max-h-96"`), and scrolls from there, as a multiline `Input` grows. It fills the box the app gives it otherwise (`flex-1`, a height) and scrolls inside: vertically through the rows, and
 sideways to the longest line, the two sides of a split view together. With `softWrap` long lines wrap at the side's
 width instead, and a split row is as tall as its taller side, so the sides stay aligned. Lines break where the
 [`Editor`](./editor.md)'s rows do: code and Latin text at spaces, Chinese, Japanese and Korean text where Unicode's line

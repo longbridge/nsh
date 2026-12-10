@@ -3319,6 +3319,12 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// due, once a second while it measures, and what the app holds when
     /// no idle collection read it for [`PERF_MEMORY_INTERVAL`].
     fn read_perf_stats(&mut self) {
+        if let (Some(script), Some(monitor)) = (&self.script, &self.state.perf) {
+            let (count, longest) = script.take_auto_gcs();
+            if count > 0 {
+                monitor.record_auto_gcs(count, longest);
+            }
+        }
         let Some(at) = self.state.perf_stats_at else {
             return;
         };
@@ -3623,8 +3629,10 @@ impl<M: TextEngine + 'static> Driver<M> {
             .window_state
             .settles
             .is_some_and(|due| due <= nsh_core::time::now())
-            && let Some(env) = state.window_state.reported
+            && let Some(mut env) = state.window_state.reported
         {
+            // Held back since before the platform may have found no GPU.
+            drawn_shaders(&mut env, state.shaders_unavailable);
             state.window_state.settles = None;
             state.window_state.shown = env.window_state;
             apply_environment(script, state, env);

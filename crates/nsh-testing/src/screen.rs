@@ -145,6 +145,18 @@ pub(crate) enum Back {
     Nothing,
 }
 
+/// Who hears a right click on macOS, Windows and Linux
+/// ([`Screen::right_click_target`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RightClick {
+    /// The view listening to `onContextMenu` nearest the one clicked.
+    Listener(NodeId),
+    /// The root of the window clicked in, outside the overlays watching
+    /// presses shown there: the click only closes them
+    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`]).
+    Dismiss(NodeId),
+}
+
 /// The native views as the mount items built them: their tree, what they
 /// show (text, test id, accessibility label), the events they report,
 /// inputs' text, scroll views' offsets, the screens and modals a back
@@ -388,6 +400,10 @@ struct View {
     opacity: Option<f32>,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
+    /// Its border widths (top, right, bottom, left).
+    border_widths: [Points; 4],
+    /// Its border colors, `0xRRGGBBAA` (top, right, bottom, left).
+    border_colors: [u32; 4],
     /// A span of a text that takes presses (a nested `<Text onPress>`):
     /// not a view of its own, its parent is the text view showing it, or
     /// the span around it.
@@ -421,6 +437,13 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f32,
+    /// The radii of its corners: top left, top right, bottom right,
+    /// bottom left.
+    pub corner_radii: [Points; 4],
+    /// Its border widths: top, right, bottom, left.
+    pub border_widths: [Points; 4],
+    /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
+    pub border_colors: [u32; 4],
 }
 
 /// Where layout placed the view [`Screen::layout`] names, in the root's
@@ -460,6 +483,8 @@ pub struct AccessibilityNode {
     /// Its `accessibilityState.pressed`, for a toggle button; `None` when
     /// it is unset.
     pub pressed: Option<nsh_core::Checked>,
+    /// The kind of current item in its set (`accessibilityState.current`).
+    pub current: Option<nsh_core::AccessibilityCurrent>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
     /// Its `accessibilityValue.text`.
@@ -791,6 +816,8 @@ impl Screen {
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
+                view.border_widths = style.borders.widths.to_array();
+                view.border_colors = style.borders.colors.map(|c| c.0);
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -1203,8 +1230,9 @@ impl Screen {
     }
 
     /// The style of the view `selector` names: its `backgroundColor` (when
-    /// not transparent), its own `opacity`, and the opacity it shows with
-    /// (its own times every view's around it). The values are those the
+    /// not transparent), its own `opacity`, the opacity it shows with
+    /// (its own times every view's around it), the radii of its corners and
+    /// its border widths and colors. The values are those the
     /// app set last, an animation's end value while it runs. `None` when no
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
@@ -1227,6 +1255,9 @@ impl Screen {
             background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
+            corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
+            border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
+            border_colors: view.map_or([0; 4], |v| v.border_colors),
         }))
     }
 
@@ -1327,6 +1358,7 @@ impl Screen {
                 checked: v.accessibility_state.checked,
                 expanded: v.accessibility_state.expanded,
                 pressed: v.accessibility_state.pressed,
+                current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
@@ -1518,8 +1550,8 @@ impl Screen {
     /// scroll, the window), transforms aside. A scroll view the user can
     /// scroll shows all of its content: it scrolls into view. The views a
     /// platform places show where it puts them: modals over the window,
-    /// screens in their stack, header items and input accessories
-    /// anywhere.
+    /// screens in their stack, header items, input accessories and
+    /// overlays shown beyond their window anywhere.
     fn shown(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
         let window = self.viewport.map_or(Clip::All, |size| {
@@ -1553,6 +1585,11 @@ impl Screen {
                     Clip::Within(Bounds::new(Point::default(), *size))
                 });
                 (Point::default(), clip)
+            } else if view.beyond_root {
+                // Shown in a popup window of its own past its window's
+                // edges (a desktop's menu or tooltip): wherever the core
+                // placed it, as the agent reaches it there.
+                (origin, Clip::All)
             } else {
                 (origin, clip)
             };
@@ -3087,7 +3124,9 @@ impl Screen {
             if cur != id && self.nodes.get(&cur).is_some_and(|v| v.accessibility_hidden) {
                 continue;
             }
-            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref()) {
+            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref())
+                && !text.trim().is_empty()
+            {
                 texts.push(text.trim());
             }
             if let Some(children) = self.children.get(&cur) {
@@ -3363,26 +3402,48 @@ impl Screen {
         self.edit_menu = None;
     }
 
-    /// The view a right click on `id` asks for a context menu: it, or the
-    /// nearest around it listening to `onContextMenu`.
-    ///
-    /// Outside the overlays watching presses shown in its root view, the
-    /// root hears it, which only closes them
-    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`], as the desktops
-    /// pick it).
-    pub(crate) fn context_menu_target(&self, id: NodeId) -> Option<NodeId> {
-        let mut chain = Vec::new();
-        let mut at = Some(id);
-        while let Some(view) = at.and_then(|id| self.nodes.get(&id).map(|v| (id, v))) {
-            chain.push((view.0, view.1.events.contains(EventKind::PressOutside)));
-            at = view.1.parent;
-        }
-        if let Some(((root, true), inner)) = chain.split_last()
-            && !inner.iter().any(|&(_, p)| p)
-        {
-            return Some(*root);
-        }
+    /// `id`, or the nearest view around it listening to `onContextMenu`:
+    /// what hears the context menu the keyboard asks for on `id`, and a
+    /// right click on the web and in a terminal, whose hosts walk out to
+    /// the first listener.
+    pub(crate) fn context_menu_listener(&self, id: NodeId) -> Option<NodeId> {
         self.up_to(id, |v| v.events.contains(EventKind::ContextMenu))
+    }
+
+    /// Who hears a right click on `id` on macOS, Windows and Linux, picked
+    /// as they pick it ([`nsh_core::input::context_menu_target`]) from `id`
+    /// and the views around it up to the root of its window, where their
+    /// native view trees end: the nearest view listening to
+    /// `onContextMenu`, or, outside the overlays watching presses shown in
+    /// that window, its root, which only closes them. A field's and
+    /// selectable text's own menus are the platform's, which the screen
+    /// does not model: those views count as any other here.
+    pub(crate) fn right_click_target(&self, id: NodeId) -> Option<RightClick> {
+        use nsh_core::input::{ContextMenuHop, ContextMenuTarget, context_menu_target};
+        let window = self.window_of(id);
+        let mut views = Vec::new();
+        let mut at = Some(id);
+        while let Some(id) = at {
+            let Some(view) = self.nodes.get(&id) else {
+                break;
+            };
+            views.push(id);
+            at = if id == window { None } else { view.parent };
+        }
+        let hops: Vec<_> = views
+            .iter()
+            .map(|&id| ContextMenuHop {
+                listens: self.hears(id, EventKind::ContextMenu),
+                press_outside: self.hears(id, EventKind::PressOutside),
+                ..Default::default()
+            })
+            .collect();
+        match context_menu_target(&hops)? {
+            ContextMenuTarget::Listener(i) => Some(RightClick::Listener(views[i])),
+            ContextMenuTarget::Dismiss(i) => Some(RightClick::Dismiss(views[i])),
+            // No hop above is a field or selectable.
+            ContextMenuTarget::Field(_) | ContextMenuTarget::EditMenu(_) => None,
+        }
     }
 
     /// The views that hear a mouse button released on `id`: it and every
@@ -3928,6 +3989,18 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
     out.checked = n.checked.map(name);
     out.expanded = n.expanded;
     out.pressed = n.pressed.map(name);
+    out.current = n.current.map(|current| {
+        use nsh_core::AccessibilityCurrent;
+        match current {
+            AccessibilityCurrent::True => "true",
+            AccessibilityCurrent::Page => "page",
+            AccessibilityCurrent::Step => "step",
+            AccessibilityCurrent::Location => "location",
+            AccessibilityCurrent::Date => "date",
+            AccessibilityCurrent::Time => "time",
+        }
+        .to_owned()
+    });
     out.busy = n.busy;
     out.value = n.value;
     out.level = n.level;
@@ -4847,6 +4920,63 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_shown_beyond_its_window_is_on_screen_past_its_edges() {
+        // A tooltip of a view at the window's top edge, which a desktop
+        // shows above it in a popup window of its own (#5274).
+        let mut screen = Screen::default();
+        screen.set_viewport(Size::new(Points(300.0), Points(200.0)));
+        let beyond = |id, beyond_root| {
+            let mut props = nsh_core::ViewProps {
+                test_id: Some("tip".into()),
+                ..Default::default()
+            };
+            props.beyond_root = beyond_root;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::Text),
+            create(6, ViewKind::Scroll),
+            create(8, ViewKind::Text),
+            create(10, ViewKind::Text),
+            text(4, "Copy the id"),
+            text(8, "row"),
+            text(10, "Inside"),
+            frame(2, 3.0, -25.0, 90.0, 25.0),
+            frame(4, 8.0, 4.0, 74.0, 17.0),
+            // A locked scroll view in it still clips its content.
+            frame(6, 0.0, 0.0, 90.0, 25.0),
+            frame(8, 0.0, 40.0, 50.0, 17.0),
+            frame(10, 0.0, 0.0, 50.0, 17.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(6, 8),
+            insert(1, 10),
+            MountItem::ScrollBehavior {
+                id: 6,
+                behavior: Box::new(nsh_core::ScrollBehavior {
+                    enabled: false,
+                    ..Default::default()
+                }),
+            },
+        ]));
+        // Kept to its window, it is not on screen.
+        assert_eq!(screen.texts(), ["Inside"]);
+        assert_eq!(screen.layout("id:tip"), Ok(None));
+        screen.apply(&batch(vec![beyond(2, true)]));
+        assert_eq!(screen.texts(), ["Copy the id", "Inside"]);
+        let layout = screen.layout("id:tip").unwrap().expect("on screen");
+        assert_eq!(layout.bounds.origin.y, Points(-25.0));
+        assert!(!layout.hidden);
+        screen.apply(&batch(vec![beyond(2, false)]));
+        assert_eq!(screen.texts(), ["Inside"]);
+    }
+
+    #[test]
     fn visible_bounds_stop_at_the_views_around_that_clip() {
         let mut screen = Screen::default();
         screen.apply(&batch(vec![
@@ -5076,6 +5206,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(by_role.name, "Shown");
+    }
+
+    #[test]
+    fn a_name_joins_the_texts_in_a_view_without_the_empty_ones() {
+        let text = |id, value: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: value.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::Text),
+            create(4, ViewKind::Text),
+            create(5, ViewKind::Text),
+            frame(2, 0.0, 0.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 3),
+            insert(2, 4),
+            insert(2, 5),
+            MountItem::ViewProps {
+                id: 2,
+                props: Box::new({
+                    let mut p = nsh_core::ViewProps::default();
+                    p.accessibility.role = AccessibilityRole::Button;
+                    p
+                }),
+            },
+            text(3, "Save"),
+            text(4, "  "),
+            text(5, "now"),
+        ]));
+        assert_eq!(screen.id("role:button[Save now]").unwrap(), 2);
     }
 
     #[test]

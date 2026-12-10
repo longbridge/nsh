@@ -480,6 +480,16 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f32,
+    /// The radii of its corners: top left, top right, bottom right,
+    /// bottom left.
+    #[serde(default)]
+    pub corner_radii: [f32; 4],
+    /// Its border widths: top, right, bottom, left.
+    #[serde(default)]
+    pub border_widths: [f32; 4],
+    /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
+    #[serde(default)]
+    pub border_colors: [u32; 4],
 }
 
 impl Default for ViewStyle {
@@ -488,6 +498,9 @@ impl Default for ViewStyle {
             background_color: None,
             opacity: 1.0,
             effective_opacity: 1.0,
+            corner_radii: [0.0; 4],
+            border_widths: [0.0; 4],
+            border_colors: [0; 4],
         }
     }
 }
@@ -534,6 +547,9 @@ pub struct AccessibilityNode {
     /// A toggle button's toggle state (`accessibilityState.pressed`):
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     pub pressed: Option<String>,
+    /// The ARIA token for `accessibilityState.current`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`.
     #[serde(default)]
     pub busy: bool,
