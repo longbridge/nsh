@@ -465,6 +465,9 @@ fn system_changed() {
 /// state: tells every surface, and trims idle caches once every live surface
 /// is in the background.
 fn lifecycle_changed() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        crate::window::activity_changed(mtm);
+    }
     let surfaces = surfaces();
     let mut background = !surfaces.is_empty();
     for surface in &surfaces {
