@@ -35,7 +35,7 @@ enum Frame {
     Capped,
     /// A column of 300, the view `flex-1`.
     FlexOne,
-    /// A column of 500, the view `h-64` (256).
+    /// A column of 300, the view `h-64` (256).
     Height,
     /// A row of 300, the view stretched across it.
     Row,
@@ -221,7 +221,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         Frame::Fill => container.h(move || Length::from(height.get())),
         Frame::Content | Frame::Capped => container,
         Frame::FlexOne => container.flex_col().h(px(300.0)),
-        Frame::Height => container.flex_col().h(px(500.0)),
+        Frame::Height => container.flex_col().h(px(300.0)),
         Frame::Row => container.flex_row().h(px(300.0)),
     };
     view()
