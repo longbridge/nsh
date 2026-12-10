@@ -352,6 +352,13 @@ final class TextLayouts {
         float lineHeightPx;
         /** Natural width (px), computed once. */
         private int desired = -1;
+        /** The last {@link TextLayouts#measure} answers, by pixel width: the
+         * layout measures a text a few times at the same width (its natural
+         * one, a box as wide or wider), and a batch measures it once ahead
+         * (`prepare_batch`). */
+        private final int[] measuredWidths = {-1, -1};
+        private final long[] measuredSizes = new long[2];
+        private int nextMeasured;
         /** Recent layouts by width: measuring and the final layout reuse them. */
         private final StaticLayout[] layouts = new StaticLayout[4];
         private int next;
@@ -787,6 +794,17 @@ final class TextLayouts {
             // Text that fits lays out as at its natural width: same layout.
             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
         }
+        for (int i = 0; i < p.measuredWidths.length; i++) {
+            if (p.measuredWidths[i] == width) return p.measuredSizes[i];
+        }
+        long size = measureAt(p, width);
+        p.measuredWidths[p.nextMeasured] = width;
+        p.measuredSizes[p.nextMeasured] = size;
+        p.nextMeasured = (p.nextMeasured + 1) % p.measuredWidths.length;
+        return size;
+    }
+
+    private static long measureAt(Prepared p, int width) {
         StaticLayout layout = p.layout(width);
         // Without an ellipsis StaticLayout ignores maxLines: count the lines
         // here (the view clips the rest).

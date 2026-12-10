@@ -538,9 +538,9 @@ covers [events] onGestureCancel
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
-# with a menu and a symbol with a title; other platforms keep showing
-# `headerLeft` / `headerRight`. The steps check the page's own texts and the
-# fallbacks. nsh-compat does not report a screen's header buttons yet (as for
+# with a menu, a symbol with a title and badges (a text, a dot); other
+# platforms keep showing `headerLeft` / `headerRight`. The steps check the
+# page's own texts and the fallbacks. nsh-compat does not report a screen's header buttons yet (as for
 # `headerRightSymbol`), so the iOS items are not claimed here; the core and
 # engine tests cover the items and their handlers.
 expect Log: none
@@ -1211,6 +1211,8 @@ tap id:case-base-switch
 # The switch role and its value for screen readers, on the switch alone;
 # the track (2 + 20 + 2 wide, a margin of 8) puts the label at 32.
 expect Changes: 0
+# The app's mark inside the thumb, shown by the value it owns.
+expect Thumb: off
 prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
@@ -1221,6 +1223,7 @@ listens id:wifi onPress
 # `checked:` of the track (12 on the left) and thumb (30 wide).
 tap text:Wi-Fi
 expect Changes: 1
+expect Thumb: on
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
 frame text:Wi-Fi 52 4 39 16
@@ -1274,6 +1277,7 @@ covers [props] Switch.trackClass
 covers [props] Switch.trackStyle
 covers [props] Switch.thumbClass
 covers [props] Switch.thumbStyle
+covers [props] Switch.thumb
 covers [events] onChange
 # base-checkbox
 tap id:case-base-checkbox
@@ -5731,6 +5735,9 @@ covers [props] Terminal.scrollback
 # base-diff-props
 tap id:case-base-diff-props
 expect Stats +1 -1 1
+# Counted without a view: B and c added, b deleted, one change; with whitespace ignored, none.
+expect Counted +2 -1 1
+expect Counted without whitespace +0 -0 0
 # Classic signs, in the app's class and style; no line numbers.
 expect +
 style text:+ color #00ff00ff

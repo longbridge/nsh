@@ -624,12 +624,12 @@ impl TextView {
         transition.running()
     }
 
-    /// One frame of the text's color transition at `now` (ms): draws the
-    /// text again in its next color, from the lines already laid out.
-    /// True while it runs.
+    /// One display frame of the text's color transition at `now` (ms):
+    /// draws the text again in its next color, from the lines already laid
+    /// out. True while it runs.
     pub(crate) fn step_color(&self, now: f64) -> bool {
         let mut transition = self.ivars().transition.borrow_mut();
-        if transition.step(now) {
+        if transition.step_frame(now) {
             self.setNeedsDisplay();
         }
         transition.running()

@@ -157,6 +157,15 @@ impl LocationRequest {
     }
 }
 
+/// When a read that waits `timeout` from `now` gives up; `None` when that
+/// is beyond what the monotonic clock holds, which no read outlasts. Adding
+/// the duration unchecked panics there: a duration holds more seconds than
+/// an `Instant` does.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn deadline(now: std::time::Instant, timeout: Option<Duration>) -> Option<std::time::Instant> {
+    now.checked_add(timeout?)
+}
+
 /// A position the device reported.
 ///
 /// What the device does not know is `None` (TS `null`, as the DOM's), never
