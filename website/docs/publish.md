@@ -169,7 +169,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Install nsh, the Android SDK and a JDK, and write the keystore from a secret, then:
+      - uses: native-shell/setup-nsh@v1
+        with:
+          components: android
+      # Install the Android SDK and a JDK, and write the keystore from a secret, then:
       - run: nsh package --target android --format aab --keystore release.jks --key-alias upload --build ${{ github.run_number }}
         env:
           NSH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -181,7 +184,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # Install nsh, import the certificate into a keychain and write the profile and .p8 key from secrets, then:
+      - uses: native-shell/setup-nsh@v1
+        with:
+          components: ios
+      # Import the certificate into a keychain and write the profile and .p8 key from secrets, then:
       - run: nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" --profile AppStore.mobileprovision --build ${{ github.run_number }}
       - run: nsh publish ios .nsh/out/Notes.ipa
         env:

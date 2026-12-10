@@ -164,7 +164,9 @@ const box = editor.nodeRect(blockStart);
 复制或剪切时，选区以两种形式放到剪贴板上，和 ProseMirror 一样：纯文本（启用 `markdown` 扩展的 `copyAsMarkdown` 时为
 Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档和其他编辑器粘贴时会保留格式。HTML 上标记了复制的切片
 （`data-pm-slice`），所以粘贴回 `RichEditor` 时得到同样的节点：提及等行内节点保留，列表项的一部分仍是列表项的一部分，空格
-也保留。其他来源的 HTML 按 schema 的解析规则读取。Rust 插件可以用 `transform_copied` 修改复制的内容。
+也保留。其他来源的 HTML 按 schema 的解析规则读取。剪贴板里只有纯文字时，粘贴的文字和打字一样，带上没选中文字时打开或关掉的格式
+（比如粘贴前刚点了工具栏的粗体），没有这样的格式时用插入处的格式；带格式的内容保留自己的格式。Rust 插件可以用
+`transform_copied` 修改复制的内容。
 
 ### 粘贴和拖入的文件
 

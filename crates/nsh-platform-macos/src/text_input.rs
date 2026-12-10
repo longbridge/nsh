@@ -94,7 +94,7 @@ use objc2_foundation::{
     NSAlignmentOptions, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
     NSMutableDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject,
     NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSUndoManager,
-    NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification,
+    NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification, NSValue,
 };
 use objc2_quartz_core::{CALayer, CAShapeLayer};
 
@@ -1623,6 +1623,10 @@ trait FieldOf {
     fn editor_field(&self) -> Option<crate::access::EditorField>;
     /// The input view's combo box, when the field is one.
     fn combobox(&self) -> Option<crate::access::ComboboxField>;
+    /// The editor's text, when the input is its keyboard sink.
+    fn sink_text(&self) -> Option<crate::access::SinkText> {
+        self.editor_field()?.text
+    }
 }
 
 impl<T: objc2::DefinedClass<Ivars = OnceCell<Ctx>>> FieldOf for T {
@@ -1634,6 +1638,122 @@ impl<T: objc2::DefinedClass<Ivars = OnceCell<Ctx>>> FieldOf for T {
     fn combobox(&self) -> Option<crate::access::ComboboxField> {
         let (_, view, _) = self.ivars().get()?.get()?;
         crate::access::combobox_field(&view)
+    }
+}
+
+/// An `NSValue` as an object.
+fn value_object(value: Retained<NSValue>) -> Option<Retained<AnyObject>> {
+    Some(Retained::into_super(Retained::into_super(value)))
+}
+
+/// An `NSString` as an object.
+fn string_object(text: &str) -> Option<Retained<AnyObject>> {
+    Some(Retained::into_super(Retained::into_super(
+        NSString::from_str(text),
+    )))
+}
+
+/// What a keyboard sink's text view answers for the parameterized
+/// `attribute` (`AXBoundsForRange`, `AXStringForRange`) from its editor's
+/// text; `None` for one it leaves to NSTextView.
+fn sink_parameterized(
+    text: &crate::access::SinkText,
+    attribute: &NSString,
+    parameter: Option<&AnyObject>,
+) -> Option<Retained<AnyObject>> {
+    // The value has no lines of its own (its blocks run together): one
+    // line, one style run, a character per index.
+    let len = text.len();
+    match &*attribute.to_string() {
+        "AXLineForIndex" => {
+            return Some(Retained::into_super(Retained::into_super(
+                Retained::into_super(NSNumber::new_isize(0)),
+            )));
+        }
+        // SAFETY (the values below): plain values.
+        "AXRangeForLine" | "AXStyleRangeForIndex" => {
+            return value_object(unsafe { NSValue::valueWithRange(NSRange::new(0, len)) });
+        }
+        "AXRangeForIndex" => {
+            let index = parameter?.downcast_ref::<NSNumber>()?.as_isize().max(0) as usize;
+            let range = NSRange::new(index.min(len), usize::from(index < len));
+            return value_object(unsafe { NSValue::valueWithRange(range) });
+        }
+        "AXRangeForPosition" => {
+            let at = text.selection.0 as usize;
+            return value_object(unsafe { NSValue::valueWithRange(NSRange::new(at, 0)) });
+        }
+        _ => {}
+    }
+    let range = parameter?.downcast_ref::<NSValue>()?;
+    // SAFETY: both attributes take a range.
+    let range = unsafe { range.rangeValue() };
+    match &*attribute.to_string() {
+        "AXBoundsForRange" => {
+            let rect = text
+                .frame_for(range.location, range.length)
+                .unwrap_or(NSRect::ZERO);
+            // SAFETY: a plain value.
+            value_object(unsafe { NSValue::valueWithRect(rect) })
+        }
+        "AXStringForRange" => string_object(&text.string_for(range.location, range.length)),
+        "AXAttributedStringForRange" => {
+            let string = NSString::from_str(&text.string_for(range.location, range.length));
+            let attributed = NSAttributedString::from_nsstring(&string);
+            Some(Retained::into_super(Retained::into_super(attributed)))
+        }
+        _ => None,
+    }
+}
+
+/// What a keyboard sink's text view answers for `attribute` from its
+/// editor's text ([`crate::access::SinkText`]), through the same methods
+/// as the attribute's getter; `None` for an attribute it leaves to
+/// NSTextView.
+fn sink_attribute(
+    text: &crate::access::SinkText,
+    attribute: &NSString,
+) -> Option<Retained<AnyObject>> {
+    let (from, to) = text.selection;
+    match &*attribute.to_string() {
+        "AXValue" => string_object(&text.value),
+        "AXNumberOfCharacters" => Some(Retained::into_super(Retained::into_super(
+            Retained::into_super(NSNumber::new_isize(text.len() as isize)),
+        ))),
+        // SAFETY (the values below): plain values.
+        "AXSelectedTextRange" => value_object(unsafe {
+            NSValue::valueWithRange(NSRange::new(
+                from as usize,
+                to.saturating_sub(from) as usize,
+            ))
+        }),
+        "AXSelectedTextRanges" => {
+            // SAFETY: a plain value.
+            let range = unsafe {
+                NSValue::valueWithRange(NSRange::new(
+                    from as usize,
+                    to.saturating_sub(from) as usize,
+                ))
+            };
+            let ranges = NSArray::from_retained_slice(&[range]);
+            Some(Retained::into_super(Retained::into_super(ranges)))
+        }
+        "AXVisibleCharacterRange" => {
+            value_object(unsafe { NSValue::valueWithRange(NSRange::new(0, text.len())) })
+        }
+        "AXSelectedText" => {
+            string_object(&text.string_for(from as usize, to.saturating_sub(from) as usize))
+        }
+        "AXSize" => value_object(unsafe { NSValue::valueWithSize(text.frame()?.size) }),
+        // AX's position is the top left, from the main screen's top left.
+        "AXPosition" => {
+            let frame = text.frame()?;
+            let mtm = objc2::MainThreadMarker::new()?;
+            let top = objc2_app_kit::NSScreen::screens(mtm).firstObject()?.frame();
+            let y = top.origin.y + top.size.height - (frame.origin.y + frame.size.height);
+            value_object(unsafe { NSValue::valueWithPoint(NSPoint::new(frame.origin.x, y)) })
+        }
+        _ => None,
     }
 }
 
@@ -2042,6 +2162,90 @@ define_text_view!(
             unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
         }
 
+        // A sink's text, selection and frame are its editor's
+        // ([`crate::access::SinkText`], nsh#5292): its own are the
+        // keyboard's context, a point wide at the caret.
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
+            match self.sink_text() {
+                Some(text) => Some(Retained::into_super(Retained::into_super(NSString::from_str(&text.value)))),
+                // SAFETY: NSTextView's own value.
+                None => unsafe { msg_send![super(self), accessibilityValue] },
+            }
+        }
+
+        #[unsafe(method(accessibilityNumberOfCharacters))]
+        fn accessibility_number_of_characters(&self) -> objc2_foundation::NSInteger {
+            match self.sink_text() {
+                Some(text) => text.len() as objc2_foundation::NSInteger,
+                // SAFETY: NSTextView's own count.
+                None => unsafe { msg_send![super(self), accessibilityNumberOfCharacters] },
+            }
+        }
+
+        #[unsafe(method(accessibilitySelectedTextRange))]
+        fn accessibility_selected_text_range(&self) -> NSRange {
+            match self.sink_text() {
+                Some(text) => {
+                    let (from, to) = text.selection;
+                    NSRange::new(from as usize, to.saturating_sub(from) as usize)
+                }
+                // SAFETY: NSTextView's own range.
+                None => unsafe { msg_send![super(self), accessibilitySelectedTextRange] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilitySelectedText))]
+        fn accessibility_selected_text(&self) -> Option<Retained<NSString>> {
+            match self.sink_text() {
+                Some(text) => {
+                    let (from, to) = text.selection;
+                    let len = to.saturating_sub(from) as usize;
+                    Some(NSString::from_str(&text.string_for(from as usize, len)))
+                }
+                // SAFETY: NSTextView's own text.
+                None => unsafe { msg_send![super(self), accessibilitySelectedText] },
+            }
+        }
+
+        #[unsafe(method(accessibilityVisibleCharacterRange))]
+        fn accessibility_visible_character_range(&self) -> NSRange {
+            match self.sink_text() {
+                Some(text) => NSRange::new(0, text.len()),
+                // SAFETY: NSTextView's own range.
+                None => unsafe { msg_send![super(self), accessibilityVisibleCharacterRange] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityStringForRange:))]
+        fn accessibility_string_for_range(&self, range: NSRange) -> Option<Retained<NSString>> {
+            match self.sink_text() {
+                Some(text) => Some(NSString::from_str(&text.string_for(range.location, range.length))),
+                // SAFETY: NSTextView's own text.
+                None => unsafe { msg_send![super(self), accessibilityStringForRange: range] },
+            }
+        }
+
+        #[unsafe(method(accessibilityFrame))]
+        fn accessibility_frame(&self) -> NSRect {
+            match self.sink_text().and_then(|text| text.frame()) {
+                Some(frame) => frame,
+                // SAFETY: NSTextView's own frame.
+                None => unsafe { msg_send![super(self), accessibilityFrame] },
+            }
+        }
+
+        #[unsafe(method(accessibilityFrameForRange:))]
+        fn accessibility_frame_for_range(&self, range: NSRange) -> NSRect {
+            match self.sink_text() {
+                Some(text) => text
+                    .frame_for(range.location, range.length)
+                    .unwrap_or(NSRect::ZERO),
+                // SAFETY: NSTextView's own frame.
+                None => unsafe { msg_send![super(self), accessibilityFrameForRange: range] },
+            }
+        }
+
         // The input's name and state are its text view's
         // ([`crate::access::editor_field`]).
         #[unsafe(method_id(accessibilityLabel))]
@@ -2083,8 +2287,51 @@ define_text_view!(
         fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
             match self.editor_field() {
                 Some(field) if is_invalid_attribute(attribute) => Some(invalid_value(field.invalid)),
+                // An accessibility client's attribute reads come here, not
+                // to the methods above, which NSTextView's answer skips.
+                Some(field) if let Some(text) = &field.text
+                    && let Some(value) = sink_attribute(text, attribute) => Some(value),
                 // SAFETY: NSTextView's own answer.
                 _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityAttributeValue:forParameter:))]
+        fn accessibility_parameterized_value(
+            &self,
+            attribute: &NSString,
+            parameter: Option<&AnyObject>,
+        ) -> Option<Retained<AnyObject>> {
+            match self
+                .sink_text()
+                .and_then(|text| sink_parameterized(&text, attribute, parameter))
+            {
+                Some(value) => Some(value),
+                // SAFETY: NSTextView's own answer.
+                None => unsafe {
+                    msg_send![super(self), accessibilityAttributeValue: attribute, forParameter: parameter]
+                },
+            }
+        }
+
+        // The editor's selection is not the sink's: a client setting a
+        // range or the value of a sink would set the keyboard's context,
+        // in offsets of another text. Ignored until the editor takes them.
+        #[unsafe(method(setAccessibilitySelectedTextRange:))]
+        fn set_accessibility_selected_text_range(&self, range: NSRange) {
+            if self.sink_text().is_none() {
+                // SAFETY: NSTextView's own setter.
+                let _: () = unsafe { msg_send![super(self), setAccessibilitySelectedTextRange: range] };
+            }
+        }
+
+        #[unsafe(method(accessibilitySetValue:forAttribute:))]
+        fn accessibility_set_value(&self, value: Option<&AnyObject>, attribute: &NSString) {
+            if self.sink_text().is_none() {
+                // SAFETY: NSTextView's own setter.
+                let _: () = unsafe {
+                    msg_send![super(self), accessibilitySetValue: value, forAttribute: attribute]
+                };
             }
         }
 
