@@ -12877,7 +12877,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
-        let space = attachment_space(block_layout.and_then(|l| self.text_cx(l).attachment_width));
+        let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -12899,7 +12899,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_root(layout, space);
+                self.layout_attachment(layout, width);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -12961,7 +12961,6 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
-        let space = attachment_space(Some(width));
         let mut resized = false;
         for &id in &attached {
             let Ok(a) = self.key(id) else { continue };
@@ -12969,7 +12968,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let before = self.rounded_layout(layout).size;
-            self.layout_root(layout, space);
+            self.layout_attachment(layout, Some(width));
             if self.rounded_layout(layout).size == before {
                 // The same size lays its content out as before.
                 continue;
@@ -13881,6 +13880,21 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Lays out the tree under `root` within `available`.
+    /// Lays out attachment `layout` as CSS lays out an `inline-block` in a
+    /// containing block `width` wide: an auto width shrinks to fit (its
+    /// max-content width, or `width` when that is narrower), as a root
+    /// with an auto width laid out in a definite space would fill it.
+    fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
+        let auto = self.layout.style(layout).size.width.is_auto();
+        if auto && let Some(w) = width {
+            self.layout_root(layout, attachment_space(None));
+            if self.rounded_layout(layout).size.width <= w {
+                return;
+            }
+        }
+        self.layout_root(layout, attachment_space(width));
+    }
+
     fn layout_root(&mut self, root: LayoutId, available: taffy::Size<AvailableSpace>) {
         if self.text_engine.prepares_in_batches() {
             self.prepare_new_texts(&[root]);
