@@ -13805,8 +13805,65 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Prepares the texts under `roots` that are about to be measured for
+    /// the first time, together ([`TextEngine::prepare_batch`]): a page of
+    /// new texts is prepared on several threads where the engine can, not
+    /// one by one as the layout reaches each. Texts with a layout already
+    /// or far from the screen (estimated, `cull.rs`) are left to the
+    /// layout, which may not need to prepare them.
+    fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
+        let mut found = Vec::new();
+        for &root in roots {
+            self.layout.each_dirty_context(root, |node, cx| {
+                if let LeafContext::Text(t) = cx
+                    && t.prepared.is_none()
+                    && t.laid_out.is_none()
+                    && t.cache.is_none()
+                    && !t.deferred
+                    && !t.text.text.is_empty()
+                {
+                    found.push(node);
+                }
+            });
+        }
+        // Nested boundaries reach a text twice.
+        found.sort_unstable_by_key(|&node| u64::from(node));
+        found.dedup();
+        if found.len() < MIN_BATCH {
+            return;
+        }
+        let started = self.measure_cache.timing.then(crate::time::Instant::now);
+        let requests: Vec<_> = found
+            .iter()
+            .filter_map(|&node| match self.layout.get_node_context(node) {
+                Some(LeafContext::Text(t)) => Some(crate::PrepareRequest {
+                    text: &t.text,
+                    alignments: &t.alignments,
+                    options: &t.options,
+                }),
+                _ => None,
+            })
+            .collect();
+        let prepared = self.text_engine.prepare_batch(&requests);
+        drop(requests);
+        for (node, prepared) in found.into_iter().zip(prepared) {
+            if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                t.prepared = Some(prepared);
+                self.measure_cache.record_prepared(node);
+            }
+        }
+        if let Some(started) = started {
+            self.measure_cache.typeset += started.elapsed();
+        }
+    }
+
     /// Lays out the tree under `root` within `available`.
     fn layout_root(&mut self, root: LayoutId, available: taffy::Size<AvailableSpace>) {
+        if self.text_engine.prepares_in_batches() {
+            self.prepare_new_texts(&[root]);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout
             .compute_layout_with_measure(root, available, measure);
@@ -13816,6 +13873,10 @@ impl<M: TextEngine> Core<M> {
     /// (`LayoutTree::relayout_boundaries`), returning those laid out on
     /// their own: their subtrees' frames are new.
     fn relayout_boundaries(&mut self) -> Vec<Key> {
+        if self.text_engine.prepares_in_batches() && !self.layout.dirty_boundaries().is_empty() {
+            let roots = self.layout.dirty_boundaries().to_vec();
+            self.prepare_new_texts(&roots);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout.relayout_boundaries(measure)
     }

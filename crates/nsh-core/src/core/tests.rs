@@ -17,6 +17,10 @@ struct FakeEngine {
     /// [`TextEngine::draws_colors_from_text`].
     colors_at_draw: bool,
     native_input: Cell<bool>,
+    /// [`TextEngine::prepares_in_batches`].
+    batches: bool,
+    /// The sizes of the batches [`TextEngine::prepare_batch`] was given.
+    batched: std::cell::RefCell<Vec<usize>>,
 }
 
 /// A text engine that records the options its text blocks ask for
@@ -79,6 +83,15 @@ impl TextEngine for FakeEngine {
 
     fn draws_colors_from_text(&self) -> bool {
         self.colors_at_draw
+    }
+
+    fn prepares_in_batches(&self) -> bool {
+        self.batches
+    }
+
+    fn prepare_batch(&self, texts: &[crate::PrepareRequest<'_>]) -> Vec<(usize, Vec<u32>)> {
+        self.batched.borrow_mut().push(texts.len());
+        texts.iter().map(|t| self.prepare(t.text)).collect()
     }
 
     fn supports_input_font_features(&self) -> bool {
@@ -78790,4 +78803,125 @@ fn work_counts_tell_cache_hits_from_misses() {
     let (mut next_id, mut cells) = (100, Vec::new());
     let bound = render_binds(&mut c, &mut next_id, &mut cells, 50.0);
     assert_eq!(c.work_counts().since(before).list_binds, bound as u64);
+}
+
+/// An engine that prepares in batches gets a page's new texts in one batch
+/// before the layout measures them, and lays them out as one preparing each
+/// on its first measurement does; texts it has laid out are not prepared
+/// again with the next page.
+#[test]
+fn new_texts_prepared_in_one_batch() {
+    let page = |c: &mut Core<FakeEngine>, first: u32, count: u32| {
+        let mut ops = vec![Op::Create {
+            id: first,
+            tag: Tag::View,
+        }];
+        for i in 0..count {
+            let (text, chars) = (first + 1 + 2 * i, first + 2 + 2 * i);
+            ops.push(Op::Create {
+                id: text,
+                tag: Tag::Text,
+            });
+            ops.push(Op::CreateText {
+                id: chars,
+                text: "x".repeat(1 + i as usize).into(),
+            });
+            ops.push(Op::Insert {
+                parent: text,
+                child: chars,
+                before: None,
+            });
+            ops.push(Op::Insert {
+                parent: first,
+                child: text,
+                before: None,
+            });
+        }
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: first,
+            before: None,
+        });
+        apply(c, ops);
+        c.commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|i| match i {
+                MountItem::Text { id, content, .. } => Some((id, content.size)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut one_by_one = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
+    let mut batched = Core::new(
+        FakeEngine {
+            batches: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let expected = page(&mut one_by_one, 100, 12);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(page(&mut batched, 100, 12), expected);
+    assert_eq!(*batched.text_engine.batched.borrow(), [12]);
+    assert_eq!(
+        batched.text_engine.prepares.get(),
+        one_by_one.text_engine.prepares.get(),
+        "each text prepared once"
+    );
+    // A second page: only its own texts, in a batch of their own.
+    let prepares = batched.text_engine.prepares.get();
+    page(&mut batched, 200, 10);
+    assert_eq!(*batched.text_engine.batched.borrow(), [12, 10]);
+    assert_eq!(batched.text_engine.prepares.get(), prepares + 10);
+    // Fewer than a batch's worth: prepared as the layout reaches them.
+    page(&mut batched, 300, 3);
+    assert_eq!(*batched.text_engine.batched.borrow(), [12, 10]);
+    // New texts in a fixed-size view laid out before: its relayout (a
+    // boundary's, not the root's) batches them too.
+    let mut ops = vec![
+        Op::Create {
+            id: 400,
+            tag: Tag::View,
+        },
+        style_op(
+            400,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(200.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 400,
+            before: None,
+        },
+    ];
+    apply(&mut batched, std::mem::take(&mut ops));
+    batched.commit().unwrap();
+    for i in 0..9u32 {
+        let (text, chars) = (401 + 2 * i, 402 + 2 * i);
+        ops.push(Op::Create {
+            id: text,
+            tag: Tag::Text,
+        });
+        ops.push(Op::CreateText {
+            id: chars,
+            text: "y".repeat(1 + i as usize).into(),
+        });
+        ops.push(Op::Insert {
+            parent: text,
+            child: chars,
+            before: None,
+        });
+        ops.push(Op::Insert {
+            parent: 400,
+            child: text,
+            before: None,
+        });
+    }
+    apply(&mut batched, ops);
+    batched.commit().unwrap();
+    assert_eq!(*batched.text_engine.batched.borrow(), [12, 10, 9]);
 }
