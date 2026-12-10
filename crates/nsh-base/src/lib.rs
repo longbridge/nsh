@@ -288,8 +288,8 @@ pub use crate::{
     diff::{
         DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
         DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent,
-        DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffStats, DiffStatsOptions, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement,
+        DiffViewEvent, DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
@@ -545,7 +545,7 @@ pub mod parts {
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.register::<DiffView>();
+        registry.register::<DiffView>().module::<DiffView>();
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its

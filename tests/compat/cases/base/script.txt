@@ -5708,6 +5708,9 @@ covers [props] Terminal.scrollback
 # base-diff-props
 tap id:case-base-diff-props
 expect Stats +1 -1 1
+# Counted without a view: B and c added, b deleted, one change; with whitespace ignored, none.
+expect Counted +2 -1 1
+expect Counted without whitespace +0 -0 0
 # Classic signs, in the app's class and style; no line numbers.
 expect +
 style text:+ color #00ff00ff
