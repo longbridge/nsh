@@ -2810,9 +2810,15 @@ final class Mounter {
             image.invalidate();
             return;
         }
+        // A pixel buffer replacing a shown one is the next frame of a stream (a renderer, a camera): the shown frame
+        // stays until the next one is copied, which replaces it at once (`imageDone`). Clearing it and fading the
+        // next one in would show nothing at a frame rate faster than the fade.
+        boolean nextFrame = uri != null && pixelSource && image.pixelSource && image.imageShown;
         cancelImage(image);
-        image.setImage(null, 0);
-        image.imageShown = false;
+        if (!nextFrame) {
+            image.setImage(null, 0);
+            image.imageShown = false;
+        }
         image.imageSettled = false;
         image.placeholderSettled = false;
         image.uri = uri;
@@ -2916,8 +2922,10 @@ final class Mounter {
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
-            // React Native fades in images on Android (300 ms by default).
-            image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
+            // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
+            // which keeps the one shown until it arrives (`image`), replaces it without one.
+            int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
+            image.setImage(result, fadeMs);
             image.imageShown = true;
             image.placeholderSettled = true;
             loaded(image, result);

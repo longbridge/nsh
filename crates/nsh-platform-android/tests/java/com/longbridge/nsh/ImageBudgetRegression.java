@@ -106,6 +106,7 @@ public final class ImageBudgetRegression extends Instrumentation {
         checkPoster(loader, b, cost);
         setLimit(1 << 20);
         checkPixels(loader);
+        checkPixelFrames();
         return cost;
     }
 
@@ -142,6 +143,97 @@ public final class ImageBudgetRegression extends Instrumentation {
         require(Images.pixelSample(5000, 5000) == 2, "a buffer past the largest bitmap halves");
     }
 
+    /**
+     * A pixel buffer replacing a shown one, a stream's next frame, keeps the shown frame until the next is copied and
+     * then shows it at once: clearing the view and fading each frame in showed nothing at a stream's frame rate.
+     */
+    private void checkPixelFrames() throws Exception {
+        String a = "data:image/png;nsh-key=00000000000000000000000000000002";
+        String b = "data:image/png;nsh-key=00000000000000000000000000000003";
+        CountDownLatch copyB = new CountDownLatch(1);
+        int id = 9;
+        AtomicReference<NshView> host = new AtomicReference<>();
+        AtomicReference<ImageBox> view = new AtomicReference<>();
+        onUi(() -> {
+            NshView h = new NshView(getTargetContext());
+            host.set(h);
+            h.mounter().images.pixels = new Images.Pixels() {
+                @Override
+                public boolean size(long handle, String source, int[] size) {
+                    size[0] = 8;
+                    size[1] = 8;
+                    return source.equals(a) || source.equals(b);
+                }
+
+                @Override
+                public boolean fill(long handle, String source, Bitmap bitmap, int sample) {
+                    if (source.equals(b)) {
+                        try {
+                            if (!copyB.await(10, TimeUnit.SECONDS)) return false;
+                        } catch (InterruptedException e) {
+                            return false;
+                        }
+                    }
+                    bitmap.eraseColor(source.equals(a) ? Color.RED : Color.BLUE);
+                    return true;
+                }
+            };
+            // CREATE an image, then IMAGE: the pixel buffer at objects[0], the default fade.
+            h.mounter().apply(words(0, id, 2), new Object[0], 0);
+            h.mounter().apply(pixelImage(id), new Object[]{a}, 0);
+            view.set((ImageBox) h.mounter().views.get(id));
+        });
+        try {
+            ImageBox image = view.get();
+            require(waitFor(() -> image.imageSettled), "the first frame is copied");
+            android.os.SystemClock.sleep(400); // The first frame fades in.
+            onUi(() -> {
+                require(pixel(image) == Color.RED, "the first frame shows");
+                host.get().mounter().apply(pixelImage(id), new Object[]{b}, 0);
+                require(pixel(image) == Color.RED, "the shown frame stays until the next is copied");
+            });
+            copyB.countDown();
+            AtomicReference<Integer> next = new AtomicReference<>();
+            require(waitFor(() -> {
+                if (!image.imageSettled) return false;
+                next.set(pixel(image));
+                return true;
+            }), "the next frame is copied");
+            require(next.get() == Color.BLUE, "the next frame replaces the shown one without a fade");
+        } finally {
+            copyB.countDown();
+            onUi(() -> {
+                host.get().destroy();
+                Native.trimCaches();
+            });
+        }
+    }
+
+    /** IMAGE {@code id}: the pixel buffer at objects[0], cover, no placeholder, blur 0, the default fade. */
+    private static byte[] pixelImage(int id) {
+        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1);
+    }
+
+    /** The colour {@code image} draws at its centre, laid out at 8 × 8. */
+    private static int pixel(ImageBox image) {
+        image.layout(0, 0, 8, 8);
+        Bitmap out = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+        image.draw(new Canvas(out));
+        return out.getPixel(4, 4);
+    }
+
+    /** Whether {@code condition}, checked on the UI thread, holds within 10 seconds. */
+    private boolean waitFor(java.util.function.BooleanSupplier condition) {
+        long end = android.os.SystemClock.uptimeMillis() + 10_000;
+        boolean[] met = new boolean[1];
+        while (android.os.SystemClock.uptimeMillis() < end) {
+            onUi(() -> met[0] = condition.getAsBoolean());
+            if (met[0]) return true;
+            android.os.SystemClock.sleep(5);
+        }
+        return false;
+    }
+
     private static byte[] words(int... words) {
         ByteBuffer buffer = ByteBuffer.allocate(4 * words.length).order(ByteOrder.LITTLE_ENDIAN);
         for (int word : words) buffer.putInt(word);
@@ -172,7 +264,8 @@ public final class ImageBudgetRegression extends Instrumentation {
     }
 
     private void checkPoster(Images loader, String uri, int cost) throws Exception {
-        load(loader, uri);
+        // The variant the poster asks for: a covering poster decodes for its 16 × 16 view's shape.
+        load(loader, uri, null, 16, 16, false);
         onUi(() -> {
             NshView host = new NshView(getTargetContext());
             try {
@@ -210,6 +303,12 @@ public final class ImageBudgetRegression extends Instrumentation {
     }
 
     private Images.Image load(Images loader, String uri, ImageBox view, int maxPx, boolean pixels) throws Exception {
+        return load(loader, uri, view, maxPx, 0, pixels);
+    }
+
+    /** As {@link #load(Images, String, ImageBox, int, boolean)}, for a square view {@code cover} pixels it covers. */
+    private Images.Image load(Images loader, String uri, ImageBox view, int maxPx, int cover, boolean pixels)
+            throws Exception {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Images.Image> result = new AtomicReference<>();
         AtomicReference<String> failure = new AtomicReference<>();
@@ -220,7 +319,7 @@ public final class ImageBudgetRegression extends Instrumentation {
                 failure.set(error);
                 done.countDown();
             };
-            Images.Image hit = loader.request(uri, maxPx, 0, 0, 0, pixels, cb);
+            Images.Image hit = loader.request(uri, maxPx, cover, cover, 0, pixels, cb);
             if (hit != null) cb.done(hit, null);
         });
         require(done.await(10, TimeUnit.SECONDS), "decode timed out");
