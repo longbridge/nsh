@@ -161,7 +161,7 @@ fn player() -> impl IntoElement {
 
 The back button is handled by the top dialog first, then the back listeners (most recent first), then the top navigation stack, and the app exits when nothing handled it. See [Navigation](./navigation.md#the-android-back-button).
 
-#### Haptics (iOS, Android)
+#### Haptics (iOS, Android, macOS)
 
 | Rust | TSX | Description |
 |---|---|---|

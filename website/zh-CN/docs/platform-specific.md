@@ -159,7 +159,7 @@ fn player() -> impl IntoElement {
 
 返回键先由最上层的对话框处理，然后是返回键监听器（最近添加的最先），再然后是最上层的导航栈，都没有处理时应用退出。见[导航](./navigation.md#android-返回键)。
 
-#### Haptics（iOS、Android）
+#### Haptics（iOS、Android、macOS）
 
 | Rust | TSX | 说明 |
 |---|---|---|
