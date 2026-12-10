@@ -209,6 +209,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .page(move || page.get())
         .total_pages(props.total)
         .visible_pages(props.visible)
+        .item_class("flex")
         .disabled(props.disabled)
         .compact(props.compact)
         .accessibility_label("Results pages")
