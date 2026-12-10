@@ -73,6 +73,20 @@ written for it. Updating TypeScript is a change of the version
 and the integrities (`npm view @typescript/typescript-<os>-<arch>@<version> dist.integrity`). The distribution
 (`cargo xtask dist`) does not ship the compiler: it is 24 MB per platform and most runs of `nsh` never check types.
 
+### `nsh check --format json`
+
+`main.rs` turns collecting on before `run` (`check::collect`) and prints the report after it (`check::finish`), so whatever
+stops the check, a manifest `read_config` refuses or a crate Cargo cannot build, still ends as one JSON document on
+stdout (`nsh-error`, with `ui::with_details`: Cargo's output). While collecting, `ui::warn` keeps its lines
+(`ui::capture_warnings`) instead of printing them: the warnings no check names itself (the manifest's) become
+`nsh-warning`. The source checks report through `check::warning`, which builds a diagnostic with its own code and
+position in a report and prints the same line otherwise; unknown classes come from `nsh_bundler::unknown_classes`
+(file, line, column, class), which `unknown_class_warnings` formats for builds. `tsc` runs in the app's directory
+(`-p . --noEmit --pretty false`, its output captured, not shown) so its files are relative to the same root as the other
+diagnostics; `check::tsc_diagnostics` reads its `file(line,col): error TS1234: message` lines and their indented
+continuation lines. A `tsc` that fails with no line of its own becomes one `tsc` diagnostic with its output. The codes
+are part of the command's contract (`website/docs/cli.md`): add codes, never rename one.
+
 ## Project files
 
 NSH-generated declarations, runner workspaces, tests and default build/package outputs live under `.nsh/`.
