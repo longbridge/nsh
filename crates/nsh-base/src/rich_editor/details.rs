@@ -175,6 +175,106 @@ mod tests {
         })
     }
 
+    /// `doc` with `content` inserted at `at`, as `insertContentAt` does.
+    fn insert_at(doc: &Value, at: usize, content: Value) -> Value {
+        use crate::rich_editor::{
+            commands::tiptap::{InsertContentOptions, insert_content_in},
+            model::Fragment,
+            state::{EditorState, EditorStateConfig, TextSelection},
+        };
+
+        let schema = schema();
+        let doc = schema.node_from_json(doc).expect("the document builds");
+        let content = schema.node_from_json(&content).expect("the content builds");
+        let selection = TextSelection::create(&doc, at, Some(at));
+        let config = EditorStateConfig::new(schema).doc(doc).selection(selection);
+        let state = EditorState::create(config).expect("the state builds");
+        let mut tr = state.tr();
+        let options = InsertContentOptions {
+            update_selection: false,
+        };
+        let done = insert_content_in(&mut tr, at, at, &Fragment::from(content), options);
+        assert!(done, "inserting at {at} goes through");
+        tr.doc().to_json()
+    }
+
+    fn an_empty_details() -> Value {
+        serde_json::json!({
+            "type": "details",
+            "attrs": { "open": true },
+            "content": [
+                { "type": "detailsSummary" },
+                { "type": "detailsContent", "content": [{ "type": "paragraph" }] }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_block_put_in_a_summary_goes_after_the_fold() {
+        // A block does not fit in a title line, and splitting the fold to
+        // make room leaves each half short of the children it requires: the
+        // halves come out with invented content, so the fold turns into two
+        // and the text the user wrote splits between them.
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [details_json(true, "近况", "正文")]
+        });
+        let expected = serde_json::json!({
+            "type": "doc",
+            "content": [details_json(true, "近况", "正文"), an_empty_details()]
+        });
+        // In the title's text, at either end of it, and in an empty title.
+        for at in [3, 4, 5] {
+            assert_eq!(insert_at(&doc, at, an_empty_details()), expected, "at {at}");
+        }
+        let empty_title = serde_json::json!({
+            "type": "doc",
+            "content": [{
+                "type": "details",
+                "attrs": { "open": true },
+                "content": [
+                    { "type": "detailsSummary" },
+                    { "type": "detailsContent", "content": [{ "type": "paragraph" }] }
+                ]
+            }]
+        });
+        assert_eq!(
+            insert_at(&empty_title, 3, an_empty_details()),
+            serde_json::json!({
+                "type": "doc",
+                "content": [empty_title["content"][0].clone(), an_empty_details()]
+            })
+        );
+    }
+
+    #[test]
+    fn a_block_put_in_the_content_stays_inside_the_fold() {
+        // The content holds blocks: what is inserted there goes in it, and
+        // the fold around it stays one fold.
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [details_json(true, "近况", "正文")]
+        });
+        let next = insert_at(&doc, 6, an_empty_details());
+        assert_eq!(
+            next,
+            serde_json::json!({
+                "type": "doc",
+                "content": [{
+                    "type": "details",
+                    "attrs": { "open": true },
+                    "content": [
+                        { "type": "detailsSummary", "content": [{ "type": "text", "text": "近况" }] },
+                        { "type": "detailsContent", "content": [
+                            an_empty_details(),
+                            { "type": "paragraph", "content": [{ "type": "text", "text": "正文" }] }
+                        ] }
+                    ]
+                }]
+            })
+        );
+    }
+
     #[test]
     fn a_details_holds_a_summary_then_its_content() {
         let schema = schema();
