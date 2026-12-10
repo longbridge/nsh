@@ -1909,6 +1909,77 @@ fn groups() {
 }
 
 #[test]
+fn stacked_positional_variants_require_all_positions() {
+    let theme = themed();
+    let opacity_at = |classes: &str, position: u8| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        assert_ne!(list.deps() & deps::POSITION, 0, "{classes}");
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |_| {});
+        style.view.opacity
+    };
+
+    // Stacked positional variants nest selectors in Tailwind v4 (AND), so
+    // `first:last:` matches only when the node is both first and last.
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::ODD,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::LAST | position::EVEN,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::LAST | position::ONLY | position::ODD,
+        ),
+        0.25
+    );
+
+    // Mutually exclusive positional variants never match.
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::EVEN),
+        1.0
+    );
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::ODD),
+        1.0
+    );
+
+    // Single positional variants still match when their bit is set.
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::FIRST),
+        0.25
+    );
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::LAST),
+        1.0
+    );
+}
+
+#[test]
 fn unknown_classes_are_reported() {
     let theme = themed();
     let list = parse(&theme, "p-4 bg-nope-500 flexx hover:wat antialiased");
