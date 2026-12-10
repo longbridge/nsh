@@ -184,8 +184,9 @@ bubble back up. What NSH adds:
   the input method first (`TextView::im_context_filter_keypress`): one that commits a composition submits nothing. A
   single line submits from `gtk::Text`'s `activate`, which GTK emits only after the input method passed on the return.
 - **At the window**, keys nothing focused used: going back (`navigation::key_pressed`: Escape, which cancels an active
-  composition first, then leaves a focused field unless the window enables `closeOnEscape`, in which case it goes back
-  or closes the window; Alt+Left and the Back key, also from a field, which does not use them), scrolling (`scroll.rs`, not
+  composition first, then leaves a focused field unless the field is in the newest dialog, which then goes back (a
+  stack in it pops, else it gets `onRequestClose`, `"cancel"`), as native dialogs close on the first Escape, or the
+  window enables `closeOnEscape`, in which case it goes back or closes the window; Alt+Left and the Back key, also from a field, which does not use them), scrolling (`scroll.rs`, not
   while a field has the focus) and the mouse's back button. A selectable text with a selection takes Ctrl+A / Ctrl+C
   / Escape (`text.rs`), and so does a selectable view with one (`selectable_view.rs`, above); without one Escape goes on.
 - **The app's shortcuts** (`nsh`'s `keymap`, `keymap.rs`): the mounted table becomes a global-scope, capture-phase
@@ -299,7 +300,7 @@ implements `nsh_testing::agent::Native`, each call on the GTK main thread (`Main
   `input::simulate` records where the agent's pointer is (`last_pointer`), and the keyboard scrolls the view under it,
   not under the real one. Keys still reach the app;
 - back is Escape (`navigation::key_pressed` / `window::press_key`), twice when a field has the focus in a window
-  without `closeOnEscape` (the first leaves it);
+  without `closeOnEscape` and the first leaves it (not when it goes to the dialog the field is in);
 - a dialog's button is the `GtkButton` with that label, clicked; closing it without one is its dismissal (a click
   outside the card);
 - a screenshot renders the window's content offscreen at its scale after the next frame is painted
