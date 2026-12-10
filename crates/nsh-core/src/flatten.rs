@@ -300,10 +300,10 @@ impl Flattener {
         let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else {
             return;
         };
-        if let Some(p) = self.nodes.get_mut(&parent) {
-            if let Some(at) = p.children.iter().rposition(|c| *c == id) {
-                p.children.remove(at);
-            }
+        if let Some(p) = self.nodes.get_mut(&parent)
+            && let Some(at) = p.children.iter().rposition(|c| *c == id)
+        {
+            p.children.remove(at);
         }
     }
 
