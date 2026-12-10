@@ -255,18 +255,35 @@ impl Item {
         {
             *to = from;
         }
-        if self.added.get() && notify(NIM_MODIFY, &data) {
-            return;
-        }
-        if notify(NIM_ADD, &data) {
-            self.added.set(true);
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            notify(NIM_SETVERSION, &data);
-        } else {
-            // The taskbar is not there yet; `TaskbarCreated` adds it.
-            self.added.set(false);
-        }
+        let added = place(self.added.get(), |message| {
+            if message == NIM_SETVERSION {
+                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            }
+            notify(message, &data)
+        });
+        self.added.set(added);
     }
+}
+
+/// Puts the icon on the taskbar through `notify` and returns whether it is
+/// there. `added` is whether it was added before.
+///
+/// `NIM_MODIFY` can fail now and then while the icon stays (Explorer is busy
+/// rearranging the taskbar, say on a scale change), and `NIM_ADD` then fails
+/// too, since the icon exists. So a failed add tries `NIM_MODIFY` once more
+/// before taking the icon as gone; otherwise every later call would only try
+/// `NIM_ADD` and the icon would never change again.
+fn place(added: bool, mut notify: impl FnMut(NOTIFY_ICON_MESSAGE) -> bool) -> bool {
+    if added && notify(NIM_MODIFY) {
+        return true;
+    }
+    if notify(NIM_ADD) {
+        notify(NIM_SETVERSION);
+        return true;
+    }
+    // Still there from before, or the taskbar is not there yet; in that
+    // case `TaskbarCreated` adds it.
+    notify(NIM_MODIFY)
 }
 
 fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
@@ -479,5 +496,76 @@ mod tests {
         let mut px = [64, 32, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0];
         unpremultiply(&mut px);
         assert_eq!(px, [128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+    }
+
+    /// Runs `place` against a fake shell; returns the result and the calls.
+    fn run(
+        added: bool,
+        mut answer: impl FnMut(NOTIFY_ICON_MESSAGE) -> bool,
+    ) -> (bool, Vec<NOTIFY_ICON_MESSAGE>) {
+        let mut calls = Vec::new();
+        let result = place(added, |m| {
+            calls.push(m);
+            answer(m)
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn first_show_adds() {
+        let (added, calls) = run(false, |_| true);
+        assert!(added);
+        assert_eq!(calls, [NIM_ADD, NIM_SETVERSION]);
+    }
+
+    #[test]
+    fn later_shows_modify() {
+        let (added, calls) = run(true, |_| true);
+        assert!(added);
+        assert_eq!(calls, [NIM_MODIFY]);
+    }
+
+    #[test]
+    fn one_failed_modify_recovers() {
+        // The icon exists: NIM_ADD fails; NIM_MODIFY fails once only.
+        let mut modify_fails = 1;
+        let mut shell = |m: NOTIFY_ICON_MESSAGE| {
+            if m == NIM_MODIFY && modify_fails > 0 {
+                modify_fails -= 1;
+                return false;
+            }
+            m != NIM_ADD
+        };
+        let (added, calls) = run(true, &mut shell);
+        assert!(added, "the icon is still there and updated");
+        assert_eq!(calls, [NIM_MODIFY, NIM_ADD, NIM_MODIFY]);
+        // The next update goes through NIM_MODIFY as before.
+        let (added, calls) = run(added, &mut shell);
+        assert!(added);
+        assert_eq!(calls, [NIM_MODIFY]);
+    }
+
+    #[test]
+    fn modify_failing_twice_still_recovers_next_time() {
+        let mut modify_fails = 2;
+        let mut shell = |m: NOTIFY_ICON_MESSAGE| {
+            if m == NIM_MODIFY && modify_fails > 0 {
+                modify_fails -= 1;
+                return false;
+            }
+            m != NIM_ADD
+        };
+        let (added, _) = run(true, &mut shell);
+        assert!(!added);
+        let (added, calls) = run(added, &mut shell);
+        assert!(added, "the next show updates the existing icon");
+        assert_eq!(calls, [NIM_ADD, NIM_MODIFY]);
+    }
+
+    #[test]
+    fn no_taskbar_is_not_added() {
+        let (added, calls) = run(false, |_| false);
+        assert!(!added);
+        assert_eq!(calls, [NIM_ADD, NIM_MODIFY]);
     }
 }
