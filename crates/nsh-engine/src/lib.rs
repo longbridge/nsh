@@ -1709,7 +1709,8 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
-    Frame,
+    /// A display frame, stamped with when it began ([`EngineControl::frame`]).
+    Frame(Instant),
     States(NodeId, u16),
     ReleaseStates(NodeId, u16, std::time::Duration),
     Modality(nsh_core::platform::InputModality),
@@ -2111,9 +2112,11 @@ impl EngineControl {
     }
 
     /// A display frame began, after [`MountSink::request_frame`]: runs the
-    /// `requestAnimationFrame` callbacks and the tasks waiting for it.
+    /// `requestAnimationFrame` callbacks and the tasks waiting for it. The
+    /// frame's time is read here, on the platform's frame callback, so the
+    /// callbacks get it however long the engine takes to get to the frame.
     pub fn frame(&self) {
-        let _ = self.tx.send(Message::Frame);
+        let _ = self.tx.send(Message::Frame(nsh_core::time::now()));
     }
 
     /// Moves the engine's manual clock ([`EngineConfig::clock`]) forward
@@ -3377,7 +3380,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Handles one message; false on shutdown.
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
-        if matches!(message, Message::Frame) {
+        if matches!(message, Message::Frame(_)) {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
@@ -3454,7 +3457,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             // A test's clock on a real platform: the display's frame moves it
             // to the frame's time first (a frame after the last, else now),
             // as a headless run's frames do.
-            Message::Frame if self.clock.moves_with_frames() => {
+            Message::Frame(_) if self.clock.moves_with_frames() => {
                 // The frame runs there, once, as the frames a move runs on
                 // the way do (whatever the messages handled meanwhile do).
                 self.state.frame_requested = true;
@@ -3464,7 +3467,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             // A test holds the clock: a frame the app asks for waits for the
             // test's next move of it, which runs it there, as on a headless
             // run's paused clock.
-            Message::Frame if self.clock_held.is_some() => true,
+            Message::Frame(_) if self.clock_held.is_some() => true,
+            // A manual clock's frames run at its time: the platform stamped
+            // the system's.
+            Message::Frame(_) if self.clock.is_manual() => handle(
+                self.script.as_ref(),
+                &mut self.state,
+                Message::Frame(self.clock.now()),
+            ),
             message => handle(self.script.as_ref(), &mut self.state, message),
         }
     }
@@ -3597,7 +3607,11 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// frames, now.
     fn frame(&mut self) {
         self.last_frame = Some(self.clock.now());
-        handle(self.script.as_ref(), &mut self.state, Message::Frame);
+        handle(
+            self.script.as_ref(),
+            &mut self.state,
+            Message::Frame(self.clock.now()),
+        );
     }
 
     /// Runs what the handled messages and the time made due, and submits
@@ -5448,13 +5462,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             press_outside(script, &mut state.core, pressed);
         }
         Message::ScreenHeader(id, height) => state.core.set_screen_header(id, height),
-        Message::Frame => {
+        Message::Frame(at) => {
             state.frame_requested = false;
             state.frame_turn = true;
             state.frames_seen = true;
-            state.core.run_frame(nsh_core::time::now());
+            state.core.run_frame(at);
             if let Some(script) = script {
-                script.run_frame();
+                script.run_frame(at);
             }
         }
         Message::States(id, states) => state.core.set_states(id, states),
