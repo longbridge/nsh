@@ -249,7 +249,13 @@ fn css_animates(css: &str) -> bool {
         }
         piece.split_once(':').is_some_and(|(property, value)| {
             let property = property.trim().trim_start_matches("-webkit-");
-            matches!(property, "animation" | "animation-name") && value.trim() != "none"
+            // `none !important` (a reduced-motion rule) still plays nothing.
+            let value = match value.rsplit_once('!') {
+                Some((value, flag)) if flag.trim() == "important" => value,
+                _ => value,
+            }
+            .trim();
+            matches!(property, "animation" | "animation-name") && value != "none"
         })
     })
 }
@@ -1458,6 +1464,8 @@ mod tests {
             r#"<rect class="animation" width="5" height="5" style="fill: red"/>"#,
             r#"<rect id="animate" width="5" height="5"/>"#,
             r#"<rect width="5" height="5" style="animation: none"/>"#,
+            "<style>@media (prefers-reduced-motion: reduce) { rect { animation: none !important } }</style>",
+            r#"<rect width="5" height="5" style="animation-name: NONE ! important"/>"#,
         ] {
             assert!(warnings(still).is_empty(), "{still}");
         }
