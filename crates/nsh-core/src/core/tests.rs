@@ -16451,7 +16451,7 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
         },
         Op::Draw {
             id: 4,
-            drawing: Box::new(Drawing {
+            drawing: Arc::new(Drawing {
                 ops: vec![CanvasOp::FillStyle(Paint::Color(Color::TRANSPARENT))],
                 view_paints: vec![(0, ViewPaint::Fill(SvgPaint::None))],
                 ..Default::default()
@@ -17611,7 +17611,7 @@ fn drawn_on_canvas(c: &mut Core<FakeEngine>, uris: &[&str], frame: f32) -> Vec<S
     }
     ops.push(Op::Draw {
         id: 2,
-        drawing: Box::new(crate::canvas::Drawing {
+        drawing: Arc::new(crate::canvas::Drawing {
             ops: uris
                 .iter()
                 .map(|uri| crate::canvas::CanvasOp::DrawImage {
@@ -18000,7 +18000,7 @@ fn canvas_images_and_image_info_load_the_url_the_check_granted() {
             },
             Op::Draw {
                 id: 2,
-                drawing: Box::new(crate::canvas::Drawing {
+                drawing: Arc::new(crate::canvas::Drawing {
                     ops: vec![
                         draw("//docs.example.com/a/../x.png"),
                         draw("//bank.example/x.png"),
@@ -67803,6 +67803,9 @@ mod host_children;
 
 #[path = "each_placeholder_tests.rs"]
 mod each_placeholder;
+
+#[path = "canvas_draw_tests.rs"]
+mod canvas_draw;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
