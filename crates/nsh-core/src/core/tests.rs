@@ -72111,6 +72111,130 @@ fn a_shared_element_does_not_crossfade() {
     ));
 }
 
+/// A modal is laid out as its own root, and the platform decides where it
+/// sits: a view in one is not at the window position its parent chain
+/// gives, so the box the row left does not pair with it (#5425).
+#[test]
+fn a_shared_element_does_not_pair_across_a_dialog() {
+    use StyleValue::Number;
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 12,
+                tag: Tag::Modal,
+            },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 12,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 6,
+                child: 12,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // It is placed where it is, with no frame from its pair's.
+    let old = rect(0.0, 0.0, 20.0, 20.0).size;
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Frame { id: 10, frame } if frame.size == old)),
+        "{:?}",
+        batch.items
+    );
+    assert!(
+        !animated_frames(&batch)
+            .iter()
+            .any(|&(id, t)| id == 10 && t.is_some()),
+        "{:?}",
+        batch.items
+    );
+}
+
+/// Both ends in one modal pair as anywhere else.
+#[test]
+fn a_shared_element_pairs_inside_a_dialog() {
+    use StyleValue::Number;
+    let mut c = core();
+    shared_scene(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 12,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 6,
+                child: 12,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 12,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 12,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let old = rect(0.0, 0.0, 20.0, 20.0).size;
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Frame { id: 10, frame } if frame.size == old)),
+        "{:?}",
+        batch.items
+    );
+}
+
 /// `ios={{ zoomTransition }}`: a pushed page zooms from the view with that
 /// key on the page below, never from its own, and from none when nothing
 /// with the key shows.
