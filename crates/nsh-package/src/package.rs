@@ -432,10 +432,12 @@ pub fn source_map(bytes: &[u8]) -> Result<Option<String>, Error> {
 
 /// Checks that the files tile the data exactly: nothing unaccounted for.
 fn check_tiling(header: &Header, data_start: usize, signed: usize) -> Result<(), Error> {
-    let total = header
-        .files
-        .iter()
-        .try_fold(0u64, |sum, f| sum.checked_add(f.size));
+    // Each file starts where the one before it ends.
+    let total = header.files.iter().try_fold(0u64, |end, f| {
+        Some(end)
+            .filter(|&end| f.offset == end)?
+            .checked_add(f.size)
+    });
     if total != Some((signed - data_start) as u64) {
         return Err(Error::Format(
             "the file table does not match the data".into(),
@@ -944,6 +946,36 @@ mod tests {
             resign(&untiled, &key, &cert),
             Err(Error::Format(_))
         ));
+    }
+
+    /// Files are laid out one after another in header order: sizes that
+    /// add up to the data are not enough, as files at overlapping offsets
+    /// leave other bytes covered by no file.
+    #[test]
+    fn files_must_follow_one_another() {
+        let (key, cert, store) = signer();
+        let extra = [7u8; 4];
+        let bytes = newer(
+            &contents("com.example.demo"),
+            &key,
+            &cert,
+            |header, data| {
+                data.extend_from_slice(&extra);
+                // Starts at the bundle's offset: its last bytes are in no file.
+                header["files"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "path": "extra.bin",
+                        "kind": "asset",
+                        "offset": 0,
+                        "size": extra.len(),
+                        "sha256": hex(&Sha256::digest(&data[..extra.len()])),
+                    }));
+            },
+        );
+        assert!(matches!(store.verify(&bytes, "v"), Err(Error::Format(_))));
+        assert!(matches!(resign(&bytes, &key, &cert), Err(Error::Format(_))));
     }
 
     /// What a package names in `critical` must be understood: a runtime
