@@ -3102,7 +3102,9 @@ impl Screen {
             if cur != id && self.nodes.get(&cur).is_some_and(|v| v.accessibility_hidden) {
                 continue;
             }
-            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref()) {
+            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref())
+                && !text.trim().is_empty()
+            {
                 texts.push(text.trim());
             }
             if let Some(children) = self.children.get(&cur) {
@@ -5125,6 +5127,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(by_role.name, "Shown");
+    }
+
+    #[test]
+    fn a_name_joins_the_texts_in_a_view_without_the_empty_ones() {
+        let text = |id, value: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: value.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::Text),
+            create(4, ViewKind::Text),
+            create(5, ViewKind::Text),
+            frame(2, 0.0, 0.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 3),
+            insert(2, 4),
+            insert(2, 5),
+            MountItem::ViewProps {
+                id: 2,
+                props: Box::new({
+                    let mut p = nsh_core::ViewProps::default();
+                    p.accessibility.role = AccessibilityRole::Button;
+                    p
+                }),
+            },
+            text(3, "Save"),
+            text(4, "  "),
+            text(5, "now"),
+        ]));
+        assert_eq!(screen.id("role:button[Save now]").unwrap(), 2);
     }
 
     #[test]
