@@ -63,6 +63,8 @@ final class ImageBox extends View implements Node {
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
+    /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
+    int coverWidth, coverHeight;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
@@ -124,6 +126,8 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
+    /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
+    int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
