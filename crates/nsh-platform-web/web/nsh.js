@@ -11538,10 +11538,11 @@ class Player {
       return;
     }
     if (editing) {
-      // Escape leaves the field.
+      // Escape leaves the field; in the newest modal it goes back there
+      // instead, as native dialogs close on the first Escape.
       if (e.key === "Escape" && plain && focus.classList.contains("nsh-field")) {
         e.preventDefault();
-        focus.blur();
+        if (!(this.topModal()?.contains(focus) && this.defaultBack())) focus.blur();
       }
       return;
     }
