@@ -33,6 +33,12 @@ pub struct PopoverProps {
     /// The distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
+    /// Keeps the popup within the room on its side of the trigger (the
+    /// `available` of `onPosition`): taller than that, it stops there and
+    /// its content scrolls. Read as it opens; it takes the place of a
+    /// `maxHeight` of the popup's own.
+    #[prop(default)]
+    pub fit_height: Prop<bool>,
     /// Escape and the Android back button close it (default true); either
     /// way `onCancel` hears them.
     #[prop(default = true)]
@@ -219,6 +225,11 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                         .on_press(move || cancel(OpenChangeReason::PressOutside, true))
                         .into_element()
                 });
+                // Never past the room on its side, as a menu's: its content
+                // scrolls. Until the core says where it went, the window
+                // bounds it.
+                let fit = props.fit_height.get_untracked();
+                let room = signal(None::<Points>);
                 let popup = presence
                     .part(overlay())
                     .anchor_or_trigger(props.anchor, &anchor)
@@ -226,7 +237,11 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                     .align(props.align)
                     .offset(props.offset)
                     .margin(props.margin)
+                    .when(fit, |p| {
+                        p.max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
+                    })
                     .on_position(move |p: &OverlayPosition| {
+                        room.set(Some(p.available.height));
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })
                     .stays_open_on_press_outside(move || !props.close_on_press_outside.get())
@@ -243,7 +258,16 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                             props.close_on_escape.get_untracked(),
                         )
                     })
-                    .child(props.children);
+                    .when(fit, |p| {
+                        p.child(
+                            scroll()
+                                .bounces(false)
+                                .flex_shrink(1.0)
+                                .min_h(px(0.0))
+                                .child(props.children),
+                        )
+                    })
+                    .when(!fit, |p| p.child(props.children));
                 backdrop
                     .into_iter()
                     .chain([popup.into_element()])
