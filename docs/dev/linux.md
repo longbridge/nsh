@@ -17,7 +17,9 @@ packages (`libgtk-4-dev` on Debian / Ubuntu, `gtk4` on Arch, `gtk4-devel` on Fed
 and, for QuickJS, clang. GStreamer needs no development package: sounds (`sound.rs`, the feature `sound`) load
 `libgstreamer-1.0.so.0` and `libgstapp-1.0.so.0` at run time (`gst.rs`), so an app starts without GStreamer and a
 sound's load then fails naming the library missing; without the feature `sound_off.rs` fails every load as
-`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Off Linux the crates are empty (like the other platform crates off their targets), so check them on
+`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Running the widget tests
+on a virtual display (`xvfb-run`) needs Xvfb (`xvfb` and `xauth` on Debian / Ubuntu, `xorg-server-xvfb` on Arch,
+`xorg-x11-server-Xvfb` on Fedora). Off Linux the crates are empty (like the other platform crates off their targets), so check them on
 Linux:
 
 ```sh
