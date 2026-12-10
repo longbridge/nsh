@@ -524,6 +524,7 @@ The page reports the rest of the environment, and keeps it current:
 | `fontScale()` | the root element's font size / 16 px (the browser's text size setting) |
 | `pixelRatio()` | `devicePixelRatio` (it changes with zoom and screens) |
 | `colorScheme()` | `prefers-color-scheme` |
+| `accentColor()` | the `AccentColor` system color in light and dark, `null` where the browser has none |
 | `safeArea()` | `env(safe-area-inset-*)` where it overlaps the container (`viewport-fit=cover` pages on phones) |
 | `keyboardFrame()` | how much of the container the on-screen keyboard covers (`visualViewport`) |
 

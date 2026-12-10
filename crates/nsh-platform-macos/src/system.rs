@@ -36,6 +36,9 @@
 //! - right to left: the user's first preferred language;
 //! - reduce motion and VoiceOver: `NSWorkspace`'s accessibility settings,
 //!   live;
+//! - the accent color (`accentColor()`): `NSColor.controlAccentColor` drawn
+//!   in the light and the dark appearance, live
+//!   (`NSSystemColorsDidChangeNotification`);
 //! - whether the app is in use (`lifecycle()`): `background` while none of
 //!   it shows (hidden, or `NSApplication.occlusionState` without
 //!   `visible`: its windows minimized or covered), `active` while it is the
@@ -83,15 +86,15 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use block2::RcBlock;
+use block2::{RcBlock, StackBlock};
 use dispatch2::{
     _dispatch_source_type_memorypressure, DispatchObject, DispatchQoS, DispatchQueue,
     DispatchRetained, DispatchSource, GlobalQueueIdentifier, dispatch_function_t,
     dispatch_source_memorypressure_flags_t,
 };
 use nsh_core::{
-    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    ROOT_ID, geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Hsla, NodeId,
+    PayloadValue, ROOT_ID, Rgba, element::AdaptiveColor, geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -104,17 +107,19 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationDidBecomeActiveNotification, NSApplicationDidChangeOcclusionStateNotification,
+    NSAppearanceCustomization, NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidChangeOcclusionStateNotification,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationDidHideNotification,
     NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
     NSApplicationOcclusionState, NSAttributedStringAppKitDocumentFormats,
-    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep,
-    NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
+    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep, NSColor,
+    NSColorSpace, NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
     NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
     NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
+    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSSystemColorsDidChangeNotification,
+    NSTextField, NSView, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCalendar, NSCurrentLocaleDidChangeNotification, NSData,
@@ -216,6 +221,9 @@ struct System {
     /// `NSSystemTimeZoneDidChangeNotification` so appearance, window, and
     /// lifecycle updates do not re-query Foundation/ICU.
     locale_cache: Option<(Locale, LocaleSettings, bool)>,
+    /// The accent color's shades, read once until
+    /// `NSSystemColorsDidChangeNotification` clears them.
+    accent_cache: Option<Option<AdaptiveColor>>,
 }
 
 thread_local! {
@@ -312,6 +320,10 @@ fn install(mtm: MainThreadMarker) {
         SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
         system_changed();
     });
+    let colors_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().accent_cache = None);
+        system_changed();
+    });
     // SAFETY: immutable constants; the block is called on the main queue,
     // and the observers are kept (and never removed) while the thread runs.
     let observers = unsafe {
@@ -334,6 +346,13 @@ fn install(mtm: MainThreadMarker) {
                     Some(&queue),
                     &block,
                 ),
+            // The user chose another accent color (`accentColor()`).
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSSystemColorsDidChangeNotification),
+                None,
+                Some(&queue),
+                &colors_changed,
+            ),
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSCurrentLocaleDidChangeNotification),
                 None,
@@ -578,6 +597,40 @@ fn cached_locale() -> (Locale, LocaleSettings, bool) {
     cached
 }
 
+/// The user's accent color, in the shade AppKit draws it in the light and
+/// in the dark appearance (cached until the system's colors change).
+fn accent_color() -> Option<AdaptiveColor> {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().accent_cache) {
+        return cached;
+    }
+    let accent = NSColor::controlAccentColor();
+    let shade = |name: &NSAppearanceName| -> Option<Hsla> {
+        let appearance = NSAppearance::appearanceNamed(name)?;
+        let shade = Cell::new(None);
+        // A dynamic color resolves in the current drawing appearance.
+        appearance.performAsCurrentDrawingAppearance(&StackBlock::new(|| {
+            shade.set(
+                accent
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                    .map(|c| Rgba {
+                        r: c.redComponent() as f32,
+                        g: c.greenComponent() as f32,
+                        b: c.blueComponent() as f32,
+                        a: 1.0,
+                    }),
+            );
+        }));
+        shade.get().map(Hsla::from)
+    };
+    // SAFETY: immutable AppKit constants.
+    let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let accent = shade(light)
+        .zip(shade(dark))
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
+    SYSTEM.with(|s| s.borrow_mut().accent_cache = Some(accent));
+    accent
+}
+
 /// Writes the system's settings and the surface's own values into its
 /// environment, returning the resulting [`Lifecycle`].
 fn update(surface: &Surface) -> Lifecycle {
@@ -585,6 +638,7 @@ fn update(surface: &Surface) -> Lifecycle {
     let mut env: Environment = surface.environment.get();
     let (locale, settings, rtl) = cached_locale();
     env.color_scheme = color_scheme(surface);
+    env.accent_color = accent_color();
     env.locale = locale;
     env.locale_settings = settings;
     env.font_scale = 1.0;
