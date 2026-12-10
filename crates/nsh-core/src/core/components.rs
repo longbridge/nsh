@@ -1305,6 +1305,15 @@ pub(super) struct Components {
     /// Region hosts to clean before the next binding/event round. Several
     /// regions of one view can release nodes in the same patch batch.
     pub(super) released_hosts: FxHashSet<NodeId>,
+    /// JS child -> the host JS inserted it in: JS moves a node by
+    /// inserting it elsewhere (no `Remove` first), which the host must
+    /// hear as the child leaving it ([`Core::apply`]).
+    pub(super) js_child_hosts: FxHashMap<NodeId, NodeId>,
+    /// JS children that left a host placing them one by one
+    /// (`children_each`), detached then, whose element in the host's view
+    /// goes at its next render -> that host. Releasing that element leaves
+    /// the node where JS has put it since. Cleared after each commit.
+    pub(super) left_each: FxHashMap<NodeId, NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1591,6 +1600,8 @@ impl Default for Components {
             owners: FxHashMap::default(),
             release_generation: 0,
             released_hosts: FxHashSet::default(),
+            js_child_hosts: FxHashMap::default(),
+            left_each: FxHashMap::default(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -2701,6 +2712,12 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let (moved, at) = inst.js_children.insert_before(child, before);
+                // Back in the host it left: its element there stays its own.
+                if !self.components.left_each.is_empty()
+                    && self.components.left_each.get(&child) == Some(&parent)
+                {
+                    self.components.left_each.remove(&child);
+                }
                 if is_text {
                     inst.js_texts.insert(child, kind == Kind::RawText);
                 } else if moved {
@@ -2742,6 +2759,9 @@ impl<M: TextEngine> Core<M> {
                 let place = inst.children_at;
                 let empty = inst.js_children.is_empty();
                 if removed {
+                    if place == Placement::Each {
+                        self.components.left_each.insert(child, parent);
+                    }
                     self.mark_js_children_changed(parent);
                     if empty || place == Placement::Each {
                         self.components.mark(parent);
@@ -7166,9 +7186,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return;
             }
-            // A JS child leaves the wrapper being released.
+            // A JS child leaves the wrapper being released, unless it left
+            // the host before (detached then): JS may have put it in a
+            // view of its own since (#5306).
             Part::JsChild => {
-                self.detach_id(e.id);
+                if self.components.left_each.is_empty()
+                    || self.components.left_each.remove(&e.id).is_none()
+                {
+                    self.detach_id(e.id);
+                }
                 return;
             }
             Part::Raw => {

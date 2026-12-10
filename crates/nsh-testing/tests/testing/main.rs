@@ -862,3 +862,20 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 }
 
 mod drag;
+
+/// #5306: a child JS moves into a new view inside a `Button` leaves the
+/// button's own children.
+#[test]
+fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ReparentInButton.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
