@@ -4466,8 +4466,9 @@ pub enum Op {
     Draw {
         /// The canvas.
         id: NodeId,
-        /// The recorded operations.
-        drawing: Box<crate::canvas::Drawing>,
+        /// The recorded operations, shared with whoever recorded them: the
+        /// core keeps this drawing as it is, without copying it.
+        drawing: std::sync::Arc<crate::canvas::Drawing>,
     },
     /// Creates a detached element node.
     Create {

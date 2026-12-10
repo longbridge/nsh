@@ -3752,6 +3752,16 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op as is (also for the nodes components expand).
     fn apply_op(&mut self, op: Op) -> Result<(), ApplyError> {
+        // A drawing its canvas shows already (a component recording the
+        // same drawing again, an app drawing the same again) changes
+        // nothing, so nothing below runs for it.
+        let op = match op {
+            Op::Draw { id, drawing } => match self.changed_drawing(id, drawing) {
+                Some(drawing) => Op::Draw { id, drawing },
+                None => return Ok(()),
+            },
+            op => op,
+        };
         if !self.detached_parents.is_empty()
             && !matches!(
                 op,
@@ -3950,21 +3960,18 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::Animation(op));
                 Ok(())
             }
-            Op::Draw { id, mut drawing } => {
+            Op::Draw { id, drawing } => {
+                // Checked and compared by `Self::changed_drawing`.
                 let key = self.key(id)?;
                 if self.nodes[key as usize].kind != Kind::Canvas {
                     return Ok(());
                 }
-                self.check_canvas_images(&mut drawing);
                 let node = &mut self.nodes[key as usize];
                 let slots_changed = node
                     .rare()
                     .drawing
                     .as_ref()
                     .map_or(!drawing.slots.is_empty(), |d| d.slots != drawing.slots);
-                if node.rare().drawing.as_deref() == Some(&*drawing) {
-                    return Ok(());
-                }
                 // An empty drawing on a canvas that has drawn nothing shows
                 // nothing new (a component's canvas before its first layout).
                 if node.rare().drawing.is_none()
@@ -3999,7 +4006,7 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
                 let node = &mut self.nodes[key as usize];
-                node.set_rare(Some(Arc::from(drawing)), |r| &mut r.drawing);
+                node.set_rare(Some(drawing), |r| &mut r.drawing);
                 let flags = dirty::CANVAS
                     | if slots_changed { dirty::ANIMATION } else { 0 }
                     | if background_moved { dirty::VIEW } else { 0 };
@@ -6750,6 +6757,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// `drawing` for canvas `id` with its images checked
+    /// ([`Self::check_canvas_images_shared`]), or `None` when the canvas
+    /// shows it already. Compared once, and the whole drawing only when it
+    /// is not the very one the canvas keeps: `Drawing` holds floats, so
+    /// `Arc`'s `==` never takes that shortcut by itself. Anything but a
+    /// canvas's node is left to [`Op::Draw`]'s own handling.
+    fn changed_drawing(
+        &mut self,
+        id: NodeId,
+        mut drawing: Arc<crate::canvas::Drawing>,
+    ) -> Option<Arc<crate::canvas::Drawing>> {
+        let Ok(key) = self.key(id) else {
+            return Some(drawing);
+        };
+        if self.nodes[key as usize].kind != Kind::Canvas {
+            return Some(drawing);
+        }
+        self.check_canvas_images_shared(&mut drawing);
+        let shown = self.nodes[key as usize].rare().drawing.as_ref();
+        if shown.is_some_and(|d| Arc::ptr_eq(d, &drawing) || **d == *drawing) {
+            return None;
+        }
+        Some(drawing)
+    }
+
     /// The images `drawing` draws as the app may load them
     /// ([`crate::access::Access::media_url`] against [`Core::set_base_url`]'s
     /// URL and the `capabilities.fs.read` roots): one the check grants is
@@ -6760,46 +6792,77 @@ impl<M: TextEngine> Core<M> {
     /// drawing (`Op::Draw`); offscreen renders check the same way before
     /// the platform draws (`canvas_render.rs`).
     fn check_canvas_images(&mut self, drawing: &mut crate::canvas::Drawing) {
-        if self.access.is_unrestricted() {
-            return;
+        if let Some(answers) = self.canvas_image_answers(drawing) {
+            self.apply_canvas_image_answers(drawing, &answers);
         }
-        let access = self.access.clone();
-        let base = self.base_url.clone();
-        let files = self.media_files.clone();
-        let mut refused = Vec::new();
+    }
+
+    /// [`Self::check_canvas_images`] for a drawing shared with whoever
+    /// recorded it: copied only when the check changes an image of it.
+    fn check_canvas_images_shared(&mut self, drawing: &mut Arc<crate::canvas::Drawing>) {
+        if let Some(answers) = self.canvas_image_answers(drawing) {
+            self.apply_canvas_image_answers(Arc::make_mut(drawing), &answers);
+        }
+    }
+
+    /// What the check of [`Self::check_canvas_images`] answers for each
+    /// image `drawing` draws (granted as what URL, or refused); `None`
+    /// when it grants every one as written, so the drawing stays as it is.
+    fn canvas_image_answers(
+        &mut self,
+        drawing: &crate::canvas::Drawing,
+    ) -> Option<rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>>> {
+        if self.access.is_unrestricted() {
+            return None;
+        }
+        let base = self.base_url.as_deref();
         let checked = &mut self.canvas_images;
-        // Each file's answer for this drawing: a drawing names the same
+        // Each image's answer for this drawing: a drawing names the same
         // image many times (a game's map draws thousands of tiles from a
         // few sheets), and resolving a file is disk work, once per image.
-        let mut files_here: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
+        let mut answers: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
             rustc_hash::FxHashMap::default();
+        let mut changes = false;
+        for image in drawing.images() {
+            if answers.contains_key(&image.uri) {
+                continue;
+            }
+            let granted = match checked.get(&image.uri) {
+                Some(granted) => granted.clone(),
+                None => {
+                    let granted = self
+                        .access
+                        .media_url(&image.uri, base, Some(&self.media_files))
+                        .map(|url| match url {
+                            std::borrow::Cow::Owned(url) => Arc::from(url),
+                            std::borrow::Cow::Borrowed(_) => image.uri.clone(),
+                        });
+                    if crate::access::media_capability(&image.uri, base) == "network" {
+                        if checked.len() >= CANVAS_IMAGES {
+                            checked.clear();
+                        }
+                        checked.insert(image.uri.clone(), granted.clone());
+                    }
+                    granted
+                }
+            };
+            changes |= granted.as_ref() != Some(&image.uri);
+            answers.insert(image.uri.clone(), granted);
+        }
+        changes.then_some(answers)
+    }
+
+    /// Rewrites the images of `drawing` to what [`Self::canvas_image_answers`]
+    /// granted and drops the ones it refused, reporting those.
+    fn apply_canvas_image_answers(
+        &mut self,
+        drawing: &mut crate::canvas::Drawing,
+        answers: &rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>>,
+    ) {
+        let mut refused = Vec::new();
         drawing.ops.retain_mut(|op| match op {
             crate::canvas::CanvasOp::DrawImage { image, .. } => {
-                let granted = match checked
-                    .get(&image.uri)
-                    .or_else(|| files_here.get(&image.uri))
-                {
-                    Some(granted) => granted.clone(),
-                    None => {
-                        let granted = access
-                            .media_url(&image.uri, base.as_deref(), Some(&files))
-                            .map(|url| match url {
-                                std::borrow::Cow::Owned(url) => Arc::from(url),
-                                std::borrow::Cow::Borrowed(_) => image.uri.clone(),
-                            });
-                        if crate::access::media_capability(&image.uri, base.as_deref()) == "network"
-                        {
-                            if checked.len() >= CANVAS_IMAGES {
-                                checked.clear();
-                            }
-                            checked.insert(image.uri.clone(), granted.clone());
-                        } else {
-                            files_here.insert(image.uri.clone(), granted.clone());
-                        }
-                        granted
-                    }
-                };
-                match granted {
+                match answers.get(&image.uri).cloned().flatten() {
                     Some(url) => {
                         image.uri = url;
                         true
