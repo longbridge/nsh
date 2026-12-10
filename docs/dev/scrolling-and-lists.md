@@ -101,7 +101,7 @@
   `footer` / `empty` / `separator` (a component, called once and untracked, or an element; a signal or memo, as `<If>` and `<Each>` are, is the slot's insert's to track: `slot` in `nsh-js` `list.rs`, `web/browser/list.js`), `contentStyle`
   (padding and gaps, numbers; `alignItems`: `stretch` (default), `flex-start`, `center` or `flex-end` on the cross axis) /
   `contentClass` (`p-*`, `gap-*`, `items-start` / `items-center` / `items-end` / `items-stretch`), `initialScrollAtEnd` (opens at the end before the first frame, keeps it while rows measure, and takes precedence over `initialScrollIndex`; short content stays at the top), `initialScrollIndex`, `onLoadMore` + `loadMoreThreshold`,
-  `onLoadMoreAtStart` + `loadMoreAtStartThreshold` (below), `onPrefetch` + `prefetchLookahead` (below), `onViewableItemsChange` +
+  `onLoadMoreAtStart` + `loadMoreAtStartThreshold` (below), `onPrefetch` (below), `onViewableItemsChange` +
   `viewabilityConfig` (`itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
@@ -133,7 +133,7 @@
   and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
   top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Prefetch** (`ListState::prefetch`, raised by the core for lists that listen): after a window update, the
-  `prefetchLookahead` rows (default 6) just past the render window in the direction of travel (the sign of
+  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (the sign of
   `ListState::lead`; towards the end until the user scrolls back) less the rows the last lookahead held, as
   `onPrefetch({ first, last })` item ranges, at most two (a lookahead grown on both sides). The list keeps only the
   last lookahead and the count it was taken at: an idle list reports nothing, a row that leaves and comes back is

@@ -127,18 +127,6 @@ pub struct SheetProps {
     pub backdrop_style: Prop<Style>,
     /// What screen readers call the sheet, a dialog: its title.
     pub accessibility_label: Prop<Option<SharedString>>,
-    /// Modal (default true): a backdrop covers the rest of the screen,
-    /// screen readers keep to the sheet and the keyboard focus goes round
-    /// its panel. With `false` it is an accessory panel (an inspector over
-    /// a map or a canvas): no backdrop (`backdropClass`, `backdropStyle`
-    /// and `closeOnBackdropPress` go unused), what is behind it still takes
-    /// presses, scrolls and the keyboard focus, and screen readers reach
-    /// both; opening it moves no focus (`autoFocus` goes unused). It still
-    /// slides, drags between its `detents` and swipes closed, and Escape
-    /// and the Android back button still close it. Read when it opens: a
-    /// change while it shows takes effect the next time.
-    #[prop(default = true)]
-    pub modal: Prop<bool>,
     /// The content, made on each opening.
     #[prop(lazy)]
     pub children: Prop<Children>,
@@ -240,9 +228,7 @@ fn action(name: &str) -> AccessibilityActionDef {
 /// keyboard focus goes to the first control in its panel on the desktops
 /// and the web (unless `autoFocus` is false), Tab goes round its stops
 /// (where the keyboard moves between views), and the focus goes back where
-/// it was as it goes. With `modal={false}` it is a non-modal dialog
-/// instead: the panel alone, in the overlays of the root view it is in,
-/// over a screen that stays interactive.
+/// it was as it goes.
 #[component]
 pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
@@ -298,28 +284,23 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
         // which, and makes them again.
         let layers = move |translate: AnimatedNode,
                            fade: AnimatedNode,
-                           footer_stop: Option<AnimatedValue>,
-                           modal: bool| {
-            // A non-modal sheet has none: what is behind it keeps its
-            // presses.
-            let backdrop = modal.then(|| {
-                overlay()
-                    .inset_0()
-                    .bind_opacity(&fade)
-                    // The pointer's alone: no stop of Tab, and nothing for
-                    // assistive technologies (an unnamed button), which close
-                    // the sheet with Escape, a swipe or its own controls.
-                    .focusable(false)
-                    .accessibility_elements_hidden(true)
-                    .app_class(props.backdrop_class)
-                    .inline_style(props.backdrop_style)
-                    .on_press(move || {
-                        cx.emit(SheetEvent::Cancel);
-                        if props.close_on_backdrop_press.get_untracked() {
-                            change(false, OpenChangeReason::BackdropPress);
-                        }
-                    })
-            });
+                           footer_stop: Option<AnimatedValue>| {
+            let backdrop = overlay()
+                .inset_0()
+                .bind_opacity(&fade)
+                // The pointer's alone: no stop of Tab, and nothing for
+                // assistive technologies (an unnamed button), which close
+                // the sheet with Escape, a swipe or its own controls.
+                .focusable(false)
+                .accessibility_elements_hidden(true)
+                .app_class(props.backdrop_class)
+                .inline_style(props.backdrop_style)
+                .on_press(move || {
+                    cx.emit(SheetEvent::Cancel);
+                    if props.close_on_backdrop_press.get_untracked() {
+                        change(false, OpenChangeReason::BackdropPress);
+                    }
+                });
             let mut panel = overlay()
                 // What reaches the bottom of the screen ends above the
                 // keyboard. A bottom sheet the keyboard lifts stays below the
@@ -438,43 +419,19 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 panel = panel
                     .sheet_scroll_handoff(move || detents.heights.with(|h| has_movable_detents(h)));
             }
-            if !modal {
-                // No dialog around it hears Escape and back: the panel
-                // does, as the top overlay listening, and names itself
-                // for screen readers as a dialog that is not modal.
-                panel = panel
-                    .role(AccessibilityRole::Dialog)
-                    .optional_label(props.accessibility_label)
-                    .on_cancel(move || {
-                        cx.emit(SheetEvent::Cancel);
-                        if props.close_on_escape.get_untracked() {
-                            change(false, OpenChangeReason::Cancel);
-                        }
-                    });
-            }
             // These bindings change in place when the permission changes;
             // children and scroll positions keep their state.
             panel = panel.bind_translate_y(&translate);
-            backdrop
-                .map(IntoElement::into_element)
-                .into_iter()
-                .chain([panel.into_element()])
-                .collect::<Vec<_>>()
+            vec![backdrop.into_element(), panel.into_element()]
         };
-        let layers = move |modal: bool| {
-            when(
-                move || detents.active(),
-                move || {
-                    let (translate, fade, footer_stop) =
-                        detents.graph(height, swipe_enabled, swipe);
-                    layers(translate, fade, Some(footer_stop), modal)
-                },
-            )
-            .otherwise(move || layers(dragged_y, dragged_fade, None, modal))
-        };
-        if !props.modal.get_untracked() {
-            return vec![layers(false).into_element()];
-        }
+        let layers = when(
+            move || detents.active(),
+            move || {
+                let (translate, fade, footer_stop) = detents.graph(height, swipe_enabled, swipe);
+                layers(translate, fade, Some(footer_stop))
+            },
+        )
+        .otherwise(move || layers(dragged_y, dragged_fade, None));
         // A dialog's modal root around both, with no motion or closing of
         // its own: the sheet's are `SheetMotion`'s and its props'. It keeps
         // screen readers and the keyboard focus to the sheet as a dialog
@@ -498,7 +455,7 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                         change(false, OpenChangeReason::Cancel);
                     }
                 })
-                .child(layers(true))
+                .child(layers)
                 .into_element(),
         ]
     })

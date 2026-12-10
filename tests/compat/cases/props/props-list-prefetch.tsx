@@ -1,7 +1,7 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `List`'s
-// `onPrefetch` reports the `prefetchLookahead` rows past the rows it
-// renders, in the direction it scrolls: as it opens, and again for the
-// rows that come into the lookahead as it scrolls down, each once.
+// `onPrefetch` reports the six rows past the rows it renders, in the
+// direction it scrolls: as it opens, and again for the rows that come into
+// the lookahead as it scrolls down, each once.
 import { List, Text, View, signal } from "nsh";
 
 export default function App() {
@@ -16,7 +16,6 @@ export default function App() {
         each={items}
         estimatedItemSize={40}
         style={{ height: 200 }}
-        prefetchLookahead={3}
         onPrefetch={(e) => {
           seen.set(`${e.first}-${e.last}`);
           reports.set(reports() + 1);

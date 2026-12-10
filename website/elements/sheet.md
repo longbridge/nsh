@@ -168,22 +168,12 @@ selects and date pickers that a phone shows as sheets keep their own limit, and 
 
 ## Screen readers and keyboard focus
 
-A sheet is a modal dialog on every platform, as a [Dialog](./dialog.md) is, unless it is
-[non-modal](#non-modal-sheets). Screen readers hear it as a dialog named
+A sheet is a modal dialog on every platform, as a [Dialog](./dialog.md) is. Screen readers hear it as a dialog named
 by `accessibilityLabel` (give it the sheet's title) and keep to it while it shows. On the desktops and the web, the
 keyboard focus goes to the first enabled control in its panel as it opens, Tab goes round the stops in its panel, and
 the focus goes back where it was as it closes. To start with the focus on another control, give a field `autoFocus` or
 focus it in `onOpen`. With `autoFocus={false}` no control has the focus until Tab moves it into the panel, as with
 a [Dialog](./dialog.md#keyboard-focus).
-
-## Non-modal sheets
-
-With `modal={false}` a sheet is an accessory panel, such as an inspector over a map or a canvas: it has no backdrop, and
-the screen behind it keeps taking presses, scrolls and the keyboard focus while it shows. Screen readers hear a dialog
-named by `accessibilityLabel` and reach both the sheet and the screen behind it; opening it moves no focus. It still
-slides in and out, drags between its `detents` and swipes closed, and Escape and the Android back button still close
-it. `backdropClass`, `backdropStyle`, `closeOnBackdropPress` and `autoFocus` go unused. The value is read as the
-sheet opens.
 
 ## Native sheets
 
@@ -213,7 +203,6 @@ on iOS), use a [Dialog](./dialog.md) with `presentation="pageSheet"`.
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the panel. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the backdrop, such as a translucent color. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the dialog: the sheet's title. |
-| `modal` | `.modal(..)` | `boolean` | `true` | With `false`, an accessory panel: no backdrop, and the screen behind it stays interactive (above). |
 | `children` | `.child(..)` | `JSX.Element` | none | The content. |
 
 ## Events

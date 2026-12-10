@@ -8153,14 +8153,6 @@ impl<M: TextEngine> Core<M> {
                     list.start_threshold = threshold.max(0.0);
                 }
             }
-            Prop::PrefetchLookahead(rows) => {
-                if let Some(list) = node.list.as_mut()
-                    && list.prefetch_lookahead != rows
-                {
-                    list.prefetch_lookahead = rows;
-                    list.dirty = true;
-                }
-            }
             Prop::CellIndex(index) => {
                 let parent = node.parent;
                 if let Some(list) = self

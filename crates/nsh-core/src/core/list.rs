@@ -401,7 +401,7 @@ const LEAD_DECAY: f32 = 0.75;
 const END_THRESHOLD: f32 = 1.0;
 /// Default `loadMoreAtStartThreshold`, in viewports.
 const START_THRESHOLD: f32 = 1.0;
-/// Default `prefetchLookahead`, in rows.
+/// How many rows past the render window `onPrefetch` reports.
 const PREFETCH_LOOKAHEAD: u32 = 6;
 /// With `maintainVisibleContentPosition={{ animated }}`: how far the end
 /// must move away at once, in viewports, for the list to animate there
@@ -734,13 +734,10 @@ pub(super) struct ListState {
     pub(super) revealing: bool,
     /// `loadMoreAtStartThreshold`, in viewports.
     pub(super) start_threshold: f32,
-    /// `prefetchLookahead`: how many rows past the render window
-    /// `onPrefetch` reports, in the direction of travel.
-    pub(super) prefetch_lookahead: u32,
-    /// The lookahead `onPrefetch` last covered (items `first..=last`), and
-    /// the count it was taken at: a change of the items starts over.
+    /// The lookahead `onPrefetch` last covered (items `first..=last`); `None`
+    /// after a change of the items that moves or replaces rows, which starts
+    /// over.
     prefetched: Option<(u32, u32)>,
-    prefetched_count: u32,
     /// Main-axis offset the list's window is at, in content coordinates:
     /// the platform's reports, the jumps the core sent at once, and the
     /// targets its pending scrolls replay over reports that predate them.
@@ -866,9 +863,7 @@ impl ListState {
             end_threshold: END_THRESHOLD,
             revealing: false,
             start_threshold: START_THRESHOLD,
-            prefetch_lookahead: PREFETCH_LOOKAHEAD,
             prefetched: None,
-            prefetched_count: 0,
             offset: 0.0,
             viewport: 0.0,
             inset: (0.0, 0.0),
@@ -1016,6 +1011,11 @@ impl ListState {
             .map(|(index, from_top)| (index - removed + inserted, from_top));
         let natural_before = self.natural_offset();
         let old_count = self.count;
+        // Rows replaced or moved: the lookahead starts over. A pure append
+        // leaves the rows it named where they were.
+        if removed != 0 || at != old_count {
+            self.prefetched = None;
+        }
         self.count = self.count - removed + inserted;
         if !self.sizes.items.is_empty() {
             if at == 0 && removed == old_count {
@@ -1084,6 +1084,7 @@ impl ListState {
             return;
         }
         self.items_changed = true;
+        self.prefetched = None;
         self.pin = None;
         self.reorder_sparse(diff);
     }
@@ -1966,6 +1967,10 @@ impl ListState {
                 s.placed = None;
             }
         }
+        if count < old {
+            // Rows past the new end went: the lookahead starts over.
+            self.prefetched = None;
+        }
         if count < old && !self.sizes.items.is_empty() {
             self.sizes.items.split_off(&count);
             self.sizes.row_deltas.truncate(self.row_count());
@@ -2013,6 +2018,8 @@ impl ListState {
             self.columns = columns;
             // Cells change width: their sizes are measured again.
             self.sizes.clear();
+            // Items regroup into other rows: the lookahead starts over.
+            self.prefetched = None;
             self.cells_cross = f32::NAN;
             self.dirty = true;
             if let Some((index, from_top)) = anchor {
@@ -2880,18 +2887,16 @@ impl ListState {
     }
 
     /// The items `onPrefetch` reports after a window update: the
-    /// `prefetch_lookahead` rows just past the render window in the
+    /// [`PREFETCH_LOOKAHEAD`] rows just past the render window in the
     /// direction of travel (towards the end until the user scrolls back),
     /// less those the lookahead of the report before already held, as
     /// items `first..=last`. Two ranges when the lookahead grew on both
     /// sides of the last one; none while it stays (an idle list reports
-    /// nothing), at an end, or with a lookahead of 0. A change of the
-    /// items starts over: indices may name other items now.
+    /// nothing) or at an end. A change of the items starts over, as indices
+    /// may name other items now; rows added at the end do not.
     pub(super) fn prefetch(&mut self) -> [Option<(u32, u32)>; 2] {
         let lookahead = self.lookahead();
-        let before = std::mem::replace(&mut self.prefetched, lookahead)
-            .filter(|_| self.prefetched_count == self.count);
-        self.prefetched_count = self.count;
+        let before = std::mem::replace(&mut self.prefetched, lookahead);
         let Some((first, last)) = lookahead else {
             return [None, None];
         };
@@ -2906,14 +2911,14 @@ impl ListState {
 
     /// The rows `onPrefetch` looks ahead to now, as items (`prefetch`).
     fn lookahead(&self) -> Option<(u32, u32)> {
-        if self.count == 0 || self.viewport <= 0.0 || self.prefetch_lookahead == 0 {
+        if self.count == 0 || self.viewport <= 0.0 {
             return None;
         }
         let (start, end) = self.item_window(self.natural_offset());
         let (first, last) = self.items_in(start, end)?;
         let (first_row, last_row) = (self.row_of(first), self.row_of(last));
         let rows = self.row_of(self.count - 1) + 1;
-        let ahead = self.prefetch_lookahead;
+        let ahead = PREFETCH_LOOKAHEAD;
         let (from, to) = if self.lead < 0.0 {
             (first_row > 0).then(|| (first_row.saturating_sub(ahead), first_row - 1))?
         } else {
@@ -3910,16 +3915,22 @@ mod tests {
         l.update_window(&mut binds);
         let (first, _) = window(&l);
         assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
-        // In whole rows of columns, and none with a lookahead of 0.
+        // Rows replaced at the start: the lookahead is reported again, from the
+        // window after the update, still in the direction of travel (back).
+        l.splice(0, 5, 5);
+        l.update_window(&mut binds);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // Rows appended at the end: nothing; the lookahead holds.
+        l.splice(l.count, 0, 10);
+        l.update_window(&mut binds);
+        assert_eq!(reported(&mut l), []);
+        // In whole rows of columns.
         let mut l = list(200, 50.0, 400.0);
         l.set_columns(3);
         l.update_window(&mut binds);
         let (_, last) = window(&l);
         assert_eq!(reported(&mut l), [(last + 1, last + 18)]);
-        l.prefetch_lookahead = 0;
-        l.reported(500.0, 0);
-        l.update_window(&mut binds);
-        assert_eq!(reported(&mut l), []);
     }
 
     #[test]

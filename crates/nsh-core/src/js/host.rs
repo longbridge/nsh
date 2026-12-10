@@ -1021,7 +1021,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Prefetch,
         on::LIST,
         "(e: { first: number; last: number }) => void",
-        "Rows came within `prefetchLookahead` rows past the rows the list renders, in the direction it scrolls: items `first` to `last` (inclusive) are next, so warm their images or parse their text now. Each row once as it enters; one that leaves and comes back is reported again.",
+        "Rows came within a few rows past those the list renders, in the direction it scrolls: items `first` to `last` (inclusive) are next, so warm their images or parse their text now. Each row once as it enters; one that leaves and comes back is reported again.",
     ),
     (
         EventKind::LoadMoreAtStart,

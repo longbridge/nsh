@@ -38,7 +38,6 @@ pub mod dock;
 pub mod editor;
 #[cfg(feature = "emoji-picker")]
 mod emoji_picker;
-mod form;
 mod hover_card;
 mod keys;
 mod link;
@@ -184,15 +183,6 @@ pub use crate::{
         DateRangePreset, DateTime, PickedDate, date_picker,
     },
     dock::{DockArea, DockAreaElement, DockAreaEvent, DockAreaProps, dock_area},
-    form::{
-        Field, FieldControl, FieldControlElement, FieldControlProps, FieldDescription,
-        FieldDescriptionElement, FieldDescriptionProps, FieldElement, FieldError,
-        FieldErrorElement, FieldErrorProps, FieldLabel, FieldLabelElement, FieldLabelProps,
-        FieldProps, Fieldset, FieldsetElement, FieldsetProps, Form, FormApi, FormElement,
-        FormEvent, FormProps, FormSubmit, FormSubmitElement, FormSubmitProps, ValidationMode,
-        field, field_control, field_description, field_error, field_label, fieldset, form,
-        form_submit,
-    },
     hover_card::{HoverCard, HoverCardElement, HoverCardEvent, HoverCardProps, hover_card},
     link::{Link, LinkElement, LinkEvent, LinkOpenWith, LinkProps, link},
     menu::{
@@ -532,19 +522,9 @@ pub mod parts {
         registry.register::<Tree>();
     }
 
-    /// `NumberInput`, `OtpInput`, and `Form` with its fields.
+    /// `NumberInput` and `OtpInput`.
     pub fn fields(registry: &mut Registry) {
-        registry
-            .register::<NumberInput>()
-            .register::<OtpInput>()
-            .register::<crate::Form>()
-            .register::<crate::FormSubmit>()
-            .register::<crate::Field>()
-            .register::<crate::FieldControl>()
-            .register::<crate::FieldDescription>()
-            .register::<crate::FieldError>()
-            .register::<crate::FieldLabel>()
-            .register::<crate::Fieldset>();
+        registry.register::<NumberInput>().register::<OtpInput>();
     }
 
     /// `TextView`: Markdown and HTML documents.
@@ -709,14 +689,6 @@ mod tests {
                 "DockArea",
                 "Editor",
                 "EmojiPicker",
-                "Field",
-                "FieldControl",
-                "FieldDescription",
-                "FieldError",
-                "FieldLabel",
-                "Fieldset",
-                "Form",
-                "FormSubmit",
                 "HoverCard",
                 "Link",
                 "Menu",
@@ -901,14 +873,6 @@ pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("CarouselPrevious", "carousel"),
     ("Tree", "tree"),
     ("NumberInput", "fields"),
-    ("Field", "fields"),
-    ("FieldControl", "fields"),
-    ("FieldDescription", "fields"),
-    ("FieldError", "fields"),
-    ("FieldLabel", "fields"),
-    ("Fieldset", "fields"),
-    ("Form", "fields"),
-    ("FormSubmit", "fields"),
     ("OtpInput", "fields"),
     ("TextView", "text_view"),
     #[cfg(feature = "editor")]

@@ -155,13 +155,7 @@ const detent = signal<SheetDetent>("medium");
 
 ## 读屏与键盘焦点
 
-与 [Dialog](./dialog.md) 一样，Sheet 在每个平台上都是模态对话框（[非模态 sheet](#non-modal-sheets) 除外）。读屏软件把它当作对话框，用 `accessibilityLabel`（填 sheet 的标题）为它命名，它显示期间读屏只在它里面移动。在桌面平台和 Web 上，它打开时键盘焦点移到面板里第一个可用的控件，Tab 在面板里的各个焦点停靠点之间循环，关闭时焦点回到原来的位置。要让焦点先落在别的控件上，给输入框设 `autoFocus`，或在 `onOpen` 中聚焦它。设 `autoFocus={false}` 时，用户按 Tab 之前面板里没有控件获得焦点，与 [Dialog](./dialog.md#键盘焦点) 相同。
-
-<a id="non-modal-sheets"></a>
-
-## 非模态 sheet
-
-设 `modal={false}` 时，sheet 是一个附属面板，比如地图或画布上的检查器：它没有背景层，显示期间它背后的屏幕仍然接收点按、滚动和键盘焦点。读屏软件把它当作以 `accessibilityLabel` 命名的对话框，既能到达 sheet，也能到达它背后的屏幕；打开它不会移动焦点。它仍然滑入滑出、在 `detents` 之间拖动、滑动关闭，Escape 和 Android 返回键仍然会关闭它。`backdropClass`、`backdropStyle`、`closeOnBackdropPress` 和 `autoFocus` 不再起作用。这个值在 sheet 打开时读取。
+与 [Dialog](./dialog.md) 一样，Sheet 在每个平台上都是模态对话框。读屏软件把它当作对话框，用 `accessibilityLabel`（填 sheet 的标题）为它命名，它显示期间读屏只在它里面移动。在桌面平台和 Web 上，它打开时键盘焦点移到面板里第一个可用的控件，Tab 在面板里的各个焦点停靠点之间循环，关闭时焦点回到原来的位置。要让焦点先落在别的控件上，给输入框设 `autoFocus`，或在 `onOpen` 中聚焦它。设 `autoFocus={false}` 时，用户按 Tab 之前面板里没有控件获得焦点，与 [Dialog](./dialog.md#键盘焦点) 相同。
 
 <a id="native-sheets"></a>
 
@@ -194,7 +188,6 @@ Sheet 由 NSH 在应用的窗口中绘制，样式由应用决定。要使用平
 | `popupClass`、`popupStyle` | `popup_class`、`popup_style` | `string`、`StyleProp<ViewStyle>` | 无 | 面板的外观。 |
 | `backdropClass`、`backdropStyle` | `backdrop_class`、`backdrop_style` | `string`、`StyleProp<ViewStyle>` | 无 | 背景层的外观，比如半透明的颜色。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 读屏软件对这个对话框的称呼：sheet 的标题。 |
-| `modal` | `.modal(..)` | `boolean` | `true` | 设为 `false` 时是附属面板：没有背景层，背后的屏幕保持可交互（见上文）。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容。 |
 
 <a id="events"></a>

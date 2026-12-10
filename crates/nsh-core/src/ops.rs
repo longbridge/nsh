@@ -284,7 +284,7 @@ events! {
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
     Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
-    Prefetch = "onPrefetch": "Rows of a list came within `prefetchLookahead` rows past its render window, in the direction of travel (payload: `first`, `last`, the items newly in that lookahead; raised by the core).",
+    Prefetch = "onPrefetch": "Rows of a list came within a few rows past its render window, in the direction of travel (payload: `first`, `last`, the items newly in that lookahead; raised by the core).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -3854,9 +3854,6 @@ pub enum Prop {
     /// How close to the start `onLoadMoreAtStart` fires, in viewports.
     #[prop(js = "loadMoreAtStartThreshold", default = 1.0, internal)]
     LoadMoreAtStartThreshold(f32),
-    /// How many rows past the render window `onPrefetch` reports.
-    #[prop(js = "prefetchLookahead", default = 6, internal)]
-    PrefetchLookahead(u32),
     /// The item index a list cell now renders (set by the runtime after
     /// each bind, in the same batch as the cell's new content).
     #[prop(js = "cellIndex", internal)]

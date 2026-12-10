@@ -124,7 +124,6 @@ touches and UI tests meet each row once.
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | The start is near, after the user or a scroll command moved the list: load what comes before the first item. |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(viewports)` | `number` | `1` | How close to the start (in viewports) `onLoadMoreAtStart` fires. |
 | `onPrefetch` | `.on_prefetch(..)` | `(e: { first: number; last: number }) => void` | | Items `first` to `last` come next, past the rows the list renders in the direction it scrolls: warm their images (`Image.prefetch`) or prepare their text now. |
-| `prefetchLookahead` | `.prefetch_lookahead(rows)` | `number` | `6` | How many rows past the rendered ones `onPrefetch` reports; `0` reports none. |
 | `onViewableItemsChange` | `.on_viewable_items_change(..)` | `(info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void` | | Items became viewable or stopped being viewable. |
 | `viewabilityConfig` | `.viewability(..)`, `.minimum_view_time(..)` | `ViewabilityConfig` | | When items count as viewable (below). |
 | `refreshing` | `.refreshing(..)` | `boolean` | | The pull-to-refresh spinner shows. |
@@ -169,7 +168,7 @@ viewable rows, `changed()` the rows that came or went.
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | Scrolling came to rest. |
 | `onLoadMore` | `.on_load_more` | none | Within `loadMoreThreshold` viewports of the end. |
 | `onLoadMoreAtStart` | `.on_load_more_at_start` | none | Within `loadMoreAtStartThreshold` viewports of the start, once per approach after a scroll. |
-| `onPrefetch` | `.on_prefetch` | `{ first, last }` (`RangeInclusive<usize>`) | Rows came within `prefetchLookahead` rows past the rendered ones, in the direction of travel (towards the end as the list opens). Each row once as it enters; one that leaves and comes back is reported again, and a change of the items starts over. An idle list reports nothing. |
+| `onPrefetch` | `.on_prefetch` | `{ first, last }` (`RangeInclusive<usize>`) | Rows came within a few rows past the rendered ones, in the direction of travel (towards the end as the list opens). Each row once as it enters; one that leaves and comes back is reported again, and a change of the items starts over. An idle list reports nothing. |
 | `onViewableItemsChange` | `.on_viewable_items_change` | `{ viewableItems, changed }` (`ViewableItems`) | Viewability changed. |
 | `onRefresh` | `.on_refresh` | none | Pulled to refresh. |
 

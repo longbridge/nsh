@@ -1391,7 +1391,7 @@ function App() {
   return (
     <View style={{ flex: 1 }}>
       <Text>{`prefetch ${seen()}`}</Text>
-      <List each={rows} estimatedItemSize={50} style={{ flex: 1 }} prefetchLookahead={4}
+      <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}
             onPrefetch={(e) => seen.set(`${e.first}-${e.last}`)}>
         {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
       </List>
@@ -1416,11 +1416,11 @@ mount(App);
         .filter(|i| shown.contains(&format!("row {i}")))
         .max()
         .expect("rows rendered");
-    // The four rows past the last rendered one, before they render.
+    // The six rows past the last rendered one, before they render.
     let opened = label(&batches).expect("onPrefetch ran as the list opened");
     assert_eq!(
         opened,
-        format!("prefetch {}-{}", rendered + 1, rendered + 4)
+        format!("prefetch {}-{}", rendered + 1, rendered + 6)
     );
     assert!(!shown.contains(&format!("row {}", rendered + 1)));
     let list = batches
@@ -1447,6 +1447,6 @@ mount(App);
         .unwrap()
         .parse()
         .unwrap();
-    assert!(first > rendered + 4, "{next}");
+    assert!(first > rendered + 6, "{next}");
     let _ = std::fs::remove_dir_all(&dir);
 }
