@@ -838,9 +838,16 @@ fn http_origin(url: &str) -> Option<String> {
     }
 }
 
-/// `url` as an absolute URL, relative ones next to `base`.
+/// `url` as an absolute URL, relative ones next to `base` (an absolute path
+/// on `base`'s origin).
 fn resolve(base: &str, url: &str) -> String {
-    if url.contains("://") {
+    // Only a scheme before `://` makes a URL absolute, not one in its query.
+    if url.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    }) {
         return url.to_owned();
     }
     let path_end = base.find(['?', '#']).unwrap_or(base.len());
@@ -848,7 +855,14 @@ fn resolve(base: &str, url: &str) -> String {
     if let Some((_, rest)) = base.split_once("://")
         && !rest.contains('/')
     {
-        return format!("{base}/{url}");
+        return format!("{base}/{}", url.trim_start_matches('/'));
+    }
+    if url.starts_with('/')
+        && !url.starts_with("//")
+        && let Some((scheme, rest)) = base.split_once("://")
+    {
+        let origin_end = rest.find('/').unwrap_or(rest.len());
+        return format!("{scheme}://{}{url}", &rest[..origin_end]);
     }
     match base.rfind('/') {
         Some(slash) => format!("{}{url}", &base[..=slash]),
@@ -1630,6 +1644,30 @@ mod tests {
             feed.check_package(&newer, Some(signature.as_bytes()), 5, "0.5.0")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn relative_urls_resolve_against_the_manifest() {
+        let base = "https://example.com/app/latest.json?x=1";
+        assert_eq!(resolve(base, "app.tar"), "https://example.com/app/app.tar");
+        assert_eq!(
+            resolve(base, "https://cdn.example.com/a.tar"),
+            "https://cdn.example.com/a.tar"
+        );
+        // An absolute path keeps the manifest's origin only.
+        assert_eq!(
+            resolve(base, "/dl/app.tar"),
+            "https://example.com/dl/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com", "/dl/app.tar"),
+            "https://example.com/dl/app.tar"
+        );
+        // A `://` in the query does not make a relative URL absolute.
+        assert_eq!(
+            resolve(base, "app.tar?from=https://mirror.example.com/a"),
+            "https://example.com/app/app.tar?from=https://mirror.example.com/a"
         );
     }
 
