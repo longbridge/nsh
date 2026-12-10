@@ -705,7 +705,10 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
 - **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
   200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
   cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
-  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. NSH draws no header: a
+  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. A back whose `popstate`
+  says the browser showed its own motion (`hasUAVisualTransition`: iOS Safari's edge swipe) takes the page away at
+  once (`browserMoved`), since a slide of the player's would move the page under it, already in place, again. NSH
+  draws no header: a
   page's `header` (the app's view, which the core places at its top, full width, with the content below it) is
   appended to the page above its content (`placeHeader`, class `nsh-page-header`), and the page's content insets
   drop the safe area's top while it has one (`screenInsets`).

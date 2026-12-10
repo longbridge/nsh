@@ -558,17 +558,16 @@ impl Decor {
         }
         // A text view with odd corners is masked even when it does not clip.
         let masks = shared.is_none() && (clips || kind == Kind::Text);
-        // Text and canvas views clip their drawing to their bounds (as
-        // UIKit's `drawRect:` does): AppKit otherwise backs what such a
-        // view could draw outside them, up to what its ancestors show, and
-        // draws it again whenever that changes: every text in a scroll
-        // view on every scroll step. Not with a shadow or anything drawn
-        // outside, which the mask would cut.
-        let contained = kind == Kind::Text
-            && !crate::visual::draws_outside(style)
-            && crate::visual::drop_shadow(style).is_none();
+        // A text that does not clip leaves its layer unclipped: it draws in
+        // a content layer of its own no larger than what it shows (`view.rs`
+        // `desired_content_bounds`, past its box only for a `nowrap` line,
+        // which shows there as a leaf text's does). Every clipping layer is
+        // a scissor rectangle of the window server's render pass: a dense
+        // table of interactive text cells on a large display made over a
+        // thousand, past what the GPU allows, and the window flashed
+        // (#5335).
         if let Some(cl) = clip_layer {
-            cl.setMasksToBounds((clips && shared.is_some()) || (contained && container.is_none()));
+            cl.setMasksToBounds(clips && shared.is_some());
             let mask = if masks {
                 Some(shape_mask(&mut self.mask, local, radii))
             } else {

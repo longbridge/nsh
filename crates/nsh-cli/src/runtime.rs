@@ -222,12 +222,14 @@ pub(crate) fn cli_exe() -> std::io::Result<PathBuf> {
 
 /// The Android runtime directory (`classes.dex`, `lib/<abi>/libnsh.so`),
 /// with development support or not; a Rust app's library is built for
-/// `abis` (empty: every ABI of the prebuilt runtime).
-pub(crate) fn android(dev: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
+/// `abis` (empty: every ABI of the prebuilt runtime). `development`: for a
+/// session that rebuilds it on every change, whose library is no release
+/// runner.
+pub(crate) fn android(dev: bool, development: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
     let prebuilt = prebuilt_android(dev)?;
     match crate::rust_app::current() {
         // The app's own library with the prebuilt Java runtime.
-        Some(app) => app.android(&prebuilt, dev, abis),
+        Some(app) => app.android(&prebuilt, dev, development, abis),
         None => Ok(prebuilt),
     }
 }
