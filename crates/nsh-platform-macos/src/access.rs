@@ -1030,7 +1030,7 @@ pub(crate) fn announce(element: &NSView, text: &str, priority: NSAccessibilityPr
 /// Brings what AppKit knows of the view up to date; true if its label
 /// changed.
 fn update(view: &NshView) -> bool {
-    let (spec, old, live) = {
+    let (spec, old, live, previous) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
@@ -1053,14 +1053,14 @@ fn update(view: &NshView) -> bool {
         }
         let live_region = a.live_region;
         let old = s.access.as_deref_mut().and_then(|acc| acc.spec.take());
-        (spec, old, live_region)
+        let previous = s.access().map(|acc| acc.ax.clone());
+        (spec, old, live_region, previous)
     };
-    let written = {
-        let s = view.state();
-        let default_ax = AxState::default();
-        let previous = s.access().map_or(&default_ax, |acc| &acc.ax);
-        apply(view.ns(), &spec, previous)
-    };
+    // Release `view`'s state borrow before mutating AppKit accessibility
+    // properties: active accessibility clients can query `ViewObj` methods
+    // synchronously from inside AppKit's setters and notifications.
+    let default_ax = AxState::default();
+    let written = apply(view.ns(), &spec, previous.as_ref().unwrap_or(&default_ax));
     view.state_mut().access_mut().ax = written;
     let appeared = appears(old.as_deref(), &spec);
     if spec.role == Ax::Alert {
@@ -2096,5 +2096,39 @@ mod tests {
         );
         assert_eq!(hidden.role, shown.role, "and its role does not change");
         assert_ne!(hidden, shown, "so hidden itself must differ");
+    }
+
+    /// AppKit can query `-[NshView accessibilityColumns]` synchronously while
+    /// a caller holds `view.state()` (for example during an accessibility or
+    /// style update). `table::columns` must yield `None` instead of panicking
+    /// across the Objective-C FFI boundary with `RefCell already borrowed`,
+    /// and build the columns normally once the borrow ends.
+    #[test]
+    fn table_columns_do_not_panic_when_state_is_borrowed() {
+        let on_main = objc2::MainThreadMarker::new().is_some();
+        // SAFETY: the marker is used only for a detached view hierarchy: this
+        // test opens no window, starts no application or event monitor, and
+        // keeps every view on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let table = NshView::mounted(mtm, 10, ViewKind::View);
+        let row = NshView::mounted(mtm, 11, ViewKind::View);
+        row.insert_before(&table, None);
+        table.state_mut().props_mut().accessibility.role = Role::Table;
+        row.state_mut().props_mut().accessibility.role = Role::Row;
+        if on_main {
+            let cell = NshView::mounted(mtm, 12, ViewKind::View);
+            cell.insert_before(&row, None);
+            cell.state_mut().props_mut().accessibility.role = Role::Cell;
+            update(&cell);
+        }
+        update(&row);
+        update(&table);
+
+        {
+            let _held = table.state();
+            assert!(super::table::columns(&table, false).is_none());
+        }
+        let cols = super::table::columns(&table, false).expect("table columns once unborrowed");
+        assert_eq!(cols.len(), usize::from(on_main));
     }
 }
