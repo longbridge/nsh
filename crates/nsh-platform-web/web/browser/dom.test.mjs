@@ -71,3 +71,29 @@ test("a template's instance is made as its elements, props, texts and appends ar
     [302, [2, 5, null]],
   ]);
 });
+
+test("platform props skip unchanged keys unless a base prop wrote over them", () => {
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  const calls = [];
+  const dom = createDom((op, args) => { calls.push([op, ...args]); }, values, { getOwner: () => null }, () => true, () => {});
+  dom.setPlatform({ os: "web", desktop: false });
+  const { prop } = dom.rt;
+  const node = values.makeNode(2);
+  const sets = () => calls.splice(0).filter(([op]) => op === 303).map(([, , name, value]) => [name, value]);
+  const style = { opacity: 0.9 };
+  prop(node, "style", { opacity: 0.1 });
+  prop(node, "web", { style, testID: "x0" });
+  assert.deepEqual(sets(), [["style", { opacity: 0.1 }], ["style", style], ["testID", "x0"]]);
+  // Only the changed key is set again.
+  prop(node, "web", { style, testID: "x1" });
+  assert.deepEqual(sets(), [["testID", "x1"]]);
+  // The base style wrote over it: the unchanged platform style is set again and wins.
+  prop(node, "style", { opacity: 0.2 });
+  prop(node, "web", { style, testID: "x2" });
+  assert.deepEqual(sets(), [["style", { opacity: 0.2 }], ["style", style], ["testID", "x2"]]);
+  prop(node, "web", { style, testID: "x3" });
+  assert.deepEqual(sets(), [["testID", "x3"]]);
+  // A removed key is cleared.
+  prop(node, "web", { testID: "x3" });
+  assert.deepEqual(sets(), [["style", undefined]]);
+});
