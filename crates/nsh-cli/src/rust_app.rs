@@ -6140,9 +6140,13 @@ fn check_specifiers(
     Ok(())
 }
 
-/// Copies `from` to `to` when it is newer.
+/// Copies `from` to `to` unless `to` already holds the same bytes. File
+/// times cannot tell: an installed runtime component keeps its archive's
+/// times (the release build's), older than a copy taken from another
+/// runtime (#5333).
 fn install(from: &Path, to: &Path) -> anyhow::Result<()> {
-    if up_to_date(to, from) {
+    let len = |p: &Path| fs::metadata(p).map(|m| m.len()).ok();
+    if len(to).is_some() && len(to) == len(from) && fs::read(to).ok() == fs::read(from).ok() {
         return Ok(());
     }
     fs::copy(from, to).with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
@@ -7210,6 +7214,33 @@ mod tests {
             .unwrap();
         super::install_stripped(&source, &dest, &symbols, strip).unwrap();
         assert!(super::up_to_date(&symbols, &source));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #5333: an app's copy of the runtime's classes.dex follows a replaced
+    /// runtime even when the new file is dated before the copy.
+    #[test]
+    fn a_replaced_runtimes_dex_replaces_the_apps_copy() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("nsh-dex-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("runtime.dex");
+        let copy = dir.join("classes.dex");
+        fs::write(&runtime, b"0.8.1 classes").unwrap();
+        super::install(&runtime, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"0.8.1 classes");
+        // `nsh component add` unpacks the release's file with its build time.
+        fs::write(&runtime, b"0.9.0 classes").unwrap();
+        let release = SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&runtime)
+            .unwrap()
+            .set_modified(release)
+            .unwrap();
+        super::install(&runtime, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"0.9.0 classes");
         fs::remove_dir_all(dir).unwrap();
     }
 
