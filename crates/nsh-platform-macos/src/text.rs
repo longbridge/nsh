@@ -416,10 +416,9 @@ unsafe impl Send for Measured {}
 
 // SAFETY: a text's typesetting state is made on a thread of
 // `prepare_batch`, which hands it to the engine thread (the one that joins
-// it) and does not touch it again. After that one thread at a time uses it,
-// as before. Its string is never changed once prepared (nothing mutates it
-// after `prepare_options`), its framesetter is only used under its
-// `typesetting` lock, and CoreText and CoreFoundation objects may be
+// it) and does not touch it again. The string is not mutated after
+// `attributed_string` returns, every use of the framesetter is under the
+// text's `typesetting` lock, and CoreText and CoreFoundation objects may be
 // retained, released and read on any thread.
 unsafe impl Send for Prepared {}
 

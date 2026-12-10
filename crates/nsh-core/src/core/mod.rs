@@ -13948,6 +13948,11 @@ impl<M: TextEngine> Core<M> {
             })
             .collect();
         let prepared = self.text_engine.prepare_batch(&requests);
+        debug_assert_eq!(
+            prepared.len(),
+            requests.len(),
+            "prepare_batch must return one prepared text per request"
+        );
         drop(requests);
         self.measure_cache.prepares += prepared.len() as u64;
         let prepared: Vec<Rc<M::Prepared>> = prepared
