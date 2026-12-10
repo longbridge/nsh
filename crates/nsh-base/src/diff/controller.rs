@@ -1580,12 +1580,17 @@ impl Dv {
             }
         });
         let dv = self.clone();
+        // The patch effect above laid the rows out with these props.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             dv.props.layout.get();
             dv.props.context_lines.get();
             dv.props.expand_all.get();
             dv.props.soft_wrap.get();
             dv.props.render_file_header.get();
+            if first.replace(false) {
+                return;
+            }
             dv.st.borrow_mut().relayout(&dv.props);
             dv.bump();
         });
