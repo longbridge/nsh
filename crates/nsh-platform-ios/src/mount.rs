@@ -648,10 +648,12 @@ struct Slot {
     image_key: Option<String>,
     /// Long edge in pixels of the latest requested image decode (0: natural).
     image_pixels: u32,
-    /// The view the latest requested decode covers, cropped to what it
-    /// shows ([`crate::image::Cover`]): another shape or position decodes
-    /// again.
-    image_cover: Option<crate::image::Cover>,
+    /// Where the image shown sits in the whole image when it was cropped
+    /// to what its covering view showed, and whether the source has sharper
+    /// pixels ([`crate::image::crop_holds`]).
+    image_crop: Option<(crate::image::Crop, bool)>,
+    /// When a crop that no longer holds its view decodes again.
+    cover_refresh: crate::image::CoverRefresh,
     /// Whether re-decoding at a larger pixel size can produce sharper pixels.
     image_can_sharpen: bool,
     /// Placeholder, blur and fade of the image.
@@ -724,7 +726,8 @@ impl Slot {
             image: None,
             image_key: None,
             image_pixels: 0,
-            image_cover: None,
+            image_crop: None,
+            cover_refresh: Default::default(),
             image_can_sharpen: false,
             image_options: nsh_core::ImageOptions::default(),
             placeholder_key: None,
@@ -1803,9 +1806,7 @@ impl Mounter {
                     self.layout_shader(id);
                 }
                 self.layout_gpu(id);
-                if self.cover_outdated(id) {
-                    self.refresh_cover(id);
-                }
+                self.cover_changed(id);
             }
             MountItem::TrackStates { id, states } => self.track_states(id, states),
             MountItem::Overflow { id, extent } => {
@@ -3504,6 +3505,7 @@ impl Mounter {
             .unwrap_or_default();
         if matches!(s.native, Native::Image(_)) && old_filters != new_filters && s.image.is_some() {
             s.image_shown = false;
+            s.image_crop = None;
             s.image_pixels = 0;
             s.image_can_sharpen = false;
             if let Some(key) = s.image_key.take() {
@@ -3800,14 +3802,15 @@ impl Mounter {
         let moved = s.image_options.position != options.position;
         s.image_options = options;
         if same_source && same_look {
-            // A covering decode is cropped where its position put it.
-            if moved && s.image_cover.is_some() {
-                self.refresh_cover(id);
+            // A crop shows another part of the image.
+            if moved {
+                self.cover_changed(id);
             }
             return;
         }
         s.decor.set_image(None, 0.0);
         s.image_shown = false;
+        s.image_crop = None;
         s.image_pixels = 0;
         s.image_can_sharpen = false;
         let old = [s.image_key.take(), s.placeholder_key.take()];
@@ -3873,32 +3876,61 @@ impl Mounter {
         self.start_image_loads();
     }
 
-    /// Whether covering image `id` was cropped for another view than its
-    /// bounds now make ([`crate::image::crop_outdated`]).
-    fn cover_outdated(&self, id: NodeId) -> bool {
+    /// Whether image `id` shows a crop of a covering image that no longer
+    /// holds what its view shows ([`crate::image::crop_holds`]). Never for
+    /// an image not shown yet, failed or whole.
+    fn cover_stale(&self, id: NodeId) -> bool {
         let Some(s) = self.slot(id) else {
             return false;
         };
-        let (Native::Image(view), Some(cover)) = (&s.native, s.image_cover) else {
+        let Native::Image(view) = &s.native else {
             return false;
         };
-        let size = view.bounds().size;
-        let pixels = |side| crate::image::display_pixels(side, self.image_scale, 1.0);
-        crate::image::crop_outdated(cover, (pixels(size.width), pixels(size.height)))
+        let bounds = view.bounds().size;
+        crate::image::crop_stale(
+            s.image_shown,
+            s.decor.resize_mode() == ResizeMode::Cover,
+            s.image_crop,
+            Size {
+                width: Points(bounds.width as f32),
+                height: Points(bounds.height as f32),
+            },
+            self.image_scale,
+            s.image_options.position,
+        )
     }
 
-    /// Decodes covering image `id` again for its view's shape and
-    /// position; the image shown stays until the new one replaces it.
-    fn refresh_cover(&mut self, id: NodeId) {
-        let Some(s) = self.slot_mut(id) else { return };
-        s.image_cover = None;
-        let keys = [s.image_key.take(), s.placeholder_key.take()];
-        for key in keys.into_iter().flatten() {
-            self.images.cancel(id, &key);
+    /// The view of image `id` changed size or position: a crop that no
+    /// longer holds it decodes again once the view rests
+    /// ([`crate::image::CoverRefresh`]). Meanwhile the crop stays framed
+    /// where it sits in the whole image.
+    fn cover_changed(&mut self, id: NodeId) {
+        if self.slot(id).is_none_or(|s| s.image_crop.is_none()) {
+            return;
         }
+        let stale = self.cover_stale(id);
+        let Some(s) = self.slot_mut(id) else { return };
+        if let Some(generation) = s.cover_refresh.changed(stale) {
+            self.images.settle_later(id, generation);
+        }
+    }
+
+    /// The view of image `id` rested since change `generation`.
+    fn cover_settled(&mut self, id: NodeId, generation: u32) {
+        let stale = self.cover_stale(id);
+        let Some(s) = self.slot(id) else { return };
+        if !s
+            .cover_refresh
+            .settled(generation, stale, s.image_key.is_some())
+        {
+            return;
+        }
+        // Nothing is loading: the new load replaces the image shown, with no
+        // load events.
         if !self.pending_images.contains(&id) {
             self.pending_images.push(id);
         }
+        self.start_image_loads();
     }
 
     /// Sharpen inline images from their existing encoded bytes. Don't refetch
@@ -3993,7 +4025,6 @@ impl Mounter {
             if let Some((uri, data)) = source {
                 if let Some(s) = self.slot_mut(id) {
                     s.image_pixels = max_pixels;
-                    s.image_cover = cover;
                 }
                 match self
                     .images
@@ -4001,13 +4032,17 @@ impl Mounter {
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.decor.set_image(Some(&decoded.image), 0.0);
+                            s.decor
+                                .set_cropped_image(Some(&decoded.image), 0.0, decoded.crop);
                             s.image_shown = true;
                             s.image_can_sharpen = decoded.can_sharpen;
+                            s.image_crop = decoded.crop.map(|c| (c, decoded.can_sharpen));
                         }
                         if first_load {
                             self.image_event(id, Ok(&decoded));
                         }
+                        // Cropped for a view that changed meanwhile.
+                        self.cover_changed(id);
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
@@ -4023,8 +4058,10 @@ impl Mounter {
                     }
                 }
             }
-            // The placeholder, until the image shows.
+            // The placeholder, until the image shows: whole, as nothing
+            // decodes it again for a view that changes.
             let shown = self.slot(id).is_some_and(|s| s.image_shown);
+            let cover = cover.map(|c| crate::image::Cover::whole(c.width, c.height));
             if let Some((uri, data)) = placeholder.filter(|_| !shown) {
                 let plain = crate::image::Look::default();
                 match self
@@ -4127,6 +4164,7 @@ impl Mounter {
                     }
                 }
             }
+            LoadEvent::CoverSettled { view, generation } => self.cover_settled(view, generation),
             LoadEvent::Info { id, result } => {
                 let mut fields = vec![("id", PayloadValue::Number(id as f64))];
                 match result {
@@ -4220,12 +4258,16 @@ impl Mounter {
                     } else {
                         0.0
                     };
-                    s.decor.set_image(Some(&decoded.image), fade);
+                    s.decor
+                        .set_cropped_image(Some(&decoded.image), fade, decoded.crop);
                     s.image_shown = true;
                     s.image_can_sharpen = decoded.can_sharpen;
+                    s.image_crop = decoded.crop.map(|c| (c, decoded.can_sharpen));
                     if first_load {
                         self.image_event(id, Ok(decoded));
                     }
+                    // Cropped for a view that changed meanwhile.
+                    self.cover_changed(id);
                     if self.queue_sharper_image(id) {
                         self.start_image_loads();
                     }

@@ -1352,14 +1352,8 @@ final class Mounter {
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
         if (v instanceof ImageBox) {
             ImageBox image = (ImageBox) v;
-            int width = to[2] - to[0], height = to[3] - to[1];
-            if (CoverDecode.outdated(image.cover, width, height)) {
-                // For the frame it moves to.
-                cancelImage(image);
-                loadImage(image, Math.max(width, height), width, height);
-            } else {
-                loadImage(image);
-            }
+            coverChanged(image, to[2] - to[0], to[3] - to[1]);
+            loadImage(image);
         }
     }
 
@@ -2771,8 +2765,11 @@ final class Mounter {
                 && transientSource == image.transientSource
                 && transientPlaceholder == image.transientPlaceholder;
         if (same) {
-            // A covering decode is cropped where its position put it.
-            if (moved && image.cover != null) refreshCover(image);
+            // A crop shows another part of the image.
+            if (moved) {
+                Box.Frame f = Box.frame(image);
+                coverChanged(image, f.right - f.left, f.bottom - f.top);
+            }
             image.invalidate();
             return;
         }
@@ -2833,6 +2830,10 @@ final class Mounter {
         CoverDecode.Box cover = image.resizeMode == 0 && maxPx > 0
                 ? new CoverDecode.Box(width, height, image.positionX, image.positionY, image.positionFlags)
                 : null;
+        // Whole: nothing decodes a placeholder again for a view that changes, and a transient source (a revoked
+        // `blob:`) may have no bytes to decode again.
+        CoverDecode.Box whole = cover == null ? null : CoverDecode.Box.whole(width, height);
+        if (image.transientSource) cover = whole;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             // A load for another shape or position replaces the image shown without load events.
             boolean first = !image.imageShown;
@@ -2846,6 +2847,8 @@ final class Mounter {
                 image.imageSettled = true;
                 image.placeholderSettled = true;
                 if (first) loaded(image, cached);
+                // Cropped for a view that changed meanwhile.
+                coverChanged(image, width, height);
             } else if (first && wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
@@ -2856,9 +2859,9 @@ final class Mounter {
                 && !image.placeholderSettled
                 && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
-            image.placeholderCover = cover;
+            image.placeholderCover = whole;
             Images.Image cached = images.request(
-                    image.placeholderUri, maxPx, cover, 0, !image.transientPlaceholder, image.placeholderCallback);
+                    image.placeholderUri, maxPx, whole, 0, !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
@@ -2885,7 +2888,7 @@ final class Mounter {
         image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
-        // A load for another shape or position ({@link #refreshCover}) replaces the image shown without load events.
+        // A load for another shape or position ({@link #coverSettled}) replaces the image shown without load events.
         boolean first = !image.imageShown;
         if (result != null) {
             // React Native fades in images on Android (300 ms by default).
@@ -2893,6 +2896,9 @@ final class Mounter {
             image.imageShown = true;
             image.placeholderSettled = true;
             if (first) loaded(image, result);
+            // Cropped for a view that changed meanwhile.
+            Box.Frame f = Box.frame(image);
+            coverChanged(image, f.right - f.left, f.bottom - f.top);
         } else if (first) {
             // The placeholder (if any) stays.
             if (wants(id, Native.ERROR)) event(id, Native.ERROR, error, 0, 0, 0);
@@ -2900,13 +2906,50 @@ final class Mounter {
         }
     }
 
+    /** Whether {@code image} shows a crop that no longer holds its {@code width} × {@code height} view. */
+    private static boolean coverStale(ImageBox image, int width, int height) {
+        Images.Image shown = image.shown();
+        float[] crop = shown == null ? null : shown.crop;
+        // The source has more pixels than the whole decode the crop came from.
+        boolean sharper = crop != null
+                && Math.max(crop[0], crop[1]) + 1 < Math.min(Math.max(shown.width, shown.height), CoverDecode.MAX_SIDE);
+        return CoverDecode.stale(image.imageShown, image.resizeMode == 0, crop, sharper, width, height,
+                image.positionX, image.positionY, image.positionFlags);
+    }
+
     /**
-     * Loads covering image {@code image} again for its view's shape and position: a cropped decode holds only what
-     * its view showed. The image shown stays until the new one replaces it.
+     * The view of {@code image} changed size or position: a crop that no longer holds it decodes again once the
+     * view rests ({@link CoverDecode.Refresh}). Meanwhile the crop stays drawn where it sits in the whole image.
      */
-    private void refreshCover(ImageBox image) {
-        cancelImage(image);
-        loadImage(image);
+    private void coverChanged(ImageBox image, int width, int height) {
+        Images.Image shown = image.shown();
+        if (shown == null || shown.crop == null) return;
+        int generation = image.coverRefresh.changed(coverStale(image, width, height));
+        if (generation < 0) return;
+        settleLater(image, generation);
+    }
+
+    private void settleLater(ImageBox image, int generation) {
+        if (image.coverSettle != null) image.removeCallbacks(image.coverSettle);
+        image.coverSettle = () -> coverSettled(image, generation);
+        image.postDelayed(image.coverSettle, CoverDecode.SETTLE_MS);
+    }
+
+    /** The view of {@code image} rested since change {@code generation}. */
+    private void coverSettled(ImageBox image, int generation) {
+        image.coverSettle = null;
+        if (views.get(image.id) != image) return;
+        Box.Frame f = Box.frame(image);
+        // Still moving to its frame: rests when it gets there.
+        if (f.mover != null) {
+            settleLater(image, generation);
+            return;
+        }
+        int width = f.right - f.left, height = f.bottom - f.top;
+        if (!image.coverRefresh.settled(generation, coverStale(image, width, height), image.requestedPx != 0)) return;
+        // Nothing is loading: the new load replaces the image shown, with no load events.
+        image.imageSettled = false;
+        loadImage(image, Math.max(width, height), width, height);
     }
 
     private void placeholderDone(ImageBox image, Images.Image result) {

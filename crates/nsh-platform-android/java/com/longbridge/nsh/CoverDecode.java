@@ -171,20 +171,74 @@ final class CoverDecode {
         return sample;
     }
 
-    private static int clamp(double v, int max) {
-        return (int) Math.min(max, Math.max(0, Math.round(v)));
+    /**
+     * How a {@code bw} × {@code bh} picture of {@code crop} ({@link Images.Image#crop}) is drawn in a {@code w} ×
+     * {@code h} cover view placing its image at {@code x}, {@code y} ({@link #place}): the whole image fitted, then
+     * the part kept within it, as {@code {scaleX, scaleY, translateX, translateY}}. The view shows the right part of
+     * the image while the crop holds it ({@link #holds}), and nothing where the crop falls short of the view.
+     */
+    static float[] cropMatrix(float[] crop, float bw, float bh, float w, float h, float x, float y, int flags) {
+        float scale = Math.max(w / crop[0], h / crop[1]);
+        return new float[] {
+            crop[4] / bw * scale,
+            crop[5] / bh * scale,
+            place(w - crop[0] * scale, x, flags) + crop[2] * scale,
+            place(h - crop[1] * scale, y, flags >> 2) + crop[3] * scale,
+        };
     }
 
     /**
-     * Whether a decode cropped for {@code cover} no longer fits its view, now {@code width} × {@code height}
-     * pixels: a larger view, or one of another shape (by more than 1%), shows parts the crop does not hold. A smaller
-     * view of the same shape scales the crop down.
+     * Whether {@code crop} ({@link Images.Image#crop}) still holds what a {@code w} × {@code h} cover view shows,
+     * its image placed at {@code x}, {@code y} ({@link #place}): the part the view shows lies within the crop, and
+     * needs no more pixels than the crop has unless the source has none to give ({@code sharper} false). A view
+     * shrinking along the axis the crop cut keeps showing a part of it.
      */
-    static boolean outdated(Box cover, int width, int height) {
-        if (cover == null || !cover.crop || width <= 0 || height <= 0 || cover.width <= 0 || cover.height <= 0) {
-            return false;
+    static boolean holds(float[] crop, boolean sharper, int w, int h, float x, float y, int flags) {
+        double scale = Math.max((double) w / crop[0], (double) h / crop[1]);
+        double fittedW = crop[0] * scale, fittedH = crop[1] * scale;
+        double fx = place((float) (w - fittedW), x, flags), fy = place((float) (h - fittedH), y, flags >> 2);
+        // The part shown, in the whole decode's pixels.
+        double x0 = Math.max(0, -fx) / scale, y0 = Math.max(0, -fy) / scale;
+        double x1 = Math.min(fittedW, w - fx) / scale, y1 = Math.min(fittedH, h - fy) / scale;
+        // A pixel of rounding either way.
+        boolean inside = x0 >= crop[2] - 1 && y0 >= crop[3] - 1 && x1 <= crop[2] + crop[4] + 1 && y1 <= crop[3] + crop[5] + 1;
+        return inside && (!sharper || scale <= 1.01);
+    }
+
+    /**
+     * Whether a view shows a crop that no longer holds it ({@link #holds}): never for an image not {@code shown}
+     * (loading, or failed), one not {@code covering} its view, or a whole decode ({@code crop} null: an SVG, a GIF
+     * played as a movie, a position with lengths or leaving a gap, an image of the view's shape).
+     */
+    static boolean stale(boolean shown, boolean covering, float[] crop, boolean sharper, int w, int h, float x, float y,
+            int flags) {
+        return shown && covering && crop != null && w > 0 && h > 0 && !holds(crop, sharper, w, h, x, y, flags);
+    }
+
+    /** How long a view keeps one size before its stale crop decodes again ({@link Refresh}). */
+    static final long SETTLE_MS = 150;
+
+    /**
+     * When a cropped cover image decodes again for its view: after its view rested for {@link #SETTLE_MS} since its
+     * last change, only while what it shows is {@link #stale}, and never while a load of it runs (the next change or
+     * that load's end looks again). A size animated or dragged frame by frame decodes once, when it rests.
+     */
+    static final class Refresh {
+        private int generation;
+
+        /** The view changed: the generation to settle after {@link #SETTLE_MS} when it is {@code stale}, else -1. */
+        int changed(boolean stale) {
+            generation = (generation + 1) & Integer.MAX_VALUE;
+            return stale ? generation : -1;
         }
-        double shape = ((double) width * cover.height) / ((double) height * cover.width);
-        return width > cover.width + 1 || height > cover.height + 1 || Math.abs(shape - 1) > 0.01;
+
+        /** Settle {@code generation} is due: whether to decode again now. */
+        boolean settled(int generation, boolean stale, boolean loading) {
+            return generation == this.generation && stale && !loading;
+        }
+    }
+
+    private static int clamp(double v, int max) {
+        return (int) Math.min(max, Math.max(0, Math.round(v)));
     }
 }

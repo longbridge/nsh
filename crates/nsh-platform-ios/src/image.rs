@@ -14,10 +14,10 @@
 //! cached as bitmaps; their size is their intrinsic size in points.
 //! Canvases draw the rasterized bitmap, as for any other image.
 
-use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
+use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
 use nsh_core::{
     ImageData, NodeId, ObjectPosition, ResizeMode,
-    geometry::{Point, Points, Size},
+    geometry::{Bounds, Point, Points, Size},
     image::{CacheHeaders, DiskCache, Fetched, Lookup},
 };
 use nsh_platform_apple::image_source::{self, source_size};
@@ -61,6 +61,9 @@ pub(crate) struct DecodedImage {
     cost: usize,
     /// Whether re-decoding at a larger pixel limit can produce sharper pixels.
     pub(crate) can_sharpen: bool,
+    /// Where the image sits in the whole decode when only the part its
+    /// covering view shows was kept ([`visible_part`]); `None`: it is whole.
+    pub(crate) crop: Option<Crop>,
 }
 
 define_class!(
@@ -158,6 +161,10 @@ pub(crate) enum LoadEvent {
         uri: String,
         headers: Vec<(&'static str, String)>,
     },
+    /// The view of a cropped cover image kept its size for [`SETTLE`]
+    /// since change `generation` ([`ImageLoader::settle_later`],
+    /// [`CoverRefresh`]).
+    CoverSettled { view: NodeId, generation: u32 },
 }
 
 // SAFETY: NSData is immutable and thread-safe; the rest is plain data.
@@ -241,6 +248,7 @@ impl ImageCaches {
             height: 1,
             cost: 4,
             can_sharpen: false,
+            crop: None,
         };
         let key = NSString::from_str(key);
         // SAFETY: NSString keys and the declared values.
@@ -658,6 +666,19 @@ impl ImageLoader {
                     on_main(&notify, LoadEvent::Info { id, result });
                 });
             }
+        }
+    }
+
+    /// Reports [`LoadEvent::CoverSettled`] for `view` and `generation`
+    /// after [`SETTLE`].
+    pub(crate) fn settle_later(&self, view: NodeId, generation: u32) {
+        let notify = self.notify.clone();
+        let when = DispatchTime::NOW.time(SETTLE.as_nanos() as i64);
+        let scheduled = DispatchQueue::main().after(when, move || {
+            notify(LoadEvent::CoverSettled { view, generation });
+        });
+        if let Err(err) = scheduled {
+            log::warn!("cannot wait for a cover image's view to settle: {err:?}");
         }
     }
 
@@ -1107,6 +1128,8 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
         ),
         width,
         height,
+        // The raster covers the view already ([`nsh_core::svg::rasterize_covering`]).
+        crop: None,
     })
 }
 
@@ -1212,17 +1235,128 @@ impl Cover {
     }
 }
 
-/// Whether a decode cropped for `cover` no longer fits its view, now
-/// `width` × `height` pixels: a larger view, or one of another shape (by
-/// more than 1%), shows parts the crop does not hold. A smaller view of the
-/// same shape scales the crop down.
-pub(crate) fn crop_outdated(cover: Cover, (width, height): (u32, u32)) -> bool {
-    if cover.crop.is_none() || width == 0 || height == 0 || cover.width == 0 || cover.height == 0 {
-        return false;
+/// Where a cropped decode ([`visible_part`]) sits in the whole decode: the
+/// whole decode's size and the part kept, `(x, y, width, height)` from the
+/// top left, in its pixels. The part keeps them one to one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Crop {
+    pub(crate) full: (f64, f64),
+    pub(crate) part: (f64, f64, f64, f64),
+}
+
+/// Whether `crop` still holds what a cover view of `view` points shows at
+/// `scale` pixels a point, its image placed at `position` (the view draws
+/// the crop where it sits in the whole image, [`crate::decor`]): the part
+/// the view shows lies within the crop, and needs no more pixels than the
+/// crop has unless the source has none to give (`can_sharpen` false). A
+/// view shrinking along the axis the crop cut keeps showing a part of it.
+pub(crate) fn crop_holds(
+    crop: Crop,
+    can_sharpen: bool,
+    view: Size<Points>,
+    scale: f64,
+    position: ObjectPosition,
+) -> bool {
+    let (full_w, full_h) = crop.full;
+    let full = Size {
+        width: Points(full_w as f32),
+        height: Points(full_h as f32),
+    };
+    let fitted = ResizeMode::Cover.fit(full, view, position);
+    let (fx, fy) = (f64::from(fitted.origin.x.0), f64::from(fitted.origin.y.0));
+    let (fw, fh) = (
+        f64::from(fitted.size.width.0),
+        f64::from(fitted.size.height.0),
+    );
+    if fw <= 0.0 || fh <= 0.0 {
+        return true;
     }
-    let shape =
-        (f64::from(width) * f64::from(cover.height)) / (f64::from(height) * f64::from(cover.width));
-    width > cover.width + 1 || height > cover.height + 1 || (shape - 1.0).abs() > 0.01
+    // The part shown, in the whole decode's pixels.
+    let k = full_w / fw;
+    let (vw, vh) = (f64::from(view.width.0), f64::from(view.height.0));
+    let (x0, y0) = ((-fx).max(0.0) * k, (-fy).max(0.0) * k);
+    let (x1, y1) = ((vw - fx).min(fw) * k, (vh - fy).min(fh) * k);
+    let (px, py, pw, ph) = crop.part;
+    // A pixel of rounding either way.
+    let inside = x0 >= px - 1.0 && y0 >= py - 1.0 && x1 <= px + pw + 1.0 && y1 <= py + ph + 1.0;
+    let sharp = !can_sharpen || fw * scale <= full_w * 1.01;
+    inside && sharp
+}
+
+/// Where `crop` goes in a cover view of `view` placing its image at
+/// `position`: the whole image fitted, then the part kept within it. The
+/// view shows the right part of the image while the crop holds it, and
+/// nothing where the crop falls short of the view.
+pub(crate) fn crop_frame(
+    crop: Crop,
+    view: Size<Points>,
+    position: ObjectPosition,
+) -> Bounds<Points> {
+    let (full_w, full_h) = crop.full;
+    let (x, y, w, h) = crop.part;
+    let full = Size {
+        width: Points(full_w as f32),
+        height: Points(full_h as f32),
+    };
+    let whole = ResizeMode::Cover.fit(full, view, position);
+    let k = whole.size.width.0 / full_w as f32;
+    Bounds {
+        origin: Point {
+            x: Points(whole.origin.x.0 + x as f32 * k),
+            y: Points(whole.origin.y.0 + y as f32 * k),
+        },
+        size: Size {
+            width: Points(w as f32 * k),
+            height: Points(h as f32 * k),
+        },
+    }
+}
+
+/// Whether an image view shows a crop that no longer holds it
+/// ([`crop_holds`]): never for an image not `shown` (loading, or failed),
+/// one not covering its view, or a whole decode (`crop` `None`: an SVG, a
+/// position with lengths or leaving a gap, an image of the view's shape).
+pub(crate) fn crop_stale(
+    shown: bool,
+    covering: bool,
+    crop: Option<(Crop, bool)>,
+    view: Size<Points>,
+    scale: f64,
+    position: ObjectPosition,
+) -> bool {
+    let Some((crop, can_sharpen)) = crop.filter(|_| shown && covering) else {
+        return false;
+    };
+    !crop_holds(crop, can_sharpen, view, scale, position)
+}
+
+/// How long the view of a cropped cover image keeps one size before the
+/// image decodes again for it: a size animated or dragged frame by frame
+/// decodes once, when it rests.
+pub(crate) const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// When a cropped cover image decodes again for its view: after its view
+/// rested for [`SETTLE`] since its last change, only while what it shows is
+/// stale (a cropped image shown that no longer holds its view,
+/// [`crop_holds`]), and never while a load of it runs (the next change or
+/// that load's end looks again).
+#[derive(Debug, Default)]
+pub(crate) struct CoverRefresh {
+    generation: u32,
+}
+
+impl CoverRefresh {
+    /// The view changed: the generation to settle after [`SETTLE`] when
+    /// what it shows is `stale`. Any settle in wait is superseded.
+    pub(crate) fn changed(&mut self, stale: bool) -> Option<u32> {
+        self.generation = self.generation.wrapping_add(1);
+        stale.then_some(self.generation)
+    }
+
+    /// Settle `generation` is due: whether to decode again now.
+    pub(crate) fn settled(&self, generation: u32, stale: bool, loading: bool) -> bool {
+        generation == self.generation && stale && !loading
+    }
 }
 
 /// The longer side to decode an image of `width` × `height` pixels at, for
@@ -1463,7 +1597,7 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
             kCGImageSourceShouldCacheImmediately,
             kCGImageSourceThumbnailMaxPixelSize,
         ];
-        let frame = |i: usize| -> Option<(Retained<UIImage>, usize, u32)> {
+        let frame = |i: usize| -> Option<(Retained<UIImage>, usize, u32, Option<Crop>)> {
             let bpp = estimated_bpp(&source, i, max_pixels, filtered);
             let size = image_source::image_size(&source, i);
             let max = CFNumber::new_cgfloat(thumbnail_limit(
@@ -1485,9 +1619,16 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
             let decoded_long = decoded.0.max(decoded.1);
             // Only the part the covering view shows is kept (blurred with
             // its surroundings).
-            let image = match cover.and_then(|cover| visible_part(decoded, cover)) {
-                Some(part) => copy_part(&image, part).unwrap_or(image),
-                None => image,
+            let part = cover.and_then(|cover| visible_part(decoded, cover));
+            let (image, crop) = match part.and_then(|part| Some((copy_part(&image, part)?, part))) {
+                Some((copy, (left, top, w, h))) => (
+                    copy,
+                    Some(Crop {
+                        full: (f64::from(decoded.0), f64::from(decoded.1)),
+                        part: (f64::from(left), f64::from(top), f64::from(w), f64::from(h)),
+                    }),
+                ),
+                None => (image, None),
             };
             let cost = frame_cost(&image);
             if cost > DECODED_BYTES {
@@ -1501,9 +1642,10 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
                 ),
                 cost,
                 decoded_long,
+                crop,
             ))
         };
-        let (first, first_cost, first_long) = frame(shown.start)?;
+        let (first, first_cost, first_long, crop) = frame(shown.start)?;
         let first_bpp = estimated_bpp(&source, shown.start, max_pixels, filtered);
         let max_useful = thumbnail_limit(MAX_THUMBNAIL_SIDE, (width, height), first_bpp);
         let can_sharpen = max_pixels > 0 && first_long < max_useful;
@@ -1513,6 +1655,7 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
             height,
             cost,
             can_sharpen,
+            crop,
         };
         if shown.len() == 1 {
             return Some(decoded(first, first_cost));
@@ -1538,8 +1681,9 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
         let mut frames = Vec::with_capacity(shown.len());
         frames.push((first, image_source::frame_delay(&source, shown.start)));
         for i in shown.skip(1) {
-            let Some((image, bytes, _)) =
-                frame(i).filter(|(_, bytes, _)| *bytes <= DECODED_BYTES - cost)
+            // Every frame is cropped alike, or only the first plays.
+            let Some((image, bytes, _, _)) = frame(i)
+                .filter(|(_, bytes, _, part)| *bytes <= DECODED_BYTES - cost && *part == crop)
             else {
                 let (first, _) = frames.swap_remove(0);
                 return Some(decoded(first, first_cost));
@@ -1939,13 +2083,23 @@ mod tests {
         let contained = cg(&decode(&tall, decoding(468, 3.0)).unwrap());
         assert_eq!(CGImage::height(Some(&contained)), 468);
 
-        // A view of another shape, or a larger one, needs another crop.
-        let shown = card(TOP);
-        assert!(!crop_outdated(shown, (468, 300)));
-        assert!(!crop_outdated(shown, (234, 150)));
-        assert!(crop_outdated(shown, (468, 400)));
-        assert!(crop_outdated(shown, (936, 600)));
-        assert!(!crop_outdated(moved, (468, 400)));
+        // The decode says where its part sits in the whole decode.
+        assert_eq!(
+            top.crop,
+            Some(Crop {
+                full: (468.0, 3039.0),
+                part: (0.0, 0.0, 468.0, 300.0)
+            })
+        );
+        let decode_whole = |d| decode(&tall, d).unwrap().crop;
+        assert_eq!(
+            decode_whole(covering(ObjectPosition::parse("10px top").unwrap())),
+            None
+        );
+        assert_eq!(decode_whole(decoding(468, 3.0)), None);
+        // An SVG rasterizes covering its view already: whole.
+        let svg = decode(&CFData::from_bytes(ICON), covering(TOP)).unwrap();
+        assert_eq!(svg.crop, None);
 
         // Each position is an image of its own.
         let key = |cover| ImageLoader::key("a.png", 468, cover, Look::default());
@@ -1954,6 +2108,104 @@ mod tests {
             key(cover(468, 300, ObjectPosition::CENTER))
         );
         assert_eq!(key(Some(moved)), "468@c468x300@a.png");
+    }
+
+    fn points(width: f32, height: f32) -> Size<Points> {
+        Size {
+            width: Points(width),
+            height: Points(height),
+        }
+    }
+
+    /// A crop holds its view while the part the view shows lies within it
+    /// at no more pixels than it has: shrinking along the axis it cut keeps
+    /// it; growing, another shape showing more, or another position does
+    /// not.
+    #[test]
+    fn a_crop_holds_its_view_until_it_shows_more() {
+        // A 780 × 5064 screenshot covering a 156 × 100 pt card at 3x.
+        let top = Crop {
+            full: (468.0, 3039.0),
+            part: (0.0, 0.0, 468.0, 300.0),
+        };
+        let middle = Crop {
+            full: (468.0, 3039.0),
+            part: (0.0, 1370.0, 468.0, 300.0),
+        };
+        let holds =
+            |crop, sharper, w, h, position| crop_holds(crop, sharper, points(w, h), 3.0, position);
+        assert!(holds(top, true, 156.0, 100.0, TOP));
+        // Shrinking along the axis the crop cut, at either position.
+        assert!(holds(top, true, 156.0, 80.0, TOP));
+        assert!(holds(middle, true, 156.0, 80.0, ObjectPosition::CENTER));
+        assert!(holds(top, true, 120.0, 77.0, TOP));
+        // Taller, or narrower: more rows than the crop holds.
+        assert!(!holds(top, true, 156.0, 120.0, TOP));
+        assert!(!holds(top, true, 100.0, 100.0, TOP));
+        // Wider: more pixels than it has, unless the source has none.
+        assert!(!holds(top, true, 200.0, 100.0, TOP));
+        assert!(holds(top, false, 200.0, 100.0, TOP));
+        // Another position shows another part.
+        assert!(!holds(top, true, 156.0, 100.0, ObjectPosition::CENTER));
+    }
+
+    /// A crop goes where its part sits in the whole image fitted to the
+    /// view: filling the view it was cut for, and placed for a view that
+    /// shrank since.
+    #[test]
+    fn a_crop_is_framed_where_it_sits_in_the_whole_image() {
+        let middle = Crop {
+            full: (468.0, 3039.0),
+            part: (0.0, 1370.0, 468.0, 300.0),
+        };
+        let frame = |w, h| {
+            let b = crop_frame(middle, points(w, h), ObjectPosition::CENTER);
+            (b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0)
+        };
+        let close = |(a, b, c, d): (f32, f32, f32, f32), (e, f, g, h): (f32, f32, f32, f32)| {
+            [a - e, b - f, c - g, d - h].iter().all(|v| v.abs() < 0.5)
+        };
+        assert!(close(frame(156.0, 100.0), (0.0, 0.0, 156.0, 100.0)));
+        // 20 pt shorter: the middle moves up 10 pt, still covering the view.
+        assert!(close(frame(156.0, 80.0), (0.0, -10.0, 156.0, 100.0)));
+    }
+
+    /// Only a cropped image shown, covering its view, goes stale: never one
+    /// still loading or failed (not shown), whole, or fitted otherwise.
+    #[test]
+    fn only_a_shown_crop_goes_stale() {
+        let crop = Some((
+            Crop {
+                full: (468.0, 3039.0),
+                part: (0.0, 0.0, 468.0, 300.0),
+            },
+            true,
+        ));
+        let taller = points(156.0, 120.0);
+        let stale = |shown, covering, crop| crop_stale(shown, covering, crop, taller, 3.0, TOP);
+        assert!(stale(true, true, crop));
+        assert!(!stale(false, true, crop));
+        assert!(!stale(true, false, crop));
+        assert!(!stale(true, true, None));
+        assert!(!crop_stale(true, true, crop, points(156.0, 80.0), 3.0, TOP));
+    }
+
+    /// A view resized frame by frame decodes its stale crop once, when it
+    /// rests, and never while a load of it runs.
+    #[test]
+    fn a_crop_decodes_again_once_its_view_rests() {
+        let mut refresh = CoverRefresh::default();
+        let frames: Vec<_> = (0..30).map(|_| refresh.changed(true).unwrap()).collect();
+        let due = frames.iter().filter(|&&g| refresh.settled(g, true, false));
+        assert_eq!(due.count(), 1);
+        let last = *frames.last().unwrap();
+        assert!(refresh.settled(last, true, false));
+        // A load of it is running: its end looks again.
+        assert!(!refresh.settled(last, true, true));
+        // The view came back to what the crop holds.
+        assert!(!refresh.settled(last, false, false));
+        assert_eq!(refresh.changed(false), None);
+        assert!(!refresh.settled(last, true, false));
     }
 
     #[test]

@@ -74,12 +74,51 @@ public final class CoverDecodeTest {
         size = CoverDecode.partSize(new int[] {0, 0, 10_000, 8_000}, new CoverDecode.Box(5_000, 4_000, 0.5f, 0.5f, FRACTIONS));
         check("a part stays within the byte limit", (long) size[0] * size[1] * 4 <= CoverDecode.MAX_BYTES);
 
-        // A view of another shape, or a larger one, needs another crop.
-        check("the same view keeps its crop", !CoverDecode.outdated(top, 468, 300));
-        check("a smaller view of the same shape keeps its crop", !CoverDecode.outdated(top, 234, 150));
-        check("a view of another shape needs another crop", CoverDecode.outdated(top, 468, 400));
-        check("a larger view needs another crop", CoverDecode.outdated(top, 936, 600));
-        check("a whole decode is never outdated", !CoverDecode.outdated(moved, 468, 400));
+        // A crop holds its view while the part the view shows lies within it at no more pixels than it has.
+        float[] topCrop = {468, 3039, 0, 0, 468, 300};
+        float[] middleCrop = {468, 3039, 0, 1370, 468, 300};
+        float half = 0.5f, start = 0;
+        check("a crop holds the view it was cut for", CoverDecode.holds(topCrop, true, 468, 300, half, start, FRACTIONS));
+        check("a view shrinking along the axis the crop cut keeps it",
+                CoverDecode.holds(topCrop, true, 468, 240, half, start, FRACTIONS)
+                        && CoverDecode.holds(middleCrop, true, 468, 240, half, half, FRACTIONS)
+                        && CoverDecode.holds(topCrop, true, 360, 231, half, start, FRACTIONS));
+        check("a taller view shows more than the crop", !CoverDecode.holds(topCrop, true, 468, 360, half, start, FRACTIONS));
+        check("a narrower view shows more than the crop",
+                !CoverDecode.holds(topCrop, true, 300, 300, half, start, FRACTIONS));
+        check("a wider view needs more pixels, unless the source has none",
+                !CoverDecode.holds(topCrop, true, 600, 300, half, start, FRACTIONS)
+                        && CoverDecode.holds(topCrop, false, 600, 300, half, start, FRACTIONS));
+        check("another position shows another part", !CoverDecode.holds(topCrop, true, 468, 300, half, half, FRACTIONS));
+
+        // Only a cropped image shown, covering its view, goes stale.
+        check("a shown crop of a taller view is stale",
+                CoverDecode.stale(true, true, topCrop, true, 468, 360, half, start, FRACTIONS));
+        check("an image loading or failed is never stale",
+                !CoverDecode.stale(false, true, topCrop, true, 468, 360, half, start, FRACTIONS));
+        check("a whole image is never stale", !CoverDecode.stale(true, true, null, true, 468, 360, half, start, FRACTIONS));
+        check("an image fitted otherwise is never stale",
+                !CoverDecode.stale(true, false, topCrop, true, 468, 360, half, start, FRACTIONS));
+        check("a shrinking view is not stale", !CoverDecode.stale(true, true, topCrop, true, 468, 240, half, start, FRACTIONS));
+
+        // A view resized frame by frame decodes its stale crop once, when it rests.
+        CoverDecode.Refresh refresh = new CoverDecode.Refresh();
+        int[] generations = new int[30];
+        for (int i = 0; i < generations.length; i++) generations[i] = refresh.changed(true);
+        int due = 0;
+        for (int g : generations) if (refresh.settled(g, true, false)) due++;
+        int last = generations[generations.length - 1];
+        check("a view resized frame by frame decodes once", due == 1 && refresh.settled(last, true, false));
+        check("never while a load of it runs", !refresh.settled(last, true, true));
+        check("never once the view holds again", !refresh.settled(last, false, false));
+        check("a change to a view the crop holds settles nothing", refresh.changed(false) < 0 && !refresh.settled(last, true, false));
+
+        // The crop is drawn where it sits in the whole image.
+        float[] m = CoverDecode.cropMatrix(middleCrop, 468, 300, 468, 300, half, half, FRACTIONS);
+        check("a crop fills the view it was cut for",
+                Math.abs(m[0] - 1) < 1e-4 && Math.abs(m[1] - 1) < 1e-4 && Math.abs(m[2]) < 1 && Math.abs(m[3]) < 1);
+        m = CoverDecode.cropMatrix(middleCrop, 468, 300, 468, 240, half, half, FRACTIONS);
+        check("a crop moves up in a shorter view, still covering it", Math.abs(m[3] + 29.5f) < 1);
 
         check("placing matches CSS object-position: a fraction of the free space", CoverDecode.place(-100, 0.25f, 2) == -25);
         check("placing matches CSS object-position: a length from the end", CoverDecode.place(-100, 10, 1) == -110);

@@ -76,6 +76,10 @@ pub(crate) struct Decor {
     position: ObjectPosition,
     /// The image, kept to switch between plain and tinted display.
     contents: Option<(Retained<CGImage>, CGFloat)>,
+    /// Where a covering image cropped to what its view showed sits in the
+    /// whole image: framed there, so a view of another size shows the right
+    /// part of it until a new crop arrives.
+    crop: Option<crate::image::Crop>,
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
@@ -160,6 +164,18 @@ impl Decor {
     /// Shows `image` (fading in over `fade` seconds); an animated image
     /// plays its frames, forever.
     pub(crate) fn set_image(&mut self, image: Option<&UIImage>, fade: f64) {
+        self.set_cropped_image(image, fade, None);
+    }
+
+    /// [`Self::set_image`] for an image that is the `crop` part of a
+    /// covering image.
+    pub(crate) fn set_cropped_image(
+        &mut self,
+        image: Option<&UIImage>,
+        fade: f64,
+        crop: Option<crate::image::Crop>,
+    ) {
+        self.crop = crop;
         // SAFETY: plain getters on a valid image.
         self.contents = image.and_then(|i| unsafe { i.CGImage().map(|cg| (cg, i.scale())) });
         let Some(layer) = self.picture.clone() else {
@@ -263,7 +279,10 @@ impl Decor {
         });
         let natural = size(px(natural.0), px(natural.1));
         let bounds = size(px(bounds.width as f32), px(bounds.height as f32));
-        let fitted = self.mode.fit(natural, bounds, self.position);
+        let fitted = match self.crop.filter(|_| self.mode == ResizeMode::Cover) {
+            Some(crop) => crate::image::crop_frame(crop, bounds, self.position),
+            None => self.mode.fit(natural, bounds, self.position),
+        };
         let frame = CGRect::new(
             CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
             CGSize::new(

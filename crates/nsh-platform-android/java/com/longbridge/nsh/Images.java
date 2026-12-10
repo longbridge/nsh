@@ -55,6 +55,12 @@ final class Images {
         final boolean vector;
         /** Unrounded intrinsic SVG size in points, used for drawing. */
         final float intrinsicWidth, intrinsicHeight;
+        /**
+         * Where the image sits in the whole decode when only the part its covering view shows was kept
+         * ({@link CoverDecode#visiblePart}): {@code {fullWidth, fullHeight, x, y, width, height}} in the whole
+         * decode's pixels, the part one to one. Null: it is whole.
+         */
+        final float[] crop;
 
         // Only reusable bitmaps enter the shared budget. All owners change on the UI thread.
         private String cacheKey;
@@ -78,16 +84,26 @@ final class Images {
         }
 
         Image(Object content, int width, int height) {
-            this(content, width, height, false, 0, 0);
+            this(content, width, height, null);
+        }
+
+        Image(Object content, int width, int height, float[] crop) {
+            this(content, width, height, false, 0, 0, crop);
         }
 
         Image(Object content, int width, int height, boolean vector, float intrinsicWidth, float intrinsicHeight) {
+            this(content, width, height, vector, intrinsicWidth, intrinsicHeight, null);
+        }
+
+        private Image(Object content, int width, int height, boolean vector, float intrinsicWidth, float intrinsicHeight,
+                float[] crop) {
             this.content = content;
             this.width = width;
             this.height = height;
             this.vector = vector;
             this.intrinsicWidth = intrinsicWidth;
             this.intrinsicHeight = intrinsicHeight;
+            this.crop = crop;
         }
     }
 
@@ -477,6 +493,7 @@ final class Images {
         android.graphics.ImageDecoder.Source source =
                 android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes));
         int[] size = new int[2];
+        float[][] crop = new float[1][];
         android.graphics.drawable.Drawable d = android.graphics.ImageDecoder.decodeDrawable(source, (decoder, info, src) -> {
             size[0] = info.getSize().getWidth();
             size[1] = info.getSize().getHeight();
@@ -485,12 +502,15 @@ final class Images {
                 decoder.setTargetSize(exact[0], exact[1]);
                 // Only the part the covering view shows, in the scaled image's pixels.
                 int[] part = CoverDecode.visiblePart(exact[0], exact[1], cover);
-                if (part != null) decoder.setCrop(new Rect(part[0], part[1], part[0] + part[2], part[1] + part[3]));
+                if (part != null) {
+                    decoder.setCrop(new Rect(part[0], part[1], part[0] + part[2], part[1] + part[3]));
+                    crop[0] = new float[] {exact[0], exact[1], part[0], part[1], part[2], part[3]};
+                }
             } else {
                 decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, cover));
             }
         });
-        return d instanceof android.graphics.drawable.AnimatedImageDrawable ? new Image(d, size[0], size[1]) : null;
+        return d instanceof android.graphics.drawable.AnimatedImageDrawable ? new Image(d, size[0], size[1], crop[0]) : null;
     }
 
     /**
@@ -653,7 +673,7 @@ final class Images {
                 if (i > 0 && image != null && image.content instanceof android.graphics.drawable.Drawable) {
                     android.graphics.drawable.Drawable.ConstantState state =
                             ((android.graphics.drawable.Drawable) image.content).getConstantState();
-                    if (state != null) shared = new Image(state.newDrawable(), image.width, image.height);
+                    if (state != null) shared = new Image(state.newDrawable(), image.width, image.height, image.crop);
                 }
                 request.waiters.get(i).done(shared, error);
             }
@@ -824,7 +844,12 @@ final class Images {
         int[] part = blurPx > 0 ? null : CoverDecode.visiblePart(width, height, cover);
         if (part != null) {
             Bitmap shown = decodePart(bytes, part, cover);
-            if (shown != null) return new Image(shown, width, height);
+            if (shown != null) {
+                // The part's pixels per source pixel, on each axis.
+                float fx = (float) shown.getWidth() / part[2], fy = (float) shown.getHeight() / part[3];
+                return new Image(shown, width, height, new float[] {
+                    width * fx, height * fy, part[0] * fx, part[1] * fy, shown.getWidth(), shown.getHeight()});
+            }
         }
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = CoverDecode.sample(width, height, maxPx, cover);
@@ -838,8 +863,12 @@ final class Images {
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
         // A copy of the part its view shows: a format without a region decoder, or a blurred image.
         int[] shown = CoverDecode.visiblePart(bitmap.getWidth(), bitmap.getHeight(), cover);
-        if (shown != null) bitmap = replace(bitmap, Bitmap.createBitmap(bitmap, shown[0], shown[1], shown[2], shown[3]));
-        return new Image(bitmap, width, height);
+        float[] crop = null;
+        if (shown != null) {
+            crop = new float[] {bitmap.getWidth(), bitmap.getHeight(), shown[0], shown[1], shown[2], shown[3]};
+            bitmap = replace(bitmap, Bitmap.createBitmap(bitmap, shown[0], shown[1], shown[2], shown[3]));
+        }
+        return new Image(bitmap, width, height, crop);
     }
 
     /** {@code next}, made from {@code bitmap}, which nothing else holds yet. */

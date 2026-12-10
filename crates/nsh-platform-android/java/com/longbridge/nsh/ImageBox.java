@@ -63,11 +63,11 @@ final class ImageBox extends View implements Node {
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
-    /**
-     * The view the latest source load covers (null: none), as {@link Images#request} takes it: a cropped decode
-     * loads again for another shape or position ({@link CoverDecode#outdated}).
-     */
+    /** The view the pending source load covers (null: none), as {@link Images#request} takes it. */
     CoverDecode.Box cover;
+    /** When a crop shown that no longer holds the view decodes again, and the settle in wait for it. */
+    final CoverDecode.Refresh coverRefresh = new CoverDecode.Refresh();
+    Runnable coverSettle;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
@@ -144,6 +144,12 @@ final class ImageBox extends View implements Node {
     private int tint;
     /** What is shown: a Bitmap or an animated Drawable. */
     private Images.Image current;
+
+    /** The image shown, or its placeholder. */
+    Images.Image shown() {
+        return current;
+    }
+
     /** What it fades in over (a placeholder). */
     private Images.Image previous;
     /**
@@ -242,8 +248,10 @@ final class ImageBox extends View implements Node {
                 if (previousPaint != null) previousPaint.setShader(null);
             }
         }
-        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint(), 255);
-        if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
+        if (previous != null) draw(canvas, previous.content, previous.crop, previousWidth, previousHeight, previousPaint(), 255);
+        if (current != null) {
+            draw(canvas, current.content, current.crop, contentWidth, contentHeight, paint, Math.round(alpha * 255));
+        }
         decor.drawBorders(canvas);
     }
 
@@ -258,9 +266,11 @@ final class ImageBox extends View implements Node {
 
     /**
      * Draws {@code image} placed by the resize mode, inside the view's shape; {@code center} uses its intrinsic
-     * pixel size within the decoded raster (0: a pixel per pixel).
+     * pixel size within the decoded raster (0: a pixel per pixel). A {@code crop} of a covering image
+     * ({@link Images.Image#crop}) goes where it sits in the whole image.
      */
-    private void draw(Canvas canvas, Object image, float naturalWidth, float naturalHeight, Paint paint, int alpha) {
+    private void draw(Canvas canvas, Object image, float[] crop, float naturalWidth, float naturalHeight, Paint paint,
+            int alpha) {
         float w = getWidth(), h = getHeight();
         float bw, bh;
         if (image instanceof Bitmap) {
@@ -291,6 +301,12 @@ final class ImageBox extends View implements Node {
                 break;
             }
             default: {
+                if (resizeMode == 0 && crop != null) {
+                    float[] m = CoverDecode.cropMatrix(crop, bw, bh, w, h, positionX, positionY, positionFlags);
+                    matrix.setScale(m[0], m[1]);
+                    matrix.postTranslate(m[2], m[3]);
+                    break;
+                }
                 float scale = resizeMode == 1 ? Math.min(w / bw, h / bh) : Math.max(w / bw, h / bh);
                 matrix.setScale(scale, scale);
                 matrix.postTranslate(
