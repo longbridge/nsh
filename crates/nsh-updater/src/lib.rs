@@ -221,7 +221,9 @@ impl Config {
             ));
         }
         match (&self.github, &self.url) {
-            (None, None) if runtime || self.runtime_packages() || self.runtime_extensions() => {}
+            // A host app whose extensions have feeds of their own (or ship in
+            // its resources) needs none of its own.
+            (None, None) if runtime || self.runtime_packages() || self.extensions.is_some() => {}
             (Some(repo), None) => {
                 let mut parts = repo.split('/');
                 let valid = |part: Option<&str>| {
@@ -514,6 +516,69 @@ impl Config {
         }
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
+        let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
+            || self.packages.as_ref().is_some_and(|p| p.allow_http);
+        self.offered_package(parsed, running_build, runtime, allow_http)
+    }
+
+    /// This configuration with `url` as the feed of an extension's newer
+    /// builds (`checkForExtension`), when the app lets its code name it
+    /// (`"extensions": { "source": "runtime" }`). Plain HTTP as
+    /// [`Config::app_feed`] allows it (`updater.allowHttp`).
+    pub fn extension_feed(&self, url: &str) -> Result<Config, Error> {
+        if !self.runtime_extensions() {
+            return Err(Error::Config(
+                "url: set `extensions.source` to \"runtime\" to choose an extension's feed at \
+                 run time"
+                    .into(),
+            ));
+        }
+        self.select_feed(
+            url,
+            self.allow_http.then_some(RuntimeHttp::Package),
+            "updater.allowHttp",
+        )
+    }
+
+    /// The build of extension `id` the manifest offers (its `package`), if
+    /// the app runs extensions, the manifest is that extension's, its build
+    /// is newer than `installed_build` and `runtime` runs it. Fails as
+    /// [`Config::check_package`] does, and on a manifest of another id. The
+    /// package itself is not trusted from this: whoever downloads it
+    /// verifies its signature against [`Extensions::roots`], and its host and
+    /// API against the app's.
+    pub fn check_extension(
+        &self,
+        id: &str,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        installed_build: u64,
+        runtime: &str,
+    ) -> Result<Option<AvailablePackage>, Error> {
+        if self.extension_roots().is_empty() {
+            return Ok(None);
+        }
+        self.need_source()?;
+        let parsed = self.open(manifest, signature)?;
+        if parsed.id != id {
+            return Err(Error::Manifest(format!(
+                "the manifest is {:?}'s, not the extension {id:?}'s",
+                parsed.id
+            )));
+        }
+        let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
+        self.offered_package(parsed, installed_build, runtime, allow_http)
+    }
+
+    /// The package `parsed` offers, if it is newer than `running_build` and
+    /// `runtime` runs it, its URLs checked.
+    fn offered_package(
+        &self,
+        parsed: Manifest,
+        running_build: u64,
+        runtime: &str,
+        allow_http: bool,
+    ) -> Result<Option<AvailablePackage>, Error> {
         let Some(package) = parsed.package else {
             return Ok(None);
         };
@@ -524,8 +589,6 @@ impl Config {
             return Err(Error::Manifest("the package has no sha256".into()));
         }
         let url = resolve(&self.manifest_url(), &package.url);
-        let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
-            || self.packages.as_ref().is_some_and(|p| p.allow_http);
         let check = |url: &str| self.check_feed_url(url, allow_http);
         check(&url).map_err(Error::Manifest)?;
         let localized_notes = self.localized_notes(parsed.localized_notes, check)?;
@@ -1371,6 +1434,15 @@ mod tests {
         }
         // No extensions: none.
         assert!(config().extension_roots().is_empty());
+        // A host with extensions needs no feed of its own; without them it
+        // still does.
+        let mut host = serde_json::json!({
+            "id": "com.example.app", "version": "1.2.0",
+            "extensions": { "api": "1.0", "roots": [public()] },
+        });
+        assert!(Config::parse(&serde_json::to_vec(&host).unwrap()).is_ok());
+        host.as_object_mut().unwrap().remove("extensions");
+        assert!(Config::parse(&serde_json::to_vec(&host).unwrap()).is_err());
     }
 
     #[test]
@@ -1475,6 +1547,97 @@ mod tests {
 
     fn signed(manifest: &[u8]) -> String {
         sign(SECRET, manifest).unwrap()
+    }
+
+    fn takes_extensions(source: Option<PackageSource>) -> Config {
+        Config {
+            github: None,
+            url: None,
+            public_key: Some(public()),
+            extensions: Some(Extensions {
+                api: nsh_package::ApiVersion::new(1, 4),
+                roots: vec![public()],
+                source,
+            }),
+            ..config()
+        }
+    }
+
+    fn extension_at(id: &str, build: u64, url: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "version": "2.0.0",
+            "package": {
+                "version": "2.0.1", "build": build, "url": url,
+                "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_extensions_newer_build_comes_from_its_feed() {
+        // Only an app that lets its code name the feed takes one.
+        assert!(
+            takes_extensions(None)
+                .extension_feed("https://x.dev/tools/latest.json")
+                .is_err()
+        );
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        let check = |manifest: Vec<u8>, installed| {
+            let signature = signed(&manifest);
+            feed.check_extension(
+                "com.example.tools",
+                &manifest,
+                Some(signature.as_bytes()),
+                installed,
+                "0.5.0",
+            )
+        };
+        let found = check(extension_at("com.example.tools", 5, "tools-5.nshpkg"), 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.build, found.url.as_str()),
+            (5, "https://x.dev/tools/tools-5.nshpkg")
+        );
+        // Not newer, another extension's manifest, unsigned, plain HTTP.
+        assert!(
+            check(extension_at("com.example.tools", 3, "t.nshpkg"), 3)
+                .unwrap()
+                .is_none()
+        );
+        assert!(check(extension_at("com.example.other", 5, "t.nshpkg"), 3).is_err());
+        let manifest = extension_at("com.example.tools", 5, "t.nshpkg");
+        assert!(
+            feed.check_extension("com.example.tools", &manifest, None, 3, "0.5.0")
+                .is_err()
+        );
+        assert!(
+            check(
+                extension_at("com.example.tools", 5, "http://x.dev/t.nshpkg"),
+                3
+            )
+            .is_err()
+        );
+        // An app without extensions is offered none.
+        let none = runtime_feeds(false)
+            .package_feed("https://x.dev/latest.json")
+            .unwrap();
+        let signature = signed(&manifest);
+        assert!(
+            none.check_extension(
+                "com.example.tools",
+                &manifest,
+                Some(signature.as_bytes()),
+                3,
+                "0.5.0"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
