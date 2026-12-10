@@ -489,8 +489,15 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
     let state_open = open;
     let mark_open = open;
     let content_rv = rv.clone();
+    // The summary line and the content sit in views of this block's own
+    // (the marker's row, then the content), so their frames do not tell
+    // where the block's box starts: the card's padding and borders are
+    // noted here (`Geometry::insets`), or the caret, a selection's boxes
+    // and hit testing inside a padded card sit its padding off.
+    let inset_rv = rv.clone();
     view()
         .flex_col()
+        .on_layout(move |b: &Bounds<Points>| inset_rv.set_inset(id, b.origin))
         .child(
             view()
                 .flex_row()
@@ -999,10 +1006,6 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         })
     });
     let task = render_kind(&first.node) == Some("task");
-    // A table and its cells place their children themselves (a grid track,
-    // a cell's box), so they keep the children they give their box.
-    let own_box = matches!(kind, Kind::Text | Kind::Image | Kind::Atom)
-        || table_role(first.node.ty()).is_some();
     let content = match kind {
         Kind::View(view) => {
             let slot_in = slotted.map(|(block_ref, size)| (block_ref, size.read_only()));
@@ -1042,16 +1045,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     if marked && terminal {
         return wrapper.child(holder(content)).into_element();
     }
-    // The blocks in a container (a quote's, a list's, a details') are
-    // framed in it, and its padding and borders are not in their frames:
-    // the holder notes where they start (`Geometry::insets`). Without it
-    // the caret, a selection's boxes and hit testing inside a padded block
-    // sit a padding off — a card's summary line a few points high, a list
-    // item's caret a list's indent to the left.
-    let block = match own_box {
-        true => wrapper.children(content),
-        false => wrapper.child(holder(content)),
-    };
+    let block = wrapper.children(content);
     if let Some(frame) = scroll_frame {
         let layout_rv = rv.clone();
         let geo = rv.geo.clone();
