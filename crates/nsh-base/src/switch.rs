@@ -55,6 +55,11 @@ pub struct SwitchProps {
     /// The style of the thumb, over `thumbClass`.
     #[prop(default)]
     pub thumb_style: Prop<Style>,
+    /// The content of the thumb: a mark that travels with it (a check in
+    /// Material 3's handle), which the app shows by the value it owns. It
+    /// sits inside the thumb, so `group-checked:` and the other `group-*:`
+    /// classes work in it with `group` on `thumbClass`.
+    pub thumb: Prop<Option<Slot>>,
     /// The content after the track: a label, which screen readers say.
     pub children: Prop<Children>,
 }
@@ -72,7 +77,8 @@ pub enum SwitchEvent {
 /// owns its behavior (presses, keyboard activation, the disabled state,
 /// the switch role and its value for screen readers) and leaves its look
 /// to the app: no colors, sizes, motion or label of its own. Its parts are
-/// a track and a thumb inside it, then its children; the app's `class` and
+/// a track and a thumb inside it (with the app's mark inside it: `thumb`),
+/// then its children; the app's `class` and
 /// `style` style the switch, `trackClass` / `trackStyle` and `thumbClass` /
 /// `thumbStyle` the parts, and `checked:`, `disabled:` and `active:`
 /// classes on each follow the switch's state (or `checkedStyle` and
@@ -121,7 +127,8 @@ pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
                 .child(
                     part()
                         .app_class(props.thumb_class)
-                        .inline_style(props.thumb_style),
+                        .inline_style(props.thumb_style)
+                        .child(props.thumb.place(|mark| mark)),
                 )
                 .into_element(),
         })
