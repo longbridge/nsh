@@ -526,9 +526,43 @@ fn file_stem(name: &str) -> String {
     let stem = stem.trim_end_matches(['.', ' ']).trim_start();
     if stem.is_empty() {
         "App".to_owned()
+    } else if is_reserved_device(stem) {
+        format!("_{stem}")
     } else {
         stem.to_owned()
     }
+}
+
+/// Whether Windows treats `stem` as a device (`CON`, `NUL`, `COM1`, ...):
+/// the part before the first dot, ignoring case and trailing spaces, names
+/// the device whatever extension follows, so `NUL.exe` cannot be created.
+fn is_reserved_device(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
+    let base = base.to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix).is_some_and(|digit| {
+            matches!(
+                digit,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
 }
 
 /// The development host's arguments for the app `entry`: its name
@@ -1098,6 +1132,13 @@ mod tests {
         assert_eq!(file_stem("A/B: C?"), "AB C");
         assert_eq!(file_stem("Dots..."), "Dots");
         assert_eq!(file_stem("<>"), "App");
+        // A device name cannot be a file name, `.exe` or not.
+        assert_eq!(file_stem("NUL"), "_NUL");
+        assert_eq!(file_stem("con"), "_con");
+        assert_eq!(file_stem("Com1"), "_Com1");
+        assert_eq!(file_stem("aux.v2"), "_aux.v2");
+        assert_eq!(file_stem("Console"), "Console");
+        assert_eq!(file_stem("COM10"), "COM10");
     }
 
     #[test]
