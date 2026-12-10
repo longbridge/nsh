@@ -10,10 +10,10 @@
 //!
 //! # Binding cells
 //!
-//! The window (sparse prefix sums over the measured rows, `ExtentTree`)
-//! renders one extra screen above and below the viewport. The core asks JS
-//! to bind cells with `__nsh_list(listId, [slot, index, …])`; JS updates a
-//! cell's content inside `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
+//! The window (sparse prefix sums over measured row deltas) renders one extra screen above
+//! and below the viewport. The core asks JS to bind cells with
+//! `__nsh_list(listId, [slot, index, …])`; JS updates a cell's content inside
+//! `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
 //! are measured and positioned. New cells are created with their first
 //! index. The engine runs at most 8 "bind → JS → layout" rounds per frame,
 //! merged into one batch.
@@ -85,366 +85,243 @@ use crate::{
     ops::{CellSlot, ListAlignment, ListContentStyle, Viewability},
 };
 
-/// Maximum rows per [`ExtentBlock`] before splitting.
-const EXTENT_BLOCK_MAX: usize = 64;
-/// Target rows per [`ExtentBlock`] when bulk-rebuilding, leaving headroom
+/// Maximum entries per [`DeltaBlock`] before splitting.
+const DELTA_BLOCK_MAX: usize = 64;
+/// Target entries per [`DeltaBlock`] when bulk-rebuilding, leaving headroom
 /// before a split.
-const EXTENT_BLOCK_FILL: usize = 48;
+const DELTA_BLOCK_FILL: usize = 48;
 
-/// What is measured of one row: the main-axis size of its measured items.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Extent {
-    row: u32,
-    /// Some of the row's items are not measured (a row of several
-    /// columns): the row is `max(size, estimate)` long, so its length
-    /// follows the estimate. A row whose items are all measured is `size`
-    /// long whatever the estimate.
-    partial: bool,
-    /// The largest measured item of the row (an `f32`, never negative),
-    /// widened once here rather than on every query.
-    size: f64,
-}
+/// Largest estimate whose rows' deltas are shifted in place. A delta is the
+/// `f64` difference of two `f32`s, exact for sizes of this order; past it a
+/// small row's size could lose bits that shifting back does not restore.
+const SHIFTED_ESTIMATE_MAX: f32 = 1_048_576.0;
 
-impl Extent {
-    /// The row's length less the estimate.
-    fn delta(self, estimate: f64) -> f64 {
-        // `max(size, estimate) - estimate` for a partly measured row, in a
-        // form the compiler turns into a select instead of a branch.
-        let delta = self.size - estimate;
-        if self.partial { delta.max(0.0) } else { delta }
-    }
-
-    /// The row's length.
-    fn len(self, estimate: f32) -> f32 {
-        let size = self.size as f32;
-        if self.partial {
-            size.max(estimate)
-        } else {
-            size
-        }
-    }
-}
-
-/// Sums over measured rows that leave the estimate out, so changing it
-/// rebuilds nothing: a span's rows are `delta(estimate)` longer than the
-/// estimate together.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct ExtentSums {
-    /// Total length of the rows whose items are all measured.
-    known: f64,
-    /// How many rows those are.
-    known_rows: u32,
-    /// How many rows are partly measured.
-    partial_rows: u32,
-    /// How much longer than the estimate the partly measured rows are
-    /// (`Σ max(size - estimate, 0)`), at [`ExtentTree::priced_at`].
-    excess: f64,
-}
-
-impl ExtentSums {
-    fn of(entries: &[Extent], estimate: f64) -> Self {
-        let mut sums = Self::default();
-        for e in entries {
-            sums.push(*e, estimate);
-        }
-        sums
-    }
-
-    fn push(&mut self, e: Extent, estimate: f64) {
-        if e.partial {
-            self.partial_rows += 1;
-            self.excess += e.delta(estimate);
-        } else {
-            self.known_rows += 1;
-            self.known += e.size;
-        }
-    }
-
-    fn plus(self, other: Self) -> Self {
-        Self {
-            known: self.known + other.known,
-            known_rows: self.known_rows + other.known_rows,
-            partial_rows: self.partial_rows + other.partial_rows,
-            excess: self.excess + other.excess,
-        }
-    }
-
-    /// How much longer the rows are together than if each were `estimate` long.
-    fn delta(&self, estimate: f64) -> f64 {
-        self.known - estimate * self.known_rows as f64 + self.excess
-    }
-}
-
-/// One sorted chunk of measured rows.
+/// One sorted chunk of overridden row deltas (`row_size(r) - estimated`).
 #[derive(Debug, Clone)]
-struct ExtentBlock {
-    /// Strictly increasing rows.
-    entries: Vec<Extent>,
-    sums: ExtentSums,
+struct DeltaBlock {
+    /// Strictly increasing `(row, delta)` entries with `delta != 0.0`.
+    entries: Vec<(u32, f64)>,
+    /// Sum of `delta` in [`Self::entries`].
+    sum: f64,
 }
 
-/// Two-level sparse index of the measured rows' extents, with the estimate
-/// applied to sums rather than stored in rows: a row's offset is
-/// `row * (estimate + gap)` plus what the measured rows before it differ
-/// from the estimate by, and those sums ([`ExtentSums`]) keep the rows
-/// whose items are all measured apart from the estimate. A row measured at
-/// the estimate is kept too: it must not follow the next one.
-/// Changing the estimate ([`Self::reprice`]) touches no row of a list of
-/// one column and only the partly measured rows of one of several; it
-/// prices each block's sums again (O(M / B)) so queries read one `f64`
-/// per block, as they did when rows stored their difference from the
-/// estimate.
+/// Two-level sparse prefix-sum index over overridden row deltas.
 ///
-/// Unmeasured rows store nothing, so an unmeasured 1,000,000-row list
-/// allocates zero bytes and answers prefix and offset queries in O(1).
-/// With `M` measured rows, updates and queries run in O(log(M / B) + B)
-/// with `B = 64` even under reverse-order insertion.
+/// Unmeasured rows (and measured rows matching `estimated`) store nothing, so
+/// an unmeasured 1,000,000-row list allocates zero bytes and answers prefix
+/// and offset queries in O(1). With `M` overridden rows, updates and queries
+/// run in O(log(M / B) + B) with `B = 64` even under reverse-order insertion.
 #[derive(Debug, Default, Clone)]
-struct ExtentTree {
-    blocks: Vec<ExtentBlock>,
-    /// `prefix[b]` sums `blocks[0..b]`, length `blocks.len() + 1` when
-    /// non-empty.
-    prefix: Vec<ExtentSums>,
-    /// `deltas[b]` is `prefix[b].delta(priced_at)`.
-    deltas: Vec<f64>,
-    /// The estimate the partly measured rows' excess and [`Self::deltas`]
-    /// are priced at.
-    priced_at: f32,
+struct SparseRowDeltas {
+    blocks: Vec<DeltaBlock>,
+    /// `block_prefix[b]` = sum of `blocks[0..b].sum`, length `blocks.len() + 1`
+    /// when non-empty.
+    block_prefix: Vec<f64>,
 }
 
-impl ExtentTree {
+impl SparseRowDeltas {
     fn clear(&mut self) {
         self.blocks.clear();
-        self.prefix.clear();
-        self.deltas.clear();
+        self.block_prefix.clear();
     }
 
-    fn totals(&self) -> ExtentSums {
-        self.prefix.last().copied().unwrap_or_default()
+    fn total_delta(&self) -> f64 {
+        self.block_prefix.last().copied().unwrap_or(0.0)
     }
 
-    /// Whether queries at `estimate` read sums priced at it.
-    fn priced(&self, estimate: f32) -> bool {
-        self.priced_at == estimate || self.blocks.is_empty()
+    /// How many rows are overridden.
+    fn len(&self) -> usize {
+        self.blocks.iter().map(|b| b.entries.len()).sum()
     }
 
-    /// Prices the sums at `estimate`: the partly measured rows' excess
-    /// (O(P) for `P` of them, none in a list of one column), then each
-    /// block's prefix (O(M / B)). No row is moved or allocated.
-    fn reprice(&mut self, estimate: f32) {
-        if self.priced_at == estimate {
-            return;
-        }
-        self.priced_at = estimate;
-        if self.blocks.is_empty() {
-            return;
-        }
-        let e = estimate as f64;
-        if self.totals().partial_rows == 0 {
-            for (delta, sums) in self.deltas.iter_mut().zip(&self.prefix) {
-                *delta = sums.delta(e);
-            }
-            return;
-        }
-        for block in &mut self.blocks {
-            if block.sums.partial_rows > 0 {
-                block.sums.excess = block
-                    .entries
-                    .iter()
-                    .filter(|x| x.partial)
-                    .map(|x| x.delta(e))
-                    .sum();
-            }
-        }
-        self.recompute_prefix(0);
-    }
-
-    /// How much longer than the estimate all measured rows are together.
-    fn total_delta(&self, estimate: f32) -> f64 {
-        debug_assert!(self.priced(estimate));
-        self.deltas.last().copied().unwrap_or(0.0)
-    }
-
-    /// How much longer than the estimate the measured rows `< row` are.
-    fn prefix_delta(&self, row: u32, estimate: f32) -> f64 {
-        debug_assert!(self.priced(estimate));
+    /// Sum of deltas for all overridden rows `< row`.
+    fn prefix_delta(&self, row: u32) -> f64 {
         if self.blocks.is_empty() {
             return 0.0;
         }
-        let e = estimate as f64;
-        let b = self.blocks.partition_point(|blk| blk.entries[0].row < row);
+        let b = self.blocks.partition_point(|blk| blk.entries[0].0 < row);
         if b == 0 {
             return 0.0;
         }
         let prev = b - 1;
-        if self.blocks[prev].entries.last().unwrap().row < row {
-            return self.deltas[b];
+        if self.blocks[prev].entries.last().unwrap().0 < row {
+            return self.block_prefix[b];
         }
-        let mut sum = self.deltas[prev];
-        for x in &self.blocks[prev].entries {
-            if x.row >= row {
+        let mut sum = self.block_prefix[prev];
+        for &(r, delta) in &self.blocks[prev].entries {
+            if r >= row {
                 break;
             }
-            sum += x.delta(e);
+            sum += delta;
         }
         sum
     }
 
-    /// Sets what is measured of row `row` (`None`: nothing).
-    fn set(&mut self, row: u32, extent: Option<Extent>, estimate: f32) {
-        debug_assert!(extent.is_none_or(|x| x.row == row));
-        self.reprice(estimate);
-        let e = estimate as f64;
+    /// Sets row `row`'s delta (`0.0` removes the override).
+    fn set(&mut self, row: u32, delta: f64) {
         if self.blocks.is_empty() {
-            let Some(x) = extent else {
+            if delta == 0.0 {
                 return;
-            };
-            let sums = ExtentSums::of(&[x], e);
-            self.blocks.push(ExtentBlock {
-                entries: vec![x],
-                sums,
+            }
+            self.blocks.push(DeltaBlock {
+                entries: vec![(row, delta)],
+                sum: delta,
             });
-            self.prefix.push(ExtentSums::default());
-            self.prefix.push(sums);
-            self.deltas.push(0.0);
-            self.deltas.push(sums.delta(e));
+            self.block_prefix.push(0.0);
+            self.block_prefix.push(delta);
             return;
         }
         let b = self
             .blocks
-            .partition_point(|blk| blk.entries[0].row <= row)
+            .partition_point(|blk| blk.entries[0].0 <= row)
             .saturating_sub(1);
-        let block = &mut self.blocks[b];
-        match (block.entries.binary_search_by_key(&row, |x| x.row), extent) {
-            (Ok(idx), Some(x)) => {
-                if block.entries[idx] == x {
+        match self.blocks[b].entries.binary_search_by_key(&row, |e| e.0) {
+            Ok(idx) => {
+                if delta == 0.0 {
+                    self.blocks[b].entries.remove(idx);
+                    if self.blocks[b].entries.is_empty() {
+                        self.blocks.remove(b);
+                    } else {
+                        self.blocks[b].sum = self.blocks[b].entries.iter().map(|e| e.1).sum();
+                    }
+                } else {
+                    self.blocks[b].entries[idx].1 = delta;
+                    self.blocks[b].sum = self.blocks[b].entries.iter().map(|e| e.1).sum();
+                }
+                self.recompute_block_prefix(b);
+            }
+            Err(idx) => {
+                if delta == 0.0 {
                     return;
                 }
-                block.entries[idx] = x;
-            }
-            (Ok(idx), None) => {
-                block.entries.remove(idx);
-                if block.entries.is_empty() {
-                    self.blocks.remove(b);
-                    self.recompute_prefix(b);
-                    return;
-                }
-            }
-            (Err(_), None) => return,
-            (Err(idx), Some(x)) => {
-                block.entries.insert(idx, x);
-                if block.entries.len() > EXTENT_BLOCK_MAX {
-                    let right = block.entries.split_off(block.entries.len() / 2);
-                    let sums = ExtentSums::of(&right, e);
+                self.blocks[b].entries.insert(idx, (row, delta));
+                if self.blocks[b].entries.len() > DELTA_BLOCK_MAX {
+                    let mid = self.blocks[b].entries.len() / 2;
+                    let right_entries = self.blocks[b].entries.split_off(mid);
+                    let right_sum = right_entries.iter().map(|e| e.1).sum();
+                    self.blocks[b].sum = self.blocks[b].entries.iter().map(|e| e.1).sum();
                     self.blocks.insert(
                         b + 1,
-                        ExtentBlock {
-                            entries: right,
-                            sums,
+                        DeltaBlock {
+                            entries: right_entries,
+                            sum: right_sum,
                         },
                     );
+                } else {
+                    self.blocks[b].sum = self.blocks[b].entries.iter().map(|e| e.1).sum();
                 }
+                self.recompute_block_prefix(b);
             }
         }
-        let block = &mut self.blocks[b];
-        block.sums = ExtentSums::of(&block.entries, e);
-        self.recompute_prefix(b);
     }
 
-    /// Drops the measured rows `>= row_count`.
+    /// Drops all overridden rows `>= row_count`.
     fn truncate(&mut self, row_count: u32) {
         while let Some(last) = self.blocks.last() {
-            if last.entries[0].row >= row_count {
+            if last.entries[0].0 >= row_count {
                 self.blocks.pop();
             } else {
                 break;
             }
         }
-        let e = self.priced_at as f64;
         if let Some(last) = self.blocks.last_mut() {
-            let keep = last.entries.partition_point(|x| x.row < row_count);
+            let keep = last.entries.partition_point(|&(r, _)| r < row_count);
             if keep < last.entries.len() {
                 last.entries.truncate(keep);
-                last.sums = ExtentSums::of(&last.entries, e);
+                last.sum = last.entries.iter().map(|e| e.1).sum();
             }
         }
         let from = self.blocks.len().saturating_sub(1);
-        self.recompute_prefix(from);
+        self.recompute_block_prefix(from);
     }
 
-    /// Rebuilds from strictly increasing rows, priced at `estimate`.
-    fn rebuild_from_sorted(&mut self, iter: impl Iterator<Item = Extent>, estimate: f32) {
+    /// Rebuilds from a strictly increasing sequence of `(row, delta)`.
+    fn rebuild_from_sorted(&mut self, iter: impl Iterator<Item = (u32, f64)>) {
         self.clear();
-        self.priced_at = estimate;
-        let e = estimate as f64;
-        let mut entries: Vec<Extent> = Vec::new();
-        let mut sums = ExtentSums::default();
-        let mut total = ExtentSums::default();
-        let mut flush = |entries: Vec<Extent>, sums: ExtentSums, blocks: &mut Vec<ExtentBlock>| {
-            if blocks.is_empty() {
-                self.prefix.push(ExtentSums::default());
-                self.deltas.push(0.0);
+        let mut cur_entries: Vec<(u32, f64)> = Vec::new();
+        let mut cur_sum = 0.0;
+        let mut total = 0.0;
+        for (row, delta) in iter {
+            if delta == 0.0 {
+                continue;
             }
-            total = total.plus(sums);
-            self.prefix.push(total);
-            self.deltas.push(total.delta(e));
-            blocks.push(ExtentBlock { entries, sums });
-        };
-        for x in iter {
-            if entries.len() == EXTENT_BLOCK_FILL {
-                flush(std::mem::take(&mut entries), sums, &mut self.blocks);
-                sums = ExtentSums::default();
+            if cur_entries.len() == DELTA_BLOCK_FILL {
+                if self.block_prefix.is_empty() {
+                    self.block_prefix.push(0.0);
+                }
+                total += cur_sum;
+                self.block_prefix.push(total);
+                self.blocks.push(DeltaBlock {
+                    entries: std::mem::take(&mut cur_entries),
+                    sum: cur_sum,
+                });
+                cur_sum = 0.0;
             }
-            if entries.is_empty() {
-                entries.reserve(EXTENT_BLOCK_FILL);
+            if cur_entries.is_empty() {
+                cur_entries.reserve(DELTA_BLOCK_FILL);
             }
-            entries.push(x);
-            sums.push(x, e);
+            cur_entries.push((row, delta));
+            cur_sum += delta;
         }
-        if !entries.is_empty() {
-            flush(entries, sums, &mut self.blocks);
+        if !cur_entries.is_empty() {
+            if self.block_prefix.is_empty() {
+                self.block_prefix.push(0.0);
+            }
+            total += cur_sum;
+            self.block_prefix.push(total);
+            self.blocks.push(DeltaBlock {
+                entries: cur_entries,
+                sum: cur_sum,
+            });
         }
     }
 
-    fn recompute_prefix(&mut self, from: usize) {
+    fn recompute_block_prefix(&mut self, from: usize) {
         if self.blocks.is_empty() {
-            self.prefix.clear();
-            self.deltas.clear();
+            self.block_prefix.clear();
             return;
         }
-        let e = self.priced_at as f64;
-        self.prefix
-            .resize(self.blocks.len() + 1, ExtentSums::default());
-        self.deltas.resize(self.blocks.len() + 1, 0.0);
-        self.prefix[0] = ExtentSums::default();
-        self.deltas[0] = 0.0;
+        self.block_prefix.resize(self.blocks.len() + 1, 0.0);
+        self.block_prefix[0] = 0.0;
         let from = from.min(self.blocks.len());
-        let mut acc = self.prefix[from];
+        let mut acc = self.block_prefix[from];
         for b in from..self.blocks.len() {
-            acc = acc.plus(self.blocks[b].sums);
-            self.prefix[b + 1] = acc;
-            self.deltas[b + 1] = acc.delta(e);
+            acc += self.blocks[b].sum;
+            self.block_prefix[b + 1] = acc;
         }
+    }
+
+    /// Adds `by` to the delta of every overridden row, in place. A row it
+    /// brings to `0.0` is no longer overridden.
+    fn shift(&mut self, by: f64) {
+        self.blocks.retain_mut(|block| {
+            let mut sum = 0.0;
+            block.entries.retain_mut(|(_, delta)| {
+                *delta += by;
+                sum += *delta;
+                *delta != 0.0
+            });
+            block.sum = sum;
+            !block.entries.is_empty()
+        });
+        self.recompute_block_prefix(0);
     }
 
     /// Largest row `r` in `0..row_count` with `prefix(r) <= y`, or `0` when
-    /// `row_count == 0` or `!(y >= 0.0)`; `base` is an unmeasured row's
-    /// stride (`estimate` plus the gap).
-    fn find(&self, y: f64, row_count: u32, base: f64, estimate: f32) -> u32 {
-        debug_assert!(self.priced(estimate));
+    /// `row_count == 0` or `!(y >= 0.0)`.
+    fn find(&self, y: f64, row_count: u32, base: f64) -> u32 {
         if row_count == 0 || y.is_nan() || y < 0.0 {
             return 0;
         }
         if self.blocks.is_empty() {
             return find_in_uniform_span(y, 0, row_count, 0.0, base);
         }
-        let e = estimate as f64;
         let mut lo = 0usize;
         let mut hi = self.blocks.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let first_row = self.blocks[mid].entries[0].row;
-            if first_row as f64 * base + self.deltas[mid] <= y {
+            let first_row = self.blocks[mid].entries[0].0;
+            if first_row as f64 * base + self.block_prefix[mid] <= y {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -452,24 +329,24 @@ impl ExtentTree {
         }
         let b = lo;
         if b == 0 {
-            let upper = self.blocks[0].entries[0].row;
+            let upper = self.blocks[0].entries[0].0;
             return find_in_uniform_span(y, 0, upper, 0.0, base);
         }
         let prev_blk = b - 1;
-        let mut pd = self.deltas[prev_blk];
+        let mut pd = self.block_prefix[prev_blk];
         let mut prev_row = 0u32;
         let mut upper = if b < self.blocks.len() {
-            self.blocks[b].entries[0].row
+            self.blocks[b].entries[0].0
         } else {
             row_count
         };
-        for x in &self.blocks[prev_blk].entries {
-            if x.row as f64 * base + pd > y {
-                upper = x.row;
+        for &(row, delta) in &self.blocks[prev_blk].entries {
+            if row as f64 * base + pd > y {
+                upper = row;
                 break;
             }
-            prev_row = x.row;
-            pd += x.delta(e);
+            prev_row = row;
+            pd += delta;
         }
         let lower = prev_row + 1;
         if lower >= upper || lower as f64 * base + pd > y {
@@ -480,13 +357,12 @@ impl ExtentTree {
 
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
-        self.blocks.capacity() * std::mem::size_of::<ExtentBlock>()
-            + self.prefix.capacity() * std::mem::size_of::<ExtentSums>()
-            + self.deltas.capacity() * std::mem::size_of::<f64>()
+        self.blocks.capacity() * std::mem::size_of::<DeltaBlock>()
+            + self.block_prefix.capacity() * std::mem::size_of::<f64>()
             + self
                 .blocks
                 .iter()
-                .map(|b| b.entries.capacity() * std::mem::size_of::<Extent>())
+                .map(|b| b.entries.capacity() * std::mem::size_of::<(u32, f64)>())
                 .sum::<usize>()
     }
 }
@@ -517,19 +393,19 @@ fn find_in_uniform_span(y: f64, lower: u32, upper: u32, pd: f64, base: f64) -> u
     r
 }
 
-/// Sparse measured item sizes and the measured rows' extents.
+/// Sparse measured item sizes and per-row prefix-delta index.
 #[derive(Debug, Default, Clone)]
 struct SparseSizes {
     /// Measured main-axis sizes of items; unmeasured items are absent.
     items: BTreeMap<u32, f32>,
-    /// What is measured of each row with a measured item.
-    rows: ExtentTree,
+    /// Row deltas (`row_size(r) - estimated`) for rows differing from `estimated`.
+    row_deltas: SparseRowDeltas,
 }
 
 impl SparseSizes {
     fn clear(&mut self) {
         self.items.clear();
-        self.rows.clear();
+        self.row_deltas.clear();
     }
 }
 
@@ -828,7 +704,7 @@ pub(super) struct ListState {
     estimated: f32,
     /// Items per row (`numColumns`).
     pub(super) columns: u32,
-    /// Measured main-axis item sizes and the measured rows' extents.
+    /// Measured main-axis item sizes and sparse row-delta prefix index.
     sizes: SparseSizes,
     pub(super) slots: Vec<Slot>,
     by_index: FxHashMap<u32, u32>,
@@ -1163,14 +1039,14 @@ impl ListState {
                 // Pure append at end: existing items stay where they are;
                 // in multi-column mode the previous last row may have gained items.
                 if self.columns > 1 && old_count > 0 {
-                    self.update_row_extent(old_count.div_ceil(self.columns) - 1);
+                    self.update_row_delta(old_count.div_ceil(self.columns) - 1);
                 }
             } else if inserted == 0 && at + removed == old_count {
                 // Pure truncate at end: drop only trailing measured entries.
                 self.sizes.items.split_off(&at);
-                self.sizes.rows.truncate(self.row_count());
+                self.sizes.row_deltas.truncate(self.row_count());
                 if self.columns > 1 && self.count > 0 {
-                    self.update_row_extent(self.row_count() - 1);
+                    self.update_row_delta(self.row_count() - 1);
                 }
             } else {
                 // General splice: keep `< at`, drop `[at, at + removed)`, shift `>= at + removed`.
@@ -1776,31 +1652,8 @@ impl ListState {
 
     // --- Geometry ----------------------------------------------------------
 
-    /// What is measured of row `r`, `None` when none of its items is.
-    fn measured_row(&self, r: u32) -> Option<Extent> {
-        let start = r.saturating_mul(self.columns);
-        if start >= self.count || self.sizes.items.is_empty() {
-            return None;
-        }
-        if self.columns == 1 {
-            return self.sizes.items.get(&start).map(|&s| Extent {
-                row: r,
-                size: s.max(0.0) as f64,
-                partial: false,
-            });
-        }
-        let end = start.saturating_add(self.columns).min(self.count);
-        let mut size = 0.0f32;
-        let mut measured = 0u32;
-        for (_, &s) in self.sizes.items.range(start..end) {
-            size = size.max(s);
-            measured += 1;
-        }
-        (measured > 0).then_some(Extent {
-            row: r,
-            size: size as f64,
-            partial: measured < end - start,
-        })
+    fn effective(&self, i: u32) -> f32 {
+        self.sizes.items.get(&i).copied().unwrap_or(self.estimated)
     }
 
     fn row_count(&self) -> u32 {
@@ -1813,11 +1666,27 @@ impl ListState {
 
     /// Size of row `r`: its largest item.
     fn row_size(&self, r: u32) -> f32 {
-        if r.saturating_mul(self.columns) >= self.count {
+        let start = r.saturating_mul(self.columns);
+        if start >= self.count {
             return 0.0;
         }
-        self.measured_row(r)
-            .map_or(self.estimated, |x| x.len(self.estimated))
+        if self.sizes.items.is_empty() {
+            return self.estimated;
+        }
+        if self.columns == 1 {
+            return self.effective(start).max(0.0);
+        }
+        let end = start.saturating_add(self.columns).min(self.count);
+        let mut max = 0.0f32;
+        let mut measured = 0u32;
+        for (_, &s) in self.sizes.items.range(start..end) {
+            max = max.max(s);
+            measured += 1;
+        }
+        if measured < end - start {
+            max = max.max(self.estimated);
+        }
+        max
     }
 
     /// Default stride of an unmeasured row (`estimated + main_gap`).
@@ -1828,26 +1697,25 @@ impl ListState {
     /// Offset of row `row` (sum of row strides `[0, row)`).
     fn row_prefix(&self, row: u32) -> f64 {
         let row = row.min(self.row_count());
-        row as f64 * self.row_stride_base() + self.sizes.rows.prefix_delta(row, self.estimated)
+        row as f64 * self.row_stride_base() + self.sizes.row_deltas.prefix_delta(row)
     }
 
     /// Sum of all row strides (including the trailing gap after the last row).
     fn rows_total(&self) -> f64 {
-        self.row_count() as f64 * self.row_stride_base()
-            + self.sizes.rows.total_delta(self.estimated)
+        self.row_count() as f64 * self.row_stride_base() + self.sizes.row_deltas.total_delta()
     }
 
     /// Largest row `r` with `row_prefix(r) <= y`, clamped to `0..row_count`.
     fn find_row(&self, y: f64) -> u32 {
         self.sizes
-            .rows
-            .find(y, self.row_count(), self.row_stride_base(), self.estimated)
+            .row_deltas
+            .find(y, self.row_count(), self.row_stride_base())
     }
 
-    /// Updates what the extent tree keeps of row `row` from its items.
-    fn update_row_extent(&mut self, row: u32) {
-        let extent = self.measured_row(row);
-        self.sizes.rows.set(row, extent, self.estimated);
+    /// Updates a single row's sparse delta from its current [`Self::row_size`].
+    fn update_row_delta(&mut self, row: u32) {
+        let delta = self.row_size(row) as f64 - self.estimated as f64;
+        self.sizes.row_deltas.set(row, delta);
     }
 
     /// The gap between rows along the main axis.
@@ -1893,60 +1761,81 @@ impl ListState {
         self.dirty = true;
     }
 
-    /// Rebuilds the extent tree from the measured items: O(M) for `M`
-    /// measured items, for changes that move them between rows (a splice
-    /// in the middle, a reorder).
+    /// Moves the offsets from the estimate `from` to [`Self::estimated`].
+    ///
+    /// Rows not measured follow [`Self::row_stride_base`]. A measured row of
+    /// a list of one column keeps its size, so its delta changes by as much
+    /// as the estimate did. A row measured at `from` itself has no delta to
+    /// change, and a partly measured row of several columns is as long as
+    /// the estimate at least: those lists are rebuilt.
+    fn estimate_changed(&mut self, from: f32) {
+        let to = self.estimated;
+        if self.columns == 1
+            && from.max(to) <= SHIFTED_ESTIMATE_MAX
+            && self.sizes.row_deltas.len() == self.sizes.items.len()
+        {
+            self.sizes.row_deltas.shift(from as f64 - to as f64);
+            self.dirty = true;
+        } else {
+            self.rebuild_offsets();
+        }
+    }
+
     fn rebuild_offsets(&mut self) {
-        self.dirty = true;
         if self.sizes.items.is_empty() || self.count == 0 {
-            self.sizes.rows.clear();
+            self.sizes.row_deltas.clear();
+            self.dirty = true;
             return;
         }
+        let est = self.estimated as f64;
         let cols = self.columns;
         let count = self.count;
-        let estimated = self.estimated;
         if cols == 1 {
-            self.sizes.rows.rebuild_from_sorted(
+            self.sizes.row_deltas.rebuild_from_sorted(
                 self.sizes
                     .items
                     .iter()
                     .take_while(|&(&i, _)| i < count)
-                    .map(|(&row, &s)| Extent {
-                        row,
-                        size: s.max(0.0) as f64,
-                        partial: false,
-                    }),
-                estimated,
+                    .map(|(&i, &s)| (i, s.max(0.0) as f64 - est)),
             );
-            return;
-        }
-        let mut items = self
-            .sizes
-            .items
-            .iter()
-            .take_while(|&(&i, _)| i < count)
-            .map(|(&i, &s)| (i, s))
-            .peekable();
-        let rows = std::iter::from_fn(|| {
-            let (i, s) = items.next()?;
-            let row = i / cols;
-            let mut size = s.max(0.0);
-            let mut measured = 1u32;
-            while let Some(&(j, s)) = items.peek()
-                && j / cols == row
-            {
-                size = size.max(s);
-                measured += 1;
-                items.next();
+        } else {
+            let est_f32 = self.estimated;
+            let mut row_entries = Vec::new();
+            let mut cur_row: Option<(u32, f32, u32)> = None;
+            let flush = |cur: (u32, f32, u32), out: &mut Vec<(u32, f64)>| {
+                let (r, mut max, measured) = cur;
+                let row_items = ((r + 1) * cols).min(count) - r * cols;
+                if measured < row_items {
+                    max = max.max(est_f32);
+                }
+                let delta = max as f64 - est;
+                if delta != 0.0 {
+                    out.push((r, delta));
+                }
+            };
+            for (&i, &s) in self.sizes.items.iter().take_while(|&(&i, _)| i < count) {
+                let r = i / cols;
+                match cur_row {
+                    Some((cr, max, cnt)) if cr == r => {
+                        cur_row = Some((cr, max.max(s), cnt + 1));
+                    }
+                    Some(prev) => {
+                        flush(prev, &mut row_entries);
+                        cur_row = Some((r, s.max(0.0), 1));
+                    }
+                    None => {
+                        cur_row = Some((r, s.max(0.0), 1));
+                    }
+                }
             }
-            let row_items = row.saturating_add(1).saturating_mul(cols).min(count) - row * cols;
-            Some(Extent {
-                row,
-                size: size as f64,
-                partial: measured < row_items,
-            })
-        });
-        self.sizes.rows.rebuild_from_sorted(rows, estimated);
+            if let Some(prev) = cur_row {
+                flush(prev, &mut row_entries);
+            }
+            self.sizes
+                .row_deltas
+                .rebuild_from_sorted(row_entries.into_iter());
+        }
+        self.dirty = true;
     }
 
     /// Length of the item rows (no trailing gap).
@@ -2113,11 +2002,11 @@ impl ListState {
         }
         if count < old && !self.sizes.items.is_empty() {
             self.sizes.items.split_off(&count);
-            self.sizes.rows.truncate(self.row_count());
+            self.sizes.row_deltas.truncate(self.row_count());
         }
         let kept_rows = old.div_ceil(self.columns).min(self.row_count());
         if self.columns > 1 && kept_rows > 0 && !self.sizes.items.is_empty() {
-            self.update_row_extent(kept_rows - 1);
+            self.update_row_delta(kept_rows - 1);
         }
         self.dirty = true;
         if self.load_more_at.is_some_and(|c| c != count) {
@@ -2130,11 +2019,8 @@ impl ListState {
             // Rows not measured above the viewport change length: what is
             // visible stays where it is.
             let anchor = self.visible_anchor().filter(|_| !self.inverted);
-            // Rows keep what is measured of them; the estimate applies when
-            // offsets are read, so only partly measured rows are repriced.
-            self.estimated = estimated;
-            self.sizes.rows.reprice(estimated);
-            self.dirty = true;
+            let from = std::mem::replace(&mut self.estimated, estimated);
+            self.estimate_changed(from);
             if let Some((index, from_top)) = anchor {
                 self.keep_in_place(index, from_top);
             }
@@ -2364,11 +2250,13 @@ impl ListState {
         } else {
             self.sizes.items.insert(i, size);
         }
-        // The row's extent changes even when its length does not: a row
-        // measured at the estimate no longer follows it.
-        let extent = self.measured_row(row);
-        self.sizes.rows.set(row, extent, self.estimated);
-        let delta = extent.map_or(self.estimated, |x| x.len(self.estimated)) - before;
+        let after = self.row_size(row);
+        let delta = after - before;
+        if delta != 0.0 {
+            self.sizes
+                .row_deltas
+                .set(row, after as f64 - self.estimated as f64);
+        }
         self.dirty = true;
         let scroll = self.before_viewport_changed(keep, delta, natural);
         self.measured_scroll += scroll;
@@ -2399,8 +2287,15 @@ impl ListState {
         if i >= self.count || size.is_nan() || self.sizes.items.contains_key(&i) {
             return;
         }
+        let row = self.row_of(i);
+        let before = self.row_size(row);
         self.sizes.items.insert(i, size);
-        self.update_row_extent(self.row_of(i));
+        let after = self.row_size(row);
+        if after != before {
+            self.sizes
+                .row_deltas
+                .set(row, after as f64 - self.estimated as f64);
+        }
         self.dirty = true;
     }
 
@@ -5186,7 +5081,7 @@ mod tests {
             raw.resize(220, f32::NAN);
             verify(&l, &raw, gap, "grow-220");
 
-            // Insert measurements in reverse order to force multiple ExtentBlock splits.
+            // Insert measurements in reverse order to force multiple DeltaBlock splits.
             for i in (0..220u32).rev() {
                 let s = match i % 7 {
                     0 => 0.0,      // zero-height row (duplicate offsets!)
@@ -5286,7 +5181,7 @@ mod tests {
     }
 
     #[test]
-    fn extent_tree_matches_brute_force_through_random_estimates_and_measurements() {
+    fn offsets_match_brute_force_through_random_estimates_and_measurements() {
         // A small LCG: the sequence is fixed, so a failure reproduces.
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: u32| {
@@ -5295,132 +5190,137 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             ((seed >> 33) % n as u64) as u32
         };
+        const ESTIMATES: [f32; 5] = [12.5, 27.5, 40.0, 64.25, 101.0];
+        // Rows measured at most estimates, at none (every change shifts the
+        // deltas), and at one (a change to it drops deltas, one from it
+        // rebuilds them).
+        const SIZES: [[f32; 5]; 3] = [
+            [0.0, 12.5, 27.5, 64.25, 120.0],
+            [0.0, 8.0, 33.0, 55.75, 120.0],
+            [0.0, -4.0, 33.0, 101.0, 120.0],
+        ];
         for columns in [1u32, 2, 3, 5] {
-            let mut l = list(0, 40.0, 400.0);
-            l.set_columns(columns);
-            l.set_count(400);
-            let mut raw = vec![f32::NAN; 400];
-            let mut gap = 0.0f32;
-            for step in 0..3_000 {
-                match next(10) {
-                    0 => {
-                        let estimate = [12.5f32, 27.5, 40.0, 64.25, 101.0][next(5) as usize];
-                        l.set_estimated(estimate);
-                    }
-                    1 => {
-                        let i = next(l.count.max(1));
-                        if i < l.count {
+            for sizes in SIZES {
+                let mut l = list(0, 40.0, 400.0);
+                l.set_columns(columns);
+                l.set_count(400);
+                let mut raw = vec![f32::NAN; 400];
+                let mut gap = 0.0f32;
+                for step in 0..3_000 {
+                    match next(10) {
+                        0 => l.set_estimated(ESTIMATES[next(5) as usize]),
+                        1 => {
+                            let i = next(l.count);
                             l.measured(i, f32::NAN);
                             raw[i as usize] = f32::NAN;
                         }
-                    }
-                    2 if step % 50 == 0 => {
-                        let at = next(l.count + 1);
-                        let removed = next(8).min(l.count - at);
-                        let inserted = next(8);
-                        l.splice(at, removed, inserted);
-                        raw.splice(
-                            at as usize..(at + removed) as usize,
-                            std::iter::repeat_n(f32::NAN, inserted as usize),
-                        );
-                    }
-                    2 if step % 50 == 1 => {
-                        // Grows and shrinks, through partly filled last rows.
-                        let count = 300 + next(200);
-                        l.set_count(count);
-                        raw.resize(count as usize, f32::NAN);
-                    }
-                    2 if step % 50 == 2 => {
-                        gap = [0.0f32, 2.25, 6.5][next(3) as usize];
-                        l.set_content(ListContentStyle {
-                            row_gap: px(gap),
-                            ..ListContentStyle::default()
-                        });
-                    }
-                    _ => {
-                        let i = next(l.count.max(1));
-                        if i < l.count {
-                            // Sizes on both sides of every estimate, some equal to it.
-                            let s =
-                                [0.0f32, 12.5, 27.5, 40.0, 55.75, 64.25, 120.0][next(7) as usize];
-                            l.measured(i, s);
-                            raw[i as usize] = s;
+                        2 if step % 50 == 0 => {
+                            let at = next(l.count + 1);
+                            let removed = next(8).min(l.count - at);
+                            let inserted = next(8);
+                            l.splice(at, removed, inserted);
+                            raw.splice(
+                                at as usize..(at + removed) as usize,
+                                std::iter::repeat_n(f32::NAN, inserted as usize),
+                            );
+                        }
+                        2 if step % 50 == 1 => {
+                            // Grows and shrinks, through partly filled last rows.
+                            let count = 300 + next(200);
+                            l.set_count(count);
+                            raw.resize(count as usize, f32::NAN);
+                        }
+                        2 if step % 50 == 2 => {
+                            gap = [0.0f32, 2.25, 6.5][next(3) as usize];
+                            l.set_content(ListContentStyle {
+                                row_gap: px(gap),
+                                ..ListContentStyle::default()
+                            });
+                        }
+                        _ => {
+                            let i = next(l.count);
+                            let size = sizes[next(5) as usize];
+                            l.measured(i, size);
+                            raw[i as usize] = size;
                         }
                     }
-                }
-                if step % 97 == 0 || step == 2_999 {
-                    let expected = brute_force_prefixes(&raw, l.estimated, l.columns, gap);
-                    assert!(
-                        (l.rows_total() - expected.last().unwrap()).abs() < 1e-6,
-                        "{columns} columns, step {step}: total"
-                    );
+                    if step % 97 != 0 && step != 2_999 {
+                        continue;
+                    }
+                    let tag = format!("{columns} columns, sizes {sizes:?}, step {step}");
+                    let expected = brute_force_prefixes(&raw, l.estimated, columns, gap);
+                    let total = expected.last().unwrap();
+                    assert!((l.rows_total() - total).abs() < 1e-6, "{tag}: total");
                     for (r, &exp) in expected.iter().enumerate() {
                         let got = l.row_prefix(r as u32);
                         assert!(
                             (got - exp).abs() < 1e-6,
-                            "{columns} columns, step {step}: prefix({r}) {got} != {exp}"
+                            "{tag}: prefix({r}) {got} != {exp}"
                         );
                         for y in [exp - 0.125, exp, exp + 0.5] {
                             assert_eq!(
                                 l.find_row(y),
                                 brute_force_find(&expected, y),
-                                "{columns} columns, step {step}: find({y})"
+                                "{tag}: find({y})"
                             );
                         }
                     }
-                    // What the tree keeps matches the items, and a rebuild.
-                    let entries = |l: &ListState| -> Vec<Extent> {
-                        l.sizes
-                            .rows
-                            .blocks
-                            .iter()
-                            .flat_map(|b| b.entries.iter().copied())
-                            .collect()
-                    };
-                    let of_items: Vec<Extent> = (0..l.row_count())
-                        .filter_map(|r| l.measured_row(r))
-                        .collect();
-                    assert_eq!(entries(&l), of_items, "{columns} columns, step {step}");
+                    // The index holds what a rebuild would, without taking
+                    // the rebuilt one: it would hide what later steps leave.
+                    let kept = l.sizes.row_deltas.clone();
                     l.rebuild_offsets();
-                    assert_eq!(
-                        entries(&l),
-                        of_items,
-                        "{columns} columns, step {step} rebuilt"
-                    );
+                    let rebuilt = std::mem::replace(&mut l.sizes.row_deltas, kept);
+                    let entries = |d: &SparseRowDeltas| -> Vec<(u32, f64)> {
+                        d.blocks.iter().flat_map(|b| b.entries.clone()).collect()
+                    };
+                    assert_eq!(entries(&l.sizes.row_deltas), entries(&rebuilt), "{tag}");
                 }
             }
         }
     }
 
     #[test]
-    fn an_estimate_change_keeps_what_is_measured_of_full_rows() {
+    fn an_estimate_change_shifts_measured_rows_in_place() {
         let mut l = list(1_000, 40.0, 400.0);
-        for i in 0..600 {
-            // Rows measured at the estimate are kept too: they stop following it.
-            l.measured(i, if i % 2 == 0 { 40.0 } else { 52.0 });
+        // In reverse, so blocks split: a rebuild would fill them differently.
+        for i in (0..600).rev() {
+            l.measured(i, if i % 2 == 0 { 30.0 } else { 52.0 });
         }
-        let before: Vec<_> = l
-            .sizes
-            .rows
-            .blocks
-            .iter()
-            .map(|b| b.entries.clone())
-            .collect();
+        let block_lens = |l: &ListState| -> Vec<usize> {
+            let blocks = &l.sizes.row_deltas.blocks;
+            blocks.iter().map(|b| b.entries.len()).collect()
+        };
+        let before = block_lens(&l);
+        assert!(before.iter().any(|&n| n != DELTA_BLOCK_FILL));
+        l.dirty = false;
         l.set_estimated(25.0);
-        let after: Vec<_> = l
-            .sizes
-            .rows
-            .blocks
-            .iter()
-            .map(|b| b.entries.clone())
-            .collect();
-        assert_eq!(before, after);
-        assert_eq!(l.row_prefix(600), 300.0 * 40.0 + 300.0 * 52.0);
-        assert_eq!(
-            l.row_prefix(1_000),
-            300.0 * 40.0 + 300.0 * 52.0 + 400.0 * 25.0
-        );
-        assert_eq!(l.find_row(300.0 * 40.0 + 300.0 * 52.0 + 30.0), 601);
+        assert!(l.dirty);
+        assert_eq!(block_lens(&l), before);
+        let measured = 300.0 * 30.0 + 300.0 * 52.0;
+        assert_eq!(l.row_prefix(600), measured);
+        assert_eq!(l.row_prefix(1_000), measured + 400.0 * 25.0);
+        assert_eq!(l.find_row(measured + 30.0), 601);
+        // A rebuild is told apart from a shift by its blocks.
+        l.rebuild_offsets();
+        assert_ne!(block_lens(&l), before);
+    }
+
+    #[test]
+    fn rows_measured_at_the_estimate_do_not_follow_the_next_one() {
+        let mut l = list(200, 40.0, 400.0);
+        for i in 0..100 {
+            l.measured(i, 40.0);
+        }
+        // A list measured at its estimate stores nothing.
+        assert_eq!(l.sizes.row_deltas.heap_bytes(), 0);
+        l.set_estimated(25.0);
+        assert_eq!(l.row_prefix(200), 100.0 * 40.0 + 100.0 * 25.0);
+        // Back at their size, the rows' deltas are dropped, and come back.
+        l.set_estimated(40.0);
+        assert!(l.sizes.row_deltas.blocks.is_empty());
+        assert_eq!(l.row_prefix(200), 200.0 * 40.0);
+        l.set_estimated(64.0);
+        assert_eq!(l.row_prefix(200), 100.0 * 40.0 + 100.0 * 64.0);
     }
 
     #[test]
@@ -5429,7 +5329,7 @@ mod tests {
         let mut l = list(N, 50.0, 800.0);
         // Unmeasured 1M rows allocate zero bytes.
         assert_eq!(l.sizes.items.len(), 0);
-        assert_eq!(l.sizes.rows.heap_bytes(), 0);
+        assert_eq!(l.sizes.row_deltas.heap_bytes(), 0);
         assert_eq!(l.row_prefix(N), N as f64 * 50.0);
         assert_eq!(l.find_row(25_000_000.0), 500_000);
         assert_eq!(l.find_row(1e12), N - 1);
@@ -5444,16 +5344,16 @@ mod tests {
         }
         assert!(l.sizes.items.len() <= 64);
         assert!(
-            l.sizes.rows.heap_bytes() < 4096,
-            "extent tree heap bytes: {}",
-            l.sizes.rows.heap_bytes()
+            l.sizes.row_deltas.heap_bytes() < 4096,
+            "sparse row_deltas heap bytes: {}",
+            l.sizes.row_deltas.heap_bytes()
         );
 
         // Full-replace splice on 1M rows is O(1) clear.
         l.splice(0, N, N);
         assert_eq!(l.count, N);
         assert_eq!(l.sizes.items.len(), 0);
-        assert!(l.sizes.rows.blocks.is_empty());
+        assert!(l.sizes.row_deltas.blocks.is_empty());
         assert_eq!(l.row_prefix(N), N as f64 * 50.0);
     }
 }
@@ -5510,7 +5410,7 @@ mod perf {
                     let start = Instant::now();
                     for _ in 0..iterations {
                         black_box(&mut l).rebuild_offsets();
-                        black_box(&l.sizes.rows);
+                        black_box(&l.sizes.row_deltas);
                     }
                     *sample = start.elapsed() / iterations;
                 }
@@ -5535,63 +5435,42 @@ mod perf {
     fn bench_list_set_estimated() {
         use std::{hint::black_box, time::Duration};
 
-        use crate::geometry::px;
-
-        for rows in [1024u32, 65_536] {
-            for columns in [1, 3] {
-                let mut l = ListState::new();
-                l.set_estimated(25.5);
-                l.set_columns(columns);
-                l.viewport = 800.0;
-                // Multi-column cases end with a partial row; every 11th item
-                // is unmeasured, so 3 in 11 rows of three columns are partly
-                // measured (those whose length depends on the estimate).
-                l.set_count(rows * columns - u32::from(columns > 1));
-                let mut raw_sizes = Vec::with_capacity(l.count as usize);
-                for i in 0..l.count {
-                    if i % 11 == 0 {
-                        raw_sizes.push(f32::NAN);
-                    } else {
-                        let s = (i % 113) as f32 * 0.25;
-                        raw_sizes.push(s);
-                        l.sizes.items.insert(i, s);
+        // `some at it`: rows measured at the estimate, which have no delta.
+        for (case, shift) in [("none at it", 0.125f32), ("some at it", 0.0)] {
+            for rows in [1024u32, 65_536] {
+                for columns in [1u32, 3] {
+                    let mut l = ListState::new();
+                    l.set_estimated(25.5);
+                    l.set_columns(columns);
+                    l.viewport = 800.0;
+                    l.set_count(rows * columns);
+                    for i in 0..l.count {
+                        if i % 11 != 0 {
+                            l.sizes.items.insert(i, (i % 113) as f32 * 0.25 + shift);
+                        }
                     }
-                }
-                l.content.row_gap = px(2.25);
-                l.rebuild_offsets();
-                l.offset = l.content_len() / 2.0;
-                let estimates = [25.5f32, 26.5];
-                let iterations = (2_000_000 / rows).clamp(16, 100_000);
-                let mut samples = [Duration::ZERO; 7];
-                let mut n = 0usize;
-                for sample in &mut samples {
-                    let start = Instant::now();
-                    for _ in 0..iterations {
-                        n += 1;
-                        black_box(&mut l).set_estimated(estimates[n % 2]);
+                    l.rebuild_offsets();
+                    l.offset = l.content_len() / 2.0;
+                    let estimates = [25.5f32, 26.5];
+                    let iterations = (2_000_000 / rows).clamp(16, 100_000);
+                    let mut samples = [Duration::ZERO; 7];
+                    let mut n = 0usize;
+                    for sample in &mut samples {
+                        let start = Instant::now();
+                        for _ in 0..iterations {
+                            n += 1;
+                            black_box(&mut l).set_estimated(estimates[n % 2]);
+                        }
+                        *sample = start.elapsed() / iterations;
                     }
-                    *sample = start.elapsed() / iterations;
-                }
-                let mut expected = vec![0.0];
-                for items in raw_sizes.chunks(columns as usize) {
-                    let mut height = 0.0f32;
-                    for &size in items {
-                        height = height.max(if size.is_nan() { l.estimated } else { size });
-                    }
-                    expected.push(expected.last().unwrap() + height as f64 + 2.25);
-                }
-                for (row, expected) in expected.iter().enumerate() {
-                    assert!(
-                        (l.row_prefix(row as u32) - expected).abs() < 1e-6,
-                        "row {row}"
+                    samples.sort_unstable();
+                    eprintln!(
+                        "list set_estimated {rows} rows {columns} columns, {case}: \
+                         min / median {} / {} ns",
+                        samples[0].as_nanos(),
+                        samples[3].as_nanos(),
                     );
                 }
-                samples.sort_unstable();
-                eprintln!(
-                    "list set_estimated {rows} rows {columns} columns: min / median {} / {} ns per change",
-                    samples[0].as_nanos(),
-                    samples[3].as_nanos(),
-                );
             }
         }
     }
@@ -5602,35 +5481,41 @@ mod perf {
     fn bench_list_offset_queries() {
         use std::hint::black_box;
 
-        for columns in [1u32, 3] {
-            let mut l = ListState::new();
-            l.set_estimated(25.5);
-            l.set_columns(columns);
-            l.set_count(65_536 * columns);
-            for i in 0..l.count {
-                if i % 11 != 0 {
-                    l.sizes.items.insert(i, (i % 113) as f32 * 0.25);
+        for (case, fixed) in [("measured", false), ("measured at the estimate", true)] {
+            for columns in [1u32, 3] {
+                let mut l = ListState::new();
+                l.set_estimated(25.5);
+                l.set_columns(columns);
+                l.set_count(65_536 * columns);
+                for i in 0..l.count {
+                    if i % 11 != 0 {
+                        let size = if fixed { 25.5 } else { (i % 113) as f32 * 0.25 };
+                        l.sizes.items.insert(i, size);
+                    }
                 }
-            }
-            l.rebuild_offsets();
-            let rows = l.row_count();
-            let total = l.rows_total();
-            let mut best = u128::MAX;
-            for _ in 0..7 {
-                let start = Instant::now();
-                let mut acc = 0.0f64;
-                for q in 0..1_000_000u32 {
-                    let row = q.wrapping_mul(2_654_435_761) % rows;
-                    acc += black_box(&l).row_prefix(row);
-                    acc += black_box(&l).find_row(acc % total) as f64;
+                l.rebuild_offsets();
+                let rows = l.row_count();
+                let total = l.rows_total();
+                let mut samples = [0u128; 9];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    let mut acc = 0.0f64;
+                    for q in 0..1_000_000u32 {
+                        let row = q.wrapping_mul(2_654_435_761) % rows;
+                        acc += black_box(&l).row_prefix(row);
+                        acc += black_box(&l).find_row(acc % total) as f64;
+                    }
+                    black_box(acc);
+                    *sample = start.elapsed().as_nanos();
                 }
-                black_box(acc);
-                best = best.min(start.elapsed().as_nanos());
+                samples.sort_unstable();
+                eprintln!(
+                    "list offset queries 65536 rows {columns} columns, {case}: \
+                     min / median {:.1} / {:.1} ns per prefix + find",
+                    samples[0] as f64 / 1_000_000.0,
+                    samples[4] as f64 / 1_000_000.0,
+                );
             }
-            eprintln!(
-                "list offset queries 65536 rows {columns} columns: {:.2} ns per prefix + find",
-                best as f64 / 1_000_000.0
-            );
         }
     }
 
@@ -5694,7 +5579,7 @@ mod perf {
             l.measured(idx, 44.0 + (idx % 7) as f32 * 3.0);
         }
         let measured_count = l.sizes.items.len();
-        let extents_bytes = l.sizes.rows.heap_bytes();
+        let row_deltas_bytes = l.sizes.row_deltas.heap_bytes();
 
         let old_keys: Rc<[u64]> = (0..N as u64).collect::<Vec<_>>().into();
         let new_keys: Rc<[u64]> = (0..N as u64).rev().collect::<Vec<_>>().into();
@@ -5724,7 +5609,7 @@ mod perf {
 
         eprintln!(
             "1M list: set_count={set_count_time:?}, measured={measured_count}, \
-             extents_heap={extents_bytes} B, move_rows={move_rows_time:?}, \
+             row_deltas_heap={row_deltas_bytes} B, move_rows={move_rows_time:?}, \
              reorder(cached)={reorder_time:?}, 100k offset+find={queries_time:?}"
         );
     }
