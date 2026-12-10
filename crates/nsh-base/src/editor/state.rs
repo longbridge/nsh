@@ -3700,6 +3700,44 @@ mod tests {
     }
 
     #[test]
+    fn rows_content_height_never_measures_widths() {
+        use std::cell::Cell;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        let font = Font {
+            family: "monospace".into(),
+            size: px(13.0),
+            line_height: px(20.0),
+        };
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+            counted.set(counted.get() + 1);
+            px(text.chars().count() as f32 * 8.0)
+        });
+        let mut st = State::new(
+            "fn main() {\n    let x = 1;\n}\n",
+            &crate::editor::language::PLAIN_TEXT,
+            EditOptions::default(),
+            font,
+            measure,
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height must not call widest_row"
+        );
+        insert(&mut st, 0, "x");
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height after edit must not measure"
+        );
+    }
+
+    #[test]
     fn gutter_and_local_fold_commands_do_not_scan_the_whole_file() {
         let mut st = state(TEXT);
         assert!(st.fold_candidates.is_none());
