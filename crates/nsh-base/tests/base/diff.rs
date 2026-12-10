@@ -24,9 +24,10 @@ use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
 /// How the harness sizes the view in its container.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, PropEnum)]
 enum Frame {
     /// A container of the `height` signal (400), the view filling it.
+    #[default]
     Fill,
     /// A container with no height, the view given none.
     Content,
