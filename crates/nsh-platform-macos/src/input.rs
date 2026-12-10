@@ -1291,7 +1291,6 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
             mouse_moved(surface, x, y, mouse);
-            shader_pointer(surface, &root, Some((x, y)));
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
@@ -1326,7 +1325,6 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
             mouse_moved(surface, x, y, mouse);
-            shader_pointer(surface, &root, Some((x, y)));
             reveal_indicators(surface, x, y);
             // Set always as the mouse comes in (it may bring another app's
             // cursor); while it moves, only when it changes: setting it
@@ -1336,7 +1334,6 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         }
         NSEventType::MouseExited => {
             leave_pointer_root(surface, root.id(), Mouse::of(event), true);
-            shader_pointer(surface, &root, None);
         }
         NSEventType::OtherMouseDown if event.buttonNumber() == BACK_BUTTON => {
             crate::navigation::go_back(surface);
@@ -3309,8 +3306,19 @@ fn pan_start(surface: &Rc<Surface>, view: &NshView, p: &Pointer) {
 fn pan_move(surface: &Rc<Surface>, view: &NshView, tx: f32, ty: f32) {
     let id = view.state().id;
     surface.anim.borrow_mut().pan_moved(id, tx, ty);
-    crate::surface::quiet(|| surface.write_animations());
+    write_gesture_values(surface);
     surface.ensure_ticking();
+}
+
+/// Writes the values a gesture moved from its event and, in the same
+/// transaction, places the inputs' pads where their new transforms take
+/// them: nothing else runs a frame for such a write (no batch, animation
+/// or frame callback), so a pad would stay where the view was (#5279).
+fn write_gesture_values(surface: &Rc<Surface>) {
+    crate::surface::quiet(|| {
+        surface.write_animations();
+        crate::text_input::sync(surface);
+    });
 }
 
 /// Reports the end of a pan (`write`: the values may be written now; not
@@ -3321,7 +3329,7 @@ fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool, canc
         (s.id, s.events)
     };
     if write {
-        crate::surface::quiet(|| surface.write_animations());
+        write_gesture_values(surface);
     }
     if events.contains(EventKind::PanEnd) {
         let t = (p.x - p.start.0, p.y - p.start.1);
@@ -3406,7 +3414,7 @@ fn transform_move(surface: &Rc<Surface>, t: &Transform, rubber: bool) {
             anim.transform_moved(id, true, t.degrees);
         }
     }
-    crate::surface::quiet(|| surface.write_animations());
+    write_gesture_values(surface);
     surface.ensure_ticking();
 }
 
@@ -3717,27 +3725,6 @@ fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
     watch_flags(surface);
     for v in &listeners {
         mouse_event(surface, v, EventKind::MouseMove, x, y, mouse);
-    }
-}
-
-/// `nsh.pointer` of the shaders in `root`'s window that read it, with the
-/// mouse at `at` (root coordinates; `None`: it left the window). Written
-/// on the move itself, so the frame it renders is the move's, without JS.
-fn shader_pointer(surface: &Surface, root: &NshView, at: Option<(f32, f32)>) {
-    let views = crate::shader::pointed(surface);
-    if views.is_empty() {
-        return;
-    }
-    let mut ticked = false;
-    for view in &views {
-        if chain(view).last() != Some(root) {
-            continue;
-        }
-        let at = at.map(|(x, y)| local(surface, view, x, y));
-        ticked |= crate::shader::set_pointer(view, at);
-    }
-    if ticked {
-        crate::shader::wake(surface);
     }
 }
 

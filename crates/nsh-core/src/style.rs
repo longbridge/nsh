@@ -753,6 +753,7 @@ pub struct ViewStyle {
     pub object_position: ObjectPosition,
     /// `imageRendering`: how an image is scaled (image views; the
     /// platforms take it from [`crate::mount::ImageOptions::rendering`]).
+    #[doc(hidden)]
     pub image_rendering: ImageRendering,
     /// `backfaceVisibility: "hidden"`: invisible when turned away.
     pub backface_hidden: bool,
@@ -2155,7 +2156,7 @@ style_keys! {
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
-    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on macOS 27 and later (it swells and highlights under the pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
+    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26 and macOS 27 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
@@ -3221,7 +3222,11 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
                 .strip_prefix("cubic-bezier(")
                 .and_then(|a| a.strip_suffix(')'))
                 .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
+            let n: Vec<f32> = args
+                .split(',')
+                .map(css::number)
+                .collect::<Option<_>>()
+                .ok_or(StyleError::InvalidValue)?;
             let [a, b, c, d] = n.as_slice() else {
                 return Err(StyleError::InvalidValue);
             };
@@ -5677,6 +5682,15 @@ mod tests {
         .unwrap();
         let t = s.view.transition.unwrap();
         assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+        for bad in [
+            "cubic-bezier(0.4, 0, , 0.2, 1)",
+            "cubic-bezier(0.4, 0, 0.2, 1,)",
+            "cubic-bezier(0.4, oops, 0, 0.2, 1)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
     }
 
     #[test]

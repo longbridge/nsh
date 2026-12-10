@@ -2,7 +2,7 @@ name: Core
 
 # Lints and tests the crates every platform shares: the core, the animation
 # graph, the macros, the JS runtime (the runtime's Rust modules included), `nsh/base`, the
-# engine, the bundler, signed packages and skins. The platform workflows test their backends and the
+# engine, the bundler and signed packages. The platform workflows test their backends and the
 # tooling only, so these ran nowhere but on developers' machines. What
 # releases froze is checked by the Compat workflow.
 
@@ -26,7 +26,6 @@ on:
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
       - "crates/nsh-package/**"
-      - "crates/nsh-skin/**"
       - "crates/nsh-updater/**"
       - "crates/nsh-testing/**"
       - "crates/nsh-base/**"
@@ -64,8 +63,8 @@ env:
   # whole pipeline), so its tests all run.
   PACKAGES: >-
     -p nsh-core -p nsh-macros -p nsh-js -p nsh-base -p nsh-engine
-    -p nsh-bundler -p nsh-package -p nsh-skin -p nsh-testing -p compat-app-dirs
-    --features nsh-bundler/bundle,nsh-testing/bundle,nsh-testing/agent,nsh-skin/package
+    -p nsh-bundler -p nsh-package -p nsh-testing -p compat-app-dirs
+    --features nsh-bundler/bundle,nsh-testing/bundle,nsh-testing/agent
 
 jobs:
   # Scheduled runs: only when main moved since the last one.

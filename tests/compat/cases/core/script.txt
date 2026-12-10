@@ -127,13 +127,6 @@ expect Season 2
 tap id:next
 expect Autumn
 expect Season 3
-# core-shader-pointer
-tap id:case-core-shader-pointer
-expect Follow the pointer
-expect Error none
-frame id:spotlight 0 64 200 80
-tap id:inside
-expect Pressed 1
 # core-elements
 tap id:case-core-elements
 expect In scroll

@@ -457,9 +457,6 @@ thread_local! {
     /// Shader views whose animated uniforms changed while they were not
     /// rendering ([`set_args`]).
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
-    /// Shader views that read `nsh.pointer`, each once ([`set`]): the
-    /// mouse's moves go to them ([`set_pointer`]).
-    static POINTED: RefCell<Vec<crate::view::WeakView>> = RefCell::default();
 }
 
 pub(crate) fn clear_thread_cache() {
@@ -550,14 +547,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
             .zip(shader.view.layer().map(Arc::as_ref))
             .is_some_and(|(new, old)| plain(new) && plain(old) && new.overflow == old.overflow);
         shader.view.set_layer(layer);
-        let pointer = shader.view.reads_pointer();
-        POINTED.with(|p| {
-            let mut p = p.borrow_mut();
-            p.retain(|w| w.is_alive() && !w.ptr_eq(&target));
-            if pointer {
-                p.push(target.downgrade());
-            }
-        });
         let reads = shader.reads(ShaderInput::Backdrop);
         (reads, unseen)
     };
@@ -615,48 +604,6 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) {
         drop(state);
         PENDING.with(|p| p.borrow_mut().push(view.clone()));
     }
-}
-
-/// The shader views of `surface` that read `nsh.pointer` (usually none).
-pub(crate) fn pointed(surface: &Surface) -> Vec<NshView> {
-    POINTED.with(|p| {
-        let mut p = p.borrow_mut();
-        p.retain(crate::view::WeakView::is_alive);
-        p.iter()
-            .filter_map(crate::view::WeakView::upgrade)
-            .filter(|v| {
-                v.state()
-                    .shader
-                    .as_ref()
-                    .is_some_and(|s| std::ptr::eq(s.surface.as_ptr(), surface))
-            })
-            .collect()
-    })
-}
-
-/// The mouse is at `at` in `view`'s coordinates (`None`: not over its
-/// window): `nsh.pointer` follows it, and a view whose frame changes with
-/// it renders on the surface's next frame, the move's.
-pub(crate) fn set_pointer(view: &NshView, at: Option<(f32, f32)>) {
-    {
-        let mut state = view.state_mut();
-        let frame_size = state.frame.size;
-        let Some(shader) = state.shader.as_mut() else {
-            return;
-        };
-        let overflow = shader.view.overflow();
-        let pointer = at.and_then(|(x, y)| {
-            nsh_core::shader::pointer_in_box(
-                nsh_core::geometry::point(nsh_core::Points(x), nsh_core::Points(y)),
-                frame_size,
-                overflow,
-            )
-        });
-        if !shader.view.set_pointer(pointer) {
-            return;
-        }
-    }
-    tick(view);
 }
 
 /// Starts the views [`set_args`] queued (once the animation graph is

@@ -46,8 +46,8 @@ WORKFLOWS = {
     "core.yml": {
         "packages": [
             "nsh-core", "nsh-macros", "nsh-js", "nsh-engine",
-            "nsh-bundler", "nsh-package", "nsh-skin", "nsh-updater", "nsh-base",
-            "nsh-testing", "compat-app-dirs",
+            "nsh-bundler", "nsh-package", "nsh-updater", "nsh-base", "nsh-testing",
+            "compat-app-dirs",
         ],
         # The fonts nsh-core's, nsh-macros', nsh-bundler's and nsh-engine's
         # tests read.
@@ -102,7 +102,10 @@ WORKFLOWS = {
     # out.
     "ios.yml": {
         "packages": ["nsh-platform-ios", "nsh-ios-host", "nsh-ios-app", "nsh-extra"],
-        "files": ["examples/gallery/fonts/**"],
+        "files": [
+            "examples/gallery/fonts/**",
+            "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+        ],
         "target_os": "ios",
     },
     "android.yml": {

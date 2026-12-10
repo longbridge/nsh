@@ -918,15 +918,6 @@ impl Hash for StyleRefinement {
 }
 
 impl StyleRefinement {
-    /// This refinement with property `key` set to `value` (parsed before:
-    /// [`crate::StyleKey::parse_value`]), after what it sets: the typed
-    /// form of a declaration that came as data, such as a skin's state style
-    /// given to `.hover(|s| ..)` (`Style::with` for a `Style`).
-    pub fn with(mut self, key: StyleKey, value: PropertyValue) -> Self {
-        self.value(key, value);
-        self
-    }
-
     /// The color of an input's placeholder (`placeholderColor`, Tailwind's
     /// `placeholder:text-*`), for the style of a component's part that edits
     /// text ([`super::InputPartStyle`], such as `number_input`'s
@@ -3212,7 +3203,7 @@ pub trait Styled: Sized {
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
     /// macOS 26), its `backdropFilter` elsewhere. Pass
     /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
-    /// on macOS 27 and later (`"regular interactive"`).
+    /// on iOS 26 and macOS 27 and later (`"regular interactive"`).
     fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
         self.style().value(
             StyleKey::GlassEffect,

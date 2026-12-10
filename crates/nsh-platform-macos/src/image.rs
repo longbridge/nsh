@@ -1771,7 +1771,7 @@ pub(crate) fn set(
         let mut guard = view.state_mut();
         let s = &mut *guard;
         s.decor_mut()
-            .set_fit(mode, options.position, options.rendering, options.slice);
+            .set_fit(mode, options.position, options.rendering);
         let image = s.image.get_or_insert_with(Box::default);
         image.surface = surface.key();
         let same_source = image.source.as_ref().map(|i| &i.uri) == source.map(|i| &i.uri);

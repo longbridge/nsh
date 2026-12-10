@@ -1092,10 +1092,11 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar. A shown window's
-/// frame is redrawn when it changes: DWM keeps the caption it painted
-/// until the frame changes, while its text and buttons already follow.
-pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
+/// Darkens (or not) a top-level window's title bar, and says whether that
+/// changed it. A shown window's frame is redrawn when it changes: DWM
+/// keeps the caption it painted until the frame changes, while its text
+/// and buttons already follow.
+pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
     let value: i32 = dark.into();
     let mut current: i32 = 0;
     // SAFETY: BOOL-sized attribute values; plain calls on a live window.
@@ -1114,7 +1115,8 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         )
         .is_ok();
-        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+        let changed = set && (!known || (current != 0) != dark);
+        if changed && known && IsWindowVisible(hwnd).as_bool() {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1125,6 +1127,7 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        changed
     }
 }
 
@@ -1712,7 +1715,6 @@ fn handle(
         }
         WM_MOUSELEAVE => {
             crate::chrome::track(surface, hwnd, Mouse::ClientLeave);
-            crate::input::shader_pointer(surface, None);
             // Left for one of its overlays' popups ([`crate::popup`]):
             // the leave may come after the popup's first move, so the popup
             // tells the views where the pointer is again.

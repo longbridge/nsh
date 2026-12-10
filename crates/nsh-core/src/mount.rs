@@ -4,7 +4,7 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Edges, Percentage, Points, Size},
+    geometry::{Bounds, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
@@ -457,7 +457,7 @@ pub struct ScreenConfig {
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
     /// The opaque background in the window's color under the page's content
-    /// (the desktops; on by default).
+    /// (the desktops and the web; on by default).
     pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
@@ -789,99 +789,12 @@ pub struct ImageOptions {
     pub position: crate::style::ObjectPosition,
     /// `imageRendering`: how its pixels are scaled to the size it is drawn
     /// at (smoothly, or as sharp squares).
+    #[doc(hidden)]
     pub rendering: crate::style::ImageRendering,
-    /// `slice`: a nine-slice image, in the image's points (its pixels over
-    /// its scale) from each edge. The corners keep their size, the edges
-    /// between them stretch along their side and the middle both ways, to
-    /// fill the box (the resize mode and position do not apply). `None`:
-    /// a whole image.
-    pub slice: Option<crate::geometry::Edges<Points>>,
     /// The color an SVG source's `currentColor` paints with: the element's
     /// text color, for an `svg()` the platform draws as an image (the web
     /// runtime); `None` for an image, whose `currentColor` stays the SVG's.
     pub current_color: Option<crate::style::Color>,
-}
-
-/// One part of a nine-slice image ([`ImageOptions::slice`]): the rectangle
-/// of the image it takes (in the image's points, from its top left corner)
-/// and where it goes in the view's box (points).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-#[non_exhaustive]
-pub struct SlicePart {
-    /// Of the image, in its points.
-    pub source: Bounds<Points>,
-    /// In the box.
-    pub dest: Bounds<Points>,
-}
-
-/// The nine parts of an image of `natural` size (points) sliced by
-/// `insets` (points from its top, right, bottom and left edges) filling a
-/// box of `size`, row by row from the top left: the corners keep their
-/// size, the edges stretch along their side and the middle both ways, as
-/// CSS's `border-image` draws them. Insets that overlap are shrunk to meet
-/// (the image's own size), and corners larger than the box are all scaled
-/// down by one factor so they meet in it. Parts of no area are empty: a
-/// backend draws those that are not.
-pub fn nine_slices(
-    insets: Edges<Points>,
-    natural: Size<Points>,
-    size: Size<Points>,
-) -> [SlicePart; 9] {
-    let (nw, nh) = (natural.width.0.max(0.0), natural.height.0.max(0.0));
-    let (w, h) = (size.width.0.max(0.0), size.height.0.max(0.0));
-    // Insets within the image: two that overlap meet where they would.
-    let fit = |a: f32, b: f32, room: f32| {
-        let (a, b) = (a.max(0.0), b.max(0.0));
-        if a + b > room && a + b > 0.0 {
-            (a * room / (a + b), b * room / (a + b))
-        } else {
-            (a, b)
-        }
-    };
-    let (l, r) = fit(insets.left.0, insets.right.0, nw);
-    let (t, b) = fit(insets.top.0, insets.bottom.0, nh);
-    // Corners within the box, all by one factor (CSS's border-image-width).
-    let k = [
-        if l + r > w { w / (l + r) } else { 1.0 },
-        if t + b > h { h / (t + b) } else { 1.0 },
-    ]
-    .into_iter()
-    .fold(1.0f32, f32::min);
-    let (dl, dr, dt, db) = (l * k, r * k, t * k, b * k);
-    let source_x = [0.0, l, nw - r, nw];
-    let source_y = [0.0, t, nh - b, nh];
-    let dest_x = [0.0, dl, w - dr, w];
-    let dest_y = [0.0, dt, h - db, h];
-    let rect = |x: [f32; 4], y: [f32; 4], i: usize, j: usize| {
-        Bounds::new(
-            crate::geometry::point(Points(x[i]), Points(y[j])),
-            Size::new(
-                Points((x[i + 1] - x[i]).max(0.0)),
-                Points((y[j + 1] - y[j]).max(0.0)),
-            ),
-        )
-    };
-    std::array::from_fn(|n| {
-        let (i, j) = (n % 3, n / 3);
-        SlicePart {
-            source: rect(source_x, source_y, i, j),
-            dest: rect(dest_x, dest_y, i, j),
-        }
-    })
-}
-
-/// The middle of an image of `natural` size (points) sliced by `insets`,
-/// in fractions of the image (0 to 1 from its top left corner): what Core
-/// Animation's `contentsCenter` and Android's nine-patch stretch. Insets
-/// that overlap meet, as in [`nine_slices`].
-pub fn slice_center(insets: Edges<Points>, natural: Size<Points>) -> Bounds<Percentage> {
-    let one = nine_slices(insets, natural, natural)[4].source;
-    let (nw, nh) = (natural.width.0, natural.height.0);
-    let frac = |v: f32, of: f32| Percentage(if of > 0.0 { v / of } else { 0.0 });
-    Bounds::new(
-        crate::geometry::point(frac(one.origin.x.0, nw), frac(one.origin.y.0, nh)),
-        Size::new(frac(one.size.width.0, nw), frac(one.size.height.0, nh)),
-    )
 }
 
 /// One instruction for the platform backend.
@@ -1335,46 +1248,6 @@ pub struct MountBatch {
 mod tests {
     use super::*;
     use crate::geometry::px;
-
-    #[test]
-    fn nine_slices_keep_corners_and_stretch_the_rest() {
-        let sz = |w, h| Size::new(px(w), px(h));
-        let insets = Edges::from([px(4.0), px(6.0), px(4.0), px(2.0)]);
-        let parts = nine_slices(insets, sz(16.0, 12.0), sz(100.0, 40.0));
-        let rect =
-            |b: Bounds<Points>| [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0];
-        // Top left: the corner as it is.
-        assert_eq!(rect(parts[0].source), [0.0, 0.0, 2.0, 4.0]);
-        assert_eq!(rect(parts[0].dest), [0.0, 0.0, 2.0, 4.0]);
-        // Top right, at the box's edge.
-        assert_eq!(rect(parts[2].source), [10.0, 0.0, 6.0, 4.0]);
-        assert_eq!(rect(parts[2].dest), [94.0, 0.0, 6.0, 4.0]);
-        // The middle stretches both ways.
-        assert_eq!(rect(parts[4].source), [2.0, 4.0, 8.0, 4.0]);
-        assert_eq!(rect(parts[4].dest), [2.0, 4.0, 92.0, 32.0]);
-        // Bottom right.
-        assert_eq!(rect(parts[8].dest), [94.0, 36.0, 6.0, 4.0]);
-        // A box smaller than the corners scales them all by one factor.
-        let small = nine_slices(Edges::all(px(8.0)), sz(16.0, 16.0), sz(8.0, 32.0));
-        assert_eq!(rect(small[0].dest), [0.0, 0.0, 4.0, 4.0]);
-        assert_eq!(small[4].dest.size.width, px(0.0));
-        // Insets larger than the image meet in it.
-        let over = nine_slices(Edges::all(px(20.0)), sz(10.0, 10.0), sz(50.0, 50.0));
-        assert_eq!(rect(over[0].source), [0.0, 0.0, 5.0, 5.0]);
-        assert_eq!(over[4].source.size.width, px(0.0));
-    }
-
-    #[test]
-    fn the_slice_center_is_in_fractions_of_the_image() {
-        let c = slice_center(
-            Edges::from([px(2.0), px(4.0), px(6.0), px(8.0)]),
-            Size::new(px(20.0), px(10.0)),
-        );
-        assert_eq!(
-            [c.origin.x.0, c.origin.y.0, c.size.width.0, c.size.height.0],
-            [0.4, 0.2, 0.4, 0.2]
-        );
-    }
 
     #[test]
     fn snap_targets() {

@@ -1006,12 +1006,26 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `view`'s frame changed: an image now shown larger than it was decoded
-/// loads the larger size, showing the smaller one meanwhile.
+/// The size `view` is to show its image at: the frame a running layout
+/// animation heads to, not the in-between one it shows (a load that ends
+/// mid-move would be sized for it and swapped again a bucket later), else
+/// its frame. None while it animates out: it is gone when it ends.
+fn target_size(view: &NshView) -> Option<Size<Points>> {
+    if crate::transition::animating_out(view) {
+        return None;
+    }
+    Some(crate::transition::frame_target(view).map_or(view.state().frame.size, |b| b.size))
+}
+
+/// `view`'s frame changed, or the move it animated ended: an image now
+/// shown larger than it was decoded loads the larger size, showing the
+/// smaller one meanwhile.
 pub(crate) fn resized(surface: &Surface, view: &NshView) {
+    let Some(frame) = target_size(view) else {
+        return;
+    };
     let (generation, source, want) = {
         let s = view.state();
-        let frame = s.frame.size;
         let Some(image) = s.image.as_ref() else {
             return;
         };
@@ -1281,74 +1295,19 @@ fn draw_texture(
     }
 }
 
-/// Draws `texture` at `rect` as the view's options say: its pixels as
-/// sharp squares when enlarged (`imageRendering: "pixelated"`), and as
-/// nine slices of an image of `natural` points filling `rect` (`slice`):
-/// each part is the whole texture, scaled and placed so the part's source
-/// rectangle lands on its destination, under a clip to that destination
-/// (GSK has no node that draws a texture's sub-rectangle).
+/// Draws `texture` at `rect`: its pixels as sharp squares when enlarged
+/// (`imageRendering: "pixelated"`), else as [`draw_texture`] draws them.
 fn draw_picture(
     snapshot: &gtk::Snapshot,
     texture: &gdk::Texture,
     rect: &graphene::Rect,
     scale: f32,
-    options: &ImageOptions,
-    natural: (f32, f32),
+    pixelated: bool,
 ) {
-    let pixelated = options.rendering.is_pixelated();
-    let whole = |snapshot: &gtk::Snapshot, rect: &graphene::Rect| {
-        if pixelated && texture.width() as f32 <= rect.width() * scale {
-            snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
-        } else {
-            draw_texture(snapshot, texture, rect, scale);
-        }
-    };
-    let Some(insets) = options.slice.filter(|_| natural.0 > 0.0 && natural.1 > 0.0) else {
-        whole(snapshot, rect);
-        return;
-    };
-    let pt = nsh_core::Points;
-    let parts = nsh_core::nine_slices(
-        insets,
-        nsh_core::geometry::size(pt(natural.0), pt(natural.1)),
-        nsh_core::geometry::size(pt(rect.width()), pt(rect.height())),
-    );
-    for part in parts {
-        let (s, d) = (part.source, part.dest);
-        if s.size.width.0 <= 0.0
-            || s.size.height.0 <= 0.0
-            || d.size.width.0 <= 0.0
-            || d.size.height.0 <= 0.0
-        {
-            continue;
-        }
-        let (sx, sy) = (
-            d.size.width.0 / s.size.width.0,
-            d.size.height.0 / s.size.height.0,
-        );
-        let dest = graphene::Rect::new(
-            rect.x() + d.origin.x.0,
-            rect.y() + d.origin.y.0,
-            d.size.width.0,
-            d.size.height.0,
-        );
-        snapshot.push_clip(&dest);
-        let filter = if pixelated {
-            gsk::ScalingFilter::Nearest
-        } else {
-            gsk::ScalingFilter::Linear
-        };
-        snapshot.append_scaled_texture(
-            texture,
-            filter,
-            &graphene::Rect::new(
-                dest.x() - s.origin.x.0 * sx,
-                dest.y() - s.origin.y.0 * sy,
-                natural.0 * sx,
-                natural.1 * sy,
-            ),
-        );
-        snapshot.pop();
+    if pixelated && texture.width() as f32 <= rect.width() * scale {
+        snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
+    } else {
+        draw_texture(snapshot, texture, rect, scale);
     }
 }
 
@@ -1363,16 +1322,13 @@ fn draw_one(
     scale: f32,
 ) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let natural = natural(own, source);
-    // Nine slices fill the box (`slice`).
-    let (x, y, fw, fh) = if image.options.slice.is_some() && natural.0 > 0.0 && natural.1 > 0.0 {
-        (0.0, 0.0, w, h)
-    } else {
-        fit(image.mode, image.options.position, natural, (w, h))
-    };
-    let picture = |snapshot: &gtk::Snapshot, rect: &graphene::Rect| {
-        draw_picture(snapshot, texture, rect, scale, &image.options, natural);
-    };
+    let (x, y, fw, fh) = fit(
+        image.mode,
+        image.options.position,
+        natural(own, source),
+        (w, h),
+    );
+    let pixelated = image.options.rendering.is_pixelated();
     // On the device pixel grid (the view's origin is on it): an edge
     // between two pixels is resampled across both.
     let snap = |v: f32| crate::view::snap(v, scale);
@@ -1395,12 +1351,12 @@ fn draw_one(
         Some(tint) => {
             // The mask is recorded first, then the source.
             snapshot.push_mask(gsk::MaskMode::Alpha);
-            picture(snapshot, &rect);
+            draw_picture(snapshot, texture, &rect, scale, pixelated);
             snapshot.pop();
             snapshot.append_color(&crate::decor::rgba(tint), &rect);
             snapshot.pop();
         }
-        None => picture(snapshot, &rect),
+        None => draw_picture(snapshot, texture, &rect, scale, pixelated),
     }
     if blur > 0.0 {
         snapshot.pop();
@@ -1643,6 +1599,86 @@ mod tests {
             "failed placeholder load must clear placeholder_load"
         );
         assert!(img.placeholder.is_none());
+    }
+
+    /// An image on its way to a larger frame is sized for the frame it is
+    /// heading to, checks again once when the move lands, and is not sized
+    /// at all while it animates out.
+    #[test]
+    fn an_image_is_sized_for_where_its_move_ends() {
+        use nsh_core::{
+            LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, ROOT_ID, ViewKind,
+        };
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let small = crate::gtk_test::frame(0.0, 0.0, 32.0, 32.0);
+            let large = crate::gtk_test::frame(0.0, 0.0, 128.0, 128.0);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: small,
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, 2);
+            assert_eq!(target_size(&view), Some(small.size));
+
+            let linear = LayoutTransition::new(LayoutCurve::Linear, 200.0);
+            let animation = LayoutAnimation {
+                update: Some(linear),
+                delete: Some(linear),
+                ..Default::default()
+            };
+            view.state_mut().frame = large;
+            crate::transition::frame_changed(&surface, &view, small, Some(&animation));
+            assert_eq!(view.state().frame, small, "the old frame shows at first");
+            assert_eq!(
+                target_size(&view),
+                Some(large.size),
+                "it is sized for the target"
+            );
+
+            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(
+                !crate::transition::step_for_test(&view, 100.0),
+                "still on its way"
+            );
+            assert!(view.state().frame.size.width.0 < large.size.width.0);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                crate::transition::step_for_test(&view, 1000.0),
+                "the move landed"
+            );
+            assert_eq!(view.state().frame, large);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                !crate::transition::step_for_test(&view, 1100.0),
+                "it lands once"
+            );
+
+            assert!(crate::transition::removing(
+                &surface,
+                &view,
+                Some(&animation)
+            ));
+            assert_eq!(
+                target_size(&view),
+                None,
+                "a view animating out is not sized"
+            );
+        });
     }
 
     #[test]

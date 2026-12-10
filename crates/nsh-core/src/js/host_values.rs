@@ -5,7 +5,7 @@
 use super::host::{HostCx, HostInput, HostList, HostValue, field};
 use crate::{
     AccessibilityCurrent, AccessibilityProp, AccessibilityRole, AccessibilityState, AutoFill,
-    CellSlot, EdgeInsets, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageProp, ImageScales,
+    CellSlot, EdgeInsets, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
     ImageSource, KeyboardTaps, ListContentStyle, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ModalProp, Prop, RevealOptions, ScreenProp,
     ScrollAlignment, ScrollProp, StatusBarSetting, StatusBarStyle, Viewability, WindowsBackdrop,
@@ -443,6 +443,7 @@ impl HostValue for AccessibilityValue {
             max: number(input, "max"),
             now: number(input, "now"),
             text: field(input, "text", cx),
+            ..AccessibilityValue::default()
         })
     }
 
@@ -910,41 +911,6 @@ pub(crate) fn hit_slop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop>
         Some(n) => EdgeInsets::all(Points(n as f32)),
         None => EdgeInsets::decode(input, cx).unwrap_or_default(),
     }))
-}
-
-/// `slice` (an image's nine slices): `null` for none, one number for every
-/// edge, one to four numbers as CSS's `margin` takes them (top, right,
-/// bottom, left), or the edges. A negative or non-finite inset is rejected.
-pub(crate) fn image_slice<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<ImageProp> {
-    if input.is_nullish() {
-        return Some(ImageProp::Slice(None));
-    }
-    let insets = if let Some(n) = input.as_number() {
-        EdgeInsets::all(Points(n as f32))
-    } else if let Some(list) = input.as_list() {
-        let mut v = [0f32; 4];
-        let n = list.len();
-        if !(1..=4).contains(&n) {
-            return None;
-        }
-        for (i, slot) in v.iter_mut().enumerate().take(n) {
-            *slot = list.item(i)?.as_number()? as f32;
-        }
-        // CSS's spreading: top [right [bottom [left]]].
-        let [t, r, b, l] = match n {
-            1 => [v[0]; 4],
-            2 => [v[0], v[1], v[0], v[1]],
-            3 => [v[0], v[1], v[2], v[1]],
-            _ => v,
-        };
-        EdgeInsets::from([Points(t), Points(r), Points(b), Points(l)])
-    } else {
-        EdgeInsets::decode(input, cx)?
-    };
-    let valid = [insets.top, insets.right, insets.bottom, insets.left]
-        .iter()
-        .all(|p| p.0.is_finite() && p.0 >= 0.0);
-    valid.then_some(ImageProp::Slice(Some(insets)))
 }
 
 /// `sharedTransition`: a layout animation's phase, or `null`.

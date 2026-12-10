@@ -49,11 +49,8 @@ use std::{
 
 use nsh_core::{
     animation::AnimationValue,
-    geometry::{Percentage, Point, Points, Size},
-    shader::{
-        PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, SlotKind,
-        builtins_with_pointer,
-    },
+    geometry::{Percentage, Points, Size},
+    shader::{PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, SlotKind, builtins},
 };
 use rustc_hash::FxHashMap;
 
@@ -897,9 +894,6 @@ pub struct ShaderView {
     transition: Option<(Instant, Duration)>,
     /// It runs backwards: `nsh.progress` goes from 1 to 0.
     backwards: bool,
-    /// `nsh.pointer`: where the pointer is over the box, as the platform
-    /// last said ([`Self::set_pointer`]).
-    pointer: Option<Point<Percentage>>,
 }
 
 impl ShaderView {
@@ -1144,36 +1138,6 @@ impl ShaderView {
     /// The layer it shows.
     pub fn layer(&self) -> Option<&Arc<ShaderLayer>> {
         self.layer.as_ref()
-    }
-
-    /// Whether its shader reads `nsh.pointer`: the platform then gives it
-    /// the pointer as it moves ([`Self::set_pointer`]).
-    pub fn reads_pointer(&self) -> bool {
-        self.layer
-            .as_ref()
-            .is_some_and(|l| l.shader.reads_pointer())
-    }
-
-    /// Where the pointer is over the box, in `uv`'s terms (0..1 from its
-    /// top left corner, beyond it over the overflow;
-    /// [`nsh_core::shader::pointer_in_box`]), or `None` while it is
-    /// elsewhere: `nsh.pointer`. A shader that reads it renders again when
-    /// it changes; returns whether it did.
-    pub fn set_pointer(&mut self, pointer: Option<Point<Percentage>>) -> bool {
-        if self.pointer == pointer {
-            return false;
-        }
-        self.pointer = pointer;
-        if self.reads_pointer() && self.active() && !self.collapsed() {
-            self.dirty = true;
-            return true;
-        }
-        false
-    }
-
-    /// `nsh.pointer` as last set ([`Self::set_pointer`]).
-    pub fn pointer(&self) -> Option<Point<Percentage>> {
-        self.pointer
     }
 
     /// Writes animated slot `slot`'s value ([`ShaderLayer::write_slot`]).
@@ -1470,13 +1434,12 @@ impl ShaderView {
         let writes = Writes {
             builtins: Some((
                 bindings.builtins.clone(),
-                builtin_bytes(builtins_with_pointer(
+                builtin_bytes(builtins(
                     box_size,
                     time,
                     scale,
                     Percentage(progress),
                     overflow,
-                    self.pointer,
                 )),
             )),
             uniforms: bindings.uniforms.as_ref().map(|buffer| {
@@ -1735,7 +1698,7 @@ mod tests {
     use nsh_core::{
         Color,
         geometry::{px, size},
-        shader::{Shader, UniformValue, builtins},
+        shader::{Shader, UniformValue},
     };
 
     use super::*;
@@ -1936,63 +1899,6 @@ mod tests {
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
         let at = (y * frame.stride + x * 4) as usize;
         frame.pixels[at..at + 4].try_into().unwrap()
-    }
-
-    #[test]
-    fn the_pointer_marks_only_views_that_read_it() {
-        let at = |x, y| {
-            Some(Point {
-                x: Percentage(x),
-                y: Percentage(y),
-            })
-        };
-        let mut view = ShaderView::default();
-        view.set_size(size(px(4.0), px(2.0)), 1.0);
-        view.set_layer(Some(layer(
-            "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }",
-            &[],
-        )));
-        view.dirty = false;
-        assert!(!view.reads_pointer());
-        assert!(!view.set_pointer(at(0.5, 0.5)), "it does not read it");
-        assert!(!view.due());
-        view.set_layer(Some(layer(
-            "fn shade(uv: vec2f) -> vec4f { return vec4f(nsh.pointer, 0.0, 1.0); }",
-            &[],
-        )));
-        view.dirty = false;
-        assert!(view.reads_pointer());
-        assert!(view.set_pointer(at(0.25, 0.5)));
-        assert!(view.due());
-        view.dirty = false;
-        assert!(!view.set_pointer(at(0.25, 0.5)), "the same position");
-        assert!(view.set_pointer(None), "it left");
-        assert_eq!(view.pointer(), None);
-    }
-
-    #[test]
-    fn renders_the_pointer() {
-        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
-            eprintln!("no GPU: skipped");
-            return;
-        };
-        let mut view = ShaderView::default();
-        view.set_size(size(px(2.0), px(1.0)), 1.0);
-        // Red where the pointer is over the box, blue while it is elsewhere.
-        view.set_layer(Some(layer(
-            "fn shade(uv: vec2f) -> vec4f {\n\
-               if (nsh.pointer.x < 0.0) { return vec4f(0.0, 0.0, 1.0, 1.0); }\n\
-               return vec4f(nsh.pointer.x, 0.0, 0.0, 1.0);\n\
-             }",
-            &[],
-        )));
-        prepare(&mut view, &renderer);
-        assert_eq!(pixel(&frame(&mut view, &renderer), 0, 0), [0, 0, 255, 255]);
-        view.set_pointer(Some(Point {
-            x: Percentage(1.0),
-            y: Percentage(0.5),
-        }));
-        assert_eq!(pixel(&frame(&mut view, &renderer), 0, 0), [255, 0, 0, 255]);
     }
 
     #[test]

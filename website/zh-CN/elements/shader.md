@@ -79,19 +79,8 @@ fn shade(uv: vec2f) -> vec4f
 | `nsh.size` | `vec2f` | 视图的尺寸，单位为点。 |
 | `nsh.time` | `f32` | shader 出现以来的秒数。读取它的 shader 会动起来：在屏幕上时每帧绘制。 |
 | `nsh.scale` | `f32` | 当前绘制帧每点的像素数。 |
-| `nsh.pointer` | `vec2f` | 指针在视图上的位置，与 `uv` 同一坐标（从左上角起 0..1；在 `maxSampleOffset` 范围内可超出），指针不在视图上时为 `vec2f(-1.0)`。读取它的 shader 会在指针移动、进入或离开时重新绘制，在同一帧完成，不经过 JS：可用于跟随鼠标的高光、聚光和斜面。macOS、Windows、Linux 和 Web 跟随鼠标（Web 上按下的手指和笔也会跟随）；iOS、Android 和 GPUI 读到 `vec2f(-1.0)`。 |
 
-`uv * nsh.size` 是以点为单位的位置；`nsh.size.x / nsh.size.y` 是宽高比，用它可以让圆在非正方形区域里保持圆形。跟随指针的光：
-
-```wgsl
-fn shade(uv: vec2f) -> vec4f {
-  let base = vec3f(0.12, 0.13, 0.16);
-  if (nsh.pointer.x < 0.0) { return vec4f(base, 1.0); }
-  let d = distance(uv * nsh.size, nsh.pointer * nsh.size);
-  let light = exp(-d * d / 2400.0);
-  return vec4f(base + vec3f(0.35) * light, 1.0);
-}
-```
+`uv * nsh.size` 是以点为单位的位置；`nsh.size.x / nsh.size.y` 是宽高比，用它可以让圆在非正方形区域里保持圆形。
 
 ### Uniform
 

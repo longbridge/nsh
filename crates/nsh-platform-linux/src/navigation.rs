@@ -21,7 +21,8 @@
 //! what is under the stack shows through it.
 //!
 //! Going back (Escape, Alt+Left, the Back key, the mouse's back button;
-//! Escape in a focused text field or page only leaves it; the others go
+//! Escape in a focused text field or page only leaves it, unless it is in
+//! the newest modal, which then goes back as below; the others go
 //! back in a page's history first while the page has the focus, or the
 //! pointer for the mouse button) sends `onBackPress` (`BackRequest`) to the
 //! top screen when the app listens, then pops natively unless its
@@ -1415,7 +1416,8 @@ pub(crate) fn key_window_field_focused(surface: &Surface) -> bool {
 /// A key nothing in the window used: Escape, Alt+Left and the Back key go
 /// back. Whether it was taken. Escape in a focused text field only leaves
 /// the field (a desktop convention: it never navigates away from what is
-/// being typed), and so does Escape a focused page did not use (WebKit
+/// being typed) unless the field is in the newest dialog, which then goes
+/// back; so does Escape a focused page did not use (WebKit
 /// hands those back to the window); Alt+Left and the Back key still go
 /// back (in a page they go back in its history first, `native::web`).
 pub(crate) fn key_pressed(
@@ -1455,10 +1457,29 @@ pub(crate) fn key_pressed_in(
         && !crate::window::closes_on_escape(surface, window)
         && let Some(root) = focused_field_in(&crate::window::host_root(surface, window))
     {
+        // A field in the newest dialog hands its Escape to the dialog, as
+        // native dialogs close on the first Escape; the field keeps the
+        // focus until the app removes the dialog.
+        if focus_in_modal(surface, window, &root) && go_back_in(surface, window) {
+            return true;
+        }
         root.set_focus(None::<&gtk::Widget>);
         return true;
     }
     back && go_back_in(surface, window)
+}
+
+/// Whether the keyboard focus of `root` (window `window`'s) is inside the
+/// newest modal presented in that window (not in a popup over it).
+fn focus_in_modal(surface: &Surface, window: NodeId, root: &gtk::Root) -> bool {
+    let Some(focus) = root.focus() else {
+        return false;
+    };
+    surface.nav.try_borrow().is_ok_and(|nav| {
+        nav.newest_in(surface, window)
+            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
+            .is_some_and(|modal| focus.is_ancestor(modal))
+    })
 }
 
 /// Goes back in window `window` (the main one, with the app's
@@ -1784,6 +1805,10 @@ mod tests {
     }
 
     fn mount_target(surface: &Rc<Surface>, id: NodeId, kind: TargetKind) {
+        mount_target_in(surface, ROOT_ID, id, kind);
+    }
+
+    fn mount_target_in(surface: &Rc<Surface>, parent: NodeId, id: NodeId, kind: TargetKind) {
         let view_kind = match kind {
             TargetKind::Stop => ViewKind::View,
             _ => ViewKind::Input,
@@ -1794,7 +1819,7 @@ mod tests {
                 kind: view_kind,
             },
             MountItem::Insert {
-                parent: ROOT_ID,
+                parent,
                 child: id,
                 before: None,
             },
@@ -2070,6 +2095,74 @@ mod tests {
                 );
                 window.destroy();
             }
+        });
+    }
+
+    /// Escape in a field of the newest dialog goes to the dialog, as native
+    /// dialogs close on the first Escape: the field keeps the focus while the
+    /// app hears `onRequestClose`, and a `closeOnEscape` dialog closes. A field
+    /// outside a dialog only leaves.
+    #[test]
+    fn escape_in_a_dialogs_field_goes_to_the_dialog() {
+        gtk_test::run(|| {
+            let escape = |surface: &Rc<Surface>| {
+                key_pressed(surface, gdk::Key::Escape, gdk::ModifierType::empty())
+            };
+            for close_on_escape in [false, true] {
+                let surface = gtk_test::surface();
+                let window = show(&surface);
+                mount_modal(
+                    &surface,
+                    20,
+                    ModalConfig {
+                        close_on_escape,
+                        ..Default::default()
+                    },
+                );
+                mount_target_in(&surface, 20, 21, TargetKind::Input);
+                end_batch(&surface);
+                let field = view(&surface, 21);
+                assert!(wait_until(|| field.is_mapped()));
+                focus_target(&field, TargetKind::Input);
+                assert!(wait_until(|| has_target_focus(
+                    &window,
+                    &field,
+                    TargetKind::Input
+                )));
+                assert!(escape(&surface));
+                let closed = surface
+                    .nav
+                    .borrow()
+                    .modals
+                    .get(&20)
+                    .is_none_or(|m| m.closed);
+                assert_eq!(closed, close_on_escape, "closeOnEscape={close_on_escape}");
+                if !close_on_escape {
+                    assert!(
+                        has_target_focus(&window, &field, TargetKind::Input),
+                        "the field keeps the focus until the app removes the dialog"
+                    );
+                }
+                window.destroy();
+            }
+
+            let surface = gtk_test::surface();
+            mount_target(&surface, 10, TargetKind::Input);
+            let window = show(&surface);
+            let field = view(&surface, 10);
+            assert!(wait_until(|| field.is_mapped()));
+            focus_target(&field, TargetKind::Input);
+            assert!(wait_until(|| has_target_focus(
+                &window,
+                &field,
+                TargetKind::Input
+            )));
+            assert!(escape(&surface));
+            assert!(
+                !has_target_focus(&window, &field, TargetKind::Input),
+                "outside a dialog the field only leaves"
+            );
+            window.destroy();
         });
     }
 

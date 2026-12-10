@@ -13,8 +13,8 @@
 //! largest); a `<text>` with different radii is masked.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, Edges, ImageRendering, ObjectPosition, Points,
-    ResizeMode, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, ResizeMode,
+    ViewStyle,
     geometry::{px, size},
 };
 use nsh_platform_apple::border_parts::parts_path;
@@ -65,6 +65,10 @@ pub(crate) struct Decor {
     /// Holds the children while a shader effect or transition draws them
     /// ([`crate::shader`]), inside [`Decor::content`] when there is one.
     effect: Option<Retained<UIView>>,
+    /// Holds the children, and the paint behind them, inside interactive
+    /// glass's content view ([`crate::visual::hosts_glass`]); the other
+    /// holders go inside it.
+    glass: Option<Retained<UIView>>,
     /// Image content (image views only): clips the picture to the view's
     /// shape.
     image: Option<Retained<CALayer>>,
@@ -77,9 +81,6 @@ pub(crate) struct Decor {
     position: ObjectPosition,
     /// `imageRendering`: how the picture is magnified.
     rendering: ImageRendering,
-    /// `slice`: nine slices (insets in the image's points), which fill the
-    /// box in place of the fit.
-    slice: Option<Edges<Points>>,
     /// The image, kept to switch between plain and tinted display.
     contents: Option<(Retained<CGImage>, CGFloat)>,
     /// `tintColor`: the image layer shows this color through a mask of the
@@ -117,6 +118,7 @@ impl Decor {
         self.effect
             .as_deref()
             .or(self.content.as_deref())
+            .or(self.glass.as_deref())
             .unwrap_or(view)
     }
 
@@ -124,7 +126,11 @@ impl Decor {
     /// shader that draws them masks while its frames show instead (`on`),
     /// or back out of it; that view.
     pub(crate) fn set_effect(&mut self, view: &UIView, on: bool) -> Option<Retained<UIView>> {
-        let parent = self.content.as_deref().unwrap_or(view);
+        let parent = self
+            .content
+            .as_deref()
+            .or(self.glass.as_deref())
+            .unwrap_or(view);
         match (on, &self.effect) {
             (true, None) => {
                 let effect = UIView::new(view.mtm());
@@ -243,24 +249,17 @@ impl Decor {
     }
 
     /// How an image view fits its image (`objectFit`), where it places
-    /// it (`objectPosition`), how it scales its pixels (`imageRendering`)
-    /// and whether it draws it as nine slices (`slice`).
+    /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
     pub(crate) fn set_fit(
         &mut self,
         mode: ResizeMode,
         position: ObjectPosition,
         rendering: ImageRendering,
-        slice: Option<Edges<Points>>,
     ) {
-        if self.mode != mode
-            || self.position != position
-            || self.rendering != rendering
-            || self.slice != slice
-        {
+        if self.mode != mode || self.position != position || self.rendering != rendering {
             self.mode = mode;
             self.position = position;
             self.rendering = rendering;
-            self.slice = slice;
             quiet(|| self.fit_contents());
         }
     }
@@ -282,23 +281,7 @@ impl Decor {
         });
         let natural = size(px(natural.0), px(natural.1));
         let bounds = size(px(bounds.width as f32), px(bounds.height as f32));
-        // Nine slices fill the box: Core Animation keeps the corners at the
-        // contents' size (its `contentsScale`) and stretches the rest.
-        let center = self
-            .slice
-            .filter(|_| natural.width.0 > 0.0 && natural.height.0 > 0.0)
-            .map(|s| {
-                let r = nsh_core::slice_center(s, natural);
-                CGRect::new(
-                    CGPoint::new(r.origin.x.0 as CGFloat, r.origin.y.0 as CGFloat),
-                    CGSize::new(r.size.width.0 as CGFloat, r.size.height.0 as CGFloat),
-                )
-            });
-        let fitted = if center.is_some() {
-            nsh_core::geometry::Bounds::new(nsh_core::geometry::point(px(0.0), px(0.0)), bounds)
-        } else {
-            self.mode.fit(natural, bounds, self.position)
-        };
+        let fitted = self.mode.fit(natural, bounds, self.position);
         let frame = CGRect::new(
             CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
             CGSize::new(
@@ -306,7 +289,6 @@ impl Decor {
                 fitted.size.height.0 as CGFloat,
             ),
         );
-        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0));
         // SAFETY: immutable Core Animation constants.
         let filter = unsafe {
             if self.rendering.is_pixelated() {
@@ -315,10 +297,8 @@ impl Decor {
                 kCAFilterLinear
             }
         };
-        picture.setContentsCenter(center.unwrap_or(whole));
         picture.setMagnificationFilter(filter);
         if let Some(mask) = self.tint.as_ref().and_then(|(_, t)| t.mask()) {
-            mask.setContentsCenter(center.unwrap_or(whole));
             mask.setMagnificationFilter(filter);
         }
         picture.setFrame(frame);
@@ -481,6 +461,7 @@ impl Decor {
         let own: Vec<&UIView> = [
             self.content.as_deref(),
             self.effect.as_deref(),
+            self.glass.as_deref(),
             self.visual.backdrop_view(),
         ]
         .into_iter()
@@ -488,6 +469,12 @@ impl Decor {
         .collect();
         let mut layers = Vec::new();
         let mut pending = vec![layer.retain()];
+        // Inside the glass's content view, which is UIKit's: the walk
+        // does not pass through it.
+        if let Some(glass) = &self.glass {
+            layers.push(glass.layer());
+            pending.push(glass.layer());
+        }
         while let Some(l) = pending.pop() {
             let mask = l.mask();
             // SAFETY: a plain getter; the array is a copy.
@@ -532,6 +519,15 @@ impl Decor {
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
+        // Interactive glass holds the children and the paint behind them;
+        // it clips them to its shape, so the view itself does not clip (a
+        // press swells the glass past the view's bounds).
+        let glass = kind == Kind::View && crate::visual::hosts_glass(style);
+        self.set_glass(view, glass, mtm);
+        let paint = self
+            .glass
+            .as_ref()
+            .map_or_else(|| layer.clone(), |g| g.layer());
         let bounds = view.bounds();
         let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
         let local = CGRect::new(CGPoint::ZERO, bounds.size);
@@ -561,8 +557,10 @@ impl Decor {
         let outside = crate::visual::draws_outside(style);
         // A clip path's mask takes the view's own layer, so the children
         // clip in the content view.
-        let content =
-            kind == Kind::View && style.overflow_hidden && (outside || style.clip_path().is_some());
+        let content = kind == Kind::View
+            && !glass
+            && style.overflow_hidden
+            && (outside || style.clip_path().is_some());
 
         // Text draws into the layer's own contents, below every sublayer: it
         // cannot have a fill layer, so its odd corners clip it instead.
@@ -606,7 +604,7 @@ impl Decor {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
-                layer.insertSublayer_atIndex(&f, 0);
+                paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
             }
@@ -629,7 +627,7 @@ impl Decor {
             (true, None) => {
                 let s = CAShapeLayer::new();
                 s.setFillColor(None);
-                layer.addSublayer(&s);
+                paint.addSublayer(&s);
                 self.stroke = Some(s);
             }
             (false, Some(s)) => {
@@ -677,7 +675,7 @@ impl Decor {
             });
         }
         self.set_ring(
-            layer.as_ref(),
+            paint.as_ref(),
             ring.then_some(borders),
             local,
             radii,
@@ -722,7 +720,8 @@ impl Decor {
 
         // Clipping of the view's own layer.
         if self.content.is_none() {
-            let clips = kind == Kind::Scroll || (style.overflow_hidden && shared.is_some());
+            let clips =
+                kind == Kind::Scroll || (style.overflow_hidden && shared.is_some() && !glass);
             layer.setMasksToBounds(clips);
             if mask {
                 let m = shape_mask(&mut self.mask, local, radii);
@@ -771,8 +770,15 @@ impl Decor {
             layer.setShadowOpacity(0.0);
             layer.setShadowPath(None);
         }
-        self.visual
-            .apply(view, style, local, radii, kind == Kind::Text, mtm);
+        self.visual.apply(
+            view,
+            self.glass.as_deref(),
+            style,
+            local,
+            radii,
+            kind == Kind::Text,
+            mtm,
+        );
     }
 
     /// Draws borders with differing sides: the ring between the outer and
@@ -841,6 +847,7 @@ impl Decor {
 
     /// Moves the children into (or back out of) the content view.
     fn set_content(&mut self, view: &UIView, wanted: bool, mtm: MainThreadMarker) {
+        let view = self.glass.as_deref().unwrap_or(view);
         match (wanted, &self.content) {
             (true, None) => {
                 let content = UIView::new(mtm);
@@ -864,6 +871,65 @@ impl Decor {
                 self.content = None;
             }
             _ => {}
+        }
+    }
+
+    /// Moves the children, and the paint behind them, into (or back out of)
+    /// the view interactive glass holds them in. The visual places that view
+    /// in the glass's content view (`Visual::apply`); until then it is a
+    /// subview of `view`, so the children never leave the window (that
+    /// would end a focused input's editing).
+    fn set_glass(&mut self, view: &UIView, wanted: bool, mtm: MainThreadMarker) {
+        match (wanted, &self.glass) {
+            (true, None) => {
+                let glass = UIView::new(mtm);
+                glass.setFrame(view.bounds());
+                let children = view.subviews();
+                view.addSubview(&glass);
+                let backdrop = self.visual.backdrop_view();
+                for child in children.iter() {
+                    if !backdrop.is_some_and(|b| std::ptr::eq(b, &*child)) {
+                        glass.addSubview(&child);
+                    }
+                }
+                move_paint(&view.layer(), &glass.layer());
+                self.glass = Some(glass);
+            }
+            (false, Some(glass)) => {
+                for child in glass.subviews().iter() {
+                    view.addSubview(&child);
+                }
+                move_paint(&glass.layer(), &view.layer());
+                glass.removeFromSuperview();
+                self.glass = None;
+            }
+            _ => return,
+        }
+        // Its hit test takes the holder for the view itself.
+        if let Some(native) = view.downcast_ref::<crate::native_view::NshView>() {
+            native.set_glass(self.glass.clone());
+        }
+    }
+}
+
+/// Moves the paint between the background and the borders in front (fills,
+/// borders, gradients, inset shadows) from `from` to `to`, leaving the
+/// layers of views, the shadows and the backdrop below, and the outline and
+/// veil above.
+fn move_paint(from: &CALayer, to: &CALayer) {
+    // SAFETY: a plain getter. Core Animation may answer its own array,
+    // which moving a layer changes: copied before any moves.
+    let Some(layers) = (unsafe { from.sublayers() }).map(|ls| ls.to_vec()) else {
+        return;
+    };
+    let mut below = 0;
+    for l in layers {
+        // SAFETY: a plain getter.
+        let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*l, delegate] };
+        let of_view = delegate.is_some_and(|d| d.downcast::<UIView>().is_ok());
+        if !of_view && (BEHIND..=IN_FRONT).contains(&l.zPosition()) {
+            to.insertSublayer_atIndex(&l, below);
+            below += 1;
         }
     }
 }

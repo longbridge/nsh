@@ -131,8 +131,8 @@ pub use crate::{
     app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
     core::{
-        ApplyError, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement, WorkCounts,
-        set_part_requester,
+        ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
+        WorkCounts, set_part_requester,
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
@@ -146,8 +146,8 @@ pub use crate::{
     keyboard::{KeyCapture, KeyEvent},
     mount::{
         AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, SlicePart,
-        StickyCell, VideoProps, ViewKind, WebProps, nine_slices, slice_center,
+        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
+        VideoProps, ViewKind, WebProps,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,

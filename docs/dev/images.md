@@ -2,7 +2,8 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing). Android's reusable bitmaps are entries of the process
+  `BitmapFactory` power-of-two sampling, same coalescing). With `cover`, iOS and Android decode large enough to fill
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
   baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
@@ -102,16 +103,10 @@
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
   `scale-down`, on every platform). The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
-  sends that item again, not a `ViewStyle`. So do `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
+  sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
   `NEAREST_NEIGHBOR`, GSK's `Nearest`, Android's unfiltered bitmap paint, CSS's `image-rendering`; shrinking still
-  smooths, as CSS's) and the `slice` prop (`ImageProp::Slice`, `ImageOptions::slice`, insets in the image's points):
-  nine slices fill the box. `nsh_core::nine_slices` places the parts for the painters (Windows draws nine
-  `DrawBitmap` source rectangles, Linux nine clipped scaled-texture nodes, Android nine `drawBitmap`s); iOS and macOS
-  set the picture layer's `contentsCenter` (`slice_center`), and the web a `border-image` box over the `<img>`,
-  which stays for its load events. Windows and the web draw a sliced image without tint and blur (Linux masks and blurs
-  the nine parts as one picture, Android tints them through its paint and blurs the decoded bitmap); GPUI draws it
-  whole. iOS and macOS show the image in a picture layer inside the clipped image
+  smooths, as CSS's). iOS and macOS show the image in a picture layer inside the clipped image
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).

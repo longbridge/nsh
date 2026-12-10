@@ -3101,19 +3101,6 @@ impl Image {
         self
     }
 
-    /// Draws it as nine slices, `insets` in the image's points from its
-    /// edges: the corners keep their size, the edges stretch along their
-    /// side and the middle both ways to fill the box (CSS's
-    /// `border-image`). A resizable frame, button or panel from one small
-    /// picture; its resize mode and position do not apply.
-    pub fn slice(mut self, insets: impl Into<crate::props::EdgeInsets>) -> Self {
-        super::host::set(
-            &mut self.0,
-            Prop::Image(crate::ImageProp::Slice(Some(insets.into()))),
-        );
-        self
-    }
-
     /// Fades it in over `ms` milliseconds once loaded.
     pub fn fade_duration(mut self, ms: impl IntoReactive<f32>) -> Self {
         super::host::bind_prop(&mut self.0, ms, |ms| {

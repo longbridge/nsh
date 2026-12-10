@@ -296,24 +296,6 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.int(transient_flags);
                 // `imageRendering: "pixelated"`.
                 e.bool(options.rendering.is_pixelated());
-                // `slice`: whether there is one, its insets (top, right,
-                // bottom, left) and the natural size they are points of (0
-                // where the source does not say), in points.
-                let natural = source
-                    .as_ref()
-                    .and_then(nsh_core::ImageSource::natural_size)
-                    .map_or((0.0, 0.0), |n| (n.width.0, n.height.0));
-                match options.slice {
-                    Some(s) => {
-                        e.bool(true);
-                        for v in [
-                            s.top.0, s.right.0, s.bottom.0, s.left.0, natural.0, natural.1,
-                        ] {
-                            e.float(v);
-                        }
-                    }
-                    None => e.bool(false),
-                }
             }
             MountItem::ScrollConfig {
                 id,

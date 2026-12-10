@@ -142,9 +142,6 @@ struct ImageDecor {
     position: ObjectPosition,
     /// `imageRendering`: how the picture is magnified.
     rendering: ImageRendering,
-    /// `slice`: nine slices (insets in the image's points), which fill the
-    /// box in place of the fit.
-    slice: Option<Edges<Points>>,
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
@@ -285,26 +282,22 @@ impl Decor {
     }
 
     /// How an image view fits its image (`objectFit`), where it places
-    /// it (`objectPosition`), how it scales its pixels (`imageRendering`)
-    /// and whether it draws it as nine slices (`slice`).
+    /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
     pub(crate) fn set_fit(
         &mut self,
         mode: ResizeMode,
         position: ObjectPosition,
         rendering: ImageRendering,
-        slice: Option<Edges<Points>>,
     ) {
         let img = self.image.get_or_insert_with(Box::default);
         if img.mode != mode
             || img.position != position
             || img.rendering != rendering
-            || img.slice != slice
             || img.image.is_none()
         {
             img.mode = mode;
             img.position = position;
             img.rendering = rendering;
-            img.slice = slice;
             self.image_layer();
             quiet(|| self.fit_contents());
         }
@@ -325,32 +318,18 @@ impl Decor {
         let bounds = layer.bounds().size;
         let natural = img.contents.as_ref().map(|(d, n)| (d, *n));
         let (w, h) = natural.map_or((0.0, 0.0), |(_, n)| n);
-        // Nine slices fill the box: Core Animation keeps the corners at the
-        // contents' size (`contentsScale` below) and stretches the rest.
-        let center = img.slice.filter(|_| w > 0.0 && h > 0.0).map(|s| {
-            let r = nsh_core::slice_center(s, size(px(w), px(h)));
-            CGRect::new(
-                CGPoint::new(r.origin.x.0 as CGFloat, r.origin.y.0 as CGFloat),
-                CGSize::new(r.size.width.0 as CGFloat, r.size.height.0 as CGFloat),
-            )
-        });
-        let frame = if center.is_some() {
-            CGRect::new(CGPoint::new(0.0, 0.0), bounds)
-        } else {
-            let fitted = img.mode.fit(
-                size(px(w), px(h)),
-                size(px(bounds.width as f32), px(bounds.height as f32)),
-                img.position,
-            );
-            CGRect::new(
-                CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
-                CGSize::new(
-                    fitted.size.width.0 as CGFloat,
-                    fitted.size.height.0 as CGFloat,
-                ),
-            )
-        };
-        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0));
+        let fitted = img.mode.fit(
+            size(px(w), px(h)),
+            size(px(bounds.width as f32), px(bounds.height as f32)),
+            img.position,
+        );
+        let frame = CGRect::new(
+            CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
+            CGSize::new(
+                fitted.size.width.0 as CGFloat,
+                fitted.size.height.0 as CGFloat,
+            ),
+        );
         // SAFETY: immutable Core Animation constants.
         let filter = unsafe {
             if img.rendering.is_pixelated() {
@@ -359,10 +338,8 @@ impl Decor {
                 kCAFilterLinear
             }
         };
-        picture.setContentsCenter(center.unwrap_or(whole));
         picture.setMagnificationFilter(filter);
         if let Some(mask) = img.tint.as_ref().and_then(|(_, t)| t.mask()) {
-            mask.setContentsCenter(center.unwrap_or(whole));
             mask.setMagnificationFilter(filter);
         }
         picture.setFrame(frame);
@@ -605,17 +582,16 @@ impl Decor {
         }
         // A text view with odd corners is masked even when it does not clip.
         let masks = shared.is_none() && (clips || kind == Kind::Text);
-        // Text and canvas views clip their drawing to their bounds (as
-        // UIKit's `drawRect:` does): AppKit otherwise backs what such a
-        // view could draw outside them, up to what its ancestors show, and
-        // draws it again whenever that changes: every text in a scroll
-        // view on every scroll step. Not with a shadow or anything drawn
-        // outside, which the mask would cut.
-        let contained = kind == Kind::Text
-            && !crate::visual::draws_outside(style)
-            && crate::visual::drop_shadow(style).is_none();
+        // A text that does not clip leaves its layer unclipped: it draws in
+        // a content layer of its own no larger than what it shows (`view.rs`
+        // `desired_content_bounds`, past its box only for a `nowrap` line,
+        // which shows there as a leaf text's does). Every clipping layer is
+        // a scissor rectangle of the window server's render pass: a dense
+        // table of interactive text cells on a large display made over a
+        // thousand, past what the GPU allows, and the window flashed
+        // (#5335).
         if let Some(cl) = clip_layer {
-            cl.setMasksToBounds((clips && shared.is_some()) || (contained && container.is_none()));
+            cl.setMasksToBounds(clips && shared.is_some());
             let mask = if masks {
                 Some(shape_mask(&mut self.mask, local, radii))
             } else {

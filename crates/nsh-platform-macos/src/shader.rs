@@ -94,9 +94,6 @@ pub(crate) struct Shaders {
     /// The views whose shaders read pictures (effects, transitions,
     /// screens, backdrops): [`ui_changed`] looks among them.
     pictured: RefCell<Vec<NshView>>,
-    /// The views whose shaders read `nsh.pointer`: the mouse's moves go to
-    /// them ([`set_pointer`]).
-    pointed: RefCell<Vec<NshView>>,
     /// The running page and dialog overlays' marks ([`NavOverlay`]), which
     /// [`ui_changed`] sets when a view under one changes.
     overlays: RefCell<Vec<Weak<Mark>>>,
@@ -453,14 +450,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         shader.backdrop_hash = 0;
         shader.role = role;
         shader.view.set_layer(layer.clone());
-        let reads_pointer = shader.view.reads_pointer();
-        {
-            let mut pointed = surface.shaders.pointed.borrow_mut();
-            pointed.retain(|v| v != view);
-            if reads_pointer {
-                pointed.push(view.clone());
-            }
-        }
         let active = !matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition)
             || shader.view.has_transition();
         shader.backdrop_stale = active
@@ -1462,7 +1451,6 @@ pub(crate) fn deleted(surface: &Surface, view: &NshView) {
         }
         screen
     };
-    surface.shaders.pointed.borrow_mut().retain(|v| v != view);
     track(surface, view, false);
     if screen {
         // The view may have left its window already: every root's mask.
@@ -1619,39 +1607,7 @@ pub(crate) fn clear(surface: &Surface) {
     let key = surface.key();
     PICTURING.with(|p| p.borrow_mut().retain(|&k| k != key));
     surface.shaders.views.borrow_mut().clear();
-    surface.shaders.pointed.borrow_mut().clear();
     surface.shaders.drive.set(Drive::Idle);
-}
-
-/// The views whose shaders read `nsh.pointer` (usually none).
-pub(crate) fn pointed(surface: &Surface) -> Vec<NshView> {
-    surface.shaders.pointed.borrow().clone()
-}
-
-/// The mouse is at `at` in `view`'s coordinates (`None`: not over its
-/// window): `nsh.pointer` follows it, and a view whose frame changes with
-/// it renders; whether one was added to the views rendering (the caller
-/// then [`wake`]s them, in the same display frame as the move).
-pub(crate) fn set_pointer(view: &NshView, at: Option<(f32, f32)>) -> bool {
-    {
-        let mut state = view.state_mut();
-        let size = state.frame.size;
-        let Some(shader) = state.shader.as_mut() else {
-            return false;
-        };
-        let overflow = shader.view.overflow();
-        let pointer = at.and_then(|(x, y)| {
-            nsh_core::shader::pointer_in_box(
-                nsh_core::geometry::point(Points(x), Points(y)),
-                size,
-                overflow,
-            )
-        });
-        if !shader.view.set_pointer(pointer) {
-            return false;
-        }
-    }
-    tick(view)
 }
 
 /// Adds `view` to the views rendering if it has a frame to render; whether

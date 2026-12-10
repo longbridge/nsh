@@ -688,13 +688,24 @@ impl PlotContext {
         y: Option<ValueScale>,
         trace: impl FnOnce(Painter) -> Painter,
     ) -> Painter {
+        let mut p = p;
+        match self.moves(&mut p, x, y) {
+            Some(matrix) => trace(p.save().op(CanvasOp::Transform(matrix))).restore(),
+            None => trace(p),
+        }
+    }
+
+    /// The transform of the moves of the scales a mark places along (x if
+    /// `x`, the y scale `y` names), as numbers of `p`'s drawing: one matrix
+    /// the mark's shapes all record through, rather than nodes of the
+    /// graph per place. `None` while neither moves.
+    fn moves(&self, p: &mut Painter, x: bool, y: Option<ValueScale>) -> Option<[Num; 6]> {
         let y_tween = self.y_tween_of(y.unwrap_or_default());
         let x = x && self.x_tween.moving.get();
         let y = y.is_some() && y_tween.moving.get();
         if !(x || y) {
-            return trace(p);
+            return None;
         }
-        let mut p = p.save();
         let mut along = |tween: Tween, moving: bool| match moving {
             true => {
                 let (scale, offset) = tween.transform();
@@ -704,8 +715,7 @@ impl PlotContext {
         };
         let ((sx, ox), (sy, oy)) = (along(self.x_tween, x), along(y_tween, y));
         let none = Num::Const(0.0);
-        let p = p.op(CanvasOp::Transform([sx, none, none, sy, ox, oy]));
-        trace(p).restore()
+        Some([sx, none, none, sy, ox, oy])
     }
 
     /// The colors `colorScale` gives `categories` (`None`: the plot has no
@@ -1289,6 +1299,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                 max: v.max.map(|n| n as f32),
                 now: v.now.map(|n| n as f32),
                 text: v.text.map(|t| std::sync::Arc::from(&*t)),
+                ..Default::default()
             })
         })
         .map(|root| match actions {

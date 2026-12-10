@@ -906,25 +906,6 @@ fn image_uri(s: &Option<ImageSource>) -> Option<&str> {
     s.as_ref().map(|s| &*s.uri)
 }
 
-/// An image's `slice` as `nsh.js` takes it: empty for none, else its
-/// insets (top, right, bottom, left) and the image's natural size in points
-/// (0 0 where the source does not say: its pixels are its points), spaced.
-fn image_slice(
-    slice: Option<nsh_core::geometry::Edges<Points>>,
-    source: Option<&nsh_core::ImageSource>,
-) -> String {
-    let Some(s) = slice else {
-        return String::new();
-    };
-    let natural = source
-        .and_then(nsh_core::ImageSource::natural_size)
-        .map_or((0.0, 0.0), |n| (n.width.0, n.height.0));
-    format!(
-        "{} {} {} {} {} {}",
-        s.top.0, s.right.0, s.bottom.0, s.left.0, natural.0, natural.1
-    )
-}
-
 /// An image's `objectPosition` as CSS, empty for the center (the default).
 fn object_position(p: ObjectPosition) -> String {
     if p == ObjectPosition::CENTER {
@@ -1633,8 +1614,6 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .opt_str(options.current_color.map(css_color).as_deref())
                 // `imageRendering: "pixelated"`.
                 .bool(options.rendering.is_pixelated())
-                // `slice`, with the natural size its points are of.
-                .str(&image_slice(options.slice, source.as_ref()))
                 .end();
         }
         MountItem::ScrollConfig {
@@ -1780,6 +1759,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 ScreenAnimation::Fade => "fade",
                 ScreenAnimation::None => "none",
             })
+            .bool(config.content_background)
             .end();
         }
         MountItem::ModalConfig { id, config } => {

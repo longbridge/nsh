@@ -1754,14 +1754,12 @@ fn draw_one(
     source: Option<&ImageSource>,
 ) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let (nw, nh) = natural(own, source);
-    // Nine slices fill the box (`slice`).
-    let sliced = image.options.slice.filter(|_| nw > 0.0 && nh > 0.0);
-    let (x, y, fw, fh) = if sliced.is_some() {
-        (0.0, 0.0, w, h)
-    } else {
-        fit(image.mode, image.options.position, (nw, nh), (w, h))
-    };
+    let (x, y, fw, fh) = fit(
+        image.mode,
+        image.options.position,
+        natural(own, source),
+        (w, h),
+    );
     if fw <= 0.0 || fh <= 0.0 {
         return;
     }
@@ -1780,53 +1778,6 @@ fn draw_one(
     } else {
         D2D1_INTERPOLATION_MODE_LINEAR
     };
-    if let Some(insets) = sliced {
-        // The image's pixels per point, which its slices are in.
-        let (kx, ky) = (bw / nw, bh / nh);
-        let interpolation = if pixelated {
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-        } else {
-            D2D1_INTERPOLATION_MODE_LINEAR
-        };
-        let parts = nsh_core::nine_slices(
-            insets,
-            nsh_core::geometry::size(nsh_core::Points(nw), nsh_core::Points(nh)),
-            nsh_core::geometry::size(nsh_core::Points(w), nsh_core::Points(h)),
-        );
-        for part in parts {
-            let (s, d) = (part.source, part.dest);
-            if s.size.width.0 <= 0.0
-                || s.size.height.0 <= 0.0
-                || d.size.width.0 <= 0.0
-                || d.size.height.0 <= 0.0
-            {
-                continue;
-            }
-            // SAFETY: a COM call on the live context with a bitmap of its
-            // device.
-            unsafe {
-                cx.dc.DrawBitmap(
-                    &bitmap,
-                    Some(&rect_f(
-                        d.origin.x.0,
-                        d.origin.y.0,
-                        d.size.width.0,
-                        d.size.height.0,
-                    )),
-                    1.0,
-                    interpolation,
-                    Some(&rect_f(
-                        s.origin.x.0 * kx,
-                        s.origin.y.0 * ky,
-                        s.size.width.0 * kx,
-                        s.size.height.0 * ky,
-                    )),
-                    None,
-                )
-            };
-        }
-        return;
-    }
     let blur = image.options.blur_radius.0.max(0.0);
     let tint = state.style.tint_color;
     if blur <= 0.0 && tint.is_none() {
