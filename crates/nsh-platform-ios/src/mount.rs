@@ -1175,6 +1175,7 @@ impl Mounter {
                 (slot.parent == Some(nsh_core::ROOT_ID) && std::ptr::eq(slot.native.view(), &*view))
                     .then_some((id, slot))
             });
+        let mounted = candidate.is_some();
         let (color, waiting) = candidate.map_or((None, None), |(id, slot)| {
             let (color, pending) = backdrop_color(slot, viewport, &self.animator);
             (color, pending.then_some(id))
@@ -1192,6 +1193,12 @@ impl Mounter {
             })
             .map(|(id, _)| (id, color));
         self.wait_for_backdrop(waiting);
+        // Until the app's first view settles (none mounted yet, or one still
+        // animating in), the window keeps the launch screen's color: white
+        // in between would flash after a dark launch screen.
+        if color.is_none() && (waiting.is_some() || !mounted) && controller.shows_launch_color() {
+            return;
+        }
         controller.set_backdrop(&window, color);
     }
 
@@ -3768,10 +3775,15 @@ impl Mounter {
         if !matches!(s.native, Native::Image(_)) {
             return;
         }
-        // `center` shows the image at its own size: decoded so, where the
-        // other modes decode it at the view's.
-        let natural = |m: ResizeMode| m == ResizeMode::Center;
-        let same_decode = natural(s.decor.resize_mode()) == natural(resize_mode);
+        // `center` shows the image at its own size and decodes it so,
+        // `cover` decodes it to fill the view, the other modes to fit it
+        // ([`crate::image::ImageLoader::request`]).
+        let decode_size = |m: ResizeMode| match m {
+            ResizeMode::Center => 0,
+            ResizeMode::Cover => 1,
+            _ => 2,
+        };
+        let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
         s.decor.set_fit(resize_mode, options.position);
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
@@ -3898,17 +3910,26 @@ impl Mounter {
                 continue;
             };
             let size = view.bounds().size;
+            let mode = s.decor.resize_mode();
+            let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+                crate::zoom::image_zoom(view).unwrap_or(1.0)
+            } else {
+                1.0
+            };
             // 0: the image's own size, which `center` shows.
-            let max_pixels = if s.decor.resize_mode() == ResizeMode::Center {
+            let max_pixels = if mode == ResizeMode::Center {
                 0
             } else {
-                let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
-                    crate::zoom::image_zoom(view).unwrap_or(1.0)
-                } else {
-                    1.0
-                };
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
+            // `cover` fills the view: an image of another shape decodes
+            // past its longer side.
+            let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+                (
+                    crate::image::display_pixels(size.width, scale, zoom),
+                    crate::image::display_pixels(size.height, scale, zoom),
+                )
+            });
             let first_load = !s.image_shown;
             let filters = s
                 .style
@@ -3933,7 +3954,7 @@ impl Mounter {
                 }
                 match self
                     .images
-                    .request(id, &uri, data.as_ref(), max_pixels, scale, look)
+                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, look)
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
@@ -3947,7 +3968,7 @@ impl Mounter {
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.image_key = Some(ImageLoader::key(&uri, max_pixels, look));
+                            s.image_key = Some(ImageLoader::key(&uri, max_pixels, cover, look));
                             if first_load && s.events.contains(EventKind::LoadStart) {
                                 self.control.dispatch_event(
                                     id,
@@ -3965,7 +3986,7 @@ impl Mounter {
                 let plain = crate::image::Look::default();
                 match self
                     .images
-                    .request(id, &uri, data.as_ref(), max_pixels, scale, plain)
+                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, plain)
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
@@ -3974,7 +3995,8 @@ impl Mounter {
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.placeholder_key = Some(ImageLoader::key(&uri, max_pixels, plain));
+                            s.placeholder_key =
+                                Some(ImageLoader::key(&uri, max_pixels, cover, plain));
                         }
                     }
                 }
@@ -4005,6 +4027,7 @@ impl Mounter {
                 &image.uri,
                 None,
                 0,
+                None,
                 scale,
                 crate::image::Look::default(),
             ) {
@@ -5825,10 +5848,17 @@ impl Mounter {
         };
         let scale = self.display_scale();
         let max_pixels = (size.width.max(size.height) * scale).ceil() as u32;
-        let key = crate::image::ImageLoader::key(uri, max_pixels, Default::default());
+        // A covering poster fills the video, as a covering image does.
+        let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+            (
+                crate::image::display_pixels(size.width, scale, 1.0),
+                crate::image::display_pixels(size.height, scale, 1.0),
+            )
+        });
+        let key = crate::image::ImageLoader::key(uri, max_pixels, cover, Default::default());
         match self
             .images
-            .request(id, uri, None, max_pixels, scale, Default::default())
+            .request(id, uri, None, max_pixels, cover, scale, Default::default())
         {
             crate::image::Request::Ready(decoded) => {
                 if let Some(s) = self.slot_mut(id)

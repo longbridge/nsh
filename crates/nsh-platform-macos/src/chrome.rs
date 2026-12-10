@@ -1719,7 +1719,8 @@ fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
         Key::Enter => "\r".to_owned(),
         Key::Escape => "\u{1b}".to_owned(),
         Key::Tab => "\t".to_owned(),
-        Key::Backspace => "\u{8}".to_owned(),
+        // AppKit's Backspace key sends NSDeleteCharacter (0x7F), not ASCII BS.
+        Key::Backspace => "\u{7f}".to_owned(),
         Key::Space => " ".to_owned(),
         // AppKit's function key characters (NSUpArrowFunctionKey, ...).
         Key::Up => function(0xF700),
@@ -2288,6 +2289,25 @@ mod tests {
         );
         assert_eq!(equivalent("mod+plus").0, "=");
         assert_eq!(equivalent("cmd+pagedown").0, "\u{f72d}");
+    }
+
+    #[test]
+    fn backspace_shortcut_uses_ns_delete_character() {
+        let equivalent = |text: &str| key_equivalent(&Shortcut::parse(text, true).unwrap());
+        // AppKit's physical Backspace/Delete key sends NSDeleteCharacter (0x7F).
+        assert_eq!(
+            equivalent("mod+backspace"),
+            ("\u{7f}".to_owned(), NSEventModifierFlags::Command)
+        );
+        assert_eq!(
+            equivalent("backspace"),
+            ("\u{7f}".to_owned(), NSEventModifierFlags::empty())
+        );
+        // Forward Delete remains NSDeleteFunctionKey (0xF728), distinct from Backspace.
+        assert_eq!(
+            equivalent("cmd+delete"),
+            ("\u{f728}".to_owned(), NSEventModifierFlags::Command)
+        );
     }
 
     #[test]
