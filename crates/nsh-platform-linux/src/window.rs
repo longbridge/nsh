@@ -618,7 +618,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     window.set_default_size(pixels(content.width.0), pixels(content.height.0));
     let mode = open
         .placement
-        .map(|p| p.mode)
+        .map(|p| kept_mode(p.mode, maximized_is_meaningless()))
         .or(options.default_mode)
         .unwrap_or_default();
     match mode {
@@ -1849,6 +1849,40 @@ fn report(surface: &Surface, id: NodeId, event: WindowEvent) {
 
 // --- State ------------------------------------------------------------------------------
 
+/// Whether the compositor tells every toplevel it is maximized, whatever
+/// its layout. Hyprland does (it marks each window maximized when it maps
+/// so GTK drops its client-side decorations, and never clears it), so
+/// there the flag says nothing about a tiled, floating or maximized window.
+fn maximized_is_meaningless() -> bool {
+    // Tests run under any desktop: they see GTK's flag as is.
+    thread_local! {
+        static HYPRLAND: bool =
+            !cfg!(test) && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    }
+    HYPRLAND.with(|h| *h)
+}
+
+/// Whether `window` is maximized as far as its kept mode goes.
+fn reported_maximized(window: &gtk::Window) -> bool {
+    maximized_flag(window.is_maximized(), maximized_is_meaningless())
+}
+
+/// The maximized flag GTK reports, ignored where the compositor sets it
+/// on every window.
+fn maximized_flag(maximized: bool, meaningless: bool) -> bool {
+    maximized && !meaningless
+}
+
+/// The kept `mode` a window reopens in: a maximized one kept where the
+/// flag is meaningless (an earlier build saved tiled windows so) opens
+/// normal, at its kept size, instead of maximized.
+fn kept_mode(mode: WindowMode, meaningless: bool) -> WindowMode {
+    match mode {
+        WindowMode::Maximized if meaningless => WindowMode::Normal,
+        mode => mode,
+    }
+}
+
 /// The mode of a window in full screen or maximized.
 fn mode_of(fullscreen: bool, maximized: bool) -> WindowMode {
     if fullscreen {
@@ -1897,7 +1931,7 @@ fn state_of(
         .as_ref()
         .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
         .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED));
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     if mode == WindowMode::Normal && !minimized {
         *normal = Some(bounds);
     }
@@ -2048,7 +2082,7 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
         point(Points(0.0), Points(0.0)),
         size(Points(width as f32), Points(height as f32)),
     );
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, bounds));
     state.visible = false;
     Some(state)
@@ -2259,6 +2293,7 @@ pub(crate) fn launch_main(
     if !launch.attributes.is_empty() {
         main_attributes(surface, &launch.attributes);
     }
+    let kept = kept.map(|mode| kept_mode(mode, maximized_is_meaningless()));
     match kept.or(launch.default_mode).unwrap_or_default() {
         WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
@@ -2774,6 +2809,39 @@ fn launcher_params(app_id: &str, progress: Option<WindowProgress>, urgent: bool)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiled_windows_under_hyprland_keep_the_normal_mode() {
+        use super::{WindowMode, kept_mode, maximized_flag, mode_of};
+        // GNOME, KDE, sway: the flag means maximized.
+        assert_eq!(
+            mode_of(false, maximized_flag(true, false)),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            mode_of(false, maximized_flag(false, false)),
+            WindowMode::Normal
+        );
+        // Hyprland sets it on every window (#5424).
+        assert_eq!(
+            mode_of(false, maximized_flag(true, true)),
+            WindowMode::Normal
+        );
+        assert_eq!(
+            mode_of(true, maximized_flag(true, true)),
+            WindowMode::FullScreen
+        );
+        // A maximized mode an earlier build kept there reopens normal.
+        assert_eq!(kept_mode(WindowMode::Maximized, true), WindowMode::Normal);
+        assert_eq!(
+            kept_mode(WindowMode::Maximized, false),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            kept_mode(WindowMode::FullScreen, true),
+            WindowMode::FullScreen
+        );
+    }
+
     use nsh_core::desktop::ProgressState;
     use nsh_engine::Lifecycle;
 
