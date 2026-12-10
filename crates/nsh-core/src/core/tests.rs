@@ -44132,6 +44132,189 @@ fn give_tooltip(c: &mut Core<FakeEngine>, id: NodeId, content: NodeId, says: &st
     );
 }
 
+/// The name element `id` has for assistive technologies, as the platform
+/// gets it in the view's props or label (the last ones in `batch`).
+fn named_in(batch: &MountBatch, id: NodeId) -> Option<Option<String>> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::ViewProps { id: at, props } if *at == id => {
+            Some(props.accessibility.label.as_deref().map(str::to_owned))
+        }
+        MountItem::AccessibilityLabel { id: at, label } if *at == id => {
+            Some(label.as_deref().map(str::to_owned))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn a_plain_text_tooltip_names_an_element_without_a_name_of_its_own() {
+    use StyleValue::Number;
+    let label = |id, text: Option<&str>| Op::SetProp {
+        id,
+        prop: Prop::Accessibility(AccessibilityProp::Label(text.map(Into::into))),
+    };
+    let mut c = core();
+    // An icon-only button: an unlabelled image inside.
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Image, 2, &[("width", Number(16.0))]);
+    c.commit();
+    give_tooltip(&mut c, 2, 20, "Save");
+    let batch = c.commit().unwrap();
+    assert_eq!(named_in(&batch, 2), Some(Some("Save".into())));
+    // Its own label wins, and the tooltip names it again once it goes.
+    apply(&mut c, vec![label(2, Some("Save file"))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(named_in(&batch, 2), Some(Some("Save file".into())));
+    apply(&mut c, vec![label(2, None)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(named_in(&batch, 2), Some(Some("Save".into())));
+    // The tooltip's text follows it.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 22,
+            text: "Save all".into(),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(named_in(&batch, 2), Some(Some("Save all".into())));
+    // No tooltip, no name; a label given meanwhile is its own again.
+    apply(
+        &mut c,
+        vec![
+            label(2, Some("Keep")),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::None),
+            },
+        ],
+    );
+    c.commit();
+    let key = c.key(2).unwrap();
+    assert_eq!(
+        c.nodes[key as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.as_deref()),
+        Some("Keep")
+    );
+    apply(&mut c, vec![label(2, None)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(named_in(&batch, 2), Some(None));
+}
+
+#[test]
+fn a_tooltip_names_no_element_with_text_or_says_more_than_text() {
+    use StyleValue::Number;
+    let mut c = core();
+    // A button with its own text: the tooltip is a hint, not its name.
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Text, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::CreateText {
+                id: 6,
+                text: "Save".into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    give_tooltip(&mut c, 2, 20, "Save the file");
+    // An icon-only button whose tooltip holds an image too.
+    add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 32,
+                tag: Tag::Image,
+            },
+            Op::Create {
+                id: 34,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 36,
+                text: "Open".into(),
+            },
+            Op::Insert {
+                parent: 34,
+                child: 36,
+                before: None,
+            },
+            Op::Insert {
+                parent: 30,
+                child: 32,
+                before: None,
+            },
+            Op::Insert {
+                parent: 30,
+                child: 34,
+                before: None,
+            },
+            Op::SetProp {
+                id: 8,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(30)),
+            },
+        ],
+    );
+    c.commit();
+    for id in [2, 8] {
+        let key = c.key(id).unwrap();
+        assert_eq!(
+            c.nodes[key as usize]
+                .props
+                .as_ref()
+                .and_then(|p| p.accessibility.label.clone()),
+            None,
+            "{id} has no name from its tooltip"
+        );
+    }
+}
+
+#[test]
+fn a_tooltip_that_is_a_hint_overlay_names_by_the_text_inside_it() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    // As `nsh-base`'s `Tooltip` makes it: a hint overlay, its text inside.
+    give_hint_tooltip(&mut c, 2, 4, std::time::Duration::from_millis(300));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 8,
+                text: "Bold".into(),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(named_in(&batch, 2), Some(Some("Bold".into())));
+}
+
 /// A core on `os`'s desktop.
 fn core_on(os: crate::platform::Os) -> Core<FakeEngine> {
     let mut c = core();

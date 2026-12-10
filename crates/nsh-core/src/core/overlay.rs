@@ -2007,6 +2007,7 @@ impl<M: TextEngine> Core<M> {
     /// Sets the `tooltip` of node `key`: a hint overlay the core makes
     /// inside it, showing the element JS made.
     pub(super) fn set_tooltip(&mut self, key: Key, content: TooltipContent) {
+        self.set_tooltip_name(key, content != TooltipContent::None);
         let id = self.nodes[key as usize].id;
         let mut made = self.overlay_state.tooltips.get(&id).copied();
         // The element was the hint overlay itself: anything else starts
@@ -2054,6 +2055,13 @@ impl<M: TextEngine> Core<M> {
             }
         };
         self.overlay_state.tooltips.insert(id, made);
+    }
+
+    /// The element element `id` shows as its `tooltip` (the hint overlay
+    /// itself for `nsh-base`'s `Tooltip`), while it has one.
+    pub(super) fn tooltip_content(&self, id: NodeId) -> Option<Key> {
+        let content = self.overlay_state.tooltips.get(&id)?.content?;
+        self.key(content).ok()
     }
 
     /// A hint overlay inside element `id`, above it, for its `tooltip`.

@@ -5523,7 +5523,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Tells the layout what its grid takes from node `key`
     /// ([`Self::grid_role`]).
-    fn sync_grid_role(&mut self, key: Key) {
+    pub(super) fn sync_grid_role(&mut self, key: Key) {
         if terminal_layout::Grid::SUPPORTED
             && let Some(layout) = self.nodes[key as usize].layout
         {
@@ -7624,6 +7624,13 @@ impl<M: TextEngine> Core<M> {
             // describing it to go.
             Prop::Accessibility(AccessibilityProp::Description(description))
                 if !self.relators.is_empty() && self.set_own_description(key, &description) =>
+            {
+                return Ok(());
+            }
+            // The own label of a view with a `tooltip` waits for the
+            // tooltip to name it or not.
+            Prop::Accessibility(AccessibilityProp::Label(label))
+                if !self.relators.is_empty() && self.set_own_label(key, &label) =>
             {
                 return Ok(());
             }
