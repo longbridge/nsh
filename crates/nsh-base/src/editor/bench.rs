@@ -398,3 +398,103 @@ fn bench_diff_wrap_200k() {
     );
     bench_diff_wrap("25k flags, one line", &"🇨🇳".repeat(25_000));
 }
+
+#[test]
+#[ignore]
+fn bench_local_folding_200k() {
+    let rust = corpus("rs", &["crates"], LINES);
+    let mut st = state(&rust, "rust");
+    println!(
+        "200k Rust corpus ({:.2} MB, {} lines)",
+        rust.len() as f64 / (1024.0 * 1024.0),
+        st.buffer.line_count(),
+    );
+
+    // Warm up and measure full-file fold_ranges (used by foldAll / foldLevel).
+    let mut full_times = Vec::new();
+    let mut full_count = 0usize;
+    for _ in 0..7 {
+        let t = Instant::now();
+        let ranges = super::fold::fold_ranges(&st.buffer, st.options.tab_size);
+        full_count = std::hint::black_box(ranges.len());
+        full_times.push(t.elapsed());
+    }
+    println!(
+        "fold_ranges_full_200k:       {:>9.2?} ({full_count} folds)",
+        median(&mut full_times)
+    );
+
+    // Find a foldable line near line 100 for toggle / recursive fold tests.
+    let fold_line = (100..500)
+        .find(|&l| st.gutter_row(st.display.line_row(l)).fold.is_some())
+        .expect("a foldable line near line 100");
+
+    // 1. Typing + 60 visible gutter rows at top / mid / end.
+    for (name, line) in [
+        ("type_and_gutter_top", 100usize),
+        ("type_and_gutter_mid", LINES / 2),
+        ("type_and_gutter_end", LINES - 100),
+    ] {
+        let mut times = Vec::new();
+        let top = line.saturating_sub(10);
+        for _ in 0..15 {
+            let at = st.buffer.line_end(line);
+            let t = Instant::now();
+            typed(&mut st, at, "a");
+            for r in top..(top + VIEW).min(st.display.row_count()) {
+                std::hint::black_box(st.gutter_row(r));
+            }
+            times.push(t.elapsed());
+        }
+        println!("{name:<28} {:>9.2?}", median(&mut times));
+    }
+
+    // 2. Gutter-only cost for 60 visible rows right after an edit.
+    let mut gutter_times = Vec::new();
+    for _ in 0..15 {
+        let at = st.buffer.line_end(100);
+        typed(&mut st, at, "a");
+        let t = Instant::now();
+        for r in 100..100 + VIEW {
+            std::hint::black_box(st.gutter_row(r));
+        }
+        gutter_times.push(t.elapsed());
+    }
+    println!(
+        "{:<28} {:>9.2?}",
+        "gutter_60_rows_after_edit",
+        median(&mut gutter_times)
+    );
+
+    // 3. Fold + unfold right after an edit.
+    let mut toggle_times = Vec::new();
+    for _ in 0..11 {
+        let at = st.buffer.line_end(fold_line.saturating_sub(5));
+        typed(&mut st, at, "a");
+        let t = Instant::now();
+        assert!(st.set_fold(fold_line, Some(true)));
+        assert!(st.set_fold(fold_line, Some(false)));
+        toggle_times.push(t.elapsed());
+    }
+    println!(
+        "{:<28} {:>9.2?}",
+        "fold_toggle_after_edit",
+        median(&mut toggle_times)
+    );
+
+    // 4. Recursive fold + unfold right after an edit.
+    let mut rec_times = Vec::new();
+    for _ in 0..11 {
+        let at = st.buffer.line_end(fold_line.saturating_sub(5));
+        typed(&mut st, at, "a");
+        let t = Instant::now();
+        assert!(st.fold_recursive(fold_line));
+        assert!(st.unfold_recursive(fold_line));
+        rec_times.push(t.elapsed());
+    }
+    println!(
+        "{:<28} {:>9.2?}",
+        "fold_recursive_after_edit",
+        median(&mut rec_times)
+    );
+}
