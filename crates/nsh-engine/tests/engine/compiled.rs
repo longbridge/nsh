@@ -1825,6 +1825,7 @@ mount(() => (
               {
                 key: "more",
                 symbol: "ellipsis.circle",
+                badge: {},
                 menu: [
                   {
                     label: suspended() ? "Reinstate" : "Suspend",
@@ -1843,7 +1844,12 @@ mount(() => (
                   },
                 ],
               },
-              { key: "add", systemItem: "add", onPress: () => log.update((l) => [...l, "press add"]) },
+              {
+                key: "add",
+                systemItem: "add",
+                badge: { count: 2 },
+                onPress: () => log.update((l) => [...l, "press add"]),
+              },
             ],
           }}
         >
@@ -1885,6 +1891,15 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
     assert_eq!(
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
+    );
+    assert_eq!(config.right_items[0].badge, None);
+    assert_eq!(
+        config.right_items[1].badge,
+        Some(nsh_core::HeaderBadge::Dot)
+    );
+    assert_eq!(
+        config.right_items[2].badge,
+        Some(nsh_core::HeaderBadge::Count(2))
     );
     let menu = config.right_items[1].menu.as_ref().expect("more menu");
     assert_eq!(menu.len(), 2);

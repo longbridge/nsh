@@ -12,7 +12,7 @@
 use std::{fmt, rc::Rc, sync::Arc};
 
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
-use crate::{HeaderItemContent, HeaderSystemItem};
+use crate::{HeaderBadge, HeaderItemContent, HeaderSystemItem};
 
 /// An iOS bar button for [`super::host::Screen::header_left_items`] and
 /// [`super::host::Screen::header_right_items`]:
@@ -23,6 +23,10 @@ use crate::{HeaderItemContent, HeaderSystemItem};
 /// ```ignore
 /// HeaderItem::system(HeaderSystemItem::Edit).on_press(edit)
 /// HeaderItem::symbol_title("sparkles", "Upgrade").on_press(upgrade)
+/// HeaderItem::symbol("bell")
+///     .label("Notifications")
+///     .badge(unread.then_some(HeaderBadge::Dot))
+///     .on_press(open_inbox)
 /// HeaderItem::symbol("ellipsis.circle")
 ///     .label("More")
 ///     .menu([
@@ -42,6 +46,7 @@ pub struct HeaderItem {
     on_press: Option<MenuHandler>,
     menu: Option<Vec<desktop::MenuItem>>,
     shares_background: bool,
+    badge: Option<HeaderBadge>,
 }
 
 impl HeaderItem {
@@ -54,6 +59,7 @@ impl HeaderItem {
             on_press: None,
             menu: None,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -105,6 +111,18 @@ impl HeaderItem {
         self
     }
 
+    /// A red badge on the button's corner: [`HeaderBadge::Dot`] or
+    /// [`HeaderBadge::Count`]; `None` shows none (the default). iOS 26 and
+    /// later draw the system's badge (`UIBarButtonItem.badge`). Earlier
+    /// versions have no badge on bar buttons: a symbol button shows the
+    /// symbol's badge variant instead (`bell` → `bell.badge`, `bell.fill`
+    /// → `bell.badge.fill`, its badge in red) where SF Symbols has one, a
+    /// dot for a count too, and other buttons show none.
+    pub fn badge(mut self, badge: impl Into<Option<HeaderBadge>>) -> Self {
+        self.badge = badge.into();
+        self
+    }
+
     /// Disables the button.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -133,6 +151,7 @@ impl fmt::Debug for HeaderItem {
             .field("label", &self.label)
             .field("disabled", &self.disabled)
             .field("shares_background", &self.shares_background)
+            .field("badge", &self.badge)
             .field("menu", &self.menu.as_ref().map(|m| m.len()))
             .finish_non_exhaustive()
     }
@@ -189,6 +208,7 @@ fn decode_item(
         press_id,
         menu,
         shares_background: item.shares_background,
+        badge: item.badge,
     }
 }
 
@@ -196,8 +216,8 @@ fn decode_item(
 /// keys (or unkeyed contents), content kind that can update in place, and
 /// whether each has a menu. A label's title or a symbol's image can change
 /// without rebuilding; a system-item change or a content-kind change needs
-/// a new button. Menus' contents, accessibility labels and `disabled` can
-/// change either way.
+/// a new button. Menus' contents, accessibility labels, `disabled` and
+/// badges can change either way ([`kept_button`]).
 #[doc(hidden)]
 pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
     a.len() == b.len()
@@ -208,7 +228,8 @@ pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
 
 /// What a kept button ([`same_buttons`]) shows once updated to an
 /// item: the platforms apply it to the button they kept, so a changed
-/// label, symbol, accessibility label or `disabled` reaches the screen.
+/// label, symbol, accessibility label, `disabled` or badge reaches the
+/// screen.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptButton<'a> {
@@ -218,6 +239,8 @@ pub struct KeptButton<'a> {
     pub enabled: bool,
     /// Whether it shares its background with its neighbors (iOS 26+).
     pub shares_background: bool,
+    /// Its badge; `None` takes the one set before away.
+    pub badge: Option<HeaderBadge>,
 }
 
 /// A kept button's content after an update.
@@ -257,6 +280,20 @@ pub fn kept_button(item: &crate::HeaderItem) -> KeptButton<'_> {
         label: item.label.as_deref(),
         enabled: !item.disabled,
         shares_background: item.shares_background,
+        badge: item.badge,
+    }
+}
+
+/// The SF Symbol that draws `name` with a badge, for a badged symbol
+/// button where bar buttons have no badge of their own (before iOS 26):
+/// `.badge` goes before a trailing `.fill`, as SF Symbols names them
+/// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`). The platform
+/// keeps `name` when SF Symbols has no such symbol.
+#[doc(hidden)]
+pub fn badge_symbol(name: &str) -> String {
+    match name.strip_suffix(".fill") {
+        Some(base) => format!("{base}.badge.fill"),
+        None => format!("{name}.badge"),
     }
 }
 
@@ -298,6 +335,7 @@ mod tests {
             press_id: 0,
             menu: None,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -381,6 +419,48 @@ mod tests {
         // A symbol alone is a different button (an image, no title).
         let c = keyed("plan", HeaderItemContent::Symbol(Arc::from("star")));
         assert!(!same_buttons(&[b], &[c]));
+    }
+
+    #[test]
+    fn a_badge_change_keeps_the_button_and_reaches_it() {
+        let plain = keyed("inbox", HeaderItemContent::Symbol(Arc::from("bell")));
+        let mut dot = plain.clone();
+        dot.badge = Some(HeaderBadge::Dot);
+        let mut count = plain.clone();
+        count.badge = Some(HeaderBadge::Count(3));
+        // No badge → a dot → a count → none: one button throughout, and
+        // each update differs from the one before (the platform applies
+        // only a changed list).
+        for (a, b) in [(&plain, &dot), (&dot, &count), (&count, &plain)] {
+            assert!(same_buttons(
+                std::slice::from_ref(a),
+                std::slice::from_ref(b)
+            ));
+            assert_ne!(a, b);
+        }
+        assert_eq!(kept_button(&dot).badge, Some(HeaderBadge::Dot));
+        assert_eq!(kept_button(&count).badge, Some(HeaderBadge::Count(3)));
+        assert_eq!(kept_button(&plain).badge, None);
+        // Unkeyed, the same content keeps the button whatever its badge.
+        let mut unkeyed = dot.clone();
+        unkeyed.key = None;
+        let mut unkeyed_plain = plain.clone();
+        unkeyed_plain.key = None;
+        assert!(same_buttons(&[unkeyed], &[unkeyed_plain]));
+    }
+
+    #[test]
+    fn the_badge_symbol_goes_before_fill() {
+        assert_eq!(badge_symbol("bell"), "bell.badge");
+        assert_eq!(badge_symbol("bell.fill"), "bell.badge.fill");
+        assert_eq!(badge_symbol("envelope.open"), "envelope.open.badge");
+    }
+
+    #[test]
+    fn the_badge_builder_sets_and_clears_it() {
+        let item = HeaderItem::symbol("bell").badge(HeaderBadge::Count(12));
+        assert_eq!(item.badge, Some(HeaderBadge::Count(12)));
+        assert_eq!(item.badge(None).badge, None);
     }
 
     #[test]

@@ -515,7 +515,7 @@ covers [events] NavPage.onDismiss
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
-# with a menu and a symbol with a title; other platforms keep showing
+# with a menu, a symbol with a title and a badge; other platforms keep showing
 # `headerLeft` / `headerRight`. The steps check the page's own texts and the
 # fallbacks. nsh-compat does not report a screen's header buttons yet (as for
 # `headerRightSymbol`), so the iOS items are not claimed here; the core and

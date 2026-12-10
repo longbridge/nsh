@@ -5,8 +5,8 @@
 use super::host::{HostCx, HostInput, HostList, HostValue, field};
 use crate::{
     AccessibilityCurrent, AccessibilityProp, AccessibilityRole, AccessibilityState, AutoFill,
-    CellSlot, EdgeInsets, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
-    ImageSource, KeyboardTaps, ListContentStyle, MacOsBackdrop, MacOsBackdropBlending,
+    CellSlot, EdgeInsets, HeaderBadge, HeaderItem, HeaderItemContent, HeaderSystemItem,
+    ImageScales, ImageSource, KeyboardTaps, ListContentStyle, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ModalProp, Prop, RevealOptions, ScreenProp,
     ScrollAlignment, ScrollProp, StatusBarSetting, StatusBarStyle, Viewability, WindowsBackdrop,
     WindowsBackdropMaterial,
@@ -631,6 +631,19 @@ impl HostValue for HeaderItem {
                     .collect::<Vec<_>>(),
             )
         });
+        let badge = match input.field("badge") {
+            None => None,
+            Some(badge) => match decode_header_badge(&badge) {
+                Some(badge) => badge,
+                None => {
+                    cx.warn(
+                        "a header item's badge is `{}` (a dot) or `{ count }`, a whole \
+                         number from 0",
+                    );
+                    return None;
+                }
+            },
+        };
         Some(HeaderItem {
             key: field(input, "key", cx),
             content,
@@ -642,6 +655,7 @@ impl HostValue for HeaderItem {
                 .field("sharesBackground")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            badge,
         })
     }
 
@@ -655,15 +669,37 @@ impl HostValue for HeaderItem {
                  * `menu` takes `nsh/desktop`'s `MenuItem` items (`onSelect` per\n\
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
                  * `onPress` runs when the button has no menu. `sharesBackground:\n\
-                 * false` gives the button its own glass capsule on iOS 26+. */\n\
+                 * false` gives the button its own glass capsule on iOS 26+.\n\
+                 * `badge` shows a red badge on the button's corner: `{{}}` a dot,\n\
+                 * `{{ count }}` a number (iOS 26+; earlier versions show a symbol's\n\
+                 * badge variant, such as `bell.badge`, where SF Symbols has one). */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
-                 sharesBackground?: boolean;\n  \
+                 sharesBackground?: boolean;\n  badge?: {{ count?: number }};\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
                  {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
                  | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \
                  | {{ label: string; systemItem?: never; symbol?: never; title?: never }}\n);"
             )
         })
+    }
+}
+
+/// A header item's `badge`: `{}` is a dot, `{ count }` a number (a whole
+/// number from 0); `null` / `undefined` is none. `None` for anything else.
+fn decode_header_badge<I: HostInput>(input: &I) -> Option<Option<HeaderBadge>> {
+    if input.is_nullish() {
+        return Some(None);
+    }
+    if !input.is_object() || input.as_list().is_some() {
+        return None;
+    }
+    match input.field("count") {
+        Some(count) if !count.is_nullish() => {
+            let n = count.as_number()?;
+            (n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX))
+                .then_some(Some(HeaderBadge::Count(n as u32)))
+        }
+        _ => Some(Some(HeaderBadge::Dot)),
     }
 }
 

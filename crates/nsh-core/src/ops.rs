@@ -1892,6 +1892,23 @@ pub enum HeaderItemContent {
     },
 }
 
+/// A badge on an iOS bar button's corner (`badge` of a `ios={{
+/// headerLeftItems }}` / `ios={{ headerRightItems }}` item): the system's
+/// red badge on iOS 26 and later (`UIBarButtonItemBadge`). Earlier iOS
+/// versions have no badge on bar buttons: there a symbol button shows the
+/// symbol's badge variant instead (`bell` → `bell.badge`, its badge in
+/// red) where SF Symbols has one, a dot for a count too; other buttons
+/// show none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HeaderBadge {
+    /// A dot with nothing in it (`badge: {}`), for something new without
+    /// a number.
+    Dot,
+    /// This number (`badge: { count }`), localized when shown.
+    Count(u32),
+}
+
 /// An iOS navigation-bar button (`ios={{ headerLeftItems }}`, `ios={{
 /// headerRightItems }}`), as
 /// the platform sees it: numeric ids for presses and menu actions report
@@ -1929,6 +1946,9 @@ pub struct HeaderItem {
     /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
     /// such background and ignore it.
     pub shares_background: bool,
+    /// A badge on the button's corner ([`HeaderBadge`]); `None` shows
+    /// none.
+    pub badge: Option<HeaderBadge>,
 }
 
 impl HeaderItem {
@@ -1952,6 +1972,7 @@ impl HeaderItem {
             press_id,
             menu,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -1960,6 +1981,13 @@ impl HeaderItem {
     #[doc(hidden)]
     pub fn with_shares_background(mut self, shares: bool) -> Self {
         self.shares_background = shares;
+        self
+    }
+
+    /// Sets [`Self::badge`] on a button made by [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_badge(mut self, badge: Option<HeaderBadge>) -> Self {
+        self.badge = badge;
         self
     }
 }

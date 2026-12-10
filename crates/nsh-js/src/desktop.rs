@@ -15,8 +15,8 @@ use std::{
 };
 
 use nsh_core::{
-    Command, EventKind, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageSource, NodeId, Op,
-    Prop, ROOT_ID, ScreenProp,
+    Command, EventKind, HeaderBadge, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageSource,
+    NodeId, Op, Prop, ROOT_ID, ScreenProp,
     desktop::{
         DesktopCommand, MenuAction, MenuBarMode, MenuItem, MenuRole, Shortcut, Tray,
         TrayTitlePlacement, TrayTitleRun,
@@ -865,6 +865,7 @@ fn decode_header_item(
         HeaderItemContent::Label(_) => None,
         _ => label_field,
     };
+    let badge = header_badge(cx, v)?;
     let menu_val = get(cx, v, c"menu");
     let menu = if nullish(menu_val) {
         free(cx, menu_val);
@@ -909,8 +910,46 @@ fn decode_header_item(
             press_id,
             menu,
         )
-        .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true)),
+        .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true))
+        .with_badge(badge),
     ))
+}
+
+/// Item `v`'s `badge`: `{}` is a dot, `{ count }` a number (a whole number
+/// from 0), `null` / `undefined` none; anything else throws.
+fn header_badge(cx: *mut JsContext, v: JsValue) -> Result<Option<HeaderBadge>, String> {
+    const WRONG: &str =
+        "a header item's badge is `{}` (a dot) or `{ count }`, a whole number from 0";
+    let badge = get(cx, v, c"badge");
+    if nullish(badge) {
+        return Ok(None);
+    }
+    // SAFETY: inline tag checks of a live value.
+    if !is_object(badge) || unsafe { qjs::JS_IsArray(badge) } {
+        free(cx, badge);
+        return Err(WRONG.into());
+    }
+    let count = get(cx, badge, c"count");
+    free(cx, badge);
+    if nullish(count) {
+        return Ok(Some(HeaderBadge::Dot));
+    }
+    // SAFETY: an inline tag check of a live value.
+    let n = if unsafe { qjs::JS_IsNumber(count) } {
+        let mut n = 0f64;
+        // SAFETY: `ToNumber` of a number.
+        unsafe { qjs::JS_ToFloat64(cx, &mut n, count) };
+        Some(n)
+    } else {
+        None
+    };
+    free(cx, count);
+    match n {
+        Some(n) if n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX) => {
+            Ok(Some(HeaderBadge::Count(n as u32)))
+        }
+        _ => Err(WRONG.into()),
+    }
 }
 
 fn header_system_item(name: &str) -> Option<HeaderSystemItem> {
