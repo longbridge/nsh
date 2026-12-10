@@ -79,9 +79,12 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 
 ### The display map
 
-`DisplayMap` (`display_map.rs`) lays the text out in display rows: tabs advance to the next stop, widths come from
+`DisplayMap` (`display.rs`) lays the text out in display rows: tabs advance to the next stop, widths come from
 the editor's font as drawn (the app's `fontSize` and `lineHeight` grown by the user's text size, `fontScale`, as the
 core grows every text's: `controller::drawn_font`) measured with the platform's text engine, and large files lay out without measuring every row.
+Vertical sizing (`view::rows_height`) reads `display.rows_height()` directly without triggering `widest_row()`, and
+incremental edits (`edited`, `relayout_lines`) keep `widest` cached unless the edited rows drop a previous maximum or
+cross `EAGER_ROWS` into eager measurement.
 With `softWrap`, a line breaks where the row would overflow at its last break opportunity: between ASCII characters
 after whitespace, as before, so code and Latin text keep their tokens, operators and paths whole; elsewhere at
 Unicode's line break opportunities (UAX #14, from `unicode-linebreak`, as the core's text layout), so CJK text breaks
