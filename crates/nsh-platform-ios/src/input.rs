@@ -99,6 +99,16 @@ pub(crate) struct InputIvars {
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// The text area's focus as last reported ([`Area::set_focus`]).
+    /// UIKit calls the delegate's did-begin / did-end-editing only for an
+    /// editable text view, so a read-only one reports its own focus; with
+    /// `readOnly` changing while it has the focus, both paths can report
+    /// the same change, and only a change is reported.
+    focus_reported: Cell<bool>,
+    /// `readOnly` is being changed on the focused text area
+    /// ([`Input::configure`]): UIKit may resign it and the area takes the
+    /// focus back, a change of the area's own that is not reported.
+    editable_changing: Cell<bool>,
     /// A change of the text area's width that its text is not laid out
     /// for yet ([`Area::will_resize`]).
     resize: Cell<Option<Resize>>,
@@ -158,6 +168,8 @@ impl Default for InputIvars {
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
             focus_when_shown: Cell::new(false),
+            focus_reported: Cell::new(false),
+            editable_changing: Cell::new(false),
             resize: Cell::new(None),
             resizing: Cell::new(0),
         }
@@ -389,6 +401,24 @@ define_class!(
 );
 
 impl Area {
+    /// Reports that the area took or lost the focus, unless that is what
+    /// was last reported: the delegate's did-begin / did-end-editing, the
+    /// area's own responder changes while read-only, and a change of
+    /// `readOnly` while it has the focus all go through here.
+    pub(crate) fn set_focus(&self, focused: bool) {
+        // Taken again once `readOnly` is applied, then reported if it
+        // changed after all.
+        if self.ivars().editable_changing.get() {
+            return;
+        }
+        if self.ivars().focus_reported.replace(focused) == focused {
+            return;
+        }
+        if let Some(target) = self.ivars().target.borrow().load() {
+            target.input_focus_changed(self.as_ref(), focused);
+        }
+    }
+
     /// Reports the scrolling through the delegate, the event target, which
     /// holds the engine's control.
     fn scroll_changed(&self) {
@@ -1053,6 +1083,34 @@ define_class!(
             native && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
+        /// A read-only text area can take the focus (its text is still
+        /// selected and copied, and a read-only `Editor`'s sink is one,
+        /// nsh#5492), but UIKit begins no editing for it, so no delegate
+        /// reports the focus: the area does.
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let had = self.isFirstResponder();
+            // SAFETY: calling the superclass implementation.
+            let took: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if took && !had && !self.isEditable() && !self.ivars().editable_changing.get() {
+                // `selectTextOnFocus`, as the delegate's did-begin-editing.
+                began_editing(self.as_ref());
+                self.set_focus(true);
+            }
+            took
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let had = self.isFirstResponder();
+            // SAFETY: calling the superclass implementation.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if resigned && had {
+                self.set_focus(false);
+            }
+            resigned
+        }
+
         #[unsafe(method(didMoveToWindow))]
         fn did_move_to_window(&self) {
             // SAFETY: UIView's `didMoveToWindow`, on the main thread.
@@ -1663,6 +1721,16 @@ pub(crate) fn target_of(view: &UIView) -> Option<Retained<EventTarget>> {
     ivars.target.borrow().load()
 }
 
+/// Text view `view` began or ended editing (its delegate's callbacks): a
+/// text area reports it through [`Area::set_focus`], which also reports
+/// its focus while read-only.
+pub(crate) fn text_view_focused(target: &EventTarget, view: &UITextView, focused: bool) {
+    match view.downcast_ref::<Area>() {
+        Some(area) => area.set_focus(focused),
+        None => target.input_focus_changed(view.as_ref(), focused),
+    }
+}
+
 /// Input `view` took the focus (its delegate's did-begin-editing): with
 /// `selectTextOnFocus` its whole text is selected, however the focus came.
 ///
@@ -1671,7 +1739,8 @@ pub(crate) fn target_of(view: &UIView) -> Option<Retained<EventTarget>> {
 /// next main-queue turn. A selection the focusing gesture made by then (a
 /// drag, a Shift-click) is the user's and stays.
 pub(crate) fn began_editing(view: &UIView) {
-    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get()) {
+    // Not when the focus is only taken back after a change of `readOnly`.
+    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get() && !i.editable_changing.get()) {
         return;
     }
     let began = selection(view);
@@ -2127,7 +2196,27 @@ impl Input {
                 }
                 view.setTextColor(Some(&color));
                 view.setTextAlignment(align);
-                view.setEditable(config.editable);
+                // UIKit resigns a focused text view whose `editable`
+                // changes (nsh#5499: a focused read-only `Editor` turned
+                // editable lost the focus): the area takes it back, with
+                // the editing and the keyboard of its new state, and the
+                // app sees no blur or focus for it. UIKit resigns it inside
+                // `setEditable`, so the flag covers it.
+                let focused = view.isFirstResponder();
+                if view.isEditable() != config.editable {
+                    view.ivars().editable_changing.set(true);
+                    view.setEditable(config.editable);
+                    if focused && !view.isFirstResponder() {
+                        view.becomeFirstResponder();
+                    }
+                    view.ivars().editable_changing.set(false);
+                }
+                // Turning read-only ends UIKit's editing (and the
+                // delegate's focus) while the area keeps the focus; only a
+                // focus that could not be taken back is reported.
+                if focused || view.isFirstResponder() {
+                    view.set_focus(view.isFirstResponder());
+                }
                 // SAFETY: plain setters (`None` restores the default tint).
                 unsafe {
                     view.setTintColor(tint.as_deref());

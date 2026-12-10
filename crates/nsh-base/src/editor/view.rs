@@ -1686,6 +1686,9 @@ fn sink(ed: Ed) -> impl IntoElement {
     let moved = ed.clone();
     input()
         .element_ref(&ed.input)
+        // A stop of Tab even when read-only (a read-only input is none by
+        // default): its text is still there to select and copy.
+        .focusable(true)
         .absolute()
         .left(move || Length::from(at.get().0.x))
         .top(move || Length::from(at.get().0.y))
@@ -1710,6 +1713,11 @@ fn sink(ed: Ed) -> impl IntoElement {
         .multiline(true)
         // The app's scroll bars belong to the text area, not the caret sink.
         .scrollbar(false)
+        // A read-only editor's sink is a read-only input, so the platforms
+        // keep the focus and the selection but raise no soft keyboard
+        // (nsh#5492); the editor's keys are its own bindings, not the
+        // sink's typing.
+        .readonly(props.read_only)
         .auto_focus(props.auto_focus)
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
