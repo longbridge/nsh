@@ -149,6 +149,8 @@ mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
 #[cfg(target_os = "macos")]
+mod text_clip;
+#[cfg(target_os = "macos")]
 mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
@@ -202,6 +204,8 @@ fn main() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
+            } else if std::env::var_os("NSH_TEXT_CLIP_CHECK_ONLY").is_some() {
+                text_clip::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
                 text_view_selection::run();
             } else if std::env::var_os("NSH_APP_APPEARANCE_CASE").is_some() {
@@ -425,6 +429,7 @@ fn main() {
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
                 mask_corners::run();
+                text_clip::run();
                 menu_labels::run();
                 menu_lifetime::run();
                 menu_copy::run();

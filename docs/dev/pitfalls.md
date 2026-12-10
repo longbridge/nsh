@@ -1046,6 +1046,10 @@ Things that were found the hard way. Read the section of the area you change bef
   hand them to the view under the pointer.
 - Clipping a layer (`masksToBounds`, a mask) clips its shadow too: a view that clips its children and casts a shadow
   moves the children into a container that clips, and keeps the shadow on its own layer.
+- Each layer that clips (`masksToBounds`, a mask) is a scissor rectangle in the window server's render pass. A window
+  with a few thousand of them (a text per cell of a dense table) goes past the GPU's limit: the window server drops
+  frames (`kIOGPUCommandBufferCallbackErrorExceededHardwareLimit`), and the window flickers or flashes magenta. Only
+  views that clip (`overflow: hidden`, odd corners) mask their layers (`decor.rs`).
 - `NSView`'s display link fires only while some of the view's window shows on a screen: not while the window is
   hidden (ordered out, or never shown), minimized, wholly covered or off every screen, or the screen is locked. A
   surface's one link drives all of its windows, so a link made from the root of the hidden host (a tray app
