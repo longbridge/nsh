@@ -16,7 +16,7 @@ Native Shell provides eleven standard modules for TSX, imported by their bare na
 | `os` | `platform()`, `arch()`, `homedir()`, `EOL`, default |
 | `console` | default: the VM's `console` (`log`, `info`, `debug`, `warn`, `error`) |
 | `fs/promises` | `readFile`, `writeFile`, `readdir`, `exists`, `mkdir`, `rename`, `unlink`, `rmdir`, `stat`, `lstat`, `readlink`, default |
-| `process` | `run`, `spawn`, `exit`, `platform`, `arch`, `nextTick`, `ChildProcess`, default; the default object also has `env` and `dataDir` and is the global `process` |
+| `process` | `run`, `spawn`, `exit`, `platform`, `arch`, `nextTick`, `ChildProcess`, default; the default object also has `env`, `dataDir` and `cacheDir` and is the global `process` |
 | `net` | `connect`, `Socket`, default |
 | `websocket` | `connect(url, options?)` resolving a `WebSocketConnection` (`read`, `write`, `close(code?, reason?)`, `closeCode`, `closeReason`), `WebSocketConnection`, default; the global `WebSocket` constructor on native hosts |
 
@@ -53,7 +53,7 @@ The modules follow Node's names and shapes for the subset they export, and gpui-
 - A `ChildProcess` listener receives the event's payload: the output text, or the exit's `{ code, signal }` (with `error` and `errorCode` when the runtime ended the child). `on` returns the child. `run` resolves `{ code, signal, stdout, stderr }`: gpui-shell's output with the signal that ended the child.
 - A child's environment is a small set from the host plus the names the app is granted, and it runs in the app's data directory or a `cwd` within an `fs.write` root ([Processes](#processes)).
 - `process.platform`, `process.arch`, `os.platform()` and `os.arch()` give Rust's `std::env::consts` names, as gpui-shell's do: `"macos"`, `"windows"`, `"linux"`, `"ios"`, `"android"`; `"aarch64"`, `"x86_64"` ([OS metadata](#os-metadata-and-logging)).
-- `process.dataDir` is `null` when the host has no data directory; `process.exit` asks the host to close the app surface.
+- `process.dataDir` is `null` when the host has no data directory, and `process.cacheDir` when it has no cache directory (the web, disk caching off), the path `${cacheDir}` names; `process.exit` asks the host to close the app surface.
 - Limits are part of each API: sizes, counts and timeouts are listed with each module below.
 
 ## Failures
