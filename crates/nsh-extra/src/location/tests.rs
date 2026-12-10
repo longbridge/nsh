@@ -54,6 +54,21 @@ fn options_become_the_request() {
     assert_eq!(watch.distance_filter, Some(5.0));
 }
 
+/// A timeout too long for a `Duration` is out of range, as a negative one is:
+/// it must not panic the VM's thread.
+#[test]
+fn a_timeout_too_long_for_a_duration_is_refused() {
+    for timeout in [1e300, f64::MAX] {
+        let error = CurrentOptions {
+            timeout: Some(timeout),
+            ..CurrentOptions::default()
+        }
+        .request()
+        .unwrap_err();
+        assert!(matches!(error, nsh_core::element::JsError::Range(_)));
+    }
+}
+
 #[test]
 fn the_distance_between_positions_is_along_the_surface() {
     let paris = Position::new(48.8566, 2.3522, 10.0, 0.0);
