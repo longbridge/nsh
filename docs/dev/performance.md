@@ -2011,6 +2011,28 @@ first frames and commits are cold and not counted. Without a monitor nothing is 
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
 
+Commit phases and cache counters (`core/phases.rs`, `WorkCounts`, `perf.rs`, 2026-12-09, macOS arm64, against
+`340f32387`): `CommitTiming::layout` is split by phase (`CommitTiming::phases`, `nsh_core::CommitPhases`: `apply`,
+`components`, `flush`, `layout`, `cull`, `lists`, `text`, `commands`, `mount`), so a slow commit says where its
+time went. The core cuts each commit into consecutive laps (`Core::lap`), so the phases add up to its time; the text
+engine's typesetting is timed where it runs (mostly inside layout) and moved to `text`; the engine times the ops it
+applies. The phases are timed only while a monitor or `--trace` reads them (`Core::set_phase_timing`), otherwise a
+lap is one branch. `WorkCounts` also counts cache hits beside the misses it had (`layout_cache_hits`,
+`text_cache_hits`), the class styles resolved or taken from `resolved_styles` (`style_cache_misses`,
+`style_cache_hits`) and the list cells handed out to bind (`list_binds`), an add each, always on. `CommitTiming::work`
+holds a wake-up's counts and `PerfSnapshot` gives each phase's distribution (`phases`) and the window's counts (`work`).
+`--trace` prints two lines after each `commit:` line:
+
+```text
+perf commit: 56 ops, 559µs (list js 6µs), 50 mount items, 15 nodes
+perf phases: apply 274µs, components 12µs, flush 71µs, layout 154µs, cull 0µs, lists 2µs, text 27µs, commands 3µs, mount 0µs
+perf work: layouts 39 computed / 7 cached, texts 10 measured / 18 cached, class styles 0 resolved / 0 cached, 0 list cells bound
+```
+
+`printf 'await app.press("+1");\n' | nsh test examples/counter/App.tsx --trace` (debug, three runs) keeps 56 ops,
+50 mount items and 15 nodes, then 10 ops and 7 mount items for the press; the phases cover all but 15–25 µs of each
+commit (the engine's own work between the core's calls).
+
 - macOS (release, Apple silicon, 1200×800 window, 120 Hz ProMotion screen; `nsh-macos-host --fps --trace` with
   scripted input (the then `--script` steps), two alternating runs of each; main-thread ms per shown frame as p50 / p95). The display link delivers
   120 Hz in every case (refresh gaps p50 8.33 ms). Before = the backend without the two drawing fixes below:
