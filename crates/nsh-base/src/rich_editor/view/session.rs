@@ -262,6 +262,8 @@ pub enum ViewRequest {
     Focus,
     /// Give the keyboard focus up.
     Blur,
+    /// End an input method's composition as the user's commit would.
+    CommitComposition,
     /// Start moving the block at `pos` from the page point `page` (a drag
     /// handle's press, as Tiptap's `DragHandle` starts ProseMirror's
     /// drag): the block is selected and carried.
@@ -717,6 +719,12 @@ impl EditorSession {
         self.request(ViewRequest::Blur);
     }
 
+    /// Asks the views showing the session to end an input method's
+    /// composition as the user's commit would: what was composed stays.
+    pub fn commit_composition(&self) {
+        self.request(ViewRequest::CommitComposition);
+    }
+
     /// Whether an input method is composing in a view of the session (its
     /// text is not in the document until it commits).
     pub fn composing(&self) -> bool {
@@ -879,6 +887,16 @@ mod tests {
         )
         .unwrap();
         EditorSession::new(state, NodeViews::new())
+    }
+
+    #[test]
+    fn commit_composition_asks_the_views_to_end_theirs() {
+        let s = session();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        s.attach_view(Arc::new(move |request| log.lock().unwrap().push(request)));
+        s.commit_composition();
+        assert_eq!(*asked.lock().unwrap(), [ViewRequest::CommitComposition]);
     }
 
     #[test]

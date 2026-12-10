@@ -683,6 +683,7 @@ impl Rv {
                     match request {
                         ViewRequest::Focus => rv.focus(),
                         ViewRequest::Blur => rv.blur(),
+                        ViewRequest::CommitComposition => rv.commit_composition(),
                         ViewRequest::DragBlock { pos, page } => {
                             rv.drag_block(pos, page);
                         }
@@ -3493,6 +3494,10 @@ impl Rv {
 
     pub(crate) fn blur(&self) {
         self.input.blur();
+    }
+
+    pub(crate) fn commit_composition(&self) {
+        self.input.commit_composition();
     }
 
     pub(crate) fn focus_changed(&self, focused: bool) {

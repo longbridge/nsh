@@ -339,6 +339,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
 | `on(event, listener)` | Calls `listener` with the payload of every `event`, in JS's next turn: `revision` (`{ revision }`, after every change, from any source), `update`, `selectionUpdate`, `transaction`, `focus`, `blur`, `delete`. Returns a function that stops it; a listener added while a component renders stops with the component |
 | `focus()`, `blur()` | Moves the keyboard focus to or from the views showing the editor |
+| `commitComposition()` | Ends an input method's composition in the views showing the editor as the user's commit would, so a composer that clears itself on Send does not keep what is still being composed. Does nothing without one |
 
 When `insertContent` receives text, Markdown or JSON, the content opens at its edges and fits where it goes: at a
 caret in text, one paragraph joins the text around it, while lists, tables and other blocks that cannot fit inline

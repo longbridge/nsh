@@ -247,6 +247,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `dispatch(tr)` | 应用以 JSON 给出的事务（其步骤基于当前文档） |
 | `on(event, listener)` | 每次发生 `event` 后，在 JS 的下一轮以它的数据调用 `listener`：`revision`（`{ revision }`，每次修改之后，无论来自何处）、`update`、`selectionUpdate`、`transaction`、`focus`、`blur`、`delete`。返回一个停止监听的函数；在组件渲染期间添加的监听器随组件一起停止 |
 | `focus()`、`blur()` | 把键盘焦点移到显示编辑器的视图，或从中移开 |
+| `commitComposition()` | 像用户确认上屏那样结束显示编辑器的视图中输入法的组字，使发送后清空自己的聊天输入框不会留下仍在组的字。没有组字时什么也不做 |
 
 `insertContent` 收到文本、Markdown 或 JSON 时，内容会在边缘打开并适配插入位置：光标位于文本中时，一个段落会拼接进光标前后的文本；列表、表格等无法内联放入的结构仍作为块插入。HTML 字符串遵循 Tiptap 的 `insertContent`：裸文本或内联标记拼进文本，显式的块元素作为块插入。块落在只放得下内联内容的地方、而外面那层节点一劈开就得给它两半补上缺的内容时（`details` 就是这样：标题行只放得下字），块会放到那个节点后面：折叠还是一个折叠，块排在它旁边。
 
