@@ -18,3 +18,36 @@ test("a secondary click outside an overlay only closes it: no menu opens", async
   expect(app.shows("Outside: 60 154")).toBe(true);
   expect(app.shows("Menus: 0")).toBe(true);
 });
+
+test("on a desktop it closes the overlay wherever it lands outside it", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.rightClick("id:button");
+  expect(app.shows("Outside: 282 30")).toBe(true);
+});
+
+test("a desktop app with no window of its own closes the overlay too", async () => {
+  const app = await open("./Root.tsx", { platform: "macos" });
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 0")).toBe(true);
+});
+
+test("on the web it closes the overlay through the view listening", async () => {
+  const app = await open("./Root.tsx", { platform: "web" });
+  // A secondary button's press is no press there: a view listening to
+  // neither hears nothing.
+  await app.rightClick("id:button");
+  expect(app.shows("Outside: none")).toBe(true);
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 0")).toBe(true);
+});
+
+test("the keyboard asks the view listening for its menu while an overlay is shown", async () => {
+  const app = await open("./Root.tsx", { platform: "linux" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("shift+f10");
+  expect(app.shows("Menus: 1")).toBe(true);
+  expect(app.shows("Outside: none")).toBe(true);
+});
