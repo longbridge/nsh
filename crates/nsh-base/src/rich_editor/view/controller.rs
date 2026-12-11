@@ -728,12 +728,21 @@ impl Rv {
             .into_iter()
             .filter(|spec| spec.copy)
             .collect();
+        // Only whether the selection is empty decides the binding: moving
+        // the caret must not bind again, which sends the whole key table to
+        // the platform on every key typed (#5520).
+        let empty = {
+            let rv = rv.clone();
+            computed(move || {
+                rv.sel_rev.get();
+                untracked(|| rv.session.state().selection().empty())
+            })
+        };
         effect(move || {
             if !rv.focused.get() {
                 return;
             }
-            rv.sel_rev.get();
-            let empty = untracked(|| rv.session.state().selection().empty());
+            let empty = empty.get();
             for spec in &copy_keys {
                 let rv = rv.clone();
                 let event = spec.event.clone();
