@@ -659,6 +659,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `endOfTextblock`, `arrow` / `shift_arrow` check that the cursor is at its textblock's first or last position and
   in the cell's first or last block; the view, which knows visual lines, may call them for Up / Down on the first or
   last line too.
+  Its `handle_paste` is prosemirror-tables' `handlePaste` (`copypaste.rs`, its `pastedCells`, `clipCells` and
+  `insertCells`): cells pasted (a slice of rows or cells, or a table) with the caret in a cell overwrite the cells
+  from that one right and down, the table growing to fit and spanning cells split at the edges, and select them;
+  over a cell selection, the pasted cells (other content as one cell) are repeated or cut to fill it. Without it a
+  slice of cells would go in after the caret's cell, leaving that cell as it was and widening its row.
 - Commands (`commands.rs`), by Tiptap's names in the built-in registry (`table_command_factories`), so every editor
   resolves them: prosemirror-tables' `addColumnBefore` / `After`, `deleteColumn`, `addRowBefore` / `After`,
   `deleteRow` (both refuse to delete every column / row), `mergeCells`, `splitCell` (`split_cell_with_type`),
