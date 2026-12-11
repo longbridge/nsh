@@ -408,6 +408,29 @@ Without `open`, a menu keeps its own state (from `defaultOpen` for `Menu`). With
 it in `onOpenChange({ open, reason })`: `"triggerPress"`, `"select"`, `"pressOutside"`, `"backdropPress"`, `"cancel"`,
 `"contextMenu"` or `"longPress"`.
 
+As a popup, a press outside closes the menu. On the desktops the press goes on to what is under the pointer, except a
+secondary click: outside an open menu it only closes it, as a click outside the platforms' own menus does.
+`closeOnPressOutside={false}` keeps the menu open instead: `onCancel` still hears the press, and a secondary click outside
+it also opens the menu it asks for (a row's `onContextMenu`, the platform's). A filter menu beside a list that closes
+itself in `onCancel` then lets a right click on a row close it and open the row's menu in one click:
+
+```tsx
+const filterOpen = signal(false);
+
+<Menu
+  open={filterOpen()}
+  onOpenChange={({ open }) => filterOpen.set(open)}
+  closeOnPressOutside={false}
+  onCancel={() => filterOpen.set(false)}
+  trigger={<Text>Filter</Text>}
+>
+  <MenuItem onSelect={() => sortBy("newest")}><Text>Newest first</Text></MenuItem>
+</Menu>
+```
+
+On touch screens a press outside a menu that stays open is no press of the menu's: it goes to what is under the finger.
+A sheet's backdrop closes the menu whatever `closeOnPressOutside` says.
+
 A `Submenu` keeps its own state unless the app sets its `open`, and reports each opening and closing the user asks for in `onOpenChange({ open,
 reason })`: `"hover"` (its item hovered, or another item of its menu), `"focus"` (the keyboard focus moved to another item of its
 menu), `"triggerPress"` (its item pressed, or Right, Return or Space on it), `"cancel"` (Left, Escape, back or its `back` row), or the menu's reason when the whole menu
@@ -625,6 +648,7 @@ iOS only.
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | As a popup: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the trigger and the popup. |
 | `margin` | `.margin(..)` | `number` | `0` | As a popup: the distance it keeps from the edges of the safe area. |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | As a popup: a press outside closes it. With `false` it stays open, `onCancel` hears the press and a secondary click there opens the menu it asks for ([Open state](#open-state)). |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup or the sheet, and the submenus' popups. |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |

@@ -111,6 +111,14 @@ fn more_button() -> impl IntoElement {
 - 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。
 - 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给按键所在窗口中监听它的最上层浮层：应用自己的每个窗口各自关闭自己的浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
 
+在监听 `onPressOutside` 的浮层外面按辅助按键（右键单击）只会触发 `onPressOutside`：浮层被视为会因此关闭，和在各平台自己的菜单外面单击只会关掉菜单、不打开别的东西一样。希望这次单击像普通按压一样继续传下去时设置 `contextMenuOutside`：指针下的视图也会收到 `onContextMenu`（或打开平台的菜单）。应用用浮层画的菜单在 `onPressOutside` 里关闭自己，右键单击另一行时就能一次关掉它并打开那一行的菜单。[Popover](./popover.md) 和 [Menu](./menu.md) 用 `closeOnPressOutside={false}` 设置它。
+
+```tsx
+<Overlay anchor={point()} contextMenuOutside onPressOutside={() => close()}>
+  <RowActions />
+</Overlay>
+```
+
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
 
 <a id="props"></a>
@@ -124,6 +132,7 @@ fn more_button() -> impl IntoElement {
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | 它沿这一侧如何与锚点对齐。 |
 | `offset` | `.offset(px(..))` | `number` | `0` | 锚点与浮层之间的间距。 |
 | `margin` | `.margin(px(..))` | `number` | `0` | 它与安全区边缘保持的距离（在桌面平台上是屏幕工作区的边缘）。 |
+| `contextMenuOutside` | `.context_menu_outside(..)` | `boolean` | `false` | 在它外面右键时，除了触发 `onPressOutside`，单击还会继续传给指针下的视图（它的 `onContextMenu`、平台的菜单），而不是只触发 `onPressOutside`。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 它显示的内容。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 它的外观，以及没有锚点时它的位置。 |
 

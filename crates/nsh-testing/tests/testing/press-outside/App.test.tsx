@@ -51,3 +51,36 @@ test("the keyboard asks the view listening for its menu while an overlay is show
   expect(app.shows("Menus: 1")).toBe(true);
   expect(app.shows("Outside: none")).toBe(true);
 });
+
+test("with contextMenuOutside a secondary click outside the overlay opens the row's menu too", async () => {
+  const app = await open("./Through.tsx", { platform: "macos" });
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 1")).toBe(true);
+});
+
+test("with contextMenuOutside on the web the view listening opens its menu too", async () => {
+  const app = await open("./Through.tsx", { platform: "web" });
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 1")).toBe(true);
+});
+
+test("a menu a press outside leaves open lets the row's menu open in one secondary click", async () => {
+  const app = await open("./FilterMenu.tsx", { platform: "macos" });
+  await app.press("id:filter");
+  await app.waitFor("Newest");
+  await app.rightClick("id:row");
+  await app.waitFor("Menus: 1");
+  expect(app.shows("Cancels: 1")).toBe(true);
+  await app.waitFor("Newest", { state: "gone" });
+});
+
+test("a primary press outside such a menu is only reported", async () => {
+  const app = await open("./FilterMenu.tsx", { platform: "macos" });
+  await app.press("id:filter");
+  await app.waitFor("Newest");
+  await app.press("id:row");
+  await app.waitFor("Cancels: 1");
+  expect(app.shows("Newest")).toBe(true);
+});

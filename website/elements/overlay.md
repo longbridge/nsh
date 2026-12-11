@@ -132,6 +132,19 @@ An overlay reports what usually closes a popup and leaves the decision to you:
   takes them before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first;
   the overlay hears them again once no dialog is open above it.
 
+A secondary click (a right click) outside an overlay listening to `onPressOutside` only fires `onPressOutside`: the
+overlay is taken to close on it, as a click outside the platforms' own menus closes them and opens nothing else. Set
+`contextMenuOutside` when the click should go on as a press does: the view under the pointer hears `onContextMenu` (or
+the platform's menu opens) as well. A menu your app draws with an overlay and closes in `onPressOutside` then lets a
+right click on another row close it and open that row's menu in one click. [Popover](./popover.md) and
+[Menu](./menu.md) set it with `closeOnPressOutside={false}`.
+
+```tsx
+<Overlay anchor={point()} contextMenuOutside onPressOutside={() => close()}>
+  <RowActions />
+</Overlay>
+```
+
 To block the screen behind a popup, put a second overlay under it with `class="inset-0"` and an `onPress` that closes
 both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./popover.md) work.
 
@@ -144,6 +157,7 @@ both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the anchor along that side. |
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
 | `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on the desktops, of the screen's work area). |
+| `contextMenuOutside` | `.context_menu_outside(..)` | `boolean` | `false` | A secondary click outside it goes on to the view under the pointer (its `onContextMenu`, the platform's menu) as `onPressOutside` fires, rather than only firing it. |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 

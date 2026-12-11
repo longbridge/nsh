@@ -1,8 +1,10 @@
 import { Overlay, signal, Text, View } from "nsh";
 
 /** A shown overlay listening for presses outside it, a button and a row
- * with a context menu outside it, and what the overlay and the row heard. */
-export function Panel() {
+ * with a context menu outside it, and what the overlay and the row heard.
+ * With `contextMenuOutside`, the overlay lets a secondary click outside it
+ * go on. */
+export function Panel(props?: { contextMenuOutside?: boolean }) {
   const outside = signal("none");
   const menus = signal(0);
   return (
@@ -11,6 +13,7 @@ export function Panel() {
         <Text>Button</Text>
       </View>
       <Overlay
+        contextMenuOutside={props?.contextMenuOutside}
         onPressOutside={(e) => outside.set(`${e.pagePosition.x} ${e.pagePosition.y}`)}
         style={{ width: 0, height: 0 }}
       />

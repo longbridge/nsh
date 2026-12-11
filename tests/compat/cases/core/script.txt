@@ -496,6 +496,10 @@ listens id:overlay onCancel
 touch start text:"At a point" 5 5
 touch end
 expect Pressed outside
+# A secondary click outside it goes on to the row's menu as well.
+event id:row onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect Row menu: opened
+covers [props] contextMenuOutside
 # At a point by the right edge: no room on the right, so on the left; kept
 # 4 points from the top.
 tap id:point

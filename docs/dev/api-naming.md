@@ -66,7 +66,10 @@ go elsewhere under these rules rather than into them.
 - **Dismissal flags**: `closeOn<Trigger>`, positive, default `true` (`Dialog::close_on_escape`,
   `Dialog::close_on_backdrop_press`). Escape is also Android's back button. A flag is read natively when the user
   acts (the main thread never waits for JS); the trigger is reported either way (next rule), so a flag set to `false`
-  lets the app confirm and close itself. A stack's screens use `popOn<Trigger>` the same way.
+  lets the app confirm and close itself. A stack's screens use `popOn<Trigger>` the same way. A bare `Overlay` closes
+  nothing itself, so it has no dismissal flag: `contextMenuOutside` (default `false`) says what a secondary click
+  outside it does instead (going on to the view under the pointer), which `Popover`'s and `Menu`'s
+  `closeOnPressOutside={false}` set, a press outside then leaving them open.
 - **Events**: `on<Event>` with a present-tense verb or noun, never past tense (`on_click`, `on_close`, `on_dismiss`,
   `on_confirm`); *guides*: `on_change` observes, `on_confirm` commits, `on_dismiss` closes a transient surface,
   `on_will_change` may veto (NSH has no veto: the main thread never waits for JS). Lifecycle pairs are `onOpen` /

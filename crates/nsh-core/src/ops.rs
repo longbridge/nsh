@@ -2770,12 +2770,16 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Trigger(None))]
     Trigger(Option<Option<NodeId>>),
-    /// Internal (components): a press outside leaves it open (`nsh-base`'s
-    /// `Popover` with `closeOnPressOutside={false}`), so a secondary click
-    /// outside it still opens the menu it asks for.
-    #[doc(hidden)]
-    #[prop(reset = OverlayProp::StaysOpen(false))]
-    StaysOpen(bool),
+    /// `contextMenuOutside`: a secondary click outside it goes on to what is
+    /// under the pointer, as a primary press does: the view there hears
+    /// `onContextMenu` (or the platform's menu opens) as this overlay hears
+    /// `onPressOutside` (default false: an overlay listening to
+    /// `onPressOutside` is taken to close on it, so a secondary click
+    /// outside only tells it, as one outside the platforms' own menus only
+    /// closes them). `Popover` and `Menu` (`nsh/base`) set it with
+    /// `closeOnPressOutside={false}`.
+    #[prop(js = "contextMenuOutside", on = OVERLAY)]
+    ContextMenuOutside(bool),
     /// Internal (components): it is on its way out (`nsh-base`'s popups
     /// while their exit transitions run), so it takes no Escape, back or
     /// presses outside: they go to what is under it.
