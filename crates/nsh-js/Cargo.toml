@@ -36,6 +36,9 @@ rustc-hash.workspace = true
 thiserror.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
+# Collation's decomposition (NFD): the normalizer `url` (IDNA) already
+# links into every app.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 quickjs-jit-stdlib.workspace = true
 
 # QuickJS ships bindings for aarch64-apple-darwin and x86_64-apple-darwin.
