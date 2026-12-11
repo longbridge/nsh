@@ -602,8 +602,11 @@ pub(crate) trait AnyInstance {
     /// so it sees that one's context, and goes with `keeper`, that
     /// component's view.
     fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
-    /// It is the component of `host`, made where `parent` owns.
-    fn place(&mut self, host: crate::NodeId, parent: super::Owner);
+    /// It is the component of `host`, made where `parent` owns: it goes
+    /// with `parent` and reads its context (or that of where it is placed,
+    /// [`Self::adopt`]), then what `caller`, where its Rust element was
+    /// built, sees and that context does not.
+    fn place(&mut self, host: crate::NodeId, parent: super::Owner, caller: super::Owner);
 }
 
 /// The root of a Rust app: makes the app's top component (on the engine
