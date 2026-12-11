@@ -1944,6 +1944,74 @@ test("a part of a Rust app's own UI set made by name loads its side module, then
   assert.deepEqual(announced, [gate]);
 });
 
+test("a part whose load failed is loaded again once the page is back online and shown", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  let fail = true;
+  const loads = [];
+  player.loadSide = async (name) => {
+    loads.push(name);
+    if (fail) throw new TypeError("Failed to fetch");
+  };
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  const on = new Map();
+  let onLine = false;
+  let visibility = "visible";
+  const saved = {
+    addEventListener: Object.getOwnPropertyDescriptor(globalThis, "addEventListener"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    warn: console.warn,
+  };
+  globalThis.addEventListener = (type, f) => on.set(type, f);
+  globalThis.document = {
+    get visibilityState() { return visibility; },
+    addEventListener: (type, f) => on.set(type, f),
+  };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, get: () => ({ onLine }) });
+  console.warn = () => {};
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  try {
+    player.watchPartRetries();
+    // The component made by name asked once; nothing asks again by itself.
+    await player.loadData("ui_set:app_ui__Editor");
+    assert.deepEqual(loads, [gate]);
+    assert.deepEqual(after, []);
+    // Shown again while offline: not yet.
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Back online while hidden: not yet.
+    onLine = true;
+    visibility = "hidden";
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Shown: asked again; it fails again, and the next time asks again.
+    visibility = "visible";
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 2);
+    fail = false;
+    on.get("online")();
+    await settled();
+    assert.deepEqual(loads, [gate, gate, gate]);
+    // The engine makes the components still waiting for it.
+    assert.deepEqual(after, [gate]);
+    // Loaded: nothing is asked for again.
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 3);
+  } finally {
+    for (const name of ["addEventListener", "document", "navigator"]) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+    console.warn = saved.warn;
+  }
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];
@@ -4923,6 +4991,114 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
   assert.deepEqual(drawn, ["clean"]);
 });
 
+test("one painting stops at several views and gives each what painting up to it gives", () => {
+  const { player } = fakePlayer();
+  const node = (name, left, children = []) => ({
+    name,
+    children,
+    classList: { contains: () => false },
+    contains(el) {
+      return children.some((c) => c === el || c.contains(el));
+    },
+    getBoundingClientRect: () => ({ left, top: 0, width: 10, height: 10 }),
+  });
+  const r1 = node("r1", 20);
+  const inside = node("inside", 40, [node("deep", 41)]);
+  const r2 = node("r2", 60);
+  const hidden = node("hidden", 70, [node("r3", 70)]);
+  const r3 = hidden.children[0];
+  const host = node("host", 0, [node("a", 10), r1, inside, r2, hidden, node("z", 90)]);
+  const log = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "roundRect" ? (x) => log.push(x) : () => {}) });
+  const savedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el === hidden ? "hidden" : "visible",
+    backgroundColor: "red",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const own = new Map();
+    for (const stop of [r1, r2, r3]) {
+      log.length = 0;
+      player.paintTree(cx, host, { left: 0, top: 0 }, 1, stop, null, 0);
+      own.set(stop, [...log]);
+    }
+    log.length = 0;
+    const shared = new Map();
+    const stops = new Map([r1, r2, r3].map((el) => [el, () => shared.set(el, [...log])]));
+    assert.equal(player.paintTree(cx, host, { left: 0, top: 0 }, 1, stops, null, 0), true);
+    assert.equal(stops.size, 0, "every view reached");
+    for (const el of [r1, r2, r3]) assert.deepEqual(shared.get(el), own.get(el), el.name);
+    assert.deepEqual([...new Set(own.get(r2))], [10, 20, 40, 41], "what draws before it, its own tree not");
+    assert.ok(!log.includes(90), "painting stops once the last stop is snapped");
+  } finally {
+    globalThis.getComputedStyle = savedStyle;
+  }
+});
+
+test("backdrops close together on whole pixels share one painting", () => {
+  const { player } = fakePlayer();
+  const d = (x, y, pw = 80, ph = 60) => ({ x, y, pw, ph });
+  const due = [d(0, 0), d(50, 0), d(0, 500), d(100.25, 0), d(0, 520)];
+  const sets = player.backdropSets(due, 2);
+  assert.deepEqual(
+    sets.map((s) => s.at.map(([m, at]) => [due.indexOf(m), at])),
+    [
+      [[0, [0, 0]], [1, [100, 0]]],
+      [[2, [0, 0]], [4, [0, 40]]],
+    ],
+  );
+  assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
+  const rtl = [d(50, 20), d(0, 0)];
+  const rtlSets = player.backdropSets(rtl, 2);
+  assert.deepEqual(
+    rtlSets.map((s) => [s.x, s.y, s.w, s.h, s.at.map(([m, at]) => [rtl.indexOf(m), at])]),
+    [[0, 0, 180, 100, [[0, [100, 40]], [1, [0, 0]]]]],
+  );
+});
+
+test("a backdrop that meets another shader drawing this frame paints its own", () => {
+  const { player } = fakePlayer();
+  const reader = (left, top, width, height, stale = 2, dirty = false) => ({
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, width, height],
+    _shader: { layer: { role: 0, overflow: 0 }, stale, dirty, pictures: [] },
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const card = reader(0, 0, 100, 60);
+  const inCard = reader(10, 10, 40, 40);
+  const first = reader(0, 100, 40, 40);
+  const second = reader(48, 100, 40, 40);
+  const onEffect = reader(96, 100, 40, 40);
+  const effect = reader(130, 90, 20, 20, 0, true);
+  const inactive = reader(0, 100, 40, 40, 0, true);
+  const still = reader(40, 90, 4, 4, 0, false);
+  player.shaderViews = new Set([card, inCard, first, second, onEffect, effect, inactive, still]);
+  player.shaderDraws = (_, el) => el !== inactive;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  const shared = { width: 0, height: 0, getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  player._sharedBackdrop = shared;
+  let paints = 0;
+  player.paintHost = () => {
+    paints += 1;
+  };
+  const savedRatio = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 1;
+  try {
+    player.shareBackdrops();
+  } finally {
+    globalThis.devicePixelRatio = savedRatio;
+  }
+  const own = [card, inCard, first, second, onEffect].map((el) => Boolean(el._shader.stale & 2));
+  assert.deepEqual(own, [true, true, false, false, true]);
+  assert.equal(paints, 1);
+  assert.deepEqual([shared.width, shared.height], [88, 40]);
+});
+
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
   const { player } = fakePlayer();
   const made = [];
@@ -7801,6 +7977,40 @@ test("a side module downloads while the side modules it needs load, and runs aft
   held.get("shared.wasm")(module);
   await load;
   assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module is downloaded once per load, whether it fails, or is served with another type", async () => {
+  const player = Object.create(Player.prototype);
+  player.options = {};
+  const requests = [];
+  let answer;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    return answer();
+  };
+  const once = async (expect) => {
+    requests.length = 0;
+    await expect(player.compileSide("fields.wasm"));
+    assert.deepEqual(requests, ["fields.wasm"]);
+  };
+  try {
+    // The network: its error, not a second request.
+    answer = () => { throw new TypeError("Failed to fetch"); };
+    await once((load) => assert.rejects(load, /Failed to fetch/));
+    answer = () => new Response("missing", { status: 404 });
+    await once((load) => assert.rejects(load, /fields\.wasm: HTTP 404/));
+    // Streamed as `application/wasm`, else compiled from its bytes.
+    for (const type of ["application/wasm", "application/octet-stream"]) {
+      answer = () => new Response(SIDE_WASM, { headers: { "Content-Type": type } });
+      await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+    }
+    // A request the page made ahead that failed is made again, once.
+    player.options = { prefetched: () => Promise.reject(new TypeError("Failed to fetch")) };
+    await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("prefetching skips on-demand side modules, and a failed prefetch leaves the load to fetch it", async () => {

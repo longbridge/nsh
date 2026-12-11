@@ -205,6 +205,8 @@ pub(crate) fn clear(surface: &Surface) {
         gpu.views.take()
     };
     // Joins the render thread (at most a frame's encoding), no borrow held.
+    // Without the `gpu` feature `GpuViews` is a stub with nothing to drop.
+    #[allow(clippy::drop_non_drop)]
     drop(views);
 }
 

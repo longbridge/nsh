@@ -2670,7 +2670,8 @@ pub extern "C" fn nsh_states(id: u32, states: u32) -> f64 {
 
 /// The user gave the page input with a pointer (`modality` 1: a mouse
 /// button, a pen or a finger going down) or the keyboard (0: a key that
-/// is not a modifier alone), before it acts: `focus-visible:` follows it.
+/// is not a modifier alone nor a shortcut, `Modifiers::holds_shortcut`),
+/// before it acts: `focus-visible:` follows it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_input_modality(modality: u32) -> f64 {
     let modality = if modality == 1 {

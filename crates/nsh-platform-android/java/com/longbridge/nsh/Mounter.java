@@ -2184,7 +2184,18 @@ final class Mounter {
                 continue;
             }
             if (prop >= CANVAS_ARG) {
-                if (v instanceof CanvasBox) ((CanvasBox) v).setSlot(prop - CANVAS_ARG, value);
+                if (!(v instanceof CanvasBox)) continue;
+                CanvasBox canvas = (CanvasBox) v;
+                if (v != sightOf) {
+                    sightOf = v;
+                    shown = inSight(v);
+                }
+                if (shown) {
+                    canvas.setSlot(prop - CANVAS_ARG, value);
+                } else if (canvas.holdSlot(prop - CANVAS_ARG, value) && heldCanvases.get(id) == null) {
+                    heldCanvases.put(id, canvas);
+                    listenForHeld(v);
+                }
                 continue;
             }
             if (prop <= LAST_LOOK) {
@@ -2205,7 +2216,7 @@ final class Mounter {
             }
             animated(v, id, prop, value);
         }
-        if (held.size() > 0) showHeld();
+        if (held.size() > 0 || heldCanvases.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
         else reportMoves();
     }
@@ -2266,6 +2277,11 @@ final class Mounter {
      * tick: HWUI redraws the window for any view that changes, seen or not.
      */
     private final SparseArray<BoundLook> held = new SparseArray<>();
+    /**
+     * The canvases whose animated values changed out of sight ({@link CanvasBox#holdSlot}), drawn once they come
+     * into sight: a chart's pulsing dot scrolled away would redraw the canvas and the window every frame.
+     */
+    private final SparseArray<CanvasBox> heldCanvases = new SparseArray<>();
     private final android.graphics.Rect sight = new android.graphics.Rect();
     /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
     private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
@@ -2325,13 +2341,24 @@ final class Mounter {
                 if ((mask & (1 << prop)) != 0) animated(v, id, prop, h.values[prop]);
             }
         }
+        for (int i = heldCanvases.size() - 1; i >= 0; i--) {
+            CanvasBox canvas = heldCanvases.valueAt(i);
+            // Removed since, or replaced by a new view under the same id: nothing of it to draw.
+            if (views.get(heldCanvases.keyAt(i)) != canvas) {
+                heldCanvases.removeAt(i);
+                continue;
+            }
+            if (!inSight(canvas)) continue;
+            heldCanvases.removeAt(i);
+            canvas.showHeld();
+        }
         // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
         // the activity. Its observer went with it.
         for (int i = heldRoots.size() - 1; i >= 0; i--) {
             View root = heldRoots.get(i);
             if (root != host && root.getParent() == null) heldRoots.remove(i);
         }
-        if (held.size() == 0 && heldListener != null) {
+        if (held.size() == 0 && heldCanvases.size() == 0 && heldListener != null) {
             for (View root : heldRoots) {
                 android.view.ViewTreeObserver observer = root.getViewTreeObserver();
                 if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
