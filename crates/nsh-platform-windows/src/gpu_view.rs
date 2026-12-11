@@ -197,15 +197,15 @@ pub(crate) fn deleted(surface: &Surface, view: &NshView) {
 /// The app stopped: its views render no more (the render thread ends with
 /// them) and the frame client stops.
 pub(crate) fn clear(surface: &Surface) {
-    let views = {
+    // Dropped as this returns, with no borrow held: with the `shader`
+    // feature that joins the render thread (at most a frame's encoding).
+    let _views = {
         let mut gpu = surface.gpu.borrow_mut();
         gpu.shown.clear();
         gpu.ticking = false;
         gpu.tick_gen += 1;
         gpu.views.take()
     };
-    // Joins the render thread (at most a frame's encoding), no borrow held.
-    drop(views);
 }
 
 /// The render thread has something for the window ([`GpuViews::on_ready`]):
