@@ -1298,7 +1298,8 @@ fn time_value(cx: Ctx, v: Raw) -> R<f64> {
     if !ms.is_finite() || ms.abs() > 8.64e15 {
         return Err(js::range_error(cx, "Invalid time value"));
     }
-    Ok(ms)
+    // TimeClip: whole milliseconds, truncated toward zero (not floored).
+    Ok(ms.trunc())
 }
 
 fn format_date(
