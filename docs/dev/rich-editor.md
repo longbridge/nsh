@@ -212,8 +212,9 @@ character it holds is a line of it, and the candidates open where its text ends.
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
-the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
+shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
+further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
 `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
 the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
