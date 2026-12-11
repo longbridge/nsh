@@ -244,7 +244,10 @@ fn spec_of(column: &DataTableColumn) -> Spec {
     let min = column.min_width.map_or(MIN_WIDTH, |w| w.0).max(0.0);
     let max = column.max_width.map_or(MAX_WIDTH, |w| w.0).max(min);
     Spec {
-        width: column.width.map_or(DEFAULT_WIDTH, |w| w.0),
+        width: column
+            .width
+            .filter(|w| !w.0.is_nan())
+            .map_or(DEFAULT_WIDTH, |w| w.0),
         min,
         max,
         fixed: column.fixed,
@@ -2405,6 +2408,17 @@ mod tests {
         };
         let spec = spec_of(&column);
         assert!(spec.max >= spec.min);
+    }
+
+    #[test]
+    fn a_column_width_that_is_not_a_number_is_the_default() {
+        let column = DataTableColumn {
+            width: Some(Points(f32::NAN)),
+            ..Default::default()
+        };
+        assert_eq!(spec_of(&column).width, DEFAULT_WIDTH);
+        let columns = Columns::new(vec![spec_of(&column)]);
+        assert!(columns.total().is_finite());
     }
 
     #[test]

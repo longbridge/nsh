@@ -1460,8 +1460,9 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
 /// they do not use them).
 pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
     // Before the key acts: the focus it moves shows (`focus-visible:`).
-    // A modifier alone is a `flagsChanged`, never a key down.
-    if down {
+    // A modifier alone is a `flagsChanged`, never a key down; a shortcut
+    // (Command+Up, Option+Left) is no keyboard input.
+    if down && !modifiers(event.modifierFlags()).holds_shortcut() {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
     if let Some(view) = control_activation_target(surface, event) {

@@ -71,7 +71,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSourc
         gpu.views().set(view.id(), source);
     }
     view.redraw();
-    crate::backdrop::changed(view.upcast_ref());
     start(surface);
 }
 
@@ -225,7 +224,6 @@ fn frame(surface: &Rc<Surface>) -> bool {
                     gpu.texture = texture;
                 }
                 view.redraw();
-                crate::backdrop::changed(view.upcast_ref());
             }
         }
         views.take_events()
