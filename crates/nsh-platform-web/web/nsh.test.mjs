@@ -1944,6 +1944,74 @@ test("a part of a Rust app's own UI set made by name loads its side module, then
   assert.deepEqual(announced, [gate]);
 });
 
+test("a part whose load failed is loaded again once the page is back online and shown", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  let fail = true;
+  const loads = [];
+  player.loadSide = async (name) => {
+    loads.push(name);
+    if (fail) throw new TypeError("Failed to fetch");
+  };
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  const on = new Map();
+  let onLine = false;
+  let visibility = "visible";
+  const saved = {
+    addEventListener: Object.getOwnPropertyDescriptor(globalThis, "addEventListener"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    warn: console.warn,
+  };
+  globalThis.addEventListener = (type, f) => on.set(type, f);
+  globalThis.document = {
+    get visibilityState() { return visibility; },
+    addEventListener: (type, f) => on.set(type, f),
+  };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, get: () => ({ onLine }) });
+  console.warn = () => {};
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  try {
+    player.watchPartRetries();
+    // The component made by name asked once; nothing asks again by itself.
+    await player.loadData("ui_set:app_ui__Editor");
+    assert.deepEqual(loads, [gate]);
+    assert.deepEqual(after, []);
+    // Shown again while offline: not yet.
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Back online while hidden: not yet.
+    onLine = true;
+    visibility = "hidden";
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Shown: asked again; it fails again, and the next time asks again.
+    visibility = "visible";
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 2);
+    fail = false;
+    on.get("online")();
+    await settled();
+    assert.deepEqual(loads, [gate, gate, gate]);
+    // The engine makes the components still waiting for it.
+    assert.deepEqual(after, [gate]);
+    // Loaded: nothing is asked for again.
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 3);
+  } finally {
+    for (const name of ["addEventListener", "document", "navigator"]) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+    console.warn = saved.warn;
+  }
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];
@@ -7909,6 +7977,40 @@ test("a side module downloads while the side modules it needs load, and runs aft
   held.get("shared.wasm")(module);
   await load;
   assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module is downloaded once per load, whether it fails, or is served with another type", async () => {
+  const player = Object.create(Player.prototype);
+  player.options = {};
+  const requests = [];
+  let answer;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    return answer();
+  };
+  const once = async (expect) => {
+    requests.length = 0;
+    await expect(player.compileSide("fields.wasm"));
+    assert.deepEqual(requests, ["fields.wasm"]);
+  };
+  try {
+    // The network: its error, not a second request.
+    answer = () => { throw new TypeError("Failed to fetch"); };
+    await once((load) => assert.rejects(load, /Failed to fetch/));
+    answer = () => new Response("missing", { status: 404 });
+    await once((load) => assert.rejects(load, /fields\.wasm: HTTP 404/));
+    // Streamed as `application/wasm`, else compiled from its bytes.
+    for (const type of ["application/wasm", "application/octet-stream"]) {
+      answer = () => new Response(SIDE_WASM, { headers: { "Content-Type": type } });
+      await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+    }
+    // A request the page made ahead that failed is made again, once.
+    player.options = { prefetched: () => Promise.reject(new TypeError("Failed to fetch")) };
+    await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("prefetching skips on-demand side modules, and a failed prefetch leaves the load to fetch it", async () => {

@@ -2077,18 +2077,26 @@ class Player {
     idle(() => this.loadSides(names, table).catch((err) => console.warn(`[nsh] preloading side modules: ${err?.message ?? err}`)));
   }
 
+  /**
+   * Downloads and compiles the side module at `url` with one request. A
+   * download that fails (the network, a server error) rejects as it is:
+   * streaming compilation rejects it with the same `TypeError` as a module
+   * served with another type, so the type is checked before, not guessed
+   * from the error.
+   */
   async compileSide(url, init) {
     // A request the page made ahead (`prefetched`): an entry's side module.
+    // Made before the app started, a failed one is made again once.
     const ahead = this.options.prefetched?.(url);
-    try {
-      return await WebAssembly.compileStreaming(ahead ?? fetch(url, init));
-    } catch (err) {
-      // Served without `application/wasm`: compiled from its bytes.
-      if (!(err instanceof TypeError)) throw err;
-      const response = await fetch(url, init);
-      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    const response = (await ahead?.catch(() => null)) ?? await fetch(url, init);
+    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    // Streaming compilation takes exactly `application/wasm`; a module
+    // served with another type is compiled from its bytes.
+    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+    if (type !== "application/wasm" || !WebAssembly.compileStreaming) {
       return WebAssembly.compile(await response.arrayBuffer());
     }
+    return WebAssembly.compileStreaming(response);
   }
 
   /**
@@ -2764,10 +2772,12 @@ class Player {
     // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
-    // Nothing comes back on failure: the component or shader keeps showing
-    // nothing, and the next one asks again; the fonts that waited are
-    // refused, unless a font asked for the decoder again meanwhile (they
-    // then wait for that load).
+    // Nothing comes back on failure: the shader keeps showing nothing, and
+    // the next one asks again; the fonts that waited are refused, unless a
+    // font asked for the decoder again meanwhile (they then wait for that
+    // load). A component asks for its part only when it is made: the part
+    // is asked for again once the page may load it (`retryParts`), and the
+    // engine then makes the components still waiting for it.
     const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
@@ -2776,11 +2786,13 @@ class Player {
         try {
           if (this.options.sides?.[gate]) await this.loadSide(gate, this.options.sides);
           else this.wasm[gate]?.();
+          this.failedParts?.delete(name);
           after();
         } catch (err) {
           console.warn("[nsh]", `${err.message ?? err} (${gate})`);
           // The runtime asks for a feature once at a time: it may ask again.
           if (lazy[1] === "feature") after();
+          else (this.failedParts ??= new Set()).add(name);
         }
       })();
       // Fonts registered as the app starts wait for the decoder: like a
@@ -3066,6 +3078,7 @@ class Player {
     addEventListener("focus", changed);
     addEventListener("blur", changed);
     this.watchPageCache(changed);
+    this.watchPartRetries();
     visualViewport?.addEventListener("resize", changed);
     visualViewport?.addEventListener("scroll", changed);
     new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ["dir", "lang"] });
@@ -3090,6 +3103,27 @@ class Player {
     };
     window.addEventListener("pagehide", cached(true));
     window.addEventListener("pageshow", cached(false));
+  }
+
+  /** Asks again for the parts whose load failed (`retryParts`) when the
+   * browser is back online or the page is shown again. */
+  watchPartRetries() {
+    const retry = () => this.retryParts();
+    addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retry);
+  }
+
+  /**
+   * Loads again each part whose load failed (`loadData`), while the page is
+   * online and shown: the components made by name that wait for one asked
+   * for it once, when they were made, and would otherwise keep showing
+   * nothing. A load that fails again waits for the next time.
+   */
+  retryParts() {
+    if (!this.failedParts?.size || navigator.onLine === false || document.visibilityState === "hidden") return;
+    const names = [...this.failedParts];
+    this.failedParts.clear();
+    for (const name of names) this.loadData(name);
   }
 
   /** The app's state (`lifecycle()`): `background` while the page is
