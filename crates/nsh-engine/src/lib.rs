@@ -3351,7 +3351,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             pinned: config.pinned,
             environment: config.environment,
             shaders_unavailable: false,
-            app_locale: None,
+            app_environment: HostEnvironment::default(),
             host: config.host.clone(),
             url_opens: Vec::new(),
             host_requests: Vec::new(),
@@ -4127,13 +4127,16 @@ struct State<M: TextEngine> {
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
-    /// The environment given last, before the app's language is applied.
+    /// The environment given last, before the app's language and text size
+    /// are applied.
     environment: Environment,
     /// The platform found no GPU for shader views
     /// ([`EngineControl::shaders_unavailable`]).
     shaders_unavailable: bool,
-    /// The language the app shows in whatever the user's (`setLocale`).
-    app_locale: Option<nsh_core::platform::Locale>,
+    /// The language and the text size the app shows in whatever the
+    /// user's (`setLocale`, `setFontScale`), written over the platform's
+    /// as an embedding app's own are.
+    app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
     /// Commits in a row that ended with work left over
@@ -5134,16 +5137,20 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
-            // A language the app asked for reaches the core and JS, whose
-            // views follow it in another round.
-            let relocale = match self.core.take_locale_request() {
-                Some(locale) => {
-                    self.app_locale = locale;
-                    apply_environment(script, self, self.environment);
-                    true
-                }
-                None => false,
-            };
+            // A language or a text size the app asked for reaches the core
+            // and JS, whose views follow it in another round.
+            let locale = self.core.take_locale_request();
+            let font_scale = self.core.take_font_scale_request();
+            if let Some(locale) = locale {
+                self.app_environment.locale = locale;
+            }
+            if let Some(scale) = font_scale {
+                self.app_environment.font_scale = scale;
+            }
+            let reapplied = locale.is_some() || font_scale.is_some();
+            if reapplied {
+                apply_environment(script, self, self.environment);
+            }
             // Only a display frame binds overscan (the loop above), so a
             // turn between frames does not go round for it.
             let more_paced =
@@ -5156,7 +5163,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
-                && !relocale
+                && !reapplied
                 && !more_paced
                 && !urls
                 && !host
@@ -5384,12 +5391,9 @@ fn apply_environment<M: TextEngine>(
 ) {
     state.environment = env;
     let mut env = env;
-    // The app's language (`set_locale`) over the platform's, as an
-    // embedding app's own is.
-    if let Some(locale) = state.app_locale {
-        env.locale = locale;
-        env.locale_settings.languages = env.locale_settings.languages.preferring(locale);
-    }
+    // The app's language and text size (`set_locale`, `set_font_scale`)
+    // over the platform's, an embedding app's included.
+    state.app_environment.apply(&mut env);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));

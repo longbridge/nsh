@@ -55,6 +55,15 @@ export function createEnvironment(reactive, invoke, dom) {
     dom.rootProp("appearance", scheme);
     fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
   };
+  // nsh-js's `setFontScale` (`env.rs`), checked as the f32 the core keeps:
+  // shown at once; the engine keeps it over what it reports, and reports
+  // the system's again for "system".
+  const setFontScale = scale => {
+    const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+    if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError('setFontScale: expected a finite number above 0 or "system"');
+    if (scale !== "system" && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+    invoke(410, [scale === "system" ? null : scale]);
+  };
   // The exports nsh-js's `env.rs` declares for `nsh/device` and
   // `nsh/accessibility` (`DEVICE_EXPORTS`, `ACCESSIBILITY_EXPORTS`), which
   // `nsh` serves too: one object each, so the namespaces the runtime
@@ -71,7 +80,7 @@ export function createEnvironment(reactive, invoke, dom) {
     },
     // What the engine reports; a page has none to report (an empty list).
     reservedRegions: () => fields.reservedRegions(),
-    fontScale: () => fields.fontScale(), pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
+    fontScale: () => fields.fontScale(), setFontScale, pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
     localeSettings: () => fields.localeSettings(), lifecycle: () => fields.lifecycle(), platform,
     shadersAvailable: () => fields.shaders(),
     // The engine's count; a page has no system sleep to hear, so it stays 0.

@@ -1470,6 +1470,9 @@ pub(super) struct Components {
     /// The language the app asked to show in (`Some(None)`: the user's
     /// again), for the engine ([`Core::take_locale_request`]).
     pub(super) locale_request: Option<Option<crate::platform::Locale>>,
+    /// The text size the app asked for (`Some(None)`: the user's again),
+    /// for the engine ([`Core::take_font_scale_request`]).
+    pub(super) font_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1662,6 +1665,7 @@ impl Default for Components {
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
             locale_request: None,
+            font_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -2085,6 +2089,13 @@ impl<M: TextEngine> Core<M> {
     /// environment it gives the core and JS.
     pub fn take_locale_request(&mut self) -> Option<Option<crate::platform::Locale>> {
         self.components.locale_request.take()
+    }
+
+    /// The text size the app asked for since the last call (`Some(None)`:
+    /// the user's again), which the engine applies to the environment it
+    /// gives the core and JS.
+    pub fn take_font_scale_request(&mut self) -> Option<Option<f32>> {
+        self.components.font_scale_request.take()
     }
 
     /// The functions components, tasks and module functions asked to run
@@ -8332,6 +8343,7 @@ impl<M: TextEngine> Core<M> {
             Action::AddTranslations(map) => self.add_translations(map),
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
+            Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))

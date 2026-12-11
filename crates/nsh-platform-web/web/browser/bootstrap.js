@@ -5670,6 +5670,12 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
+		const setFontScale = (scale) => {
+			const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
+			if (scale !== "system" && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+			invoke(410, [scale === "system" ? null : scale]);
+		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
 			verticalSizeClass: () => fields.verticalSizeClass(),
@@ -5682,6 +5688,7 @@
 			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
+			setFontScale,
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
 			localeSettings: () => fields.localeSettings(),

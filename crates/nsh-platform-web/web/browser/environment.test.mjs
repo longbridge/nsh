@@ -111,6 +111,22 @@ test("setTheme hands the theme to the engine and reads the tokens again once it 
   assert.deepEqual(writes, [1, 2]);
 });
 
+test("setFontScale shows the app's text size at once and hands it to the engine", () => {
+  const calls = [];
+  const { env } = environment((op, args) => calls.push([op, args]));
+  env.update(engine({ fontScale: 1 }));
+  env.api.setFontScale(1.3);
+  assert.equal(env.api.fontScale(), 1.3);
+  // `"system"` reaches the engine as `null`; its next report carries the
+  // system's text size.
+  env.modules["nsh/device"].setFontScale("system");
+  assert.deepEqual(calls, [[410, [1.3]], [410, [null]]]);
+  for (const scale of [0, -1, NaN, Infinity, 1e300, "1.3", null, undefined]) {
+    assert.throws(() => env.api.setFontScale(scale), TypeError, String(scale));
+  }
+  assert.equal(calls.length, 2);
+});
+
 test("the lifecycle is the engine's", () => {
   const { env } = environment();
   // Before the engine reports, the native environment's default.
