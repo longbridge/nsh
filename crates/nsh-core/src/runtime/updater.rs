@@ -2091,14 +2091,15 @@ mod native {
             JsError::Error("nothing is downloaded: call downloadUpdate first".into())
         })?;
         let installation = pending.installation.clone();
-        // Installed now instead of as the app quits (`installOnQuit`).
-        crate::restart::set_at_exit(None);
         // The restart starts the app at the path the user knows: once the
         // directory or `.app` is swapped, this process' executable is the
         // old one, moved aside and deleted.
         crate::restart::remember_program();
         let program = blocking(move || {
             let program = installation.install(&archive).map_err(|e| e.to_string())?;
+            // Installed now instead of as the app quits (`installOnQuit`):
+            // only once it is, so a failed install keeps the update staged.
+            crate::restart::set_at_exit(None);
             let _ = std::fs::remove_file(&archive);
             Ok(program)
         })
@@ -2501,6 +2502,9 @@ mod native {
 
             *found.0.borrow_mut() = Some(make_pending("3.0.0", bad_v3));
             assert!(rt.block_on(install_on_quit(sys.clone())).is_err());
+            // Nor does a failed install now: the update staged for the quit
+            // is still the one that installs.
+            assert!(rt.block_on(install(sys.clone())).is_err());
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
