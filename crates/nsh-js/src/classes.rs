@@ -2172,6 +2172,23 @@ pub(crate) mod tests {
         pub(crate) fn post_brittle(f: Callback<Brittle>) {
             f.post(Brittle);
         }
+
+        /// Counts list entries per key across the JS boundary (`HashMap` in, `BTreeMap` out).
+        pub(crate) fn count_values(
+            input: std::collections::HashMap<String, Vec<String>>,
+        ) -> std::collections::BTreeMap<String, u32> {
+            input
+                .into_iter()
+                .map(|(k, v)| (k, v.len() as u32))
+                .collect()
+        }
+
+        /// Round-trips a map of binary buffers (`Record<string, Uint8Array>`).
+        pub(crate) fn echo_bytes(
+            input: std::collections::BTreeMap<String, Vec<u8>>,
+        ) -> std::collections::BTreeMap<String, Vec<u8>> {
+            input
+        }
     }
 
     /// A value whose conversion to JS panics.
@@ -3095,6 +3112,45 @@ pub(crate) mod tests {
         host.run_posted_without_core();
         assert_eq!(run(&host, "show(heard.join(','));").unwrap(), ["hello"]);
         LISTENER.with(|l| l.borrow_mut().take());
+    }
+
+    /// Generic `HashMap<String, V>` and `BTreeMap<String, V>` round-trip
+    /// through QuickJS end to end, including `Uint8Array` values, `__proto__`
+    /// own-property safety, and key-scoped errors (including `undefined`).
+    #[test]
+    fn generic_maps_cross_quickjs_boundary() {
+        let host = host();
+        let shown = run(
+            &host,
+            r#"
+            const msg = (f) => { try { f(); return "no throw"; } catch (e) { return `${e.name}: ${e.message}`; } };
+            const counts = Tools.countValues({ b: [], a: ["x", "y"] });
+            show(Object.keys(counts).join(","));
+            show(`${counts.a},${counts.b}`);
+            const bytes = Tools.echoBytes({ bin: new Uint8Array([1, 2, 255]) });
+            show(`${bytes.bin instanceof Uint8Array} ${Array.from(bytes.bin).join(",")}`);
+            const protoInput = Object.defineProperty({}, "__proto__", {
+                value: ["ok"],
+                enumerable: true,
+            });
+            const protoOut = Tools.countValues(protoInput);
+            show(`${Object.getPrototypeOf(protoOut) === Object.prototype} ${Object.hasOwn(protoOut, "__proto__")} ${protoOut["__proto__"]}`);
+            show(msg(() => Tools.countValues({ bad: undefined })));
+            show(msg(() => Tools.countValues(42)));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            shown,
+            [
+                "a,b",
+                "2,0",
+                "true 1,2,255",
+                "true true 1",
+                "TypeError: Tools.countValues: `input`: `bad`: expected an array, got undefined",
+                "TypeError: Tools.countValues: `input`: expected an object, got 42",
+            ]
+        );
     }
 
     /// An op returning `()` is a plain call: `undefined`, a wrong argument
