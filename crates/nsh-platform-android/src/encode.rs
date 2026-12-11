@@ -846,6 +846,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     | Command::CancelPress
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
+                    | Command::AutoScroll { .. }
                     | Command::Measure { .. }
                     | Command::MeasureScrollPosition { .. }
                     | Command::ScrollToEnd { .. }

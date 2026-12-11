@@ -29343,6 +29343,53 @@ fn revealing_an_inline_attachment_first_lays_out_its_culled_text() {
     }
 }
 
+/// `auto_scroll` becomes a step of the scroll view under the point toward
+/// the edge it is near, and nothing away from the edges or where the view
+/// cannot move (`ElementRef::auto_scroll`, a drag held near an edge).
+#[test]
+fn auto_scroll_steps_the_scroll_view_under_the_point_toward_its_edge() {
+    let mut c = scroll_around_view(500.0, 30.0);
+    let step = |c: &mut Core<FakeEngine>, y: f32| {
+        c.apply(Op::Command {
+            id: 6,
+            command: Command::AutoScroll {
+                at: point(px(10.0), px(y)),
+            },
+        })
+        .unwrap();
+        c.commit().and_then(|batch| {
+            batch.items.iter().find_map(|item| match item {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { y, animated, .. },
+                } => {
+                    assert!(!animated);
+                    Some(y.0)
+                }
+                MountItem::Command { command, .. } => {
+                    panic!("only the scroll view scrolls: {command:?}")
+                }
+                _ => None,
+            })
+        })
+    };
+    // The viewport is 0 to 300 over 1000 of content: its middle stays,
+    // its top edge cannot go back from the start, its bottom edge goes on.
+    assert_eq!(step(&mut c, 150.0), None);
+    assert_eq!(step(&mut c, 2.0), None);
+    let first = step(&mut c, 296.0).expect("a step down");
+    assert!(first > 0.0 && first <= 64.0, "{first}");
+    // Farther past the edge, a longer step; at the end, none.
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), u32::MAX);
+    let far = step(&mut c, 340.0);
+    assert!(far.is_none(), "outside the viewport: {far:?}");
+    assert!(step(&mut c, 299.0).unwrap() - 100.0 > first);
+    c.set_scroll_offset(2, point(px(0.0), px(700.0)), u32::MAX);
+    assert_eq!(step(&mut c, 296.0), None);
+    // Back up from there near the top edge.
+    assert!(step(&mut c, 4.0).unwrap() < 700.0);
+}
+
 /// A scroll view 300pt high (2) over content 1000pt high with a padding of
 /// 20 (4), holding view 6 at `top` below the padding, `height` high.
 fn scroll_around_view(top: f32, height: f32) -> Core<FakeEngine> {

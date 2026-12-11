@@ -1232,6 +1232,55 @@ pub struct DragBy {
     pub y: Points,
 }
 
+/// Where a drag goes ([`App::drag`]): by points, or onto the middle of
+/// what a selector names (a `DropTarget`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragTo {
+    /// By these points.
+    By(DragBy),
+    /// From the dragged view's middle to the middle of what this selector
+    /// names.
+    Onto(String),
+}
+
+impl JsValue for DragTo {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("{} | string", <DragBy as JsValue>::ts_type(types))
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        match value.kind() {
+            JsKind::String => <String as JsValue>::from_js(value).map(Self::Onto),
+            _ => <DragBy as JsValue>::from_js(value).map(Self::By),
+        }
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        match self {
+            Self::By(by) => JsValue::to_js(by, host),
+            Self::Onto(selector) => JsValue::to_js(selector, host),
+        }
+    }
+}
+
+impl DragTo {
+    /// How far the pointer moves from the middle of what `from` names.
+    fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, String> {
+        let target = match self {
+            Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
+            Self::Onto(target) => target,
+        };
+        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
+            let l = app
+                .layout(selector)?
+                .ok_or_else(|| format!("no view matches `{selector}`"))?;
+            Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
+        };
+        let (a, b) = (middle(from)?, middle(&target)?);
+        Ok(nsh_core::geometry::point(px(b.0 - a.0), px(b.1 - a.1)))
+    }
+}
+
 /// Timing for a finger or mouse drag: [`crate::DragOptions`] as a test
 /// writes it, in milliseconds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
@@ -2433,13 +2482,15 @@ impl App {
     /// the views listening to touches hear them (`pointerType` `"touch"`,
     /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
     /// top, it refreshes) but not with the mouse, and the press is cancelled.
+    /// `by` may be a selector instead: the drag ends on the middle of what
+    /// it names (a `DropTarget`'s drop).
     pub async fn drag(
         this: Instance<Self>,
         selector: String,
-        by: DragBy,
+        by: DragTo,
         options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        let by = nsh_core::geometry::point(by.x, by.y);
+        let by = this.with(|a| a.with(|app| by.resolve(app, &selector)))?;
         let options = DragOptions::resolve(options)?;
         step(&this, move |app| app.drag(&selector, by, options)).await
     }
@@ -2450,10 +2501,10 @@ impl App {
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
-        by: DragBy,
+        by: DragTo,
         options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        let by = nsh_core::geometry::point(by.x, by.y);
+        let by = this.with(|a| a.with(|app| by.resolve(app, &selector)))?;
         let options = DragOptions::resolve(options)?;
         step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }

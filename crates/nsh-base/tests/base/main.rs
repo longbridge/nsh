@@ -18,6 +18,7 @@ mod date_picker;
 mod dialog;
 mod diff;
 mod dock;
+mod drag_and_drop;
 mod dropdown_presence;
 mod editor;
 mod editor_completion;

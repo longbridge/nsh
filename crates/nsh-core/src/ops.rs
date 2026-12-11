@@ -3054,6 +3054,15 @@ pub enum Command {
     /// Scroll the scroll views around the view so it shows (resolved by
     /// the core into their `ScrollTo`; never mounted).
     Reveal(RevealOptions),
+    /// Scroll the innermost scroll view under `at` (in the view's root
+    /// view, as a pointer's page position) that can move one step toward
+    /// the edge `at` is near ([`crate::scroll::edge_speed`]), as a drag
+    /// held near it does; nothing away from its edges (resolved by the
+    /// core into its `ScrollTo`; never mounted).
+    AutoScroll {
+        /// The pointer, in the root view.
+        at: Point<Points>,
+    },
     /// Scroll a list to the end of its content.
     ScrollToEnd {
         /// Animate the change.

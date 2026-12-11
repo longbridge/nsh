@@ -68,6 +68,7 @@ const components: DemoEntry[] = [
   { name: "Dialog", detail: "A deletion confirmed over a scrim, a rename with a form, the system's own alert", icon: "popover", screen: lazy(() => import("./demos/Overlays").then((m) => m.DialogDemo)) },
   { name: "DiffView", detail: "Two texts side by side or unified, changes navigated, reverted and kept, a patch", icon: "diff", screen: lazy(() => import("./demos/DiffDemo").then((m) => m.DiffDemo)) },
   { name: "Dock", detail: "A workspace of tabs dragged between groups and docks, split, closed, zoomed and resized", icon: "dock", screen: lazy(() => import("./demos/Dock").then((m) => m.Dock)) },
+  { name: "Drag and drop", detail: "Bots dragged into categories, categories reordered with an insertion line", icon: "controls", screen: lazy(() => import("./demos/DragAndDropDemo").then((m) => m.DragAndDropDemo)) },
   { name: "Editor", detail: "Code with highlighting, several carets, folding, find and replace, a language server: diagnostics, hover, definitions, completion", icon: "code", screen: lazy(() => import("./demos/EditorDemo").then((m) => m.EditorDemo)) },
   { name: "EmojiPicker", detail: "A composer's emoji button and a message's reactions: search, skin tones, every group, recent ones first", icon: "chat", screen: lazy(() => import("./demos/EmojiPickerDemo").then((m) => m.EmojiPickerDemo)) },
   { name: "HoverCard", detail: "People behind mentions, a link preview, a live stock quote, the delays tried, a card pinned open", icon: "popover", screen: lazy(() => import("./demos/HoverCardDemo").then((m) => m.HoverCardDemo)) },
@@ -101,7 +102,7 @@ const components: DemoEntry[] = [
 
 /** The subheadings Elements lists `nsh/base`'s demos under, by what each is for. */
 const purposes: [string, string[]][] = [
-  ["Actions", ["Button", "Link", "Toggle", "Toolbar", "Command"]],
+  ["Actions", ["Button", "Link", "Toggle", "Toolbar", "Command", "Drag and drop"]],
   ["Inputs", ["Input", "NumberInput", "OtpInput", "Checkbox", "Radio", "Switch", "Slider", "Select", "Combobox", "DatePicker", "ColorPicker", "EmojiPicker"]],
   ["Navigation", ["NavStack", "SplitView", "Tabs", "Pagination", "Accordion", "Collapsible", "Carousel", "Tree"]],
   ["Overlays", ["Dialog", "Popover", "HoverCard", "Menu", "Tooltip", "Sheet", "Toast"]],

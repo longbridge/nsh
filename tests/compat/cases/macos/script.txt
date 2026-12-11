@@ -302,3 +302,42 @@ key enter
 expect Confirms: 1
 covers [nsh/base] Sheet
 covers [props] autoFocus
+# base-drag-and-drop
+tap id:case-base-drag-and-drop
+# A click is a press: no drag starts under the slop.
+tap id:press
+expect Log: press
+# Past the slop, over the top of the target that takes the value: it
+# enters, hears where the pointer is and is flagged; the app's preview
+# follows the pointer. The release drops there.
+touch start id:press 10 10
+touch move 14 10
+touch move 40 70
+expect Preview 7
+expect Log: press start enter top
+style id:takes backgroundColor #ff0000ff
+touch move 40 130
+expect Log: press start enter top bottom
+touch end
+absent Preview 7
+expect Log: press start enter top bottom end:true drop:7
+nostyle id:takes backgroundColor
+# Over the target that takes it, then on to the one that refuses it: the
+# first hears it leave, the second nothing, and the release drops nothing.
+touch start id:press 10 10
+touch move 14 10
+touch move 40 70
+touch move 40 200
+touch end
+expect Log: press start enter top bottom end:true drop:7 start enter top leave end:false
+covers [nsh/base] Draggable
+covers [nsh/base] DropTarget
+covers [props] value
+covers [props] Draggable.renderPreview
+covers [events] Draggable.onDragStart
+covers [events] Draggable.onDragEnd
+covers [props] DropTarget.canDrop
+covers [events] DropTarget.onDragEnter
+covers [events] DropTarget.onDragOver
+covers [events] DropTarget.onDragLeave
+covers [events] DropTarget.onDrop

@@ -4924,12 +4924,13 @@ impl<M: TextEngine> Core<M> {
         if self
             .commands
             .iter()
-            .any(|(_, c)| matches!(c, Command::Reveal(_)))
+            .any(|(_, c)| matches!(c, Command::Reveal(_) | Command::AutoScroll { .. }))
         {
             let mut projected = Vec::new();
             for (id, command) in std::mem::take(&mut self.commands) {
                 let commands = match command {
                     Command::Reveal(options) => self.reveal_scrolls(id, options, &projected),
+                    Command::AutoScroll { at } => self.auto_scrolls(id, at, &projected),
                     command => vec![(id, command)],
                 };
                 for (id, command) in commands {
