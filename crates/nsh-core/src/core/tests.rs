@@ -593,6 +593,133 @@ fn apply<M: TextEngine>(core: &mut Core<M>, ops: Vec<Op>) {
     }
 }
 
+/// A template's instance is the subtree the ops it stands for make: the
+/// same nodes, styles, props and text, so the same mount items, whether
+/// JS sent one `CreateTemplate` or every op.
+#[test]
+fn a_template_instance_mounts_as_its_ops_do() {
+    fn template() -> crate::Template {
+        use crate::TemplateProp;
+        let styled = |props: &[(&str, StyleValue<'_>)]| {
+            let Op::SetStyle { style, patch, .. } = style_op(0, props) else {
+                unreachable!()
+            };
+            TemplateProp::Style(style, patch)
+        };
+        let mut t = crate::Template::new();
+        let root = t.push_element(
+            None,
+            Tag::View,
+            vec![
+                TemplateProp::Prop(Prop::TestId(Some("card".into()))),
+                styled(&[
+                    ("padding", StyleValue::Number(8.0)),
+                    ("width", StyleValue::Number(200.0)),
+                ]),
+            ],
+        );
+        let title = t.push_element(Some(root), Tag::Text, Vec::new());
+        t.push_text(title, "Title".into());
+        let row = t.push_element(
+            Some(root),
+            Tag::View,
+            vec![styled(&[("height", StyleValue::Number(4.0))])],
+        );
+        let body = t.push_element(Some(row), Tag::Text, Vec::new());
+        t.push_text(body, "Body".into());
+        t
+    }
+    let insert_root = Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    };
+    let mut by_ops = core();
+    let mut ops = Vec::new();
+    assert!(template().for_each_op(2, |op| ops.push(op)));
+    let count = ops.len();
+    ops.push(insert_root);
+    apply(&mut by_ops, ops);
+    let expected = format!("{:?}", by_ops.commit().unwrap().items);
+
+    let mut by_template = core();
+    let template = std::rc::Rc::new(template());
+    apply(
+        &mut by_template,
+        vec![
+            Op::CreateTemplate {
+                id: 2,
+                template: template.clone(),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    assert_eq!(
+        format!("{:?}", by_template.commit().unwrap().items),
+        expected
+    );
+    // One op from JS where the per-op path took one per change.
+    assert_eq!(by_template.work.ops, 2);
+    assert_eq!(by_ops.work.ops, count as u64 + 1);
+    // Another instance gets ids of its own, after the first's.
+    apply(
+        &mut by_template,
+        vec![Op::CreateTemplate {
+            id: 2 + 2 * template.len() as NodeId,
+            template,
+        }],
+    );
+    assert!(by_template.key(14).is_ok() && by_template.key(22).is_ok());
+}
+
+/// An instance whose ids would pass `u32::MAX` is refused whole.
+#[test]
+fn a_template_past_the_last_id_is_refused() {
+    let mut t = crate::Template::new();
+    let root = t.push_element(None, Tag::View, Vec::new());
+    t.push_element(Some(root), Tag::View, Vec::new());
+    let mut c = core();
+    assert!(matches!(
+        c.apply(Op::CreateTemplate {
+            id: u32::MAX - 1,
+            template: std::rc::Rc::new(t),
+        }),
+        Err(ApplyError::IdOutOfRange(_))
+    ));
+}
+
+/// An instance whose first error is not fatal (its root's id is taken)
+/// still reports the fatal one after it, and stops there.
+#[test]
+fn a_template_reports_its_fatal_error_over_an_earlier_one() {
+    let mut t = crate::Template::new();
+    let root = t.push_element(None, Tag::View, Vec::new());
+    t.push_element(Some(root), Tag::View, Vec::new());
+    t.push_element(Some(root), Tag::View, Vec::new());
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![Op::Create {
+            id: 2,
+            tag: Tag::View,
+        }],
+    );
+    c.set_max_nodes(3);
+    // The root (2) is taken, so its create fails without being fatal. The
+    // first child (4) fits the quota; the second (6) does not.
+    assert_eq!(
+        c.apply(Op::CreateTemplate {
+            id: 2,
+            template: std::rc::Rc::new(t),
+        }),
+        Err(ApplyError::TooManyNodes(3))
+    );
+}
+
 fn frame_of(batch: &MountBatch, id: NodeId) -> Option<Bounds<Points>> {
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::Frame { id: i, frame } if *i == id => Some(*frame),
@@ -2870,6 +2997,43 @@ fn object_position_reaches_the_image_item_only() {
         style
             .set("objectPosition", StyleValue::Str("left 10px top"))
             .is_err()
+    );
+}
+
+#[test]
+fn image_rendering_reaches_the_image_item_only() {
+    let mut c = core();
+    let mut ops = image_ops(2, asset("asset:/a.png", &[]), None);
+    ops.push(style_op(
+        2,
+        &[("imageRendering", StyleValue::Str("pixelated"))],
+    ));
+    apply(&mut c, ops);
+    let options = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Image { id: 2, options, .. } => Some(options.clone()),
+            _ => None,
+        })
+    };
+    let first = options(&c.commit().unwrap()).expect("an image item");
+    assert!(first.rendering.is_pixelated());
+    // A change of rendering sends the image again, and no view style.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("imageRendering", StyleValue::Str("auto"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        options(&batch).map(|o| o.rendering),
+        Some(crate::ImageRendering::Auto)
+    );
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "{:?}",
+        batch.items
     );
 }
 
@@ -16971,6 +17135,19 @@ fn views_inside_text_are_attachments() {
         align_of(&mut c, "baseline"),
         Some(crate::VerticalAlign::Baseline)
     );
+    // A baseline shift stands it on the baseline, raised or lowered by
+    // what the core resolves from the font around it (14 pt here).
+    let shift_of = |c: &mut Core<FakeEngine>, align: &str| {
+        let align = align_of(c, align)?;
+        let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
+        let cx = c.text_cx(layout);
+        Some((align, cx.alignments.shift(cx.text.attachments[0].index)))
+    };
+    use crate::VerticalAlign::Baseline;
+    assert_eq!(shift_of(&mut c, "super"), Some((Baseline, Points(5.0))));
+    assert_eq!(shift_of(&mut c, "sub"), Some((Baseline, Points(-3.0))));
+    assert_eq!(shift_of(&mut c, "-2px"), Some((Baseline, Points(-2.0))));
+    assert_eq!(align_of(&mut c, "baseline"), Some(Baseline));
 
     // Taken out of the text: its view leaves the text view.
     apply(
@@ -22548,6 +22725,119 @@ mod components {
         assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
         let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("read:")));
         assert_eq!(shown.last().unwrap(), "read:Open recent file|");
+    }
+
+    #[component]
+    fn KeyframeExits() -> impl IntoElement {
+        let finite = element_ref();
+        let endless = element_ref();
+        let both = element_ref();
+        let animation_longer = element_ref();
+        let shown = signal(String::new());
+        view()
+            .child(
+                view()
+                    .element_ref(&finite)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .animation(
+                        KeyframeAnimation::new(Keyframes::Spin)
+                            .duration(200.0)
+                            .delay(50.0)
+                            .iterations(1),
+                    ),
+            )
+            .child(
+                view()
+                    .element_ref(&endless)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .animation(KeyframeAnimation::new(Keyframes::Spin).duration(200.0)),
+            )
+            .child(
+                view()
+                    .element_ref(&both)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .transition()
+                    .duration(300.0)
+                    .animation(
+                        KeyframeAnimation::new(Keyframes::Spin)
+                            .duration(200.0)
+                            .delay(50.0)
+                            .iterations(1),
+                    ),
+            )
+            .child(
+                view()
+                    .element_ref(&animation_longer)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .transition()
+                    .duration(100.0)
+                    .animation(
+                        KeyframeAnimation::new(Keyframes::Spin)
+                            .duration(200.0)
+                            .iterations(2),
+                    ),
+            )
+            .child(text(move || shown.get()))
+            .child(view().w(px(5.0)).h(px(5.0)).on_press(move |_: &()| {
+                let answers = (
+                    finite.transition_time(),
+                    endless.transition_time(),
+                    both.transition_time(),
+                    animation_longer.transition_time(),
+                );
+                let ms = |d: std::time::Duration| (d.as_secs_f64() * 1000.0).round() as u32;
+                spawn(async move {
+                    let (a, b, c, d) = (
+                        answers.0.await,
+                        answers.1.await,
+                        answers.2.await,
+                        answers.3.await,
+                    );
+                    shown.set(format!("{}|{}|{}|{}", ms(a), ms(b), ms(c), ms(d)));
+                });
+            }))
+    }
+
+    #[test]
+    fn transition_time_answers_the_longest_of_transitions_and_finite_keyframes() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<KeyframeExits>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<KeyframeExits>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the button listens to presses");
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains('|')));
+        assert_eq!(shown.last().unwrap(), "250|0|300|400");
     }
 
     #[derive(Clone, PartialEq, Debug)]
@@ -53936,14 +54226,46 @@ mod built_in_scrollbars {
         });
         let cells = sticky.expect("the bar is pinned");
         assert_eq!(cells.len(), 1);
-        assert_eq!((cells[0].cell, cells[0].start), (bar, Points(0.0)));
-        assert!(cells[0].end.0 > 1000.0, "across all of the content");
+        assert_eq!(cells[0].cell, bar);
+        assert_eq!((cells[0].start, cells[0].end), (Points::ZERO, Points::ZERO));
+        assert_eq!(cells[0].offset, None);
+        assert!(cells[0].pinned, "the bar anchors to the viewport");
         // Out of the content's layout: the content size is the child's.
         let content = batch.items.iter().rev().find_map(|i| match i {
             MountItem::ScrollContent { id: 2, size, .. } => Some(*size),
             _ => None,
         });
         assert_eq!(content, Some(size_pt(300.0, 1000.0)));
+    }
+
+    #[test]
+    fn a_zoomable_scroll_view_keeps_its_platform_indicator() {
+        let (mut c, _) = scroll_view(true, None);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(ScrollProp::MaxZoom(2.0)),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(indicator(&batch), Some(true));
+        let sticky = batch.items.iter().find_map(|i| match i {
+            MountItem::StickyCells { id: 2, cells } => Some(cells.clone()),
+            _ => None,
+        });
+        assert_eq!(sticky, Some(vec![]));
+
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(ScrollProp::MaxZoom(1.0)),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(indicator(&batch), Some(false));
+        assert!(bars_in(&batch).len() == 1);
     }
 
     #[test]
@@ -68405,8 +68727,9 @@ fn span_padding_widens_its_box_in_the_line() {
     let batch = c.commit().unwrap();
     let text = text_item(&batch).unwrap();
     // An empty attachment at each end of the span takes its padding in the
-    // line, in the span's background.
-    assert_eq!(text.text, "a \u{FFFC}b\u{FFFC} c");
+    // line, in the span's background, glued to the span's characters by a
+    // word joiner on its inner side.
+    assert_eq!(text.text, "a \u{FFFC}\u{2060}b\u{2060}\u{FFFC} c");
     let pads: Vec<_> = text
         .attachments
         .iter()
@@ -68414,15 +68737,41 @@ fn span_padding_widens_its_box_in_the_line() {
         .collect();
     assert_eq!(
         pads,
-        [(2, Points(4.0), Points(0.0)), (4, Points(4.0), Points(0.0))]
+        [(2, Points(4.0), Points(0.0)), (6, Points(4.0), Points(0.0))]
     );
-    for i in 2..5 {
+    for i in 2..7 {
         assert_eq!(text.background_at(i).map(|b| b.node), Some(4));
     }
-    assert_eq!(text.background_at(5), None);
+    assert_eq!(text.background_at(7), None);
     // Copies and reads without them.
     assert_eq!(text.copied_text(0..text.len_utf16()), "a b c");
+    assert_eq!(text.copied_utf16_len(0..text.len_utf16()), 5);
+    assert_eq!(text.copied_html(0..text.len_utf16()).0, "a b c");
     assert_eq!(text.visible_text(), "a b c");
+    assert_eq!(text.text_without_attachments(0..text.len_utf16()), "a b c");
+    // A line may break before the padding at the span's start and after
+    // the one at its end, never between the padding and the span's
+    // characters (UAX #14, as every engine breaks lines).
+    let breaks: Vec<usize> = unicode_linebreak::linebreaks(&text.text)
+        .map(|(i, _)| text.text[..i].encode_utf16().count())
+        .collect();
+    assert_eq!(breaks, [2, 8, 9]);
+    // The app's offsets skip the padding and its glue.
+    let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
+    let spacers = c.text_cx(layout).spacers.clone();
+    assert_eq!(spacers, [2, 3, 5, 6]);
+    let geometry = crate::text::TextGeometry::new(
+        std::rc::Rc::new(crate::text::ApproxTextEngine),
+        crate::text::ApproxTextEngine.layout(
+            &crate::text::ApproxTextEngine.prepare(&text),
+            size_pt(320.0, 20.0),
+        ),
+        text.clone(),
+        &spacers,
+    );
+    let lines = geometry.lines();
+    assert_eq!((lines[0].start, lines[0].end), (0, 5));
+    assert_eq!(lines[0].text, "a b c");
 
     // Another padding lays the text out again.
     apply(&mut c, vec![span_style(6.0)]);
@@ -68453,6 +68802,102 @@ fn span_padding_widens_its_box_in_the_line() {
     assert!(text.attachments.is_empty());
     let b = text.background_at(2).unwrap();
     assert_eq!((b.top, b.bottom), (Points(3.0), Points(1.0)));
+}
+
+#[test]
+fn span_vertical_align_shifts_its_baseline() {
+    // <Text fontSize=15>a<Text super>2<Text verticalAlign=3>x</Text></Text>
+    //   <Text sub>i</Text></Text>
+    let mut c = core();
+    let span = |id: NodeId, parent: NodeId| {
+        [
+            Op::Create { id, tag: Tag::Text },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let raw = |id: NodeId, parent: NodeId, text: &str| {
+        [
+            Op::CreateText {
+                id,
+                text: text.into(),
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut ops = vec![Op::Create {
+        id: 2,
+        tag: Tag::Text,
+    }];
+    ops.push(style_op(2, &[("fontSize", StyleValue::Number(15.0))]));
+    ops.extend(raw(3, 2, "a"));
+    ops.extend(span(4, 2));
+    ops.push(style_op(4, &[("verticalAlign", StyleValue::Str("super"))]));
+    ops.extend(raw(5, 4, "2"));
+    ops.extend(span(6, 4));
+    ops.push(style_op(
+        6,
+        &[
+            ("verticalAlign", StyleValue::Number(3.0)),
+            ("fontSize", StyleValue::Number(10.0)),
+        ],
+    ));
+    ops.extend(raw(7, 6, "x"));
+    ops.extend(span(8, 2));
+    ops.push(style_op(8, &[("verticalAlign", StyleValue::Str("sub"))]));
+    ops.extend(raw(9, 8, "i"));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(&mut c, ops);
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.text, "a2xi");
+    let shift = |i: u32| text.span_at(i).unwrap().style.baseline_shift;
+    // Super: a third of the parent's 15 pt and a point; a length nested in
+    // it adds to it; sub: a fifth and a point, down.
+    assert_eq!(
+        [shift(0), shift(1), shift(2), shift(3)],
+        [Points(0.0), Points(6.0), Points(9.0), Points(-4.0)]
+    );
+    // A shift is layout: the text lays out again.
+    let mut moved = (*text).clone();
+    moved.spans[1].style.baseline_shift = Points(5.0);
+    assert!(!moved.layout_eq(&text));
+    assert_ne!(moved.layout_hash(), text.layout_hash());
+
+    // Changing it builds the text again; a percentage is of the span's line
+    // height.
+    apply(
+        &mut c,
+        vec![style_op(
+            8,
+            &[
+                ("verticalAlign", StyleValue::Str("-50%")),
+                ("lineHeight", StyleValue::Number(20.0)),
+            ],
+        )],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.span_at(3).unwrap().style.baseline_shift, Points(-10.0));
+    // The values that place by the font's edges shift no span.
+    apply(
+        &mut c,
+        vec![style_op(
+            8,
+            &[("verticalAlign", StyleValue::Str("text-top"))],
+        )],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.span_at(3).unwrap().style.baseline_shift, Points(0.0));
 }
 
 #[test]
@@ -69120,14 +69565,29 @@ fn a_clamped_pretty_text_is_prepared_unclamped_once() {
     let mut cx = words_context(text, 2);
     cx.pretty = Some(Box::new(Pretty::new()));
     for width in [200.0, 204.0, 196.0, 210.0, 200.0] {
-        let narrowed = pretty_width(&engine, &mut cx, Points(width));
+        let narrowed = pretty_width(
+            &engine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(width),
+        );
         assert!(narrowed < Points(width), "at {width}: {narrowed:?}");
     }
     assert_eq!(engine.0.get(), 1, "prepared once");
     // The text changed: prepared again, once.
     cx.pretty.as_mut().unwrap().reset();
-    pretty_width(&engine, &mut cx, Points(200.0));
-    pretty_width(&engine, &mut cx, Points(206.0));
+    pretty_width(
+        &engine,
+        &mut MeasureCache::default(),
+        &mut cx,
+        Points(200.0),
+    );
+    pretty_width(
+        &engine,
+        &mut MeasureCache::default(),
+        &mut cx,
+        Points(206.0),
+    );
     assert_eq!(engine.0.get(), 2, "prepared again after a reset");
 }
 
@@ -69140,7 +69600,12 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
     let text = "aaaa bbbb cccc dddd eeee ff";
     let mut cx = words_context(text, 0);
     cx.pretty = Some(Box::new(Pretty::new()));
-    let width = pretty_width(&LinesEngine, &mut cx, Points(200.0));
+    let width = pretty_width(
+        &LinesEngine,
+        &mut MeasureCache::default(),
+        &mut cx,
+        Points(200.0),
+    );
     assert!(width < Points(200.0), "{width:?}");
     let lines = word_lines(text, width.0);
     assert_eq!(lines.len(), 2);
@@ -69153,26 +69618,57 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
     let wider = word_lines(text, width.0 + PRETTY_MARGIN.0 * 0.9);
     assert_eq!(wider, lines, "at {width:?}");
     // Asked again: the same, from what it kept.
-    assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
+    assert_eq!(
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
+        width
+    );
 
     let mut cx = words_context("aaaa bbbb cccc dddd eeee ffff gggg", 0);
     assert_eq!(
-        pretty_width(&LinesEngine, &mut cx, Points(200.0)),
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
         Points(200.0)
     );
     let mut cx = words_context("aaaa bbbb", 0);
     assert_eq!(
-        pretty_width(&LinesEngine, &mut cx, Points(200.0)),
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
         Points(200.0)
     );
     // Within its clamp, a clamped text narrows the same; cut at its clamp,
     // it keeps its lines where they are.
     let mut cx = words_context(text, 2);
     cx.pretty = Some(Box::new(Pretty::new()));
-    assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
+    assert_eq!(
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
+        width
+    );
     let mut cx = words_context(text, 1);
     assert_eq!(
-        pretty_width(&LinesEngine, &mut cx, Points(200.0)),
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
         Points(200.0)
     );
 }
@@ -69764,7 +70260,7 @@ mod resolved_style_cache {
                 n.rtl,
                 n.has_logical,
                 n.z_index,
-                n.vertical_align,
+                n.rare().vertical_align,
                 n.rare().resting_fill,
                 n.frame,
                 n.direction,
@@ -78943,6 +79439,150 @@ fn work_counts_tell_cache_hits_from_misses() {
     assert_eq!(c.work_counts().since(before).list_binds, bound as u64);
 }
 
+/// An engine that prepares as [`crate::ApproxTextEngine`] does and counts
+/// its blocks' preparations (`prepare_with`; `prepare` measures a sample).
+#[derive(Clone, Default)]
+struct CountingEngine {
+    prepares: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingEngine {
+    fn prepares(&self) -> usize {
+        self.prepares.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl TextEngine for CountingEngine {
+    type Prepared = crate::ApproxPrepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        crate::ApproxTextEngine.prepare(text)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &crate::AttachmentAlignments,
+        options: &crate::TextOptions,
+    ) -> Self::Prepared {
+        self.prepares
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::ApproxTextEngine.prepare_with(text, alignments, options)
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        crate::ApproxTextEngine.measure(prepared, max_width)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        crate::ApproxTextEngine.layout(prepared, size)
+    }
+}
+
+/// A list of `count` rows, each a cell holding a text that says
+/// `label(index)`, bound as the runtime binds them: the mount batch of
+/// the commit that laid the rows out.
+fn list_of_labels<M: TextEngine>(
+    c: &mut Core<M>,
+    count: u32,
+    label: &dyn Fn(u32) -> String,
+) -> MountBatch {
+    apply(
+        c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Str("100%"))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(20.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(count),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    c.take_paced_list_binds(usize::MAX, &mut binds);
+    let mut next_id = 100;
+    for bind in binds {
+        for (slot, index) in bind.binds {
+            let (cell, text, leaf) = (next_id, next_id + 1, next_id + 2);
+            next_id += 3;
+            apply(
+                c,
+                vec![
+                    Op::Create {
+                        id: cell,
+                        tag: Tag::Cell,
+                    },
+                    Op::SetProp {
+                        id: cell,
+                        prop: Prop::Slot(CellSlot::Item(slot)),
+                    },
+                    Op::Insert {
+                        parent: bind.list,
+                        child: cell,
+                        before: None,
+                    },
+                    Op::Create {
+                        id: text,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: leaf,
+                        text: label(index),
+                    },
+                    Op::Insert {
+                        parent: text,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: cell,
+                        child: text,
+                        before: None,
+                    },
+                    Op::SetProp {
+                        id: cell,
+                        prop: Prop::CellIndex(index),
+                    },
+                ],
+            );
+        }
+    }
+    c.commit().expect("the rows are laid out")
+}
+
+#[test]
+fn equal_texts_in_a_commit_share_one_typesetting() {
+    let engine = CountingEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    list_of_labels(&mut c, 1000, &|_| "Same label".into());
+    // Every row says the same: one preparation for all of them.
+    assert_eq!(engine.prepares(), 1);
+    assert!(c.measure_cache.shared.hits > 0);
+    // Released with the rows' own once laid out.
+    assert_eq!(c.measure_cache.shared.len(), 0);
+
+    let engine = CountingEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    list_of_labels(&mut c, 1000, &|i| format!("Row {i}"));
+    let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
+    assert!(rows > 16, "a screen of rows: {rows}");
+    assert_eq!(engine.prepares(), rows);
+}
+
 /// An engine that prepares in batches gets a page's new texts in one batch
 /// before the layout measures them, and lays them out as one preparing each
 /// on its first measurement does; texts it has laid out are not prepared
@@ -78962,7 +79602,7 @@ fn new_texts_prepared_in_one_batch() {
             });
             ops.push(Op::CreateText {
                 id: chars,
-                text: "x".repeat(1 + i as usize).into(),
+                text: "x".repeat(1 + i as usize),
             });
             ops.push(Op::Insert {
                 parent: text,
@@ -79046,7 +79686,7 @@ fn new_texts_prepared_in_one_batch() {
         });
         ops.push(Op::CreateText {
             id: chars,
-            text: "y".repeat(1 + i as usize).into(),
+            text: "y".repeat(1 + i as usize),
         });
         ops.push(Op::Insert {
             parent: text,
@@ -79062,4 +79702,84 @@ fn new_texts_prepared_in_one_batch() {
     apply(&mut batched, ops);
     batched.commit().unwrap();
     assert_eq!(*batched.text_engine.batched.borrow(), [12, 10, 9]);
+}
+
+/// Rows of one view, each a text saying `labels[i]`, inserted into the root.
+fn rows_of(c: &mut Core<FakeEngine>, first: u32, labels: &[String]) {
+    let mut ops = vec![Op::Create {
+        id: first,
+        tag: Tag::View,
+    }];
+    for (i, label) in labels.iter().enumerate() {
+        let i = i as u32;
+        let (text, chars) = (first + 1 + 2 * i, first + 2 + 2 * i);
+        ops.push(Op::Create {
+            id: text,
+            tag: Tag::Text,
+        });
+        ops.push(Op::CreateText {
+            id: chars,
+            text: label.as_str().into(),
+        });
+        ops.push(Op::Insert {
+            parent: text,
+            child: chars,
+            before: None,
+        });
+        ops.push(Op::Insert {
+            parent: first,
+            child: text,
+            before: None,
+        });
+    }
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: first,
+        before: None,
+    });
+    apply(c, ops);
+}
+
+/// The sizes of the text contents of a batch, by node.
+fn text_sizes(batch: MountBatch) -> Vec<(NodeId, Size<Points>)> {
+    batch
+        .items
+        .into_iter()
+        .filter_map(|i| match i {
+            MountItem::Text { id, content, .. } => Some((id, content.size)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Equal texts of a batch make one request and share its state, among the
+/// rows of one page and of two pages laid out in one commit. Nothing is kept
+/// past the commit.
+#[test]
+fn equal_texts_in_a_batch_share_one_request() {
+    let labels: Vec<String> = (0..12).map(|i| format!("label {}", i % 3)).collect();
+    let mut batched = Core::new(
+        FakeEngine {
+            batches: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    rows_of(&mut batched, 100, &labels);
+    rows_of(&mut batched, 200, &labels);
+    let sizes = text_sizes(batched.commit().unwrap());
+    assert_eq!(sizes.len(), 24);
+    assert_eq!(*batched.text_engine.batched.borrow(), [3]);
+    assert_eq!(batched.text_engine.prepares.get(), 3);
+    assert_eq!(batched.measure_cache.prepares, 3);
+
+    let mut one_by_one = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
+    rows_of(&mut one_by_one, 100, &labels);
+    rows_of(&mut one_by_one, 200, &labels);
+    assert_eq!(text_sizes(one_by_one.commit().unwrap()), sizes);
+
+    // The next commit prepares its own: nothing is kept between commits.
+    rows_of(&mut batched, 300, &labels);
+    batched.commit().unwrap();
+    assert_eq!(*batched.text_engine.batched.borrow(), [3, 3]);
 }
