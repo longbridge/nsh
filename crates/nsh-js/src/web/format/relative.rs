@@ -174,10 +174,6 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
     } else {
         &patterns.future
     };
-    let pattern = forms.get(plural::category(
-        locale.tag.as_str(),
-        plural::Operands::of_f64(value),
-    ));
     let number = number::Value::from_f64(value.abs());
     let number_format = number::Format {
         style: number::Style::Decimal,
@@ -188,7 +184,13 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
         rounding: number::Rounding::Fraction { min: 0, max: 3 },
         strip_if_integer: false,
     };
-    let number_parts = number::format(&number, &number_format, &locale.numbers);
+    let (number_parts, operands) =
+        number::format_with_operands(&number, &number_format, &locale.numbers);
+    // Resolve the plural category from the rounded number as formatted
+    // (ECMA-402 PartitionRelativeTimePattern -> ResolvePlural), so values like
+    // `1.0001` or `0.9999` that round to `"1"` select the singular form.
+    let operands = operands.unwrap_or_else(|| plural::Operands::of_f64(value));
+    let pattern = forms.get(plural::category(locale.tag.as_str(), operands));
     let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
     let mut parts = Vec::with_capacity(number_parts.len() + 2);
     if !before.is_empty() {
@@ -331,6 +333,30 @@ mod tests {
                 text(tag, value, Unit::Day, Style::Long, Numeric::Always),
                 expected,
                 "{tag} {value}"
+            );
+        }
+    }
+
+    /// Plural category must follow the rounded formatted number, not the raw
+    /// unrounded float (ECMA-402 `PartitionRelativeTimePattern`).
+    #[test]
+    fn plural_category_uses_rounded_number() {
+        for (tag, value, unit, expected) in [
+            ("en", 1.0001, Unit::Day, "in 1 day"),
+            ("en", 0.9999, Unit::Day, "in 1 day"),
+            ("en", -0.9999, Unit::Hour, "1 hour ago"),
+            ("ru", -1.9999, Unit::Minute, "2 минуты назад"),
+            ("ru", -0.9999, Unit::Minute, "1 минуту назад"),
+            ("ru", -4.9999, Unit::Minute, "5 минут назад"),
+            ("fr", 1.9999, Unit::Day, "dans 2 jours"),
+            // Regression guards: fractions that remain fractional after rounding.
+            ("en", 1.5, Unit::Day, "in 1.5 days"),
+            ("fr", 1.5, Unit::Day, "dans 1,5 jour"),
+        ] {
+            assert_eq!(
+                text(tag, value, unit, Style::Long, Numeric::Always),
+                expected,
+                "{tag} {value} {unit:?}"
             );
         }
     }

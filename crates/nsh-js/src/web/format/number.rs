@@ -485,6 +485,16 @@ fn push_unit(parts: &mut Vec<Part>, text: &str) {
 
 /// The parts of `value`, their digits the language's.
 pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> {
+    format_with_operands(value, f, numbers).0
+}
+
+/// The parts of `value` and, for finite numbers, the plural operands of the
+/// rounded digits as written.
+pub(crate) fn format_with_operands(
+    value: &Value,
+    f: &Format,
+    numbers: &Numbers,
+) -> (Vec<Part>, Option<Operands>) {
     let mut parts = Vec::new();
     let (negative, number) = match value {
         Value::Nan => (false, None),
@@ -593,7 +603,7 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> 
         }
     }
     numbers.write_digits(&mut parts);
-    parts
+    (parts, operands)
 }
 
 /// The digits (and exponent or compact suffix) of a finite number into
