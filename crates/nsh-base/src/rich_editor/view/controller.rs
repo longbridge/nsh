@@ -2604,8 +2604,8 @@ impl Rv {
                     data: f.data.clone(),
                 })
                 .collect();
-            self.cx
-                .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
+            self.cx.emit_file_paste(
+                RichEditorEvent::PasteFiles(RichEditorPastedFiles {
                     files,
                     too_large: p
                         .too_large
@@ -2619,7 +2619,9 @@ impl Rv {
                     uris: p.uris.clone(),
                     text: p.text.clone(),
                     html: p.html.clone(),
-                }));
+                }),
+                p,
+            );
             return;
         }
         self.paste(&p.text, &p.html);

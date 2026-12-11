@@ -53,6 +53,20 @@ impl<E: Event> Scope<E> {
         super::reactive::emit(self.host, Box::new(event));
     }
 
+    /// Forwards a native paste as a component event. When a JS listener
+    /// receives it, its runtime may read the exact local files in the paste.
+    pub fn emit_file_paste(&self, event: E, paste: &crate::PasteEvent) {
+        if paste.uris.is_empty() {
+            self.emit(event);
+        } else {
+            let event = FilePasteEvent {
+                event,
+                uris: paste.uris.clone(),
+            };
+            super::reactive::emit(self.host, Box::new(event));
+        }
+    }
+
     /// Makes `api` what the component's ref does in JS (its methods) for as
     /// long as the view lives; the component names it in its spec
     /// (`#[component(methods = StepperApi)]`).
@@ -65,6 +79,31 @@ impl<E: Event> Scope<E> {
     /// `safeAreaInsets()`). Reading subscribes.
     pub fn insets(&self) -> crate::EdgeInsets {
         super::insets_of(self.host)
+    }
+}
+
+/// Rust listeners receive the original typed event. Only conversion for a
+/// listening JS runtime records the native paste there.
+struct FilePasteEvent<E> {
+    event: E,
+    uris: Vec<String>,
+}
+
+impl<E: Event> super::EventToJs for FilePasteEvent<E> {
+    fn name(&self) -> &'static str {
+        self.event.name()
+    }
+
+    fn data_js<'a>(&self, host: &'a dyn super::JsHost) -> Result<super::JsOwned<'a>, PropError> {
+        let data = self.event.data_js(host)?;
+        crate::runtime::grant_user_files(&host.system().locals, &self.uris);
+        Ok(data)
+    }
+}
+
+impl<E: Event> AnyEvent for FilePasteEvent<E> {
+    fn as_any(&self) -> &dyn Any {
+        &self.event
     }
 }
 
