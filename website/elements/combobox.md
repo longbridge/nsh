@@ -239,6 +239,13 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
 `onConfirm` as the list closes, then `onOpen` or `onClose` once the list is shown or gone.
 
+## Ref methods
+
+| Method | Rust | Description |
+|---|---|---|
+| `focus()` | `focus()` (`ComboboxApi`) | Takes the keyboard focus into the input and shows the software keyboard, as a press on an `Input` does. The list stays as it is, on touch screens too, where a tap that focuses the input opens it. A disabled combobox stays unfocused. |
+| `node` | `node()` (`ComponentRef`) | The combobox's host view, the `ViewRef` its `ref` gave before it had methods. |
+
 ## Parts
 
 | Part | Where | Styled with |

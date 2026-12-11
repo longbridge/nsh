@@ -4,8 +4,8 @@
 //! open; without, it replaces the value and closes; every close confirms
 //! the value once; Mod+Return confirms and closes; the query is the app's
 //! when it sets one; the footer shows below the rows; the clear button
-//! empties the value; screen readers hear the selected titles; and a
-//! toggle draws no row again.
+//! empties the value; screen readers hear the selected titles; a toggle
+//! draws no row again; and the ref's `focus()` focuses the input.
 
 use std::{
     sync::{Arc, Mutex},
@@ -14,7 +14,7 @@ use std::{
 
 use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox};
 use nsh_core::{
-    AccessibilityRole, Command, MountItem, Size,
+    AccessibilityRole, Command, MountItem, NodeId, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -887,4 +887,123 @@ fn focusing_the_input_selects_the_chosen_title_using_utf16_length() {
             app.screen().commands()
         );
     }
+}
+
+/// A combobox the app focuses through its ref (a form moving the focus to
+/// the field it found invalid), with a `Focus` button to do it; what it
+/// heard as `Events: …`.
+#[derive(Clone, PartialEq, Props)]
+struct RefHarnessProps {
+    disabled: bool,
+}
+
+#[component]
+fn RefHarness(props: RefHarnessProps) -> impl IntoElement {
+    let disabled = props.disabled;
+    let r = component_ref::<nsh_base::Combobox>();
+    let events = signal(Vec::<String>::new());
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            combobox()
+                .items(tags())
+                .disabled(disabled)
+                .accessibility_label("Tags")
+                .on_query_change(move |q: &SharedString| {
+                    events.update(|e| e.push(format!("query:{q}")))
+                })
+                .on_open_change(move |e: &ComboboxEvent| {
+                    if let ComboboxEvent::OpenChange(open, _) = e {
+                        events.update(|l| l.push(format!("open:{open}")));
+                    }
+                })
+                .w(px(200.0))
+                .component_ref(&r),
+        )
+        .child(
+            view()
+                .size(px(30.0))
+                .on_press(move || {
+                    if let Some(api) = r.api::<nsh_base::ComboboxApi>() {
+                        api.focus();
+                    }
+                })
+                .child(text("Focus")),
+        )
+        .child(text(move || format!("Events: {}", events.get().join(" "))))
+}
+
+fn start_ref(disabled: bool) -> Headless {
+    start_ref_on(Os::MacOs, Idiom::Desktop, disabled)
+}
+
+/// [`start_ref`] on `os` and `idiom`.
+fn start_ref_on(os: Os, idiom: Idiom, disabled: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<RefHarness>(move || {
+            RefHarnessProps { disabled }
+        }))
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Events:").unwrap();
+    app
+}
+
+#[test]
+fn focusing_the_ref_focuses_the_input_so_its_keys_reach_it() {
+    let mut app = start_ref(false);
+    let input = app.screen().id("role:combobox[Tags]").unwrap();
+    app.clear_commands();
+    app.press("text:Focus").unwrap();
+    app.settle();
+    assert!(focused(&app, input));
+    // The list stays closed: focus alone does not open it.
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    // The keys reach the input: Down opens the list.
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("text:Events: open:true").unwrap();
+}
+
+#[test]
+fn focusing_the_ref_of_a_disabled_combobox_leaves_it_unfocused() {
+    let mut app = start_ref(true);
+    let input = app.screen().id("role:combobox[Tags]").unwrap();
+    app.clear_commands();
+    app.press("text:Focus").unwrap();
+    app.settle();
+    assert!(!focused(&app, input));
+    app.press_key("down").unwrap();
+    app.settle();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+}
+
+/// Whether the input `input` was sent the focus.
+fn focused(app: &Headless, input: NodeId) -> bool {
+    app.screen()
+        .commands()
+        .iter()
+        .any(|(id, c)| *id == input && *c == Command::Focus)
+}
+
+#[test]
+fn focusing_the_ref_on_a_phone_leaves_the_list_closed_and_a_tap_opens_it() {
+    let mut app = start_ref_on(Os::Ios, Idiom::Phone, false);
+    let input = app.screen().id("role:combobox[Tags]").unwrap();
+    app.clear_commands();
+    app.press("text:Focus").unwrap();
+    app.settle();
+    assert!(focused(&app, input));
+    // The app's focus is no tap: the list stays closed, nothing reported.
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(app.shows("Events:"), "{:?}", app.screen().texts());
+    // The user's tap on the focused input still opens it.
+    app.press("role:combobox[Tags]").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("text:Events: open:true").unwrap();
 }

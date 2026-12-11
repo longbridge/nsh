@@ -272,6 +272,34 @@ impl ValueState {
     }
 }
 
+/// The methods of a [`Combobox`]'s ref.
+pub struct ComboboxApi {
+    field: ElementRef,
+    disabled: Prop<bool>,
+    /// The input has the keyboard focus.
+    focused: Signal<bool>,
+    /// The focus coming is the app's, not a tap's: on a touch screen it
+    /// does not open the list.
+    by_app: Stored<bool>,
+}
+
+#[methods]
+impl ComboboxApi {
+    /// Takes the keyboard focus into the input (showing the software
+    /// keyboard), as focusing an `Input` does: a form moving the focus to
+    /// a field it found invalid, a styled combobox giving it back after a
+    /// press on a part of its own (a chip's remove button). The list stays
+    /// as it is, on touch screens too (where a tap that focuses the input
+    /// opens it). A disabled combobox stays unfocused.
+    pub fn focus(&self) {
+        if self.disabled.get_untracked() || self.focused.get_untracked() {
+            return;
+        }
+        self.by_app.replace(true);
+        self.field.focus();
+    }
+}
+
 /// What asked for the list to open, which says what it highlights when
 /// no item is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +332,7 @@ enum Opening {
 /// the list's rows are the items' titles from the row's start, with `✓` at
 /// the row's end while chosen, one full-width row each, which the terminal marks while highlighted (no
 /// `renderItem`, `renderGroup` or row classes there) ([`crate::terminal`]).
-#[component]
+#[component(methods = ComboboxApi)]
 pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
     let value = ValueState::new(props.value, props.default_value);
@@ -594,6 +622,13 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     // The focus a press gave opened the list (a touch screen): that
     // press's own report does not close it again.
     let focus_opened = stored(false);
+    let by_app = stored(false);
+    cx.methods(ComboboxApi {
+        field,
+        disabled: props.disabled,
+        focused,
+        by_app,
+    });
     let terminal = is_terminal();
     let text_field = input()
         .element_ref(&field)
@@ -633,8 +668,11 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             focused.set(true);
             // A tap on the input opens the list on a touch screen (Base UI's
             // `openOnInputClick`); with a keyboard, focus alone (Tab) does
-            // not, and typing or the arrow keys do.
-            if !is_desktop() && !open.get_untracked() && !props.disabled.get_untracked() {
+            // not, and typing or the arrow keys do. The app's focus (the
+            // ref's `focus()`) is no tap.
+            let by_app = by_app.replace(false);
+            if !by_app && !is_desktop() && !open.get_untracked() && !props.disabled.get_untracked()
+            {
                 opening.replace(Opening::Press);
                 focus_opened.replace(true);
                 focus_change(true, OpenChangeReason::TriggerPress);
