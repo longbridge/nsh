@@ -79,6 +79,7 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
+        crate::view::warm_spares();
     }
 
     fn get(&self, id: NodeId) -> Option<&NshView> {
