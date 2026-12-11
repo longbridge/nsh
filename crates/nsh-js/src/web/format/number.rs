@@ -495,7 +495,11 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> 
     let mut zero = false;
     let mut operands = None;
     match number {
-        None if matches!(value, Value::Nan) => push(&mut body, "nan", numbers.nan.as_str()),
+        None if matches!(value, Value::Nan) => {
+            // NaN counts as zero for `exceptZero`: it has no sign to show.
+            zero = true;
+            push(&mut body, "nan", numbers.nan.as_str());
+        }
         None => push(&mut body, "infinity", "∞"),
         Some(mut d) => {
             if f.style == Style::Percent && !d.is_zero() {
@@ -1160,6 +1164,18 @@ mod tests {
         assert_eq!(fmt("en-US", -5.0, &sign(SignDisplay::ExceptZero)), "-5");
         assert_eq!(fmt("en-US", -5.0, &sign(SignDisplay::Never)), "5");
         assert_eq!(fmt("en-US", -0.0, &sign(SignDisplay::Negative)), "0");
+        // NaN has no sign to except, as zero has none (ECMA-402 treats it
+        // as zero for `exceptZero`); `always` still writes one.
+        assert_eq!(
+            fmt("en-US", f64::NAN, &sign(SignDisplay::ExceptZero)),
+            "NaN"
+        );
+        assert_eq!(fmt("en-US", f64::NAN, &sign(SignDisplay::Always)), "+NaN");
+        assert_eq!(fmt("en-US", f64::NAN, &sign(SignDisplay::Negative)), "NaN");
+        assert_eq!(
+            fmt("en-US", f64::INFINITY, &sign(SignDisplay::ExceptZero)),
+            "+∞"
+        );
         assert_eq!(fmt("sv-SE", -5.0, &Format::DEFAULT), "\u{2212}5");
     }
 
