@@ -294,6 +294,60 @@ fn quit_listeners_run_and_are_awaited_as_the_engine_stops() {
     assert_eq!(posts, [json!("started"), json!("saved")]);
 }
 
+/// An app whose quit listener waits for a timer, then posts `late`, and
+/// the app that follows it, which hands the `open` events it hears to the
+/// host.
+const LATE_QUITTER: &str = r#"import { host, mount, signal, Text } from "nsh";
+import { Application } from "nsh/desktop";
+
+Application.on("quit", async () => {
+  host.post("quit", "started");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  host.post("late");
+});
+const ready = signal(false);
+setTimeout(() => ready.set(true), 30);
+mount(() => <Text>{ready() ? "ready" : "starting"}</Text>);
+"#;
+
+const OPENED: &str = r#"import { host, mount, Text } from "nsh";
+
+host.on("open", (id: number) => host.post("opened", id));
+mount(() => <Text>opened</Text>);
+"#;
+
+#[test]
+fn events_sent_while_the_app_quits_reach_the_next_app_in_order() {
+    let host = HostChannel::new();
+    let (started_tx, started) = crossbeam_channel::unbounded();
+    host.handle("quit", move |_| {
+        let _ = started_tx.send(());
+    });
+    // The last turn of the quit listeners sends the second event, after the
+    // engine took the first off its queue.
+    let late = host.clone();
+    host.handle("late", move |_| {
+        late.send("open", json!(2)).unwrap();
+    });
+    let (engine, rx) = start(bundle(LATE_QUITTER), &host);
+    wait_for(&rx, &["ready"]);
+    let dropping = std::thread::spawn(move || drop(engine));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    host.send("open", json!(1)).unwrap();
+    dropping.join().unwrap();
+
+    let (opened_tx, opened) = crossbeam_channel::unbounded();
+    host.handle("opened", move |call| {
+        let _ = opened_tx.send(call.data().clone());
+    });
+    let (engine, _rx) = start(bundle(OPENED), &host);
+    let heard: Vec<_> = (0..2)
+        .map(|_| opened.recv_timeout(Duration::from_secs(5)).unwrap())
+        .collect();
+    assert_eq!(heard, [json!(1), json!(2)]);
+    drop(engine);
+}
+
 #[test]
 fn an_app_without_quit_listeners_stops_at_once() {
     let host = HostChannel::new();
