@@ -21,6 +21,7 @@ mod components;
 mod counter;
 mod desktop_files;
 mod errors;
+mod extensions;
 mod external_wake;
 mod fetch;
 mod first_poll;

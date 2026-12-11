@@ -33,6 +33,9 @@ use crate::{
 /// Receives JS errors: uncaught exceptions ([`Host::set_error_handler`])
 /// or unhandled promise rejections ([`Host::set_rejection_handler`]).
 pub type ErrorHandler = Box<dyn Fn(&JsError)>;
+/// Told that an extension's activation failed
+/// ([`Host::set_extension_failure_handler`]): its id and what it threw.
+pub type ExtensionFailureHandler = Rc<dyn Fn(&str, &str)>;
 type ExitHandler = Rc<dyn Fn(i32)>;
 
 /// State shared between the host and the native functions installed in JS.
@@ -575,6 +578,32 @@ impl Host {
             self.cx
                 .with(|cx| crate::chunks::failed(cx.as_raw().as_ptr(), id, message));
             self.run_jobs();
+        });
+    }
+
+    /// Gives the VM the extension packages of this run (`nsh/extensions`'
+    /// `Extensions.list()`): those its launcher loaded, whose code the host
+    /// gives as chunks named [`nsh_core::js::extension_chunk`] (with
+    /// [`Host::add_chunk_bytecode`] for a verified package's bytecode), and
+    /// those it did not (`ExtensionState::Incompatible`). Call it before
+    /// evaluating the bundle. `Extensions.activate(api)` imports the loaded
+    /// ones.
+    pub fn set_extensions(&self, extensions: Vec<nsh_core::runtime::ExtensionInfo>) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }.set(extensions)
+        });
+    }
+
+    /// Sets what is told that an extension's activation failed: its default
+    /// export threw or its promise rejected. It gets the extension's id and
+    /// what it threw (message and stack, as the VM has them). Without one,
+    /// failures are logged.
+    pub fn set_extension_failure_handler(&self, handler: ExtensionFailureHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_failure_handler(handler)
         });
     }
 
