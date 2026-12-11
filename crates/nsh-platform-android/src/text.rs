@@ -675,16 +675,17 @@ impl TextEngine for AndroidTextEngine {
         let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
             .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        let weight = i32::from(font_weight(&font));
+        let (min_weight, max_weight) = weight_range(&font);
         let italic = font_is_italic(&font);
         let error: Option<String> = with_env(|env| {
             let j = java();
             let family = env.new_string(&family)?;
             let bytes = env.byte_array_from_slice(data)?;
-            let args: [jvalue; 4] = [
+            let args: [jvalue; 5] = [
                 JValue::Object(&family).as_jni(),
                 JValue::Object(&bytes).as_jni(),
-                JValue::Int(weight).as_jni(),
+                JValue::Int(min_weight.into()).as_jni(),
+                JValue::Int(max_weight.into()).as_jni(),
                 JValue::Bool(italic.into()).as_jni(),
             ];
             // SAFETY: matches the signature checked in `java::init`.
@@ -764,6 +765,25 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
     use skrifa::raw::TableProvider as _;
     font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// The weights a font covers: its `wght` axis for a variable font, else its
+/// one OS/2 weight.
+fn weight_range(font: &skrifa::FontRef<'_>) -> (u16, u16) {
+    use skrifa::MetadataProvider as _;
+    let weight = font_weight(font);
+    font.axes()
+        .iter()
+        .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
+        .map(|a| {
+            let (lo, hi) = (
+                a.min_value().round().clamp(1.0, 1000.0),
+                a.max_value().round().clamp(1.0, 1000.0),
+            );
+            (lo as u16, hi as u16)
+        })
+        .filter(|(lo, hi)| lo < hi)
+        .unwrap_or((weight, weight))
 }
 
 /// Whether a font is italic: OS/2 says so, or its `post` italic angle is

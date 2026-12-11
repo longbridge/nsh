@@ -42,24 +42,35 @@ final class TextLayouts {
     static volatile File cacheDir;
 
     private static final class Face {
-        final int weight;
+        /** The `wght` axis range, or the one weight of a static face. */
+        final int minWeight, maxWeight;
         final boolean italic;
         final Typeface typeface;
-        /** The font's file, for fallback chains of registered fonts. */
+        /** The font's file, for fallback chains and variable instances. */
         final File file;
 
-        Face(int weight, boolean italic, Typeface typeface, File file) {
-            this.weight = weight;
+        Face(int minWeight, int maxWeight, boolean italic, Typeface typeface, File file) {
+            this.minWeight = minWeight;
+            this.maxWeight = maxWeight;
             this.italic = italic;
             this.typeface = typeface;
             this.file = file;
+        }
+
+        boolean variable() {
+            return minWeight < maxWeight;
+        }
+
+        /** The covered weight nearest to `weight`. */
+        int nearest(int weight) {
+            return Math.max(minWeight, Math.min(maxWeight, weight));
         }
     }
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
 
     /** Registers a font file; returns an error message, or null. */
-    static String registerFont(String family, byte[] data, int weight, boolean italic) {
+    static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
         try {
             File dir = new File(cacheDir, "nsh-fonts");
             dir.mkdirs();
@@ -75,7 +86,7 @@ final class TextLayouts {
                 for (Face face : faces) {
                     if (file.equals(face.file)) return null;
                 }
-                faces.add(new Face(weight, italic, typeface, file));
+                faces.add(new Face(minWeight, maxWeight, italic, typeface, file));
             }
             // Resolutions made before this font existed are stale.
             synchronized (RESOLVED) {
@@ -118,9 +129,11 @@ final class TextLayouts {
             if (face != null) {
                 Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic);
                 if (chained != null) return chained;
+                int nearest = face.nearest(weight);
+                Typeface typeface = face.variable() ? instance(face, nearest) : face.typeface;
                 // Exact faces are used as is; others are synthesized.
-                if (face.weight == weight && face.italic == italic) return face.typeface;
-                return weighted(face.typeface, face.weight, face.italic, weight, italic);
+                if (nearest == weight && face.italic == italic) return typeface;
+                return weighted(typeface, nearest, face.italic, weight, italic);
             }
             Typeface base = installed(names.get(i));
             if (base != null) return weighted(base, 400, false, weight, italic);
@@ -237,7 +250,7 @@ final class TextLayouts {
             Face best = null;
             int bestScore = Integer.MAX_VALUE;
             for (Face f : faces) {
-                int score = Math.abs(f.weight - weight) + (f.italic == italic ? 0 : 1000);
+                int score = Math.abs(f.nearest(weight) - weight) + (f.italic == italic ? 0 : 1000);
                 if (score < bestScore) {
                     best = f;
                     bestScore = score;
@@ -295,8 +308,8 @@ final class TextLayouts {
         // A trailing generic family still sets the system fallback.
         if (others.isEmpty() && system.equals("sans-serif")) return null;
         try {
-            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary));
-            for (Face face : others) builder.addCustomFallback(fontFamily(face));
+            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight));
+            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight));
             builder.setSystemFallback(system);
             builder.setStyle(new android.graphics.fonts.FontStyle(clamp(weight),
                     italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -307,15 +320,32 @@ final class TextLayouts {
         }
     }
 
-    /** A registered face as a font family of one font (Android 10+). */
+    /** A registered face at `weight` as a font family of one font (Android 10+). */
     @TargetApi(29)
-    private static android.graphics.fonts.FontFamily fontFamily(Face face) throws java.io.IOException {
-        android.graphics.fonts.Font font = new android.graphics.fonts.Font.Builder(face.file)
-                .setWeight(clamp(face.weight))
+    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight) throws java.io.IOException {
+        int nearest = face.nearest(weight);
+        android.graphics.fonts.Font.Builder builder = new android.graphics.fonts.Font.Builder(face.file);
+        if (face.variable()) builder.setFontVariationSettings(wght(nearest));
+        android.graphics.fonts.Font font = builder
+                .setWeight(clamp(nearest))
                 .setSlant(face.italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
                         : android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT)
                 .build();
         return new android.graphics.fonts.FontFamily.Builder(font).build();
+    }
+
+    /** A variable face at `weight`: Android alone leaves the `wght` axis at its default. */
+    private static Typeface instance(Face face, int weight) {
+        Typeface typeface = new Typeface.Builder(face.file)
+                .setFontVariationSettings(wght(weight))
+                .setWeight(clamp(weight))
+                .setItalic(face.italic)
+                .build();
+        return typeface != null ? typeface : face.typeface;
+    }
+
+    private static String wght(int weight) {
+        return "'wght' " + weight;
     }
 
     private static int clamp(int weight) {
