@@ -815,6 +815,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     let mut state = ui.borrow_mut();
     state.error = Some(Rc::new(ErrorOverlay {
         surface: state.surface.clone(),
+        key: state.key,
         title: title.to_owned(),
         message: clean_message(message).into_owned(),
         prose,
@@ -1258,6 +1259,8 @@ struct ErrorOverlay {
     /// The surface it is drawn on: its window owns what Copy puts on the
     /// clipboard.
     surface: Weak<crate::surface::Surface>,
+    /// The dev session it belongs to.
+    key: u64,
     title: String,
     message: String,
     prose: bool,
@@ -1641,6 +1644,7 @@ mod tests {
             .join("\n");
         let overlay = ErrorOverlay {
             surface: Weak::new(),
+            key: 0,
             title: "Build failed".to_owned(),
             message,
             prose: false,
