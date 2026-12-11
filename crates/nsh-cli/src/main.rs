@@ -335,6 +335,18 @@ enum Command {
         /// Serve hot reload to hosts you start yourself.
         #[arg(long, conflicts_with_all = ["target", "device"])]
         server_only: bool,
+        /// Apply each build as soon as it is ready, as hot reload did
+        /// before the update prompt: desktop hosts then show no "Update
+        /// ready · Reload" and a change to the app's Rust code restarts the
+        /// app at once. Off by default, so typing in a form or editing
+        /// alongside an agent is not interrupted; Cmd+R (Ctrl+R) applies a
+        /// waiting build either way.
+        #[arg(
+            long,
+            env = "NSH_AUTO_RELOAD",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        auto_reload: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -421,6 +433,18 @@ enum Command {
         /// API it offers (`nsh.json` `"extensions"`).
         #[arg(long = "extension", value_name = "ENTRY")]
         extensions: Vec<PathBuf>,
+        /// Apply each build as soon as it is ready, as hot reload did
+        /// before the update prompt: desktop hosts then show no "Update
+        /// ready · Reload" and a change to the app's Rust code restarts the
+        /// app at once. Off by default, so typing in a form or editing
+        /// alongside an agent is not interrupted; Cmd+R (Ctrl+R) applies a
+        /// waiting build either way.
+        #[arg(
+            long,
+            env = "NSH_AUTO_RELOAD",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        auto_reload: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -1426,8 +1450,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             target,
             device,
             server_only,
+            auto_reload,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            dev::set_auto_reload(auto_reload);
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
                 let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
@@ -1522,8 +1548,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             points_per_cell,
             sign,
             extensions,
+            auto_reload,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            dev::set_auto_reload(auto_reload);
             extension::set_dev_entries(
                 extensions
                     .iter()
@@ -1715,6 +1743,26 @@ mod command_tests {
             cli.command,
             Command::Run { ref extensions, .. } if extensions.len() == 2
         ));
+    }
+
+    #[test]
+    fn auto_reload_is_off_unless_asked_for() {
+        let auto_reload = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { auto_reload, .. } | Command::Dev { auto_reload, .. } => auto_reload,
+            _ => unreachable!(),
+        };
+        // `NSH_AUTO_RELOAD` (read by clap) takes 1/0 as well as true/false.
+        let from_env = std::env::var("NSH_AUTO_RELOAD").ok();
+        let expected = matches!(from_env.as_deref(), Some("1" | "true" | "yes" | "on"));
+        assert_eq!(auto_reload(&["nsh", "run"]), expected);
+        assert_eq!(auto_reload(&["nsh", "dev"]), expected);
+        assert!(auto_reload(&["nsh", "run", "--auto-reload"]));
+        assert!(auto_reload(&[
+            "nsh",
+            "dev",
+            "--auto-reload",
+            "--server-only"
+        ]));
     }
 
     #[test]
