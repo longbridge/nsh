@@ -2170,10 +2170,16 @@ mod tests {
         assert!(view.has_parent(), "the disappear animation keeps the view");
         assert!(!surface.frame_callbacks.borrow().is_empty());
 
+        // Display frames at 60 Hz: a first frame that comes late would
+        // move the fade's start (`Live::step_frame`).
         let start = objc2_quartz_core::CACurrentMediaTime();
-        surface.frame(start + 0.05, 1.0 / 60.0, true);
+        for frame in 1..=3 {
+            surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
         assert!(view.has_parent(), "the view leaves before its fade ends");
-        surface.frame(start + 0.20, 1.0 / 60.0, true);
+        for frame in 4..=12 {
+            surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
         assert!(!view.has_parent(), "the finished delete did not unparent");
     }
 

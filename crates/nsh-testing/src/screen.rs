@@ -3540,6 +3540,21 @@ impl Screen {
             .is_some_and(|v| v.events.contains(event))
     }
 
+    /// Whether the text input `id` lets the key of `stroke` go on to its
+    /// ancestors' raw key listeners and capture rules: a function key, or
+    /// Tab on a single-line input, outside a composition
+    /// ([`nsh_core::keyboard::input_passes_key`]).
+    pub(crate) fn input_passes_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+        let Some(input) = self.nodes.get(&id).and_then(|v| v.input.as_ref()) else {
+            return false;
+        };
+        nsh_core::keyboard::input_passes_key(
+            Some(stroke),
+            input.config.multiline,
+            input.composition.is_some(),
+        )
+    }
+
     /// Whether `id` or an enabled view around it captures `stroke`
     /// (`capture_keys`), as the platform's capture policy reads it off the
     /// mounted props: the key is the platform's then, so it types nothing

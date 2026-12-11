@@ -45,6 +45,48 @@ pub const DEFAULT_PORT: u16 = 8790;
 /// files and screenshots travel inside a single JSON message.
 pub(crate) const MAX_MESSAGE_SIZE: usize = 64 << 20;
 
+/// An extension package a development build runs on top of the app
+/// (`nsh run --extension`, `docs/dev/extensions.md`): a host gives it to the
+/// engine as an installed one, its module named `ext/<id>.js`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DevExtension {
+    /// Its id.
+    pub id: String,
+    /// Its version string.
+    pub version: String,
+    /// Its build number.
+    pub build: u64,
+    /// The host API it is built for (`"1.4"`).
+    pub api: String,
+    /// Its module, as JS source.
+    pub source: String,
+    /// The source map of `source` (JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<String>,
+}
+
+impl DevExtension {
+    /// Extension `id` at `version` and `build`, built for host API `api`,
+    /// its module `source`.
+    pub fn new(
+        id: impl Into<String>,
+        version: impl Into<String>,
+        build: u64,
+        api: impl Into<String>,
+        source: impl Into<String>,
+    ) -> DevExtension {
+        DevExtension {
+            id: id.into(),
+            version: version.into(),
+            build,
+            api: api.into(),
+            source: source.into(),
+            source_map: None,
+        }
+    }
+}
+
 /// A build a host runs ([`ClientMessage::Hello`]).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunningBuild {
@@ -205,6 +247,13 @@ pub struct TestEnvironment {
     /// Whether the user asked for less motion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_motion: Option<bool>,
+    /// The text size relative to the default (`fontScale()`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub font_scale: Option<f64>,
     /// The safe area insets in points: top, right, bottom, left.
     #[serde(
         default,
@@ -410,6 +459,10 @@ pub enum ServerMessage {
         /// defaults). `None`: none, as an app on its own has.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<String>,
+        /// The extension packages it runs on top of the app
+        /// (`nsh run --extension`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extensions: Vec<DevExtension>,
     },
 }
 
@@ -1446,6 +1499,7 @@ mod tests {
             window: None,
             application: None,
             limits: None,
+            extensions: Vec::new(),
         };
         // No declaration: the field is left out (older hosts read the same).
         assert_eq!(

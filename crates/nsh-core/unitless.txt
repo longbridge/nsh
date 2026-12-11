@@ -347,7 +347,9 @@ transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time
 transition::Live::frame_rate ->                                  # a frame rate (Hz)
 transition::Live::step(now)                                      # time
+transition::Live::step_frame(now)                                # time
 transition::TextColor::step(now)                                 # time
+transition::TextColor::step_frame(now)                           # time
 element::ambient::animated_value(value)                               # an animated value (any quantity)
 element::ambient::font_scale ->                                       # a font scale factor
 element::ambient::keyboard_duration ->                                # time

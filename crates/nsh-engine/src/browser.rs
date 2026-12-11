@@ -334,7 +334,8 @@ impl Script {
     pub(crate) fn wants_frame(&self) -> bool {
         self.0.wants_frame()
     }
-    pub(crate) fn run_frame(&self) {
+    // The browser's frames carry their own time (its rAF timestamp).
+    pub(crate) fn run_frame(&self, _: Instant) {
         self.0.run_frame();
     }
     pub(crate) fn set_environment(&self, value: &Environment) {
