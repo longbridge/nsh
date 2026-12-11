@@ -111,6 +111,7 @@ impl ScrollHost for Host<'_> {
     fn relayout(&self) {
         self.view.invalidate_culled();
         self.view.queue_allocate();
+        pin_sticky(self.surface, self.view);
     }
 
     fn redraw(&self) {

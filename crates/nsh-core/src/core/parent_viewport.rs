@@ -481,6 +481,7 @@ impl<M: TextEngine> Core<M> {
                     start: Points(r.start),
                     end: Points(r.end),
                     offset: r.offset,
+                    pinned: r.pinned,
                 })
                 .collect();
             self.nodes[view as usize]

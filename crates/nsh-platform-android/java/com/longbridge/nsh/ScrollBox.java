@@ -199,6 +199,7 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
         scroller.setClipToPadding(false);
+        scroller.setClipChildren(false);
         // A scroll view inside another one scrolls first, then hands the
         // rest to its parent (else the parent takes every drag along its axis).
         scroller.setNestedScrollingEnabled(true);
@@ -245,6 +246,7 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setVerticalScrollBarEnabled(indicator && !horizontal);
         scroller.setHorizontalScrollBarEnabled(indicator && horizontal);
         this.dismissMode = dismissMode;
+        if (stickyCells.length > 0) pinSticky();
     }
 
     void setContentSize(int width, int height) {
@@ -274,16 +276,18 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Sticky cells: node ids and their travel (px), from `StickyCells`. */
     private int[] stickyCells = new int[0];
     private float[] stickyStart = new float[0], stickyEnd = new float[0];
+    private boolean[] stickyPinned = new boolean[0];
     /** Marked by {@link Mounter} during a batch so {@link #frontSticky} runs once at its end. */
     boolean stickyDirty;
 
-    void setSticky(int[] cells, float[] start, float[] end) {
+    void setSticky(int[] cells, float[] start, float[] end, boolean[] pinned) {
         for (int old : stickyCells) {
             boolean kept = false;
             for (int c : cells) kept |= c == old;
             View v = mounter.view(old);
             if (!kept && v != null) {
-                if (horizontal) v.setTranslationX(0); else v.setTranslationY(0);
+                v.setTranslationX(0);
+                v.setTranslationY(0);
             }
             if (!kept && mounter.stickyHosts.get(old) == this) mounter.stickyHosts.remove(old);
             mounter.forgetStickyOffset(old);
@@ -299,6 +303,7 @@ final class ScrollBox extends FrameLayout implements Node {
         stickyCells = cells;
         stickyStart = start;
         stickyEnd = end;
+        stickyPinned = pinned;
         pinSticky();
     }
 
@@ -337,6 +342,11 @@ final class ScrollBox extends FrameLayout implements Node {
         for (int i = 0; i < stickyCells.length; i++) {
             View v = mounter.view(stickyCells[i]);
             if (v == null) continue;
+            if (stickyPinned[i]) {
+                v.setTranslationX(scroller.getScrollX() - insetLeft);
+                v.setTranslationY(scroller.getScrollY() - insetTop - scroller.getTranslationY());
+                continue;
+            }
             float extra = mounter.stickyOffset(stickyCells[i]);
             float travel = stickyEnd[i] - stickyStart[i];
             float t = Math.max(Math.min(travel, 0), Math.min(Math.max(travel, 0), offset + extra - stickyStart[i]));
@@ -370,6 +380,7 @@ final class ScrollBox extends FrameLayout implements Node {
         insetLeft = Math.round(left * d);
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
+        if (stickyCells.length > 0) pinSticky();
     }
 
     /** `scrollbarInset` (dp). */
@@ -2054,6 +2065,7 @@ final class ScrollBox extends FrameLayout implements Node {
         } else {
             scroller.setTranslationY(pull);
         }
+        if (stickyCells.length > 0) pinSticky();
     }
 
     /** How far (px) a pull takes the platform's disc down: a little past where it rests. */
