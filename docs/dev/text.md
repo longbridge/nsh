@@ -66,6 +66,16 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Shared and batched preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks with the
+  same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's layout hash and
+  checked against the text: equal, or equal but for colors when the engine draws them from the text). The states go when
+  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a live resize.
+  A layout (a root, or the dirty relayout boundaries) gathers the texts it has never laid out and, when the engine says
+  it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
+  `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
+  state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
+  engines prepare one text at a time, as layout first needs it.
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile

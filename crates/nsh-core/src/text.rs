@@ -2485,7 +2485,7 @@ impl ApproxLayout {
 /// valid for one ratio and go when it changes. On a grid surface (a
 /// terminal) they are rounded up to its whole Cells instead
 /// ([`MeasureCache::set_cell`]).
-pub(crate) struct MeasureCache {
+pub(crate) struct MeasureCache<P> {
     current: FxHashMap<(u64, u32), Size<Points>>,
     previous: FxHashMap<(u64, u32), Size<Points>>,
     pixel_ratio: f32,
@@ -2512,9 +2512,137 @@ pub(crate) struct MeasureCache {
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
+    /// Typesetting states equal texts share ([`SharedPrepared`]).
+    pub(crate) shared: SharedPrepared<P>,
+    /// How many times the text engine prepared a text.
+    pub(crate) prepares: u64,
 }
 
-impl Default for MeasureCache {
+/// The typesetting state ([`TextEngine::Prepared`]) of the texts a
+/// surface prepared in this commit, shared by every block whose text is
+/// the same: the rows of a list that say the same thing, the field sample
+/// of each input. Each block holds a reference while it is laid out, as it
+/// held its own state before.
+///
+/// Released once the commit is laid out (`Core::commit_items`), its
+/// rounds done, or once a live resize ends: holding no state between
+/// commits is what keeps a long page's typesetting from staying in
+/// memory. Within a commit a later round (the rows a list binds once it
+/// placed the first ones) takes the states an earlier one prepared.
+///
+/// Keyed by the block's layout hash (its text's
+/// [`AttributedText::layout_hash`] with what else preparing reads:
+/// alignments, options), and checked against the text it was prepared
+/// from: the same text, or one differing in colors alone when the engine
+/// draws them from the text ([`TextEngine::draws_colors_from_text`]).
+/// Two generations, as [`MeasureCache`]'s measurements: never more than
+/// `2 * GENERATION` states.
+pub(crate) struct SharedPrepared<P> {
+    current: FxHashMap<u64, SharedEntry<P>>,
+    previous: FxHashMap<u64, SharedEntry<P>>,
+    /// How many times a block took a state another block prepared.
+    pub(crate) hits: u64,
+}
+
+struct SharedEntry<P> {
+    text: Arc<AttributedText>,
+    alignments: AttachmentAlignments,
+    options: TextOptions,
+    prepared: std::rc::Rc<P>,
+}
+
+impl<P> Default for SharedPrepared<P> {
+    fn default() -> Self {
+        Self {
+            current: FxHashMap::default(),
+            previous: FxHashMap::default(),
+            hits: 0,
+        }
+    }
+}
+
+impl<P> SharedPrepared<P> {
+    const GENERATION: usize = 128;
+
+    /// The state kept under `key` when it was prepared from a text that
+    /// typesets as `text` does.
+    pub(crate) fn get(
+        &mut self,
+        key: u64,
+        text: &Arc<AttributedText>,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+        colors_from_text: bool,
+    ) -> Option<std::rc::Rc<P>> {
+        let fits = |e: &SharedEntry<P>| {
+            e.alignments == *alignments
+                && e.options == *options
+                && (Arc::ptr_eq(&e.text, text)
+                    || if colors_from_text {
+                        e.text.same_but_colors(text)
+                    } else {
+                        *e.text == **text
+                    })
+        };
+        if let Some(e) = self.current.get(&key) {
+            if !fits(e) {
+                return None;
+            }
+            self.hits += 1;
+            return Some(e.prepared.clone());
+        }
+        let e = self.previous.remove(&key)?;
+        if !fits(&e) {
+            return None;
+        }
+        self.hits += 1;
+        let prepared = e.prepared.clone();
+        self.insert_entry(key, e);
+        Some(prepared)
+    }
+
+    /// Keeps `prepared`, `text`'s state, for the next block with that
+    /// text in this commit.
+    pub(crate) fn insert(
+        &mut self,
+        key: u64,
+        text: &Arc<AttributedText>,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+        prepared: &std::rc::Rc<P>,
+    ) {
+        self.insert_entry(
+            key,
+            SharedEntry {
+                text: text.clone(),
+                alignments: alignments.clone(),
+                options: *options,
+                prepared: prepared.clone(),
+            },
+        );
+    }
+
+    fn insert_entry(&mut self, key: u64, entry: SharedEntry<P>) {
+        if self.current.len() >= Self::GENERATION && !self.current.contains_key(&key) {
+            self.previous = std::mem::take(&mut self.current);
+            self.current.reserve(Self::GENERATION);
+        }
+        self.current.insert(key, entry);
+    }
+
+    /// Lets every state go (the commit is laid out, the fonts changed).
+    pub(crate) fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
+impl<P> Default for MeasureCache<P> {
     fn default() -> Self {
         Self {
             current: FxHashMap::default(),
@@ -2528,11 +2656,13 @@ impl Default for MeasureCache {
             timing: false,
             typeset: std::time::Duration::ZERO,
             prepared_layouts: Vec::new(),
+            shared: SharedPrepared::default(),
+            prepares: 0,
         }
     }
 }
 
-impl MeasureCache {
+impl<P> MeasureCache<P> {
     const GENERATION: usize = 512;
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
@@ -2550,8 +2680,10 @@ impl MeasureCache {
         }
     }
 
-    /// Clears [`Self::prepared_layouts`] and trims oversized scratch capacity.
+    /// Clears [`Self::prepared_layouts`] and trims oversized scratch
+    /// capacity, and lets the shared states go ([`SharedPrepared`]).
     pub(crate) fn clear_prepared(&mut self) {
+        self.shared.clear();
         self.prepared_layouts.clear();
         if self.prepared_layouts.capacity() > Self::PREPARED_SCRATCH_CAP {
             self.prepared_layouts.shrink_to(Self::PREPARED_SCRATCH_CAP);
@@ -2608,6 +2740,8 @@ impl MeasureCache {
         self.current.clear();
         self.previous.clear();
         self.lines.clear();
+        // Typesetting states hold the fonts they were made with.
+        self.shared.clear();
     }
 
     /// The height of a line of text in `style` under `strut`, as measured
@@ -2737,6 +2871,63 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_prepared_states_match_their_text_and_stay_bounded() {
+        let red = Arc::new(AttributedText {
+            text: "label".into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 5,
+                style: ResolvedTextStyle {
+                    color: Color(0xff00_00ff),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        });
+        let mut blue = (*red).clone();
+        blue.spans[0].style.color = Color(0x0000_ffff);
+        let blue = Arc::new(blue);
+        let (alignments, options) = (AttachmentAlignments::default(), TextOptions::default());
+        let mut shared = SharedPrepared::<u32>::default();
+        let key = red.layout_hash();
+        shared.insert(key, &red, &alignments, &options, &std::rc::Rc::new(7));
+        assert_eq!(
+            shared
+                .get(key, &red, &alignments, &options, false)
+                .as_deref(),
+            Some(&7)
+        );
+        // Another color: the same state only where colors are drawn from
+        // the text.
+        assert!(
+            shared
+                .get(key, &blue, &alignments, &options, false)
+                .is_none()
+        );
+        assert_eq!(
+            shared
+                .get(key, &blue, &alignments, &options, true)
+                .as_deref(),
+            Some(&7)
+        );
+        // Other options are another preparation.
+        let indented = TextOptions::default().indent(px(4.0));
+        assert!(
+            shared
+                .get(key, &red, &alignments, &indented, true)
+                .is_none()
+        );
+        assert_eq!(shared.hits, 2);
+
+        for i in 0..1000u64 {
+            shared.insert(i, &red, &alignments, &options, &std::rc::Rc::new(0));
+        }
+        assert!(shared.len() <= 2 * SharedPrepared::<u32>::GENERATION);
+        shared.clear();
+        assert_eq!(shared.len(), 0);
+    }
 
     #[test]
     fn push_merges_and_counts_utf16() {
@@ -2918,13 +3109,13 @@ mod tests {
 
     #[test]
     fn measure_cache_is_bounded_and_promotes() {
-        let mut cache = MeasureCache::default();
+        let mut cache = MeasureCache::<()>::default();
         cache.insert(1, Some(px(100.0)), size(px(1.0), px(1.0)));
         for i in 0..10_000u64 {
             cache.insert(1000 + i, None, Size::default());
             // Keep entry 1 hot: every lookup promotes it.
             assert!(cache.get(1, Some(px(100.0))).is_some());
-            assert!(cache.len() <= 2 * MeasureCache::GENERATION);
+            assert!(cache.len() <= 2 * MeasureCache::<()>::GENERATION);
         }
         assert!(cache.get(1, Some(px(99.0))).is_none());
         assert!(cache.get(1000, None).is_none(), "cold entries are evicted");
