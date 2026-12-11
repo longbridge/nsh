@@ -9,7 +9,7 @@ import type { App } from "nsh/test";
 
 let app: App;
 beforeEach(async () => {
-  app = await open("./fixtures/focus-visible-shortcut.tsx", { width: 600, height: 400 });
+  app = await open("./fixtures/focus-visible-shortcut.tsx", { platform: "macos", width: 600, height: 400 });
   await app.waitFor("Quote");
 });
 
