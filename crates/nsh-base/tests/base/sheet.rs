@@ -623,8 +623,11 @@ fn a_long_swipe_exit_keeps_fading_the_backdrop() {
         animation::{AnimationProp, Graph},
     };
 
+    // On a manual clock: each wait ends once the engine sent what is due,
+    // however long a busy machine takes to send the exit's animation.
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         ..EngineConfig::new(nsh_testing::windowed_root::<SwipeScreen>())
     })
     .unwrap();

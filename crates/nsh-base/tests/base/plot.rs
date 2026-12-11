@@ -400,8 +400,12 @@ mod update {
 
     /// The drawings each canvas records on each of three data updates.
     fn drawings_per_update(root: nsh_core::element::Root, tally: &Tally) -> Vec<Vec<usize>> {
+        // On a manual clock: a step runs the frames a move asks for until
+        // it ends, so its drawing at rest counts in its own update however
+        // slow the machine is, not in the next one.
         let mut config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
             ..EngineConfig::new(root)
         };
         config.environment.os = Os::MacOs;
