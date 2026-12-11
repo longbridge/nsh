@@ -419,7 +419,9 @@ views that report it:
   nearest view around it listening, hears `ContextMenu`, picked as the platform picks it. macOS, Windows and Linux
   walk up to the root of the match's window only (`Screen::right_click_target`, with
   `nsh_core::input::context_menu_target`): outside the overlays watching presses shown in that window (those a press
-  outside closes: not one with `contextMenuOutside`), the root hears it whether it listens or not, and the click only closes them (`ContextMenuTarget::Dismiss`). The web and a terminal
+  outside closes: not a `Popover` or `Menu` with `closeOnPressOutside={false}`, whose overlay sets the internal
+  `OverlayProp::PassSecondaryPress` and lets the click go on), the root hears it whether it listens or not, and the
+  click only closes them (`ContextMenuTarget::Dismiss`). The web and a terminal
   send it to the nearest view listening (`Screen::context_menu_listener`, as `nsh.js`'s `contextMenu`), whose
   `onContextMenu` the core skips when the click closes an overlay. The context menu the keyboard asks for (Shift+F10
   on the web and Linux) goes to that view too, as on every platform. The menu the app then shows (`Menu.popup`,

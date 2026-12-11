@@ -8800,11 +8800,11 @@ impl<M: TextEngine> Core<M> {
                 self.set_overlay_trigger(key, trigger);
                 return Ok(());
             }
-            Prop::Overlay(crate::OverlayProp::ContextMenuOutside(on)) => {
+            Prop::Overlay(crate::OverlayProp::PassSecondaryPress(pass)) => {
                 if let Some(state) = self.overlay_mut(key)
-                    && state.context_menu_outside != on
+                    && state.pass_secondary_press != pass
                 {
-                    state.context_menu_outside = on;
+                    state.pass_secondary_press = pass;
                     self.dirty_overlay_watch();
                 }
                 return Ok(());
@@ -8858,7 +8858,7 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
-                    | OverlayProp::ContextMenuOutside(_)
+                    | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
                     | OverlayProp::EscapeOnly(_) => {
                         unreachable!()

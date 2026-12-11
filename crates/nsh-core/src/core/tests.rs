@@ -44387,7 +44387,7 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
                 4,
                 crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
             ),
-            overlay_prop(4, crate::OverlayProp::ContextMenuOutside(true)),
+            overlay_prop(4, crate::OverlayProp::PassSecondaryPress(true)),
             Op::Listen {
                 id: 4,
                 event: EventKind::PressOutside,
@@ -44408,7 +44408,7 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
         &mut c,
         vec![overlay_prop(
             4,
-            crate::OverlayProp::ContextMenuOutside(false),
+            crate::OverlayProp::PassSecondaryPress(false),
         )],
     );
     let batch = c.commit().unwrap();

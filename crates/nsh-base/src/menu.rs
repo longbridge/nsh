@@ -2163,7 +2163,7 @@ fn surface(
                 })
                 // Left open by a press outside, it lets a secondary click
                 // there open the menu under the pointer as it hears it.
-                .context_menu_outside(move || !parts.close_on_press_outside.get())
+                .pass_secondary_press(move || !parts.close_on_press_outside.get())
                 .on_press_outside(move |_: &Point<Points>| {
                     // A touch screen's press: the backdrop took it when it
                     // closes the menu; left open, the press went to what is

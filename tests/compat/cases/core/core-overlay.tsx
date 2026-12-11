@@ -3,10 +3,8 @@
 // against an anchor (a ref, a point, then a box: an input's caret)
 // on the side asked for, flipped
 // and kept inside the margin where it does not fit (`placement`, `align`,
-// `offset`, `margin`, `onPosition`), a press outside it (`onPressOutside`),
-// a secondary click outside it that goes on to a row's menu
-// (`contextMenuOutside`) and Escape or back (`onCancel`). Its script checks
-// each.
+// `offset`, `margin`, `onPosition`), a press outside it (`onPressOutside`)
+// and Escape or back (`onCancel`). Its script checks each.
 import { Overlay, Text, View, type ViewRef, signal } from "nsh";
 
 function App() {
@@ -14,7 +12,6 @@ function App() {
   const at = signal<"ref" | "point" | "box">("ref");
   const placed = signal("none");
   const pressed = signal("none");
-  const rowMenu = signal("Row menu: none");
   let anchor: ViewRef | undefined;
   return (
     <View style={{ flex: 1, paddingTop: 100, paddingLeft: 40 }}>
@@ -35,7 +32,6 @@ function App() {
             offset={8}
             margin={4}
             onPosition={(e) => placed.set(`Placed ${e.placement}`)}
-            contextMenuOutside
             onPressOutside={() => pressed.set("Pressed outside")}
             onCancel={() => open.set(false)}
             style={{ width: 50, height: 10 }}
@@ -50,12 +46,8 @@ function App() {
       <View testID="box" onPress={() => at.set("box")} style={{ height: 40 }}>
         <Text>At a box</Text>
       </View>
-      <View testID="row" onContextMenu={() => rowMenu.set("Row menu: opened")} style={{ height: 40 }}>
-        <Text>Row</Text>
-      </View>
       <Text>{placed()}</Text>
       <Text>{pressed()}</Text>
-      <Text>{rowMenu()}</Text>
     </View>
   );
 }

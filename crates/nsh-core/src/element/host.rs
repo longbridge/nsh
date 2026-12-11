@@ -1495,16 +1495,12 @@ impl Overlay {
         )
     }
 
-    /// A secondary click outside it goes on to what is under the pointer,
-    /// as a primary press does: the view there hears `onContextMenu` (or
-    /// the platform's menu opens) as [`Self::on_press_outside`] hears it
-    /// here (default false: an overlay listening to presses outside is
-    /// taken to close on them, so a secondary click outside only tells it,
-    /// as one outside the platforms' own menus only closes them). For an
-    /// overlay that stays open on a press outside, or one the app closes
-    /// in the same turn as the view under the pointer opens its menu.
-    pub fn context_menu_outside(self, on: impl IntoReactive<bool>) -> Self {
-        self.bind_prop(on, |o| Prop::Overlay(OverlayProp::ContextMenuOutside(o)))
+    /// Internal (components): [`Self::on_press_outside`] leaves it open
+    /// (a `Popover` or `Menu` with `closeOnPressOutside={false}`), so a
+    /// secondary click outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    pub fn pass_secondary_press(self, pass: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(pass, |p| Prop::Overlay(OverlayProp::PassSecondaryPress(p)))
     }
 
     /// Internal (components): while `closing` (a popup on its way out),
