@@ -678,7 +678,6 @@ impl<'a> Replay<'a> {
                     path,
                     m,
                     rule == FillRule::EvenOdd,
-                    color.0,
                     &cg,
                     (shape.0 & 0xff) as u8,
                     blur * scale,

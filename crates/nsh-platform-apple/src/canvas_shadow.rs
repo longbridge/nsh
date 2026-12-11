@@ -5,10 +5,14 @@
 //! glow (`shadowBlur`) on every note of a falling-notes view is a Gaussian
 //! blur per shape per frame, on the main thread or on Core Animation's
 //! drawing threads. The shapes of such a drawing repeat (the same rounded
-//! rectangle at another place, frame after frame), and a shadow only
-//! depends on the shape, the blur and the colors: [`fill_shadow`] blurs a
-//! shape's shadow once into a small image and draws that image where the
-//! shadow falls, which costs a copy of its pixels.
+//! rectangle at another place, frame after frame), and a shadow's coverage
+//! only depends on the shape and the blur: [`fill_shadow`] blurs a shape's
+//! shadow once into a small 8-bit mask and paints the shadow's color
+//! through it where the shadow falls ([`paint`]: a clip to the mask and a
+//! fill, which converts no pixels to the destination's color space and
+//! depth, where drawing a colored image converts all of its pixels at each
+//! draw into Core Animation's 16-bit backing stores). Shadows of every
+//! color and alpha share a mask.
 //!
 //! A shape is the same when its path, in the context's base space (pixels)
 //! and relative to the pixel its bounds start in, matches to 1/64 of a
@@ -39,8 +43,9 @@
 //! one is drawn as nine slices of an image of its corners. Android's canvas
 //! (`CanvasShadows.java`) keys and slices its shadows the same way.
 //!
-//! A banded shape's image is put together once at each length drawn
-//! ([`Exact`]): one image a frame costs half what its slices do. Images
+//! A banded shape's mask is put together once at each length drawn
+//! ([`Exact`], its bytes copied): one mask a frame costs half what its
+//! slices do. Masks
 //! not drawn for [`IDLE`] go, swept as canvases draw ([`sweep`]) with
 //! shadows or without, and [`trim`] empties every thread's cache under
 //! memory pressure and in the background.
@@ -60,9 +65,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{
+    CFData, CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+};
 use objc2_core_graphics::{
-    CGBitmapContextCreateImage, CGColor, CGContext, CGImage, CGInterpolationQuality, CGPath,
+    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColor,
+    CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPath,
     CGPathElement, CGPathElementType,
 };
 
@@ -104,14 +112,13 @@ struct Key {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Meta {
     even_odd: bool,
-    /// The blur in 1/16 pixels, the quarter pixel the shadow starts in,
-    /// whether the path was shortened across x and across y, and the colors
-    /// (RGBA) of the shadow and of the shape.
+    /// The blur in 1/16 pixels, the quarter pixel the shadow starts in and
+    /// whether the path was shortened across x and across y. The colors are
+    /// not in it: an image is the shadow's coverage alone, painted with
+    /// the shadow's color.
     blur: i32,
     quarter: (u8, u8),
     banded: (bool, bool),
-    shadow: u32,
-    shape_alpha: u8,
 }
 
 struct Entry {
@@ -119,6 +126,7 @@ struct Entry {
     hash: u64,
     /// Names it for its [`Exact`] images (never reused).
     id: u64,
+    /// The shadow's coverage, a byte a pixel, as an image mask ([`mask`]).
     image: CFRetained<CGImage>,
     /// The column and the row (from the image's bottom) stretched over what
     /// a band lost, on the axes the path was shortened on.
@@ -130,11 +138,11 @@ struct Entry {
     used_at: Instant,
 }
 
-/// A shortened shape's image at a length of its own, put together once
-/// from the slices of its entry's image: drawing one image a frame costs
-/// about half what drawing the slices does, the stretched ones through
-/// Core Graphics' scaling path (`canvas_shadow::tests::slice_cost`). Notes
-/// keep their length while they fall, so these hit frame after frame.
+/// A shortened shape's mask at a length of its own, its bytes copied once
+/// from its entry's ([`stretched`]): painting one mask a frame costs about
+/// half what painting the slices does, the stretched ones through Core
+/// Graphics' scaling path (`canvas_shadow::tests::slice_cost`). Notes keep
+/// their length while they fall, so these hit frame after frame.
 struct Exact {
     id: u64,
     removed: [u32; 2],
@@ -267,9 +275,10 @@ pub fn set_enabled(enabled: bool) {
 /// casts, drawn into `cx` with the context's alpha, blend mode and clip:
 /// `to_shadow` takes the user space to the space Core Graphics takes the
 /// shadow's `blur` and `offset` in (the context's base space, or the
-/// view's points in UIKit's drawing contexts), `shadow` is its color (RGBA)
-/// and `shape_alpha` the alpha of the color the shape fills with. The
-/// image is made in the context's device pixels (its CTM). False when it
+/// view's points in UIKit's drawing contexts), `shadow_color` is its color
+/// and `shape_alpha` the alpha of the color the shape fills with, which
+/// multiplies it. The mask is made in the context's device pixels (its
+/// CTM). False when it
 /// drew nothing and the caller blurs the shadow itself (a long path, a
 /// huge shadow).
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +287,6 @@ pub fn fill_shadow(
     path: &CGPath,
     to_shadow: CGAffineTransform,
     even_odd: bool,
-    shadow: u32,
     shadow_color: &CGColor,
     shape_alpha: u8,
     blur: f64,
@@ -314,8 +322,6 @@ pub fn fill_shadow(
             blur: shape.blur,
             quarter: shape.quarter,
             banded: (shape.bands[0].is_some(), shape.bands[1].is_some()),
-            shadow,
-            shape_alpha,
         };
         let hash = {
             use std::hash::{Hash, Hasher};
@@ -352,16 +358,9 @@ pub fn fill_shadow(
                     shape.quarter.0 as f64 / 4.0 + m - shape.origin.0,
                     shape.quarter.1 as f64 / 4.0 + m - shape.origin.1,
                 );
-                let Some(image) = blurred(
-                    &cache.scratch.elements,
-                    &shape,
-                    at,
-                    size,
-                    even_odd,
-                    shadow_color,
-                    shape_alpha,
-                    blur,
-                ) else {
+                let Some(image) =
+                    blurred(&cache.scratch.elements, &shape, at, size, even_odd, blur)
+                else {
                     return false;
                 };
                 let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
@@ -402,9 +401,23 @@ pub fn fill_shadow(
         let e = &mut cache.entries[index];
         e.used = clock;
         e.used_at = now;
+        // The shadow's color, times the alpha of the shape that casts it.
+        let scaled;
+        let color = if shape_alpha == 255 {
+            shadow_color
+        } else {
+            let alpha = CGColor::alpha(Some(shadow_color)) * shape_alpha as CGFloat / 255.0;
+            let Some(c) = CGColor::new_copy_with_alpha(Some(shadow_color), alpha) else {
+                return false;
+            };
+            scaled = c;
+            &*scaled
+        };
         let removed = shape.bands.map(|b| b.map_or(0, |b| b.removed));
         if removed == [0, 0] {
-            draw_image(cx, to_pixels, &e.image, shape.at);
+            paint(cx, to_pixels, color, |fill| {
+                fill(shape.at, (0, 0), &e.image)
+            });
             return true;
         }
         let (id, image) = (e.id, &e.image);
@@ -419,7 +432,9 @@ pub fn fill_shadow(
         {
             x.used = clock;
             x.used_at = now;
-            draw_image(cx, to_pixels, &x.image, shape.at);
+            paint(cx, to_pixels, color, |fill| {
+                fill(shape.at, (0, 0), &x.image)
+            });
             return true;
         }
         let e = &cache.entries[index];
@@ -431,9 +446,9 @@ pub fn fill_shadow(
                 size.0 * size.1,
                 now,
             )
-            && let Some(image) = exact(e, size, removed)
+            && let Some(image) = stretched(e, size, removed)
         {
-            draw_image(cx, to_pixels, &image, shape.at);
+            paint(cx, to_pixels, color, |fill| fill(shape.at, (0, 0), &image));
             let x = Exact {
                 id,
                 removed,
@@ -451,41 +466,98 @@ pub fn fill_shadow(
             return true;
         }
         // No room: the slices, drawn at once.
-        draw(cx, to_pixels, e, shape.at, removed);
+        draw(cx, to_pixels, color, e, shape.at, removed);
         true
     })
 }
 
-/// `e`'s image at a `size` of its own, its cuts stretched over `removed`
-/// pixels.
-fn exact(e: &Entry, size: (usize, usize), removed: [u32; 2]) -> Option<CFRetained<CGImage>> {
-    let cx = bitmap_context(size.0, size.1).ok()?;
-    let identity = CGAffineTransform {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        tx: 0.0,
-        ty: 0.0,
+/// `e`'s coverage at a `size` of its own, its cut rows and columns repeated
+/// over the `removed` pixels, as an image mask: a copy of its bytes.
+fn stretched(e: &Entry, size: (usize, usize), removed: [u32; 2]) -> Option<CFRetained<CGImage>> {
+    let (w, h) = (
+        CGImage::width(Some(&e.image)),
+        CGImage::height(Some(&e.image)),
+    );
+    // The mask's own bytes (the data it was made of, not copied).
+    let data = CGDataProvider::data(CGImage::data_provider(Some(&e.image)).as_deref())?;
+    // SAFETY: the mask's data is immutable.
+    let src = unsafe { data.as_bytes_unchecked() };
+    if src.len() != w * h {
+        return None;
+    }
+    // Where a row or column of the stretched image comes from (both from
+    // the image's start, rows from its bottom): before the cut itself,
+    // the cut over what was removed, the rest moved back.
+    let from = |at: usize, cut: Option<u32>, removed: u32| match cut {
+        Some(c) if at > c as usize + removed as usize => at - removed as usize,
+        Some(c) if at > c as usize => c as usize,
+        _ => at,
     };
-    draw(&cx, identity, e, (0.0, 0.0), removed);
-    CGBitmapContextCreateImage(Some(&cx))
+    let mut out = Vec::with_capacity(size.0 * size.1);
+    for top in 0..size.1 {
+        let row = h - 1 - from(size.1 - 1 - top, e.cut[1], removed[1]);
+        let row = &src[row * w..][..w];
+        match e.cut[0] {
+            Some(c) => {
+                let c = c as usize;
+                out.extend_from_slice(&row[..=c]);
+                out.extend(std::iter::repeat_n(row[c], removed[0] as usize));
+                out.extend_from_slice(&row[c + 1..]);
+            }
+            None => out.extend_from_slice(row),
+        }
+    }
+    mask(CFData::from_bytes(&out), size.0, size.1)
 }
 
-/// Draws `image` at `at` (device pixels), unscaled.
-fn draw_image(cx: &CGContext, to_pixels: CGAffineTransform, image: &CGImage, at: (f64, f64)) {
+/// Paints `color` through image masks in device pixels: `paint` calls the
+/// function it is given with each mask's place (`at` plus an offset in
+/// whole pixels) and mask. Each is a clip by the mask and a fill of its
+/// rectangle: the mask's coverage is not color converted, whatever the
+/// context's color space and depth (Core Animation's backing stores are
+/// 16-bit, in the display's space), where drawing a colored image converts
+/// all its pixels at each draw, and is faster than drawing the mask as an
+/// image (`canvas_shadow::tests::dest_cost`).
+fn paint(
+    cx: &CGContext,
+    to_pixels: CGAffineTransform,
+    color: &CGColor,
+    paint: impl FnOnce(&dyn Fn((f64, f64), (u32, u32), &CGImage)),
+) {
     let c = Some(cx);
-    let size = CGSize::new(
-        CGImage::width(Some(image)) as f64,
-        CGImage::height(Some(image)) as f64,
-    );
     CGContext::save_g_state(c);
-    // Base space: the image's pixels land on the context's.
+    // Base space: the mask's pixels land on the context's.
     if let Some(inverse) = invert(to_pixels) {
         CGContext::concat_ctm(c, inverse);
     }
-    CGContext::draw_image(c, CGRect::new(CGPoint::new(at.0, at.1), size), Some(image));
+    CGContext::set_fill_color_with_color(c, Some(color));
+    paint(&|at, offset, mask| {
+        let rect = CGRect::new(
+            CGPoint::new(at.0 + offset.0 as f64, at.1 + offset.1 as f64),
+            CGSize::new(
+                CGImage::width(Some(mask)) as f64,
+                CGImage::height(Some(mask)) as f64,
+            ),
+        );
+        CGContext::save_g_state(c);
+        CGContext::clip_to_mask(c, rect, Some(mask));
+        CGContext::fill_rect(c, rect);
+        CGContext::restore_g_state(c);
+    });
     CGContext::restore_g_state(c);
+}
+
+/// `data` (`w` × `h` bytes of coverage, rows top first) as an image mask:
+/// it paints in proportion to the bytes.
+fn mask(data: CFRetained<CFData>, w: usize, h: usize) -> Option<CFRetained<CGImage>> {
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    // A mask paints where its samples are 0; the decode array turns that
+    // around, so it paints in proportion to the coverage.
+    let decode: [CGFloat; 2] = [1.0, 0.0];
+    // SAFETY: 8-bit samples, one a pixel, `w` a row, from a provider of
+    // `w * h` bytes; the decode array has the two values one component
+    // takes.
+    unsafe { CGImage::mask_create(w, h, 8, 8, w, Some(&provider), decode.as_ptr(), false) }
 }
 
 /// How far past a shape its shadow image reaches for a blur: three
@@ -617,7 +689,8 @@ impl Shape {
             } else {
                 0
             };
-            let found = if STRATEGY.get().0 {
+            // A shape shorter than a band holds none.
+            let found = if STRATEGY.get().0 && (hi[axis] - lo[axis]) * UNIT >= min_len as f64 {
                 band(elements, lo, axis, min_len, &mut scratch.band)
             } else {
                 None
@@ -714,19 +787,23 @@ fn band(
         crossing,
         previous,
     } = scratch;
-    values.clear();
-    values.extend(
-        elements
-            .iter()
-            .flat_map(|e| e.points())
-            .map(|p| units(coord(p, axis), origin[axis])),
-    );
-    values.sort_unstable();
-    values.dedup();
-    if values.last()? - values.first()? < min_len {
-        return None;
-    }
     let other = 1 - axis;
+    // The places gaps start and end: the ends of every segment's extent
+    // along the axis and the starts of subpaths (a point alone), sorted
+    // and distinct. A curve's control points within its extent would only
+    // split gaps it spans, which no band holds. A handful of values, each
+    // inserted in place: no sort.
+    values.clear();
+    let mut add = |v: i32| {
+        if let Err(at) = values.binary_search(&v) {
+            values.insert(at, v);
+        }
+    };
+    for e in elements {
+        if e.kind == CGPathElementType::MoveToPoint {
+            add(units(coord(&e.points[0], axis), origin[axis]));
+        }
+    }
     segs.clear();
     segments(elements, |line, points| {
         let along = |p: &CGPoint| units(coord(p, axis), origin[axis]);
@@ -736,6 +813,8 @@ fn band(
             .map(along)
             .fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
         let straight = line && across(&points[0]) == across(&points[1]);
+        add(lo);
+        add(hi);
         segs.push(Segment {
             lo,
             hi,
@@ -745,6 +824,9 @@ fn band(
         });
         true
     });
+    if values.last()? - values.first()? < min_len {
+        return None;
+    }
     let mut best: Option<(i32, i32)> = None;
     let mut run: Option<i32> = None;
     for pair in values.windows(2) {
@@ -1045,19 +1127,31 @@ fn blurred(
     at: (f64, f64),
     size: (f64, f64),
     even_odd: bool,
-    color: &CGColor,
-    shape_alpha: u8,
     blur: f64,
 ) -> Option<CFRetained<CGImage>> {
-    let cx = bitmap_context(size.0 as usize, size.1 as usize).ok()?;
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    // SAFETY: a null data pointer makes Core Graphics allocate the bitmap:
+    // 8-bit alpha alone, no color space.
+    let cx = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            w,
+            None,
+            CGImageAlphaInfo::Only.0,
+        )
+    }?;
     let c = Some(&*cx);
     // The shape is filled left of the image, its shadow cast back onto it:
-    // the image holds the shadow alone.
+    // the image holds the shadow's coverage alone, which the shadow's color
+    // and the shape's alpha multiply as they draw.
+    let opaque = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
     let away = size.0 + 4.0 * blur + 16.0;
-    CGContext::set_shadow_with_color(c, CGSize::new(away, 0.0), blur, Some(color));
+    CGContext::set_shadow_with_color(c, CGSize::new(away, 0.0), blur, Some(&opaque));
     CGContext::translate_ctm(c, at.0 - away, at.1);
-    let fill = CGColor::new_srgb(0.0, 0.0, 0.0, shape_alpha as CGFloat / 255.0);
-    CGContext::set_fill_color_with_color(c, Some(&fill));
+    CGContext::set_fill_color_with_color(c, Some(&opaque));
     CGContext::begin_path(c);
     for e in elements {
         let mut p = [CGPoint::ZERO; 3];
@@ -1081,7 +1175,20 @@ fn blurred(
     } else {
         CGContext::fill_path(c);
     }
-    CGBitmapContextCreateImage(c)
+    let row = CGBitmapContextGetBytesPerRow(c);
+    let pixels = CGBitmapContextGetData(c) as *const u8;
+    if pixels.is_null() || row < w {
+        return None;
+    }
+    // SAFETY: the context's `h` rows of `row` bytes, drawn.
+    let pixels = unsafe { std::slice::from_raw_parts(pixels, row * h) };
+    let data = if row == w {
+        CFData::from_bytes(pixels)
+    } else {
+        let tight: Vec<u8> = pixels.chunks(row).flat_map(|r| &r[..w]).copied().collect();
+        CFData::from_bytes(&tight)
+    };
+    mask(data, w, h)
 }
 
 /// The spans an axis of an image `len` pixels long is drawn in, cut at
@@ -1131,45 +1238,49 @@ fn slices(
     Some(parts)
 }
 
-/// Draws `e`'s image at `at` (device pixels), its cuts stretched over
-/// `removed` pixels across x and y.
+/// Draws `e`'s slices with its cut rows and columns stretched over the
+/// `removed` pixels, in `color`: what an image of that length shows, at
+/// once, when no [`Exact`] image fits.
 fn draw(
     cx: &CGContext,
     to_pixels: CGAffineTransform,
+    color: &CGColor,
     e: &Entry,
     at: (f64, f64),
     removed: [u32; 2],
 ) {
-    let c = Some(cx);
     let (w, h) = (
         CGImage::width(Some(&e.image)) as u32,
         CGImage::height(Some(&e.image)) as u32,
     );
+    if e.parts.is_empty() {
+        paint(cx, to_pixels, color, |fill| fill(at, (0, 0), &e.image));
+        return;
+    }
+    let c = Some(cx);
     CGContext::save_g_state(c);
-    // Base space: the image's pixels land on the context's.
+    // Base space: the slices' pixels land on the context's.
     if let Some(inverse) = invert(to_pixels) {
         CGContext::concat_ctm(c, inverse);
     }
-    let rect = |x: u32, y: u32, w: u32, h: u32| {
-        CGRect::new(
-            CGPoint::new(at.0 + x as f64, at.1 + y as f64),
-            CGSize::new(w as f64, h as f64),
-        )
-    };
-    if removed == [0, 0] || e.parts.is_empty() {
-        CGContext::draw_image(c, rect(0, 0, w, h), Some(&e.image));
-    } else {
-        // Every slice lands on whole pixels, the stretched ones copying
-        // their one row or column: no slice blends into another.
-        CGContext::set_interpolation_quality(c, CGInterpolationQuality::None);
-        let (xs, nx) = spans(w, e.cut[0], removed[0]);
-        let (ys, ny) = spans(h, e.cut[1], removed[1]);
-        let mut parts = e.parts.iter();
-        for y in &ys[..ny] {
-            for x in &xs[..nx] {
-                if let Some(part) = parts.next() {
-                    CGContext::draw_image(c, rect(x[2], y[2], x[3], y[3]), Some(part));
-                }
+    CGContext::set_fill_color_with_color(c, Some(color));
+    // Every slice lands on whole pixels, the stretched ones repeating their
+    // one row or column: no slice blends into another.
+    CGContext::set_interpolation_quality(c, CGInterpolationQuality::None);
+    let (xs, nx) = spans(w, e.cut[0], removed[0]);
+    let (ys, ny) = spans(h, e.cut[1], removed[1]);
+    let mut parts = e.parts.iter();
+    for y in &ys[..ny] {
+        for x in &xs[..nx] {
+            if let Some(part) = parts.next() {
+                let rect = CGRect::new(
+                    CGPoint::new(at.0 + x[2] as f64, at.1 + y[2] as f64),
+                    CGSize::new(x[3] as f64, y[3] as f64),
+                );
+                CGContext::save_g_state(c);
+                CGContext::clip_to_mask(c, rect, Some(part));
+                CGContext::fill_rect(c, rect);
+                CGContext::restore_g_state(c);
             }
         }
     }
@@ -1205,7 +1316,7 @@ fn invert(m: CGAffineTransform) -> Option<CGAffineTransform> {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_graphics::{CGBitmapContextGetData, CGMutablePath};
+    use objc2_core_graphics::{CGBitmapContextCreateImage, CGMutablePath};
 
     use super::*;
 
@@ -1358,154 +1469,176 @@ mod tests {
     #[test]
     #[ignore = "a benchmark"]
     fn notes_bench() {
-        let (vw, vh, scale) = (2560.0, 1500.0, 2.0);
-        let cx = bitmap_context(5120, 3000).unwrap();
-        let c = Some(&*cx);
-        CGContext::translate_ctm(c, 0.0, 3000.0);
-        CGContext::scale_ctm(c, scale, -scale);
-        let base = CGContext::ctm(c);
-        let colors: Vec<_> = [0x4f9dff, 0xff6b6b, 0xffd166, 0x06d6a0, 0xc77dff, 0xff9f1c]
-            .iter()
-            .map(|&rgb: &u32| {
-                let ch = |s: u32| ((rgb >> s) & 0xff) as f64 / 255.0;
-                (
-                    (rgb << 8) | 0xff,
-                    CGColor::new_srgb(ch(16), ch(8), ch(0), 1.0),
-                )
-            })
-            .collect();
-        for n in [40usize, 160] {
-            // Key, start, height (points) and color of each note.
-            let notes: Vec<(f64, f64, f64, usize)> = (0..n)
-                .map(|i| {
-                    let key = ((i * 37) % 52) as f64;
-                    let start = ((i * 7919) % 1700) as f64 - 200.0;
-                    let h = 30.0 + ((i * 104729) % 171) as f64;
-                    (key * vw / 52.0 + 1.0, start, h, i % 6)
+        for (dest, cx) in [
+            ("8-bit sRGB", bitmap_context(5120, 3000).unwrap()),
+            ("16-bit float extended sRGB", deep_context(5120, 3000, true)),
+            ("16-bit int Display P3", deep_context(5120, 3000, false)),
+        ] {
+            eprintln!("{dest}:");
+            let (vw, vh, scale) = (2560.0, 1500.0, 2.0);
+            let c = Some(&*cx);
+            CGContext::translate_ctm(c, 0.0, 3000.0);
+            CGContext::scale_ctm(c, scale, -scale);
+            let base = CGContext::ctm(c);
+            let colors: Vec<_> = [0x4f9dff, 0xff6b6b, 0xffd166, 0x06d6a0, 0xc77dff, 0xff9f1c]
+                .iter()
+                .map(|&rgb: &u32| {
+                    let ch = |s: u32| ((rgb >> s) & 0xff) as f64 / 255.0;
+                    (
+                        (rgb << 8) | 0xff,
+                        CGColor::new_srgb(ch(16), ch(8), ch(0), 1.0),
+                    )
                 })
                 .collect();
-            let frame = |f: usize, shadows: &dyn Fn(&CGPath, usize, f64, f64, f64)| {
-                CGContext::clear_rect(c, CGRect::new(CGPoint::ZERO, CGSize::new(vw, vh)));
-                for &(x, start, h, color) in &notes {
-                    // Falling 1.37 points a frame, wrapping.
-                    let y = (start + f as f64 * 1.37) % 1900.0 - 200.0;
-                    let path = round_rect(x, y, 22.5, h, 4.0);
-                    shadows(&path, color, x, y, h);
-                    CGContext::set_fill_color_with_color(c, Some(&colors[color].1));
-                    CGContext::add_path(c, Some(&path));
-                    CGContext::fill_path(c);
-                }
-            };
-            let run = |label: &str,
-                       frames: usize,
-                       shadows: &dyn Fn(&CGPath, usize, f64, f64, f64)| {
-                for f in 0..20 {
-                    frame(f, shadows);
-                }
-                // The thread's CPU time: other processes' load counts less.
-                let cpu = || {
-                    let mut t = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 0,
-                    };
-                    // SAFETY: a valid clock and a timespec to write.
-                    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-                    t.tv_sec as f64 * 1e6 + t.tv_nsec as f64 / 1e3
-                };
-                let mut times: Vec<f64> = (20..20 + frames)
-                    .map(|f| {
-                        let start = cpu();
-                        frame(f, shadows);
-                        cpu() - start
+            for n in [40usize, 160] {
+                // Key, start, height (points) and color of each note.
+                let notes: Vec<(f64, f64, f64, usize)> = (0..n)
+                    .map(|i| {
+                        let key = ((i * 37) % 52) as f64;
+                        let start = ((i * 7919) % 1700) as f64 - 200.0;
+                        let h = 30.0 + ((i * 104729) % 171) as f64;
+                        (key * vw / 52.0 + 1.0, start, h, i % 6)
                     })
                     .collect();
-                times.sort_by(f64::total_cmp);
-                let (count, pixels) = with_cache(|c| (c.exact.len(), c.exact_pixels));
-                eprintln!(
-                    "n {n:3} {label:34} {:8.0} us (p10 {:.0}, p90 {:.0}; {count} exact, {pixels} px)",
-                    times[frames / 2],
-                    times[frames / 10],
-                    times[frames * 9 / 10]
-                );
-            };
-            let cached = |path: &CGPath, color: usize, _: f64, _: f64, _: f64| {
-                let (rgba, cg) = &colors[color];
-                CGContext::save_g_state(c);
-                let drawn = fill_shadow(
-                    &cx,
-                    path,
-                    base,
-                    false,
-                    *rgba,
-                    cg,
-                    255,
-                    16.0 * scale,
-                    CGSize::new(0.0, 0.0),
-                );
-                if !drawn {
-                    CGContext::set_shadow_with_color(
-                        c,
-                        CGSize::new(0.0, 0.0),
+                let frame = |f: usize, shadows: &dyn Fn(&CGPath, usize, f64, f64, f64)| {
+                    CGContext::clear_rect(c, CGRect::new(CGPoint::ZERO, CGSize::new(vw, vh)));
+                    for &(x, start, h, color) in &notes {
+                        // Falling 1.37 points a frame, wrapping.
+                        let y = (start + f as f64 * 1.37) % 1900.0 - 200.0;
+                        let path = round_rect(x, y, 22.5, h, 4.0);
+                        shadows(&path, color, x, y, h);
+                        CGContext::set_fill_color_with_color(c, Some(&colors[color].1));
+                        CGContext::add_path(c, Some(&path));
+                        CGContext::fill_path(c);
+                    }
+                };
+                let run =
+                    |label: &str,
+                     frames: usize,
+                     shadows: &dyn Fn(&CGPath, usize, f64, f64, f64)| {
+                        for f in 0..20 {
+                            frame(f, shadows);
+                        }
+                        // The thread's CPU time: other processes' load counts less.
+                        let cpu = || {
+                            let mut t = libc::timespec {
+                                tv_sec: 0,
+                                tv_nsec: 0,
+                            };
+                            // SAFETY: a valid clock and a timespec to write.
+                            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+                            t.tv_sec as f64 * 1e6 + t.tv_nsec as f64 / 1e3
+                        };
+                        let mut times: Vec<f64> = (20..20 + frames)
+                            .map(|f| {
+                                let start = cpu();
+                                frame(f, shadows);
+                                cpu() - start
+                            })
+                            .collect();
+                        times.sort_by(f64::total_cmp);
+                        let (count, pixels) = with_cache(|c| (c.exact.len(), c.exact_pixels));
+                        eprintln!(
+                            "n {n:3} {label:34} {:8.0} us (p10 {:.0}, p90 {:.0}; {count} exact, {pixels} px)",
+                            times[frames / 2],
+                            times[frames / 10],
+                            times[frames * 9 / 10]
+                        );
+                    };
+                let cached = |path: &CGPath, color: usize, _: f64, _: f64, _: f64| {
+                    let (_, cg) = &colors[color];
+                    CGContext::save_g_state(c);
+                    let drawn = fill_shadow(
+                        &cx,
+                        path,
+                        base,
+                        false,
+                        cg,
+                        255,
                         16.0 * scale,
-                        Some(cg),
+                        CGSize::new(0.0, 0.0),
                     );
-                    CGContext::set_fill_color_with_color(c, Some(cg));
-                    CGContext::add_path(c, Some(path));
-                    CGContext::fill_path(c);
+                    if !drawn {
+                        CGContext::set_shadow_with_color(
+                            c,
+                            CGSize::new(0.0, 0.0),
+                            16.0 * scale,
+                            Some(cg),
+                        );
+                        CGContext::set_fill_color_with_color(c, Some(cg));
+                        CGContext::add_path(c, Some(path));
+                        CGContext::fill_path(c);
+                    }
+                    CGContext::restore_g_state(c);
+                };
+                run("no shadow", 120, &|_, _, _, _, _| {});
+                // The floor: each note's exact shadow image made beforehand,
+                // drawn once at whole pixels.
+                let images: Vec<_> = notes
+                    .iter()
+                    .map(|&(_, _, h, _)| shadow_image(45.0, h * scale, 16.0 * scale))
+                    .collect();
+                let m = margin(16.0 * scale);
+                run("floor: one premade image a note", 120, &|_, _, x, y, h| {
+                    let i = notes.iter().position(|n| n.0 == x && n.2 == h).unwrap();
+                    let img = &images[i];
+                    CGContext::save_g_state(c);
+                    CGContext::concat_ctm(c, invert(base).unwrap());
+                    let at = CGPoint::new(
+                        (x * scale).floor() - m,
+                        (3000.0 - (y + h) * scale).floor() - m,
+                    );
+                    let size = CGSize::new(
+                        CGImage::width(Some(img)) as f64,
+                        CGImage::height(Some(img)) as f64,
+                    );
+                    CGContext::draw_image(c, CGRect::new(at, size), Some(img));
+                    CGContext::restore_g_state(c);
+                });
+                set_enabled(true);
+                set_strategy(false, false);
+                run("(a) exact shapes (main)", 300, &cached);
+                set_strategy(true, false);
+                run("(b) bands, 3 slices", 120, &cached);
+                set_strategy(true, true);
+                run("(d) bands, exact-length images", 300, &cached);
+                // The glow turned off: frames without shadows sweep the images.
+                let off = Instant::now();
+                let mut f = 0;
+                while with_cache(|c| c.pixels + c.exact_pixels) > 0 && off.elapsed() < 3 * IDLE {
+                    frame(f, &|_, _, _, _, _| {});
+                    sweep();
+                    f += 1;
                 }
-                CGContext::restore_g_state(c);
-            };
-            run("no shadow", 120, &|_, _, _, _, _| {});
-            // The floor: each note's exact shadow image made beforehand,
-            // drawn once at whole pixels.
-            let images: Vec<_> = notes
-                .iter()
-                .map(|&(_, _, h, _)| shadow_image(45.0, h * scale, 16.0 * scale))
-                .collect();
-            let m = margin(16.0 * scale);
-            run("floor: one premade image a note", 120, &|_, _, x, y, h| {
-                let i = notes.iter().position(|n| n.0 == x && n.2 == h).unwrap();
-                let img = &images[i];
-                CGContext::save_g_state(c);
-                CGContext::concat_ctm(c, invert(base).unwrap());
-                let at = CGPoint::new(
-                    (x * scale).floor() - m,
-                    (3000.0 - (y + h) * scale).floor() - m,
+                eprintln!(
+                    "n {n:3} images gone {:.2} s after the glow",
+                    off.elapsed().as_secs_f64()
                 );
-                let size = CGSize::new(
-                    CGImage::width(Some(img)) as f64,
-                    CGImage::height(Some(img)) as f64,
-                );
-                CGContext::draw_image(c, CGRect::new(at, size), Some(img));
-                CGContext::restore_g_state(c);
-            });
-            set_enabled(true);
-            set_strategy(false, false);
-            run("(a) exact shapes (main)", 600, &cached);
-            set_strategy(true, false);
-            run("(b) bands, 3 slices", 120, &cached);
-            set_strategy(true, true);
-            run("(d) bands, exact-length images", 600, &cached);
-            set_strategy(false, false);
-            run("(a) exact shapes, again", 600, &cached);
-            set_strategy(true, true);
-            run("(d) exact-length images, again", 600, &cached);
-            // The glow turned off: frames without shadows sweep the images.
-            let off = Instant::now();
-            let mut f = 0;
-            while with_cache(|c| c.pixels + c.exact_pixels) > 0 && off.elapsed() < 3 * IDLE {
-                frame(f, &|_, _, _, _, _| {});
-                sweep();
-                f += 1;
+                set_enabled(false);
+                run("Core Graphics blur", 20, &cached);
+                set_enabled(true);
             }
-            eprintln!(
-                "n {n:3} images gone {:.2} s after the glow",
-                off.elapsed().as_secs_f64()
-            );
-            set_enabled(false);
-            run("Core Graphics blur", 20, &cached);
-            set_enabled(true);
         }
+    }
+
+    #[test]
+    fn translucent_shapes_cast_lighter_shadows() {
+        let _counting = lock(&COUNTING);
+        set_enabled(true);
+        let path = round_rect(60.3, 50.6, 63.0, 151.2, 8.0);
+        for alpha in [128, 40] {
+            let blurred = render_with(&path, 10.0, CGSize::new(0.0, 0.0), false, alpha);
+            let cached = render_with(&path, 10.0, CGSize::new(0.0, 0.0), true, alpha);
+            let worst = blurred
+                .iter()
+                .zip(&cached)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(worst <= 8, "alpha {alpha}: worst {worst}");
+        }
+        // One image for every alpha and color.
+        with_cache(|c| assert_eq!(c.entries.len(), 1));
     }
 
     #[test]
@@ -1582,7 +1715,6 @@ mod tests {
                             p,
                             base,
                             false,
-                            0x4f9dffff,
                             &color,
                             255,
                             32.0,
@@ -1617,7 +1749,6 @@ mod tests {
                 p,
                 base,
                 false,
-                0x4f9dffff,
                 &color,
                 255,
                 32.0,
@@ -1644,16 +1775,250 @@ mod tests {
                 )
             })
             .collect();
-        let start = Instant::now();
-        for _ in 0..100 {
-            for p in &paths {
-                std::hint::black_box(shape(&mut scratch, p, 32.0));
+        for (label, bands) in [("without bands", false), ("with bands", true)] {
+            STRATEGY.set((bands, true));
+            for _ in 0..10 {
+                for p in &paths {
+                    std::hint::black_box(shape(&mut scratch, p, 32.0));
+                }
+            }
+            let start = Instant::now();
+            for _ in 0..1000 {
+                for p in &paths {
+                    std::hint::black_box(shape(&mut scratch, p, 32.0));
+                }
+            }
+            eprintln!(
+                "{label:14} {:.3} us a shape",
+                start.elapsed().as_secs_f64() * 1e6 / 160000.0
+            );
+        }
+        STRATEGY.set((true, true));
+    }
+
+    /// A context like Core Animation's backing stores: 16-bit components,
+    /// half floats in extended sRGB or integers in Display P3.
+    fn deep_context(w: usize, h: usize, float: bool) -> CFRetained<CGContext> {
+        // SAFETY: extern statics Core Graphics defines.
+        let name = unsafe {
+            if float {
+                objc2_core_graphics::kCGColorSpaceExtendedSRGB
+            } else {
+                objc2_core_graphics::kCGColorSpaceDisplayP3
+            }
+        };
+        let space = objc2_core_graphics::CGColorSpace::with_name(Some(name)).unwrap();
+        let info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+            | objc2_core_graphics::CGImageByteOrderInfo::Order16Little.0
+            | if float {
+                objc2_core_graphics::CGImageComponentInfo::Float.0
+            } else {
+                0
+            };
+        // SAFETY: Core Graphics allocates the bitmap; 16 bits a component,
+        // 8 bytes a pixel.
+        unsafe {
+            objc2_core_graphics::CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w,
+                h,
+                16,
+                w * 8,
+                Some(&space),
+                info,
+            )
+        }
+        .unwrap()
+    }
+
+    /// `image`'s alpha as an image mask.
+    fn alpha_mask(image: &CGImage) -> CFRetained<CGImage> {
+        let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+        let cx = bitmap_context(w, h).unwrap();
+        CGContext::draw_image(
+            Some(&cx),
+            CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+            Some(image),
+        );
+        // SAFETY: the context's w × h 32-bit pixels.
+        let px = unsafe {
+            std::slice::from_raw_parts(CGBitmapContextGetData(Some(&cx)) as *const u8, w * h * 4)
+        };
+        let alpha: Vec<u8> = px.chunks(4).map(|p| p[3]).collect();
+        mask(CFData::from_bytes(&alpha), w, h).unwrap()
+    }
+
+    /// Drawing 160 notes' shadow images into destinations of each depth,
+    /// as colored images and as masks: µs a frame.
+    ///
+    /// `cargo test -p nsh-platform-apple --release --lib -- --ignored dest_cost --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn dest_cost() {
+        let blur = 32.0;
+        let heights: Vec<f64> = (0..160)
+            .map(|i| 60.0 + ((i * 104729) % 342) as f64)
+            .collect();
+        let images: Vec<_> = heights
+            .iter()
+            .map(|&h| shadow_image(45.0, h, blur))
+            .collect();
+        let masks: Vec<_> = images.iter().map(|i| alpha_mask(i)).collect();
+        let color = CGColor::new_srgb(0.3, 0.6, 1.0, 1.0);
+        // Alpha-only bitmap images.
+        let alphas: Vec<_> = images
+            .iter()
+            .map(|img| {
+                let (w, h) = (CGImage::width(Some(img)), CGImage::height(Some(img)));
+                // SAFETY: Core Graphics allocates; 8-bit alpha only.
+                let b = unsafe {
+                    objc2_core_graphics::CGBitmapContextCreate(
+                        std::ptr::null_mut(),
+                        w,
+                        h,
+                        8,
+                        w,
+                        None,
+                        objc2_core_graphics::CGImageAlphaInfo::Only.0,
+                    )
+                }
+                .unwrap();
+                CGContext::draw_image(
+                    Some(&b),
+                    CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+                    Some(img),
+                );
+                CGBitmapContextCreateImage(Some(&b)).unwrap()
+            })
+            .collect();
+        for (label, cx, kind) in [
+            ("8-bit sRGB", bitmap_context(5120, 3000).unwrap(), 0),
+            (
+                "16-bit float extended sRGB",
+                deep_context(5120, 3000, true),
+                1,
+            ),
+            ("16-bit int Display P3", deep_context(5120, 3000, false), 2),
+        ] {
+            let c = Some(&*cx);
+            // The colored images made in the destination's own format.
+            let native: Vec<_> = images
+                .iter()
+                .map(|img| {
+                    let (w, h) = (CGImage::width(Some(img)), CGImage::height(Some(img)));
+                    let b = match kind {
+                        0 => bitmap_context(w, h).unwrap(),
+                        1 => deep_context(w, h, true),
+                        _ => deep_context(w, h, false),
+                    };
+                    CGContext::draw_image(
+                        Some(&b),
+                        CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+                        Some(img),
+                    );
+                    CGBitmapContextCreateImage(Some(&b)).unwrap()
+                })
+                .collect();
+            for n in [40usize, 160] {
+                let time = |what: &str, list: &[CFRetained<CGImage>]| {
+                    let frame = |f: usize| {
+                        CGContext::set_fill_color_with_color(c, Some(&color));
+                        for (i, img) in list[..n].iter().enumerate() {
+                            let x = ((i * 131) % 50) as f64 * 100.0;
+                            let y = ((i * 997 + f * 3) % 2400) as f64;
+                            let size = CGSize::new(
+                                CGImage::width(Some(img)) as f64,
+                                CGImage::height(Some(img)) as f64,
+                            );
+                            CGContext::draw_image(
+                                c,
+                                CGRect::new(CGPoint::new(x, y), size),
+                                Some(img),
+                            );
+                        }
+                    };
+                    for f in 0..5 {
+                        frame(f);
+                    }
+                    let mut times: Vec<f64> = (5..35)
+                        .map(|f| {
+                            let start = Instant::now();
+                            frame(f);
+                            start.elapsed().as_secs_f64() * 1e6
+                        })
+                        .collect();
+                    times.sort_by(f64::total_cmp);
+                    eprintln!("{label:28} n {n:3} {what:6} {:7.0} us", times[15]);
+                };
+                time("color", &images);
+                time("mask", &masks);
+                time("native", &native);
+                time("alpha", &alphas);
+                let frame = |f: usize| {
+                    CGContext::set_fill_color_with_color(c, Some(&color));
+                    for (i, m) in masks[..n].iter().enumerate() {
+                        let x = ((i * 131) % 50) as f64 * 100.0;
+                        let y = ((i * 997 + f * 3) % 2400) as f64;
+                        let r = CGRect::new(
+                            CGPoint::new(x, y),
+                            CGSize::new(
+                                CGImage::width(Some(m)) as f64,
+                                CGImage::height(Some(m)) as f64,
+                            ),
+                        );
+                        CGContext::save_g_state(c);
+                        CGContext::clip_to_mask(c, r, Some(m));
+                        CGContext::fill_rect(c, r);
+                        CGContext::restore_g_state(c);
+                    }
+                };
+                frame(0);
+                let start = Instant::now();
+                for f in 1..31 {
+                    frame(f);
+                }
+                eprintln!(
+                    "{label:28} n {n:3} clip   {:7.0} us (mean)",
+                    start.elapsed().as_secs_f64() * 1e6 / 30.0
+                );
+                let layers: Vec<_> = images[..n]
+                    .iter()
+                    .map(|img| {
+                        let size = CGSize::new(
+                            CGImage::width(Some(img)) as f64,
+                            CGImage::height(Some(img)) as f64,
+                        );
+                        // SAFETY: no auxiliary info.
+                        let layer =
+                            unsafe { objc2_core_graphics::CGLayer::with_context(c, size, None) }
+                                .unwrap();
+                        let lc = objc2_core_graphics::CGLayer::context(Some(&layer));
+                        CGContext::draw_image(
+                            lc.as_deref(),
+                            CGRect::new(CGPoint::ZERO, size),
+                            Some(img),
+                        );
+                        layer
+                    })
+                    .collect();
+                let frame = |f: usize| {
+                    for (i, l) in layers.iter().enumerate() {
+                        let x = ((i * 131) % 50) as f64 * 100.0;
+                        let y = ((i * 997 + f * 3) % 2400) as f64;
+                        CGContext::draw_layer_at_point(c, CGPoint::new(x, y), Some(l));
+                    }
+                };
+                frame(0);
+                let start = Instant::now();
+                for f in 1..31 {
+                    frame(f);
+                }
+                eprintln!(
+                    "{label:28} n {n:3} layer  {:7.0} us (mean)",
+                    start.elapsed().as_secs_f64() * 1e6 / 30.0
+                );
             }
         }
-        eprintln!(
-            "{:.2} us a shape",
-            start.elapsed().as_secs_f64() * 1e6 / 16000.0
-        );
     }
 
     /// A note's shadow alone, `w` × `h` px, blurred by Core Graphics.
@@ -1847,14 +2212,32 @@ mod tests {
 
     /// `path`'s fill with a shadow, by Core Graphics or from the cache.
     fn render(path: &CGPath, blur: f64, offset: CGSize, cached: bool) -> Vec<u8> {
+        render_with(path, blur, offset, cached, 255)
+    }
+
+    /// [`render`] with a shape of alpha `shape_alpha`.
+    fn render_with(
+        path: &CGPath,
+        blur: f64,
+        offset: CGSize,
+        cached: bool,
+        shape_alpha: u8,
+    ) -> Vec<u8> {
         let cx = bitmap_context(W, H).unwrap();
         let c = Some(&*cx);
-        let color = CGColor::new_srgb(0.2, 0.6, 0.9, 1.0);
+        let color = CGColor::new_srgb(0.2, 0.6, 0.9, shape_alpha as f64 / 255.0);
         let shadow = CGColor::new_srgb(1.0, 0.4, 0.1, 0.9);
         CGContext::save_g_state(c);
         let drawn = cached
             && fill_shadow(
-                &cx, path, IDENTITY, false, 0xff661ae6, &shadow, 255, blur, offset,
+                &cx,
+                path,
+                IDENTITY,
+                false,
+                &shadow,
+                shape_alpha,
+                blur,
+                offset,
             );
         assert_eq!(drawn, cached);
         if !cached {
