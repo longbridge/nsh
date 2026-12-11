@@ -16,6 +16,7 @@ import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 function App() {
   const sidebar = signal(150);
   const reported = signal("none");
+  const doubleClicks = signal("");
   const aside = signal(false);
   const locked = signal(false);
   const width = signal(400);
@@ -30,6 +31,7 @@ function App() {
           handleStyle={{ backgroundColor: "#ff0000" }}
           handleAccessibilityLabel="Resize"
           renderHandle={handle => <Text>{`Grip ${handle.index} ${handle.axis} ${handle.state}`}</Text>}
+          onHandleDoubleClick={({ index }) => doubleClicks.update(log => log + index)}
           onResize={({ sizes }) => reported.set(sizes.map(Math.round).join(", "))}
         >
           <ResizablePanel
@@ -55,6 +57,7 @@ function App() {
           <ResizablePanel testID="bottom" />
         </ResizablePanelGroup>
       </View>
+      <Text>{`Double clicks [${doubleClicks()}]`}</Text>
       <Text>{`Reported: ${reported()}`}</Text>
       <Text>{`Sidebar: ${sidebar()}`}</Text>
       <View testID="aside-toggle" onPress={() => aside.set(!aside())} style={{ height: 20 }} />

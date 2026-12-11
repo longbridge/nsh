@@ -76,6 +76,10 @@ pub enum ResizablePanelGroupEvent {
     /// its last applied sizes, so the app retains the user's preference.
     #[args(sizes)]
     Resize(Vec<Points>),
+    /// The handle after the visible panel at this zero-based index was
+    /// double-clicked. The app decides whether to change the layout.
+    #[args(index)]
+    HandleDoubleClick(u32),
 }
 
 /// Panels in a row (or a column) that the user resizes by dragging the
@@ -194,6 +198,13 @@ pub fn ResizablePanelGroup(
                     Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
                     Drag::Move(by) => dragged.edit(|m| m.drag(by)),
                     Drag::End(_) => report(dragged.edit(Model::end_drag)),
+                })
+                // Listening for a click must preserve the band's existing Tab order.
+                .when(!terminal, |v| v.focusable(false))
+                .on_press(move |press: &PressEvent| {
+                    if press.clicks == 2 && !props.disabled.get_untracked() {
+                        cx.emit(ResizablePanelGroupEvent::HandleDoubleClick(index as u32));
+                    }
                 })
                 .optional_label(props.handle_accessibility_label)
                 // Screen readers adjust it a step at a time, and read the

@@ -152,6 +152,7 @@ fn workspace() -> impl IntoElement {
 
 | 事件 | Rust | 说明 |
 |---|---|---|
+| `onHandleDoubleClick`（`ResizablePanelGroup`） | `.on_handle_double_click(\|index: &u32\| ..)` | 双击启用的手柄时，报告手柄前一个可见面板的序号，从 0 开始。应用可以据此恢复布局。 |
 | `onResize`（`ResizablePanelGroup`） | `.on_resize(\|sizes: &Vec<Points>\| ..)` | 一次拖动结束并移动了手柄，或屏幕阅读器调整了手柄：`sizes` 按布局顺序（从左到右、从上到下）给出每个可见面板的尺寸。 |
 | `onResize`（`ResizablePanel`） | `.on_resize(\|size: &Points\| ..)` | 一次拖动结束并改变了这个面板的尺寸：`size` 是新的尺寸，作为它的 `size` 传回。 |
 

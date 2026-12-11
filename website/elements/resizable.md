@@ -175,6 +175,7 @@ the whole drag, wherever the pointer goes.
 
 | Event | Rust | Description |
 |---|---|---|
+| `onHandleDoubleClick` (`ResizablePanelGroup`) | `.on_handle_double_click(\|index: &u32\| ..)` | A double-click on an enabled handle reports the zero-based index of the visible panel before it. The app can use it to restore its preferred layout. |
 | `onResize` (`ResizablePanelGroup`) | `.on_resize(\|sizes: &Vec<Points>\| ..)` | A drag ended and moved a handle, or a screen reader adjusted one: `sizes`, every visible panel's size, in the order they are laid out (left to right, top to bottom). |
 | `onResize` (`ResizablePanel`) | `.on_resize(\|size: &Points\| ..)` | A drag ended and changed this panel's size: `size`, the new one, to pass back as its `size`. |
 

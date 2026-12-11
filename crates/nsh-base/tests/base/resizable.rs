@@ -37,6 +37,7 @@ fn content(width: Signal<f32>, axis: Axis) -> View {
 fn Columns() -> impl IntoElement {
     let widths = [signal(0.0_f32), signal(0.0), signal(0.0)];
     let reported = signal(String::from("none"));
+    let double_click = signal(None);
     let sidebar = signal(String::from("none"));
     let third = signal(false);
     let [a, b, c] = widths;
@@ -45,6 +46,7 @@ fn Columns() -> impl IntoElement {
             view().w(px(400.0)).h(px(100.0)).child(
                 h_resizable()
                     .handle_class("w-px")
+                    .on_handle_double_click(move |index: &u32| double_click.set(Some(*index)))
                     .on_resize(move |sizes: &Vec<Points>| reported.set(shown(sizes)))
                     .child(
                         resizable_panel()
@@ -64,6 +66,9 @@ fn Columns() -> impl IntoElement {
         )
         .child(text(move || {
             format!("Widths {} {} {}", a.get(), b.get(), c.get())
+        }))
+        .child(text(move || {
+            format!("Double click {:?}", double_click.get())
         }))
         .child(text(move || format!("Reported {}", reported.get())))
         .child(text(move || format!("Sidebar {}", sidebar.get())))
@@ -152,6 +157,20 @@ fn a_panel_shown_takes_its_space_from_the_others_and_gives_it_back() {
     // Its space goes back to the middle.
     app.wait_for("Widths 150 249 0").unwrap();
     assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+}
+
+#[test]
+fn a_double_click_reports_the_visible_boundary_without_resizing() {
+    let mut app = start::<Columns>();
+    app.wait_for("Widths 150 249 0").unwrap();
+    app.press("id:third").unwrap();
+    app.wait_for("Widths 150 148 100").unwrap();
+    let second = "role:adjustable >> nth=1";
+    app.press(second).unwrap();
+    app.wait_for("Double click None").unwrap();
+    app.press(second).unwrap();
+    app.wait_for("Double click Some(1)").unwrap();
+    app.wait_for("Reported none").unwrap();
 }
 
 #[test]

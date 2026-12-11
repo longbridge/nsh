@@ -4462,6 +4462,12 @@ prop label:Resize role adjustable
 frame label:Resize 146 0 9 100
 style parent:parent:parent:text:"Grip 0 horizontal idle" backgroundColor #ff0000ff
 style parent:parent:parent:text:"Grip 0 horizontal idle" opacity 0.5
+tap label:Resize
+expect Double clicks []
+tap label:Resize
+expect Double clicks [0]
+tap label:Resize
+expect Double clicks [0]
 # A drag moves the boundary with the finger; nothing is reported until
 # it ends, then the group's sizes and the sidebar's, which the app
 # passes back.
@@ -4520,6 +4526,9 @@ absent Grip 1 horizontal idle
 expect Reported: 120, 279
 # `disabled`: a drag does nothing.
 tap id:lock
+tap label:Resize
+tap label:Resize
+expect Double clicks [0]
 touch start label:Resize 4 50
 touch move 54 50
 touch end
