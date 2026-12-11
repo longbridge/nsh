@@ -1243,6 +1243,11 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     .map(|f| f.ident.clone().expect("named"))
                     .collect();
                 let keys: Vec<_> = idents.iter().map(|i| camel(&i.to_string())).collect();
+                // Bound under names of their own: a field may be called
+                // `host`, `owned` or `object`, as the arm's locals are.
+                let vars: Vec<_> = (0..idents.len())
+                    .map(|i| syn::Ident::new(&format!("a{i}"), Span::call_site()))
+                    .collect();
                 let tys: Vec<_> = f.named.iter().map(|f| &f.ty).collect();
                 let arg = decl(&arg);
                 specs.push(quote! {
@@ -1262,10 +1267,10 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 name_arms.push(quote!(Self::#ident { .. } => #js));
                 data_arms.push(quote! {
-                    Self::#ident { #(#idents),* } => {
+                    Self::#ident { #(#idents: #vars),* } => {
                         let owned = #ui::JsOwned::new(host, host.new_object()?);
                         let object = owned.get().raw();
-                        #(host.set_field(object, #keys, #ui::JsValue::to_js(#idents, host)?.into_raw())?;)*
+                        #(host.set_field(object, #keys, #ui::JsValue::to_js(#vars, host)?.into_raw())?;)*
                         ::core::result::Result::Ok(owned)
                     }
                 });
