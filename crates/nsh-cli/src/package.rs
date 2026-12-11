@@ -377,6 +377,15 @@ pub(crate) fn executable_name(name: &str) -> String {
     }
 }
 
+/// Whether `text` is one component of a path, as the name of a file or
+/// directory to create: not empty, `.` or `..`, and no separator of either
+/// system or control character.
+fn is_file_name(text: &str) -> bool {
+    !matches!(text, "" | "." | "..")
+        && !text.contains(['/', '\\'])
+        && !text.chars().any(char::is_control)
+}
+
 /// The directory of the app's `nsh.json`.
 pub(crate) fn config_dir(entry: &Path) -> PathBuf {
     nsh_bundler::app_dir::config_dir_of(entry)
@@ -1186,6 +1195,18 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     {
         ignored.push(format!("application: {e}"));
         config.application = None;
+    }
+    // Both name the package's files (`<name>.app`, `<id>.desktop`) and the
+    // directory a package replaces, so neither may reach out of it.
+    for (key, value) in [("name", &mut config.name), ("id", &mut config.id)] {
+        if let Some(text) = value.as_deref()
+            && !is_file_name(text)
+        {
+            ignored.push(format!(
+                "{key}: `{text}` is part of the packages' file names, so it is not empty, `.` or `..` and has no `/`, `\\` or control character"
+            ));
+            *value = None;
+        }
     }
     // The runner resolves it again on the user's machine, with their home.
     if let Some(dir) = &config.data_dir
@@ -5719,6 +5740,34 @@ mod tests {
             let id = name_and_id(Path::new(dir), &config).1;
             assert_eq!(id, "com.example.app", "{dir}");
         }
+    }
+
+    /// `name` and `id` name the package's files and the directory a package
+    /// replaces: one that is no file name is left out, as any value
+    /// `nsh.json` cannot use, and the name and id the app has without them
+    /// apply.
+    #[test]
+    fn a_name_or_id_that_is_no_file_name_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("nsh-file-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let read = |name: &str, id: &str| {
+            fs::write(
+                dir.join("nsh.json"),
+                serde_json::json!({ "name": name, "id": id }).to_string(),
+            )
+            .unwrap();
+            read_config(&entry).unwrap()
+        };
+        for bad in ["", ".", "..", "A/B", "A\\B", "../out", "A\nB"] {
+            let config = read(bad, bad);
+            assert_eq!(config.name, None, "{bad:?}");
+            assert_eq!(config.id, None, "{bad:?}");
+        }
+        let config = read("AC DC: Live..", "com.acme.live");
+        assert_eq!(config.name.as_deref(), Some("AC DC: Live.."));
+        assert_eq!(config.id.as_deref(), Some("com.acme.live"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
