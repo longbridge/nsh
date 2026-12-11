@@ -2407,6 +2407,9 @@ pub const KEY_LINE: Points = Points(40.0);
 const KEY_PAGE: f32 = 0.875;
 /// Duration of keyboard scrolls (ms); repeats retarget the running one.
 const KEY_ANIMATION: f64 = 200.0;
+/// How many viewports away Home and End jump rather than animate
+/// ([`key_scroll`]).
+const KEY_JUMP_PAGES: f32 = 3.0;
 
 /// Where a scroll key moves along an axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2499,7 +2502,21 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
     };
     let to = key_target(moved, base, viewport, min, max);
     interrupt(host);
-    animate_along(host, to, KEY_ANIMATION, false, true);
+    // Home and End from far away jump: an animation would fly through
+    // content that is not made yet (culled views, estimated text), blank
+    // for each of its frames. The core makes what shows at the edge in
+    // the batch its report brings (`edge_pin.rs`).
+    let far = matches!(moved, KeyMove::Start | KeyMove::End)
+        && (to - base).abs() > KEY_JUMP_PAGES * viewport;
+    if far {
+        if let Some(to) = host.scroll(|s, _| s.pos().with(s.horizontal, to)) {
+            moved_to(host, to);
+            emit(host, EventKind::ScrollEnd);
+            report(host);
+        }
+    } else {
+        animate_along(host, to, KEY_ANIMATION, false, true);
+    }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
     // as the backends with a key scroll of their own report it.
@@ -3580,6 +3597,29 @@ mod tests {
         key_scroll(&host, KeyMove::Points(KEY_LINE), true);
         assert_eq!(host.state.borrow().goal(), 1000.0 - KEY_LINE.0);
         assert_eq!(*host.key_moves.borrow(), [KeyMove::Points(KEY_LINE)]);
+    }
+
+    #[test]
+    fn home_and_end_jump_from_far_and_animate_from_near() {
+        // Far: no frames fly through content not made yet.
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        let (y, phase_idle) = {
+            let s = host.state.borrow();
+            (s.y.0, !matches!(s.live.phase, Phase::Animate { .. }))
+        };
+        assert!(phase_idle);
+        assert!(y > 90_000.0, "{y}");
+        key_scroll(&host, KeyMove::Start, false);
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End, KeyMove::Start]);
+        // Near: it animates as any key scroll.
+        let host = TestHost::new(scroll_state((300.0, 1500.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
     }
 
     #[test]
