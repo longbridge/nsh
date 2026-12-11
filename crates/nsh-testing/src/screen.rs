@@ -2816,12 +2816,14 @@ impl Screen {
         }
     }
 
-    /// The center of canvas node `id` in the root; `None` for a view.
+    /// The center of canvas node `id` in the root, where it is drawn (the
+    /// transforms of its canvas and the views around it applied); `None`
+    /// for a view.
     pub(crate) fn canvas_node_center(&self, id: NodeId) -> Option<Point<Points>> {
         if !self.nodes.get(&id)?.canvas_node {
             return None;
         }
-        Some(self.bounds_in_root(id)?.center())
+        self.drawn_center(id)
     }
 
     /// The canvas containing the one node `selector` names, and its

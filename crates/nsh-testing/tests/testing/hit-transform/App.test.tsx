@@ -24,9 +24,15 @@ test("a press lands on a moved target where it is drawn", async () => {
   const app = await open("./App.tsx");
   // On its text, as a finger taps what it reads.
   await app.press("Shifted");
-  expect(app.shows("Pressed: shifted at 50 8.5")).toBe(true);
+  expect(app.shows("Pressed: shifted at 50 8.5 on the page at 60 508.5")).toBe(true);
   await app.press("Shifted", { position: { x: 10, y: 10 } });
-  expect(app.shows("Pressed: shifted at 10 10")).toBe(true);
+  expect(app.shows("Pressed: shifted at 10 10 on the page at 20 510")).toBe(true);
+});
+
+test("the mouse hovers a moved view where it is drawn", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.hover("Shifted");
+  expect(app.shows("Pressed: mouse at 50 8.5")).toBe(true);
 });
 
 test("a cover an animation moves covers what it is over now", async () => {

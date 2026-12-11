@@ -47,7 +47,10 @@ function App() {
       {/* A target moved away from where it is laid out, a view there. */}
       <View
         style={{ ...box(300, 500, 100, 40), transform: [{ translateX: -290 }] }}
-        onPress={(e) => pressed.set(`shifted at ${e.position.x} ${e.position.y}`)}
+        onPress={(e) =>
+          pressed.set(`shifted at ${e.position.x} ${e.position.y} on the page at ${e.pagePosition.x} ${e.pagePosition.y}`)
+        }
+        onMouseMove={(e) => pressed.set(`mouse at ${e.position.x} ${e.position.y}`)}
       >
         <Text>Shifted</Text>
       </View>

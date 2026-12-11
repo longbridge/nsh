@@ -704,14 +704,11 @@ impl Headless {
     }
 
     /// The mouse at `at` in the root, as view `id` hears it: where it is in
-    /// the view, no modifier keys and no button down.
+    /// the view (its transforms undone), no modifier keys and no button
+    /// down.
     fn mouse_at(&self, id: NodeId, at: Point<Points>) -> EventPayload {
-        let origin = self
-            .screen
-            .bounds_in_root(id)
-            .map_or(Point::default(), |b| b.origin);
         EventPayload::Mouse(nsh_core::MouseEvent::new(
-            point(at.x - origin.x, at.y - origin.y),
+            self.screen.local_point(id, at).unwrap_or_default(),
             at,
             self.held,
             None,
