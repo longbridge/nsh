@@ -745,7 +745,12 @@ fn normalize_event_path(path: &Path) -> PathBuf {
 }
 
 fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
-    path.components()
+    // Inside the app, the generated `.nsh` and installed `node_modules` are
+    // not its sources. The directories the app itself lives in are not
+    // judged: an app kept below one of that name still rebuilds.
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
         .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
         || in_nested_checkout(root, path)
         || ignored.iter().any(|dir| path.starts_with(dir))
@@ -1179,6 +1184,50 @@ mod tests {
             false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only `.nsh` and `node_modules` inside the app are left out, not those
+    /// in the path of the directory the app is kept in.
+    #[test]
+    fn an_app_below_a_nsh_or_node_modules_directory_still_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{DataChange, ModifyKind},
+        };
+
+        let saved = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+        let no_watch_files = std::collections::HashSet::new();
+        for kept_in in [".nsh", "node_modules"] {
+            let kept = std::env::temp_dir().join(format!(
+                "nsh-kept-below-{}-{}",
+                std::process::id(),
+                kept_in.trim_start_matches('.')
+            ));
+            let app = kept.join(kept_in).join("app");
+            std::fs::create_dir_all(&app).unwrap();
+            let app = dunce::canonicalize(&app).unwrap();
+            let rebuilds = |path: std::path::PathBuf| {
+                super::should_rebuild(
+                    &saved(path),
+                    &app,
+                    &app,
+                    &no_ignored,
+                    &no_watch_files,
+                    false,
+                )
+            };
+            assert!(rebuilds(app.join("App.tsx")), "{kept_in}");
+            assert!(rebuilds(app.join("src/view.tsx")), "{kept_in}");
+            assert!(!rebuilds(app.join(".nsh/types/index.ts")), "{kept_in}");
+            assert!(
+                !rebuilds(app.join("node_modules/pkg/index.js")),
+                "{kept_in}"
+            );
+            std::fs::remove_dir_all(&kept).unwrap();
+        }
     }
 
     #[test]
