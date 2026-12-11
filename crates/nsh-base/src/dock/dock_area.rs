@@ -582,6 +582,12 @@ pub(crate) fn area_view(a: AreaCx) -> View {
     watch_measure(
         move || me.node(),
         move |m: &Measurement, root: Size<Points>| {
+            // A terminal sizes the area by its content (a row or two), not
+            // its parent: the drawers keep the window's edges there, or the
+            // sheet would sit above the area's top, off the screen.
+            if crate::terminal::is_terminal() {
+                return;
+            }
             a.insets.set(Edges {
                 top: m.page.y,
                 right: root.width - (m.page.x + m.frame.size.width),

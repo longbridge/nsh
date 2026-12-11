@@ -182,7 +182,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 17);
+    assert_eq!(results.len(), 18);
 }
 
 #[test]
@@ -873,6 +873,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 }
 
 mod drag;
+mod scrollbar;
 
 /// #5306: a child JS moves into a new view inside a `Button` leaves the
 /// button's own children.

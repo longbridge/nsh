@@ -79,17 +79,19 @@ const SHADER_MARK: &str = nsh_core::element::__private::SHADER_USE_MARKER;
 /// it (`web::app_split`), rather than published as side modules no page
 /// loads.
 ///
-/// - The `nsh_part_*` gates go when the app makes no component by name
-///   (every one stays when it does: a part is loaded when its first
-///   component is made, and which one that is is not known).
+/// - The `nsh_part_*` gates, and `app_parts` (the gates of the parts of
+///   the app's own UI sets it loads on demand), go when the app makes no
+///   component by name (every one stays when it does: a part is loaded
+///   when its first component is made, and which one that is is not
+///   known).
 /// - The shader gate goes when no code reachable from the other exports
 ///   (the part gates that stay among them) makes a shader view or a shader
 ///   transition.
 ///
 /// Empty when every gate stays or the runtime has none.
-pub(crate) fn unused_gates(wasm: &[u8]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Vec<String>> {
     let module = Module::parse(wasm)?;
-    let is_part = |e: &Export<'_>| e.name.starts_with(PART_GATE);
+    let is_part = |e: &Export<'_>| e.name.starts_with(PART_GATE) || app_parts.contains(&e.name);
     let is_gate = |e: &Export<'_>| is_part(e) || e.name == SHADER_GATE;
     if !module
         .exports
@@ -133,6 +135,81 @@ pub(crate) fn unused_gates(wasm: &[u8]) -> anyhow::Result<Vec<String>> {
         })
         .map(|e| e.name.to_owned())
         .collect())
+}
+
+/// What an element of a component made by type takes for its `make`, and
+/// what registering the component takes: one function per component.
+/// Found like [`BY_NAME_MARK`], and `nsh-core` tests its name too.
+const MAKE_MARK: &str = nsh_core::element::__private::MAKE_MARKER;
+
+/// Of `gates`, gates of parts of the app's own UI sets in `wasm` (a Rust
+/// app's linkable runtime), those whose component the code reachable from
+/// `main` (the exports its main module keeps) makes by type. That code is
+/// in the main module either way, so the gate stays there too: the
+/// component is registered before the app starts, as it is when its set
+/// is linked whole. The others are components the app makes only by name,
+/// or not at all, which `web::app_split` splits off or leaves out.
+///
+/// A part's component is the one whose `make` its gate reaches first: each
+/// path from the gate is followed up to the first `make` it meets (past it
+/// lie the component's view and the `make`s of what that shows), and not
+/// into code `main` reaches, which is not the part's. A gate that reaches
+/// no `make` stays where it was too ([`KeptParts::no_make`]).
+pub(crate) fn made_by_type(
+    wasm: &[u8],
+    main: &[&str],
+    gates: &[&str],
+) -> anyhow::Result<KeptParts> {
+    let mut kept = KeptParts::default();
+    if gates.is_empty() {
+        return Ok(kept);
+    }
+    let module = Module::parse(wasm)?;
+    let export = |name: &str| {
+        module
+            .exports
+            .iter()
+            .find(|e| e.kind == ExternalKind::Func && e.name == name)
+            .map(|e| e.index)
+    };
+    let roots: Vec<u32> = main.iter().filter_map(|name| export(name)).collect();
+    let live = module.mark_from(roots, Vec::new())?;
+    let mut is_make = vec![false; module.func_count()];
+    for &(func, name) in &module.func_names {
+        if name.contains(MAKE_MARK) {
+            is_make[func as usize] = true;
+        }
+    }
+    let body_relocs = module.body_relocs()?;
+    for &gate in gates {
+        let Some(start) = export(gate) else { continue };
+        let makes = module.first_reached(start, &body_relocs, &live, &is_make)?;
+        if makes.is_empty() {
+            kept.no_make.push(gate.to_owned());
+        } else if makes.iter().any(|&make| live.funcs[make as usize]) {
+            kept.by_type.push(gate.to_owned());
+        }
+    }
+    Ok(kept)
+}
+
+/// The gates of parts of an app's own UI sets that stay in its main
+/// module ([`made_by_type`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptParts {
+    /// Those whose component the main module makes by type.
+    pub(crate) by_type: Vec<String>,
+    /// Those whose gate reaches no component's `make` ([`MAKE_MARK`]),
+    /// which tells nothing about how the app makes it: a toolchain that
+    /// inlined or renamed `make_instance` would keep every part here.
+    pub(crate) no_make: Vec<String>,
+}
+
+impl KeptParts {
+    /// Whether `gate` stays in the main module.
+    pub(crate) fn contains(&self, gate: &str) -> bool {
+        self.by_type.iter().chain(&self.no_make).any(|g| g == gate)
+    }
 }
 
 /// The import modules of the functions wasm-bindgen replaces in the module
@@ -661,6 +738,67 @@ impl<'a> Module<'a> {
         Ok(live)
     }
 
+    /// The functions `stop` marks that `start` reaches first: each path,
+    /// through code and the data it refers to, ends at the first of them
+    /// it meets, and does not go on into the functions `main` has
+    /// ([`made_by_type`]).
+    fn first_reached(
+        &self,
+        start: u32,
+        body_relocs: &[Range<usize>],
+        main: &Live,
+        stop: &[bool],
+    ) -> anyhow::Result<Vec<u32>> {
+        let mut seen = vec![false; self.func_count()];
+        let mut seen_symbols = vec![false; self.symbols.len()];
+        let mut funcs = vec![start];
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut found = Vec::new();
+        loop {
+            let entries: Vec<RelocationEntry> = if let Some(func) = funcs.pop() {
+                if std::mem::replace(&mut seen[func as usize], true) {
+                    continue;
+                }
+                if stop[func as usize] {
+                    found.push(func);
+                    continue;
+                }
+                if func != start && main.funcs[func as usize] {
+                    continue;
+                }
+                let Some(defined) = func.checked_sub(self.imported_funcs) else {
+                    continue;
+                };
+                self.code_relocs[body_relocs[defined as usize].clone()].to_vec()
+            } else if let Some((start, end)) = ranges.pop() {
+                let lo = self.data_relocs.partition_point(|r| r.address < start);
+                let hi = self.data_relocs.partition_point(|r| r.address < end);
+                self.data_relocs[lo..hi].iter().map(|r| r.entry).collect()
+            } else {
+                break;
+            };
+            for entry in entries {
+                match entry.ty {
+                    RelocationType::FunctionIndexLeb
+                    | RelocationType::FunctionIndexI32
+                    | RelocationType::TableIndexSleb
+                    | RelocationType::TableIndexI32 => funcs.push(self.func_of(&entry)?),
+                    RelocationType::MemoryAddrLeb
+                    | RelocationType::MemoryAddrSleb
+                    | RelocationType::MemoryAddrI32 => {
+                        if let Some(Symbol::Data(data)) = self.symbols.get(entry.index as usize)
+                            && !std::mem::replace(&mut seen_symbols[entry.index as usize], true)
+                        {
+                            ranges.push((data.start, data.end));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// The ranges of the data segments no data symbol covers.
     fn uncovered(&self) -> Vec<(usize, u32, u32, bool)> {
         let mut covered: Vec<_> = self
@@ -820,6 +958,23 @@ pub(super) mod tests {
     }
 
     pub(in crate::web) fn module_exporting(gate: &str, entry: &str, callee: &str) -> Vec<u8> {
+        module_linking(gate, entry, callee, false, true)
+    }
+
+    /// [`module_exporting`], where the gate (function 0) takes the address
+    /// of function 2 in place of its own when `gate_reaches`, and the entry
+    /// (function 1) calls itself in place of function 2 unless
+    /// `entry_reaches`.
+    pub(in crate::web) fn module_linking(
+        gate: &str,
+        entry: &str,
+        callee: &str,
+        gate_reaches: bool,
+        entry_reaches: bool,
+    ) -> Vec<u8> {
+        // The symbol (function) and its table slot or index.
+        let (gate_takes, slot): (u8, i32) = if gate_reaches { (2, 2) } else { (0, 1) };
+        let entry_calls: u8 = if entry_reaches { 2 } else { 1 };
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -848,8 +1003,11 @@ pub(super) mod tests {
         let mut code_relocs = Vec::new();
         let mut code = vec![3];
         for ops in [
-            &[(0x41, 1, 0, 1), (0x41, 4, 4, 1024)][..],
-            &[(0x10, 0, 2, 2), (0x41, 4, 3, 1040)],
+            &[(0x41, 1, gate_takes, slot), (0x41, 4, 4, 1024)][..],
+            &[
+                (0x10, 0, entry_calls, i32::from(entry_calls)),
+                (0x41, 4, 3, 1040),
+            ],
             &[(0x41, 1, 2, 2)],
         ] {
             let mut bytes = vec![0];
@@ -965,7 +1123,7 @@ pub(super) mod tests {
     /// `wasm` split without its [`unused_gates`], as `web::app_split`
     /// leaves them out.
     fn pruned(wasm: &[u8]) -> Vec<u8> {
-        let unused = unused_gates(wasm).unwrap();
+        let unused = unused_gates(wasm, &[]).unwrap();
         assert!(!unused.is_empty());
         let exports = exports(wasm).unwrap();
         let keep: Vec<&str> = exports
@@ -979,7 +1137,7 @@ pub(super) mod tests {
     #[test]
     fn the_shader_gate_goes_when_nothing_shows_a_shader() {
         let wasm = module_named(SHADER_GATE, "nsh_core::shader::other");
-        assert_eq!(unused_gates(&wasm).unwrap(), [SHADER_GATE]);
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), [SHADER_GATE]);
         let pruned = pruned(&wasm);
         Validator::new().validate_all(&pruned).unwrap();
         let pruned = parts(&pruned);
@@ -991,13 +1149,13 @@ pub(super) mod tests {
     #[test]
     fn the_shader_gate_stays_when_the_app_shows_a_shader() {
         let wasm = module_named(SHADER_GATE, &format!("nsh_core::shader::{SHADER_MARK}"));
-        assert!(unused_gates(&wasm).unwrap().is_empty());
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
     }
 
     #[test]
     fn part_gates_go_when_nothing_makes_a_component_by_name() {
         let wasm = module_named("nsh_part_plot", "nsh_core::element::component::missing_x");
-        assert_eq!(unused_gates(&wasm).unwrap(), ["nsh_part_plot"]);
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), ["nsh_part_plot"]);
         let pruned = pruned(&wasm);
         Validator::new().validate_all(&pruned).unwrap();
         let pruned = parts(&pruned);
@@ -1018,12 +1176,57 @@ pub(super) mod tests {
             "nsh_part_plot",
             &format!("nsh_core::element::component::{BY_NAME_MARK}"),
         );
-        assert!(unused_gates(&wasm).unwrap().is_empty());
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+    }
+
+    /// The gate of a part of an app's own UI set, as `web::ui_set_part_gate`
+    /// names it.
+    const APP_PART: &str = "nsh_ui_set_app_ui__Editor";
+
+    #[test]
+    fn app_part_gates_go_with_nsh_base_parts_when_nothing_makes_a_component_by_name() {
+        let wasm = module_named(APP_PART, "nsh_core::element::component::missing_x");
+        // Not a part the app loads on demand: kept, as every other export.
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+        assert_eq!(unused_gates(&wasm, &[APP_PART]).unwrap(), [APP_PART]);
+        let wasm = module_named(
+            APP_PART,
+            &format!("nsh_core::element::component::{BY_NAME_MARK}"),
+        );
+        assert!(unused_gates(&wasm, &[APP_PART]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_app_part_is_made_by_type_when_the_main_module_reaches_its_make() {
+        let make = format!("nsh_core::element::component::{MAKE_MARK}::<app::Editor>");
+        // The gate takes the component's `make`, and so does the entry.
+        let wasm = module_linking(APP_PART, "a", &make, true, true);
+        Validator::new().validate_all(&wasm).unwrap();
+        let kept = made_by_type(&wasm, &["a"], &[APP_PART]).unwrap();
+        assert_eq!(kept.by_type, [APP_PART]);
+        assert!(kept.no_make.is_empty());
+        // Only the gate does: the app makes it by name, or not at all.
+        let wasm = module_linking(APP_PART, "a", &make, true, false);
+        assert_eq!(
+            made_by_type(&wasm, &["a"], &[APP_PART]).unwrap(),
+            KeptParts::default()
+        );
+        // A part the gate reaches no `make` of stays where it was, told
+        // apart from one made by type.
+        let wasm = module_linking(APP_PART, "a", "app::helper", true, false);
+        let kept = made_by_type(&wasm, &["a"], &[APP_PART]).unwrap();
+        assert!(kept.by_type.is_empty());
+        assert_eq!(kept.no_make, [APP_PART]);
+        assert!(kept.contains(APP_PART));
+        assert_eq!(
+            made_by_type(&wasm, &["a"], &[]).unwrap(),
+            KeptParts::default()
+        );
     }
 
     #[test]
     fn a_runtime_without_part_gates_is_left_alone() {
-        assert!(unused_gates(&module()).unwrap().is_empty());
+        assert!(unused_gates(&module(), &[]).unwrap().is_empty());
     }
 
     /// A runtime whose crates call JS through wasm-bindgen, as wasm-ld
