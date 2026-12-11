@@ -76,8 +76,10 @@ impl Appearance {
 /// (`focus-visible:`) by it, as browsers decide CSS's `:focus-visible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputModality {
-    /// A key press (not a modifier alone): Tab, an arrow, a shortcut,
-    /// typing, from a hardware keyboard.
+    /// A key press from a hardware keyboard that is not a modifier alone
+    /// nor held with Command, Control or Alt
+    /// ([`crate::keymap::Modifiers::holds_shortcut`]): Tab, an arrow,
+    /// Escape, typing (AltGr's characters too).
     Keyboard,
     /// A mouse button, a pen or a finger going down.
     Pointer,

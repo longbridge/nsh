@@ -164,8 +164,12 @@ impl Headless {
     /// finish before its release is reported. True ends a typed-ahead batch
     /// after that Back transition; the caller settles the remaining events.
     pub(super) fn send_key(&mut self, keys: &str) -> Result<bool, String> {
-        self.input_with(nsh_core::platform::InputModality::Keyboard);
         let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
+        // As the platforms do: a shortcut (held with Command, Control or
+        // Alt) is no keyboard input for `focus-visible:`.
+        if !stroke.modifiers.holds_shortcut() {
+            self.input_with(nsh_core::platform::InputModality::Keyboard);
+        }
         // A text input the newest modal over its window covers (the app
         // left the focus under a dialog where the platform does not move it
         // into the modal) edits nothing: the modal's window has the keys,
