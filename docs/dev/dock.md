@@ -239,7 +239,7 @@ panel where it was, and the app persists one layout.
 `nsh/base`'s `SplitView` (`crates/nsh-base/src/split_view.rs`, its module doc the long version) is two or three columns
 of the app's `NavStack`s: `sidebar`, an optional `content` and `detail` (slots), with `columnVisibility` (`automatic`,
 `all`, `doubleColumn`, `detailOnly`, SwiftUI's `NavigationSplitViewVisibility`), `onColumnVisibilityChange`, and
-optional `sidebarWidth` / `contentWidth` (`ColumnWidth`: a preferred `ideal` number or `{ min?, ideal?, max? }`,
+optional `sidebarWidth` / `contentWidth` (`SplitColumnWidth`: a preferred `ideal` number or `{ min?, ideal?, max? }`,
 normalized so non-positive/non-finite fields are unset, `min > max` shrinks `min` to `max`, and `ideal` clamps into
 `[min, max]`). The visibility value is controlled as `Sheet`'s `open` is: the component keeps its own without one, and
 a change the app does not take is shown again once the app has answered (`after_answer`), except under `automatic`,

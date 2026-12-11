@@ -178,7 +178,7 @@ impl ColumnVisibility {
 /// - When `ideal` falls outside `[min, max]`, it is clamped into `[min, max]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
-pub struct ColumnWidth {
+pub struct SplitColumnWidth {
     /// Minimum column width, in points.
     pub min: Option<Points>,
     /// Preferred (initial) column width, in points.
@@ -187,7 +187,7 @@ pub struct ColumnWidth {
     pub max: Option<Points>,
 }
 
-impl ColumnWidth {
+impl SplitColumnWidth {
     /// Unconstrained column width (keeps the platform's default).
     pub const fn new() -> Self {
         Self {
@@ -216,14 +216,14 @@ impl ColumnWidth {
     }
 
     /// Whether none of `min`, `ideal`, or `max` is set.
-    pub const fn is_empty(self) -> bool {
+    const fn is_empty(self) -> bool {
         self.min.is_none() && self.ideal.is_none() && self.max.is_none()
     }
 
     /// Normalizes out-of-range fields: drops non-positive or non-finite
     /// values, shrinks `min` to `max` when `min > max`, and clamps `ideal`
     /// into `[min, max]`.
-    pub fn normalized(self) -> Self {
+    fn normalized(self) -> Self {
         let valid = |w: Option<Points>| w.filter(|p| p.is_finite() && *p > Points::ZERO);
         let max = valid(self.max);
         let min = valid(self.min).map(|m| match max {
@@ -269,6 +269,27 @@ impl ColumnWidth {
         }
         JsonValue::Object(map)
     }
+
+    /// Decodes the iOS native split view prop written by `to_native_json`
+    /// (`null` or `{ min?, ideal?, max? }`) into a normalized width, so the
+    /// platform applies the same rules as every other one.
+    #[doc(hidden)]
+    pub fn from_native_json(value: Option<&JsonValue>) -> Self {
+        let Some(obj) = value.and_then(JsonValue::as_object) else {
+            return Self::default();
+        };
+        let field = |key: &str| {
+            obj.get(key)
+                .and_then(JsonValue::as_f64)
+                .map(|n| px(n as f32))
+        };
+        Self {
+            min: field("min"),
+            ideal: field("ideal"),
+            max: field("max"),
+        }
+        .normalized()
+    }
 }
 
 fn clamp_width(value: Points, min: Option<Points>, max: Option<Points>) -> Points {
@@ -282,23 +303,23 @@ fn clamp_width(value: Points, min: Option<Points>, max: Option<Points>) -> Point
     }
 }
 
-impl From<Points> for ColumnWidth {
+impl From<Points> for SplitColumnWidth {
     fn from(ideal: Points) -> Self {
         Self::new().ideal(ideal)
     }
 }
 
-impl From<Option<ColumnWidth>> for ColumnWidth {
-    fn from(width: Option<ColumnWidth>) -> Self {
+impl From<Option<SplitColumnWidth>> for SplitColumnWidth {
+    fn from(width: Option<SplitColumnWidth>) -> Self {
         width.unwrap_or_default()
     }
 }
 
-impl JsValue for ColumnWidth {
+impl JsValue for SplitColumnWidth {
     fn ts_type(types: &mut TsTypes) -> String {
-        types.declare("ColumnWidth", |_| {
+        types.declare("SplitColumnWidth", |_| {
             "/** Width of a `SplitView` column, in points: a preferred (`ideal`) width or `{ min?, ideal?, max? }` bounds. */\n\
-             export type ColumnWidth = number | { min?: number; ideal?: number; max?: number };\n"
+             export type SplitColumnWidth = number | { min?: number; ideal?: number; max?: number };\n"
                 .to_owned()
         })
     }
@@ -364,12 +385,12 @@ pub struct SplitViewProps {
     /// Preferred width and optional min/max bounds for the sidebar column, in
     /// points (a number sets `ideal`; ignored in compact presentation).
     #[prop(default)]
-    pub sidebar_width: Prop<ColumnWidth>,
+    pub sidebar_width: Prop<SplitColumnWidth>,
     /// Preferred width and optional min/max bounds for the content column, in
     /// points (a number sets `ideal`; ignored in two-column or compact
     /// presentation).
     #[prop(default)]
-    pub content_width: Prop<ColumnWidth>,
+    pub content_width: Prop<SplitColumnWidth>,
     /// The first column: a `NavStack` of the app's sections or lists.
     pub sidebar: Prop<Option<Slot>>,
     /// The middle column of three, between the sidebar and the detail: a
@@ -1015,10 +1036,13 @@ mod tests {
     #[test]
     fn column_width_normalizes_out_of_range_and_non_finite_values() {
         // Unset keeps defaults untouched.
-        assert!(ColumnWidth::default().is_empty());
-        assert_eq!(ColumnWidth::default().to_native_json(), JsonValue::Null);
+        assert!(SplitColumnWidth::default().is_empty());
         assert_eq!(
-            ColumnWidth::default().resolve_desktop(SIDEBAR_WIDTH),
+            SplitColumnWidth::default().to_native_json(),
+            JsonValue::Null
+        );
+        assert_eq!(
+            SplitColumnWidth::default().resolve_desktop(SIDEBAR_WIDTH),
             (
                 SIDEBAR_WIDTH,
                 SizeBounds {
@@ -1029,25 +1053,28 @@ mod tests {
         );
 
         // Non-positive and non-finite values are treated as unset.
-        let invalid = ColumnWidth {
+        let invalid = SplitColumnWidth {
             min: Some(px(-10.0)),
             ideal: Some(px(f32::NAN)),
             max: Some(px(f32::INFINITY)),
         };
-        assert_eq!(invalid.normalized(), ColumnWidth::default());
+        assert_eq!(invalid.normalized(), SplitColumnWidth::default());
         assert_eq!(invalid.to_native_json(), JsonValue::Null);
 
-        let zero = ColumnWidth::new().min(px(0.0)).ideal(px(0.0)).max(px(-5.0));
-        assert_eq!(zero.normalized(), ColumnWidth::default());
+        let zero = SplitColumnWidth::new()
+            .min(px(0.0))
+            .ideal(px(0.0))
+            .max(px(-5.0));
+        assert_eq!(zero.normalized(), SplitColumnWidth::default());
 
         // `min > max`: `max` wins (`min` shrinks to `max`), and `ideal` clamps into `[max, max]`.
-        let inverted = ColumnWidth::new()
+        let inverted = SplitColumnWidth::new()
             .min(px(300.0))
             .ideal(px(250.0))
             .max(px(180.0));
         assert_eq!(
             inverted.normalized(),
-            ColumnWidth::new()
+            SplitColumnWidth::new()
                 .min(px(180.0))
                 .ideal(px(180.0))
                 .max(px(180.0))
@@ -1065,7 +1092,7 @@ mod tests {
 
         // `ideal` outside `[min, max]` clamps into range.
         assert_eq!(
-            ColumnWidth::new()
+            SplitColumnWidth::new()
                 .min(px(180.0))
                 .ideal(px(120.0))
                 .max(px(300.0))
@@ -1074,7 +1101,7 @@ mod tests {
             Some(px(180.0))
         );
         assert_eq!(
-            ColumnWidth::new()
+            SplitColumnWidth::new()
                 .min(px(180.0))
                 .ideal(px(420.0))
                 .max(px(300.0))
@@ -1086,7 +1113,7 @@ mod tests {
         // Narrow rail below `PANEL_MIN_SIZE`: `ideal` alone lowers the floor to match,
         // and explicit `min` is honored directly.
         assert_eq!(
-            ColumnWidth::from(px(72.0)).resolve_desktop(SIDEBAR_WIDTH),
+            SplitColumnWidth::from(px(72.0)).resolve_desktop(SIDEBAR_WIDTH),
             (
                 px(72.0),
                 SizeBounds {
@@ -1096,7 +1123,7 @@ mod tests {
             )
         );
         assert_eq!(
-            ColumnWidth::new()
+            SplitColumnWidth::new()
                 .min(px(64.0))
                 .ideal(px(80.0))
                 .max(px(160.0))
@@ -1112,14 +1139,14 @@ mod tests {
 
         // Only `min` above default lifts the initial desktop width; only `max` below default caps it.
         assert_eq!(
-            ColumnWidth::new()
+            SplitColumnWidth::new()
                 .min(px(260.0))
                 .resolve_desktop(SIDEBAR_WIDTH)
                 .0,
             px(260.0)
         );
         assert_eq!(
-            ColumnWidth::new()
+            SplitColumnWidth::new()
                 .max(px(160.0))
                 .resolve_desktop(SIDEBAR_WIDTH)
                 .0,
@@ -1128,13 +1155,42 @@ mod tests {
     }
 
     #[test]
+    fn column_width_native_json_round_trips_and_normalizes() {
+        assert_eq!(
+            SplitColumnWidth::from_native_json(None),
+            SplitColumnWidth::default()
+        );
+        assert_eq!(
+            SplitColumnWidth::from_native_json(Some(&JsonValue::Null)),
+            SplitColumnWidth::default()
+        );
+        let width = SplitColumnWidth::new()
+            .min(px(180.0))
+            .ideal(px(240.0))
+            .max(px(360.0));
+        assert_eq!(
+            SplitColumnWidth::from_native_json(Some(&width.to_native_json())),
+            width
+        );
+        // Inverted min > max shrinks min to max and clamps ideal into [max, max].
+        let inverted = serde_json::json!({ "min": 320.0, "ideal": 260.0, "max": 200.0 });
+        assert_eq!(
+            SplitColumnWidth::from_native_json(Some(&inverted)),
+            SplitColumnWidth::new()
+                .min(px(200.0))
+                .ideal(px(200.0))
+                .max(px(200.0))
+        );
+    }
+
+    #[test]
     fn column_width_declares_typescript_union_type() {
         let mut types = TsTypes::default();
-        assert_eq!(ColumnWidth::ts_type(&mut types), "ColumnWidth");
+        assert_eq!(SplitColumnWidth::ts_type(&mut types), "SplitColumnWidth");
         let declared = format!("{types:?}");
         assert!(
             declared.contains(
-                "export type ColumnWidth = number | { min?: number; ideal?: number; max?: number };"
+                "export type SplitColumnWidth = number | { min?: number; ideal?: number; max?: number };"
             ),
             "{declared}"
         );

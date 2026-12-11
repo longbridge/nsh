@@ -149,8 +149,8 @@ fn mail() -> impl IntoElement {
 | `content` | `.content(..)` | `JSX.Element` | 无 | 三栏中间的一栏：一个 `NavStack`。没有它时视图只有两栏。 |
 | `detail` | `.detail(..)` | `JSX.Element` | 无 | 最后一栏：一个 `NavStack`。 |
 | `columnVisibility` | `.column_visibility(..)` | `ColumnVisibility` | 无 | 显示哪些栏（受控）：`"automatic"`、`"all"`、`"doubleColumn"` 或 `"detailOnly"`。不设置时视图自己保存，初始为 `"automatic"`。 |
-| `sidebarWidth` | `.sidebar_width(..)` | `ColumnWidth`（`number \| { min?: number; ideal?: number; max?: number }`） | 无 | 侧边栏的目标宽度及可选最小/最大宽度限制，单位为点（传数字即设置 `ideal`；非 iOS 默认 200，iOS 保持系统默认）。紧凑模式下忽略。 |
-| `contentWidth` | `.content_width(..)` | `ColumnWidth`（`number \| { min?: number; ideal?: number; max?: number }`） | 无 | 内容栏的目标宽度及可选最小/最大宽度限制，单位为点（传数字即设置 `ideal`；非 iOS 默认 320，iOS 保持系统默认）。两栏或紧凑模式下忽略。 |
+| `sidebarWidth` | `.sidebar_width(..)` | `SplitColumnWidth`（`number \| { min?: number; ideal?: number; max?: number }`） | 无 | 侧边栏的目标宽度及可选最小/最大宽度限制，单位为点（传数字即设置 `ideal`；非 iOS 默认 200，iOS 保持系统默认）。紧凑模式下忽略。 |
+| `contentWidth` | `.content_width(..)` | `SplitColumnWidth`（`number \| { min?: number; ideal?: number; max?: number }`） | 无 | 内容栏的目标宽度及可选最小/最大宽度限制，单位为点（传数字即设置 `ideal`；非 iOS 默认 320，iOS 保持系统默认）。两栏或紧凑模式下忽略。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 视图自身：它在父元素中的尺寸（如 `flex-1`）。它不会超出自己的边界，也不从各栏取得最小尺寸。 |
 
 越界或无效宽度值会在各平台统一归一化：非正数或非有限数按未设置忽略；当 `min > max` 时 `min` 收敛到 `max`（以 `max` 为准）；`ideal` 会被限制在 `[min, max]` 区间内。

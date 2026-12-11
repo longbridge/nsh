@@ -34,11 +34,8 @@
 use std::cell::Cell;
 
 use block2::RcBlock;
-use nsh_base::{ColumnVisibility, ColumnWidth};
-use nsh_core::{
-    NodeId,
-    geometry::{Points, px},
-};
+use nsh_base::{ColumnVisibility, SplitColumnWidth};
+use nsh_core::{NodeId, geometry::Points};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -317,9 +314,9 @@ pub(crate) struct SplitHost {
     /// The request (and its revision) last applied.
     pub(crate) applied: Option<(ColumnVisibility, u64)>,
     /// Configured sidebar (`[0]`) and content (`[1]`) column widths.
-    pub(crate) widths: [ColumnWidth; 2],
+    pub(crate) widths: [SplitColumnWidth; 2],
     /// Column widths last applied to `controller`.
-    pub(crate) applied_widths: [ColumnWidth; 2],
+    pub(crate) applied_widths: [SplitColumnWidth; 2],
     /// The stack of the collapsed split (its compact column), its pages
     /// the columns'.
     pub(crate) compact: StackHost,
@@ -347,8 +344,8 @@ impl SplitHost {
             requested: ColumnVisibility::Automatic,
             revision: 0,
             applied: None,
-            widths: [ColumnWidth::default(); 2],
-            applied_widths: [ColumnWidth::default(); 2],
+            widths: [SplitColumnWidth::default(); 2],
+            applied_widths: [SplitColumnWidth::default(); 2],
             compact: StackHost::new(mtm, id, mounter),
             collapsed: false,
             compact_columns: 1,
@@ -374,10 +371,10 @@ impl SplitHost {
                 self.revision = value.and_then(|v| v.as_u64()).unwrap_or(0);
             }
             "sidebarWidth" => {
-                self.widths[0] = parse_column_width(value);
+                self.widths[0] = SplitColumnWidth::from_native_json(value);
             }
             "contentWidth" => {
-                self.widths[1] = parse_column_width(value);
+                self.widths[1] = SplitColumnWidth::from_native_json(value);
             }
             _ => {}
         }
@@ -419,7 +416,7 @@ impl SplitHost {
         }
         self.columns = [None; 3];
         self.applied = None;
-        self.applied_widths = [ColumnWidth::default(); 2];
+        self.applied_widths = [SplitColumnWidth::default(); 2];
         self.shown = None;
         self.controller = Some(controller.clone());
         controller
@@ -636,20 +633,6 @@ fn remove_controller(controller: &SplitController) {
     controller.removeFromParentViewController();
 }
 
-/// Decodes a `sidebarWidth` or `contentWidth` native prop JSON (`null` or
-/// `{ min?, ideal?, max? }`) into a normalized [`ColumnWidth`].
-fn parse_column_width(value: Option<&nsh_core::JsonValue>) -> ColumnWidth {
-    let Some(obj) = value.and_then(|v| v.as_object()) else {
-        return ColumnWidth::default();
-    };
-    let field = |key: &str| obj.get(key).and_then(|v| v.as_f64()).map(|n| px(n as f32));
-    let mut width = ColumnWidth::new();
-    width.min = field("min");
-    width.ideal = field("ideal");
-    width.max = field("max");
-    width.normalized()
-}
-
 #[cfg(test)]
 mod tests {
     use objc2_ui_kit::{
@@ -705,39 +688,5 @@ mod tests {
         assert_eq!(compact_columns(ColumnVisibility::DetailOnly, true), 3);
         assert_eq!(compact_columns(ColumnVisibility::DoubleColumn, false), 1);
         assert_eq!(compact_columns(ColumnVisibility::DetailOnly, false), 2);
-    }
-
-    #[test]
-    fn parse_column_width_reads_json_and_normalizes_bounds() {
-        assert_eq!(parse_column_width(None), ColumnWidth::default());
-        assert_eq!(
-            parse_column_width(Some(&nsh_core::JsonValue::Null)),
-            ColumnWidth::default()
-        );
-        let parsed = parse_column_width(Some(&serde_json::json!({
-            "min": 180.0,
-            "ideal": 240.0,
-            "max": 360.0
-        })));
-        assert_eq!(
-            parsed,
-            ColumnWidth::new()
-                .min(px(180.0))
-                .ideal(px(240.0))
-                .max(px(360.0))
-        );
-        // Inverted min > max shrinks min to max and clamps ideal into [max, max].
-        let inverted = parse_column_width(Some(&serde_json::json!({
-            "min": 320.0,
-            "ideal": 260.0,
-            "max": 200.0
-        })));
-        assert_eq!(
-            inverted,
-            ColumnWidth::new()
-                .min(px(200.0))
-                .ideal(px(200.0))
-                .max(px(200.0))
-        );
     }
 }

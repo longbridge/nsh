@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use nsh_base::{
-    ColumnVisibility, ColumnWidth, h_resizable, nav_page, nav_stack, resizable_panel, split_view,
+    ColumnVisibility, SplitColumnWidth, h_resizable, nav_page, nav_stack, resizable_panel,
+    split_view,
 };
 use nsh_core::{
     Size,
@@ -317,8 +318,8 @@ fn a_column_keeps_its_pages_and_state_across_the_presentations() {
 
 #[derive(Clone, PartialEq, Props)]
 struct SizedSplitProps {
-    sidebar_width: ColumnWidth,
-    content_width: ColumnWidth,
+    sidebar_width: SplitColumnWidth,
+    content_width: SplitColumnWidth,
 }
 
 #[component]
@@ -347,11 +348,11 @@ fn default_column_widths_match_constants_when_unset() {
 fn custom_column_widths_set_initial_sizes_and_clamp_drags() {
     let mut app = on_desktop(
         nsh_testing::windowed_root_with::<SizedSplit>(|| SizedSplitProps {
-            sidebar_width: ColumnWidth::new()
+            sidebar_width: SplitColumnWidth::new()
                 .min(px(140.0))
                 .ideal(px(240.0))
                 .max(px(300.0)),
-            content_width: ColumnWidth::new()
+            content_width: SplitColumnWidth::new()
                 .min(px(200.0))
                 .ideal(px(280.0))
                 .max(px(360.0)),
@@ -421,11 +422,11 @@ fn narrow_and_out_of_range_column_widths_clamp_predictably() {
     // Narrow sidebar below default PANEL_MIN_SIZE (100pt) + inverted content min > max.
     let mut app = on_desktop(
         nsh_testing::windowed_root_with::<SizedSplit>(|| SizedSplitProps {
-            sidebar_width: ColumnWidth::new()
+            sidebar_width: SplitColumnWidth::new()
                 .min(px(64.0))
                 .ideal(px(80.0))
                 .max(px(120.0)),
-            content_width: ColumnWidth::new()
+            content_width: SplitColumnWidth::new()
                 .min(px(340.0))
                 .ideal(px(280.0))
                 .max(px(220.0)),

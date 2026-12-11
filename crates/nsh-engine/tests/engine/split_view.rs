@@ -249,10 +249,10 @@ fn elsewhere_the_columns_are_a_dock_areas() {
 #[test]
 fn ios_receives_normalized_column_width_props_from_tsx() {
     let app = r#"import { mount, signal, Text } from "nsh";
-import { type ColumnWidth, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
+import { type SplitColumnWidth, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
 import { Window } from "nsh/desktop";
-const sidebarW = signal<ColumnWidth | undefined>(240);
-const contentW = signal<ColumnWidth | undefined>({ min: 220, ideal: 300, max: 420 });
+const sidebarW = signal<SplitColumnWidth | undefined>(240);
+const contentW = signal<SplitColumnWidth | undefined>({ min: 220, ideal: 300, max: 420 });
 const phase = signal("initial");
 const mailboxes = createNavStack(["mailboxes"]);
 const inbox = createNavStack(["inbox"]);
@@ -320,9 +320,9 @@ mount(() => (
 #[test]
 fn desktop_applies_tsx_column_widths() {
     let app = r#"import { mount, signal, Text } from "nsh";
-import { type ColumnWidth, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
-const sidebarW = signal<ColumnWidth | undefined>(260);
-const contentW = signal<ColumnWidth | undefined>({ min: 200, ideal: 450, max: 360 });
+import { type SplitColumnWidth, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
+const sidebarW = signal<SplitColumnWidth | undefined>(260);
+const contentW = signal<SplitColumnWidth | undefined>({ min: 200, ideal: 450, max: 360 });
 const phase = signal("initial");
 const mailboxes = createNavStack(["mailboxes"]);
 const inbox = createNavStack(["inbox"]);
