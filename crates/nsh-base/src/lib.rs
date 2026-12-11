@@ -165,7 +165,7 @@ pub use crate::{
         ColorSpace, ColorSwatch, ColorSwatchElement, ColorSwatchEvent, ColorSwatchProps,
         color_area, color_eye_dropper, color_field, color_picker, color_slider, color_swatch,
     },
-    combobox::{Combobox, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
+    combobox::{Combobox, ComboboxApi, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
     command::{
         Command, CommandApi, CommandElement, CommandEntry, CommandEvent, CommandGroup, CommandItem,
         CommandProps, command,

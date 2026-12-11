@@ -2382,6 +2382,11 @@ absent Green
 tap id:tags
 expect Confirmed: green
 absent TagFooter
+# The ref's `focus()`: the focus it gives is the app's, not a tap's, so
+# on a phone the list stays closed.
+tap id:focus-one
+wait 50
+absent Red
 # Without `multiple`, typing in the input opens the list, and a choice
 # replaces the value and closes it.
 type id:one-input re

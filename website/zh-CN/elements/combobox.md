@@ -218,6 +218,13 @@ fn tag_picker() -> impl IntoElement {
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表关闭时是 `onConfirm`，列表显示或消失之后是 `onOpen` 或 `onClose`。
 
+## Ref 方法
+
+| 方法 | Rust | 说明 |
+|---|---|---|
+| `focus()` | `focus()`（`ComboboxApi`） | 让输入框获得键盘焦点并弹出软键盘，与按下 `Input` 相同。列表保持原样，在触屏上也是如此（触屏上点按输入框获得焦点会打开列表）。禁用的组合框不会获得焦点。 |
+| `node` | `node()`（`ComponentRef`） | 组合框的宿主视图，即它有方法之前 `ref` 给出的 `ViewRef`。 |
+
 <a id="parts"></a>
 
 ## 部件
