@@ -70,6 +70,18 @@ How conflicts resolve:
 3. **`style` wins over classes.** A style key is the CSS property of its name, the one the classes set, so it replaces only that property: `style={{ paddingLeft: 8 }}` replaces `pl-4` and keeps `pr-4`.
 4. `!` makes a class important: `!p-0`.
 
+This order also matters for Grid shorthands. `row-span-2` sets both row boundaries, so
+`row-start-1 row-span-2` replaces the explicit start with an automatically placed span.
+If another item occupies row 1 in the same column, the span can start in row 2.
+Put `row-start-1` last to keep the explicit start, or specify both lines with `row-[1_/_3]`.
+
+```tsx
+<View class="grid grid-cols-2 grid-rows-[40px_40px_40px]">
+  <View class="col-start-2 row-start-1"><Text>Occupied</Text></View>
+  <View class="col-start-2 row-span-2 row-start-1"><Text>Pinned span</Text></View>
+</View>
+```
+
 Rust components (`nsh/base`'s and those of an app's own crate) accept `class` and `classList` from TSX too; your classes are merged after the component's own styles and win at equal rank.
 
 ## Variants
@@ -180,7 +192,7 @@ A component in a split pane, a dock or a resizable sidebar is as wide as its con
 - **Every view is a box of its own.** `overflow-x-hidden` and `overflow-y-hidden` clip both axes, as `overflow-hidden` does (scrolling is the [scroll](../elements/scroll.md) element's); `invisible` hides the view and everything in it; `mix-blend-*` blends a view with everything drawn behind it; `block` boxes keep their own margins and their children's apart; an `absolute` view is placed in its nearest positioned ancestor, as in CSS; `fixed` lays a view out in its root view (other elements are placed as `absolute`).
 - **Text keeps its whitespace.** Spaces and line breaks in a string are drawn as written, and `whitespace-*` sets the wrapping; the JSX compiler collapses the whitespace of literal JSX text, as JSX does.
 - **Transitions animate property groups**: `transition` animates colors, opacity, shadows and transforms, `transition-all` also corner radii and border widths; filters, backdrop filters, gradients and layout take their new values at once.
-- **`focus-visible:` follows the browsers' `:focus-visible`**: it applies while the focus shows. Tab, the arrow keys of a group and shortcuts show it; a press or a tap does not; a move the app makes (`focus()`, a calendar or a dialog opening) shows it after a key and not after a press; a text input shows it whenever it has focus. `focus:` applies whenever the element has focus, so the keyboard's ring goes on `focus-visible:`. The row the keys act on inside a component that keeps the focus (a tree's row, a list's highlighted option) takes `focus:` while it is that row and `focus-visible:` while the component's focus shows too.
+- **`focus-visible:` follows the browsers' `:focus-visible`**: it applies while the focus shows. Tab, the arrow keys of a group, Escape and typing show it; a press or a tap does not; a shortcut (a key held with Command, Control or Alt) leaves it as the input before it decided, so a shortcut that moves the focus to a button after a press shows no ring; a move the app makes (`focus()`, a calendar or a dialog opening) shows it after a key and not after a press; a text input shows it whenever it has focus. `focus:` applies whenever the element has focus, so the keyboard's ring goes on `focus-visible:`. The row the keys act on inside a component that keeps the focus (a tree's row, a list's highlighted option) takes `focus:` while it is that row and `focus-visible:` while the component's focus shows too.
 - **State backgrounds show over gradients.** In CSS a gradient covers `background-color`, so `active:bg-*` on a `bg-linear-*` surface would never be seen; in NSH a background color from `active:`, `hover:`, `focus:` or `group-*:` replaces the gradient while that state holds (unless the state sets a gradient of its own, such as `active:from-*`). So do `activeStyle` and the other state styles, and animated background colors.
 - **Text and touch settings are style keys**: `line-clamp-*` sets `numberOfLines`, `text-ellipsis` and `text-clip` set `textOverflow`, `truncate` both, `select-*` sets `userSelect` and `pointer-events-*` sets `pointerEvents`, so they work in state variants and lose to the inline `style` as every class does; `caret-*`, `placeholder:text-*` and `selection:bg-*` set the `caretColor`, `placeholderColor` and `selectionColor` styles the same way. In Rust these are `Styled` methods (`.number_of_lines(..)`, `.truncate()`, `.text_overflow(..)`, `.select_text()`, `.pointer_events(..)`, ...). `whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line and `text-pretty` (`.text_pretty()`) keeps a lone word off its last line; they have no style key, and a view's reach the texts in it. `object-*` set the `objectFit` and `objectPosition` styles of images and videos, which a style's keys replace as any other.
 - **A focus ring is never clipped away.** In a browser an ancestor with `overflow: hidden` or a scroll container cuts an outline or a `ring-*` past its edge. While a view shows a focus state (`focus:`, `focus-visible:`, `focus-within:`), NSH draws such a ring inside the view's border instead (`outline-offset` becomes minus the outline's width, `ring-*` becomes `inset-ring-*`), so the keyboard focus stays visible. Other outlines and shadows are drawn as written.

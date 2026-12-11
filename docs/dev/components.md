@@ -898,7 +898,10 @@ their nodes in, so it never runs on once the context it read is gone. A componen
 fill (`submenu().trigger(label())`), directly or inside plain views of that content
 (`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
 and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context
-moves: its lifetime stays the run that made it, and its view goes with that run.
+moves: its lifetime stays the run that made it, and its view goes with that run. A Rust component element also
+keeps where it was built (`ComponentEl::caller`): its view reads the placement's context first and the building
+code's for the types the placement does not provide, so content a view hands to a component above it (a page pushed
+on a stack, a dialog's content shown by its presenter) still sees its builder's context, made by type or by name alike.
 
 JS allocates even node ids (from 2), the core odd ones (from 3), so both id spaces stay dense and never collide. JS
 never sees the made nodes; their events are the component's (below).

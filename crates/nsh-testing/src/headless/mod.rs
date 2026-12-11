@@ -983,7 +983,7 @@ impl Headless {
                 return false;
             }
         }
-        self.animator.tick();
+        self.animator.tick(&mut self.screen);
         self.report_finished();
         true
     }
@@ -1454,6 +1454,7 @@ impl Headless {
         for item in &batch.items {
             self.animator.apply(item);
         }
+        self.animator.show(&mut self.screen);
         for item in &batch.items {
             match item {
                 MountItem::Command {
@@ -1545,7 +1546,7 @@ impl Headless {
             if let Some(scroll) = self.screen.scroll(id) {
                 let (x, y) = (scroll.x, scroll.y);
                 control.scroll(id, point(x, y), scroll.applied);
-                self.animator.scrolled(id, point(x, y));
+                self.animator.scrolled(id, point(x, y), &mut self.screen);
             }
         }
         for modal in self.screen.take_presented() {
@@ -1745,7 +1746,7 @@ impl Headless {
             self.apply(&batch);
             applied = true;
         }
-        self.animator.tick();
+        self.animator.tick(&mut self.screen);
         self.report_finished();
         applied
     }
@@ -1804,7 +1805,7 @@ impl Headless {
             if framed {
                 return Pumped::Timeout;
             }
-            self.animator.tick();
+            self.animator.tick(&mut self.screen);
             self.report_finished();
             if Instant::now() >= deadline {
                 return Pumped::Timeout;
@@ -2550,7 +2551,8 @@ impl Headless {
                 [named] => named,
                 _ => id,
             };
-            let Some(bounds) = self.screen.bounds_in_root(named) else {
+            // The offset is in the view, where it is drawn.
+            let Some(point) = self.screen.point_in_root(named, offset) else {
                 return Err(format!(
                     "`{selector}` has no bounds to place a press at {}, {}; {}",
                     offset.x.0,
@@ -2558,7 +2560,6 @@ impl Headless {
                     self.on_screen()
                 ));
             };
-            let point = bounds.origin + offset;
             page = Some(point);
             // A real finger lands where the view is drawn, so what covers
             // that point takes the press, as it does at the middle.
@@ -2582,11 +2583,16 @@ impl Headless {
             // still reaches as before. A view that takes no pointer (in a
             // `pointerEvents: none` subtree, as a data table's cells under
             // its hit layer) is pressed where it is, by the view a pointer
-            // there reaches.
+            // there reaches. All of it is where the views are drawn, their
+            // transforms (animated ones at their value now) applied.
             let point = self
                 .screen
                 .press_point(&parsed, id)
-                .map_or(target.center(), |p| target.origin + p);
+                .unwrap_or(target.size.center());
+            let point = self
+                .screen
+                .point_in_root(id, point)
+                .unwrap_or(target.origin + point);
             let visible = self.screen.visible_bounds_in_root(id);
             let point = match visible {
                 Some(visible) if visible.contains(&point) => point,
@@ -2610,11 +2616,7 @@ impl Headless {
             .or_else(|| {
                 self.screen
                     .canvas_node(&parsed)
-                    .and_then(|(canvas, center)| {
-                        self.screen
-                            .bounds_in_root(canvas)
-                            .map(|b| b.origin + center)
-                    })
+                    .and_then(|(canvas, center)| self.screen.point_in_root(canvas, center))
             })
             .or(landed);
         self.activate_window_of(id);
@@ -2633,7 +2635,7 @@ impl Headless {
             self.move_focus(Some(id));
         }
         let inside = routed.or_else(|| match page {
-            Some(page) => self.screen.bounds_in_root(id).map(|b| page - b.origin),
+            Some(page) => self.screen.local_point(id, page),
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
@@ -2729,12 +2731,15 @@ impl Headless {
                 Points(bounds.size.height.0 / 2.0),
             )
         });
+        // On the page where the view draws that point, its transforms and
+        // those around it applied.
+        let page_position = self
+            .screen
+            .point_in_root(view, position)
+            .unwrap_or(bounds.origin + position);
         EventPayload::Press(PressEvent {
             position,
-            page_position: point(
-                Points(bounds.origin.x.0 + position.x.0),
-                Points(bounds.origin.y.0 + position.y.0),
-            ),
+            page_position,
             modifiers: self.held,
             clicks,
         })
@@ -3047,7 +3052,7 @@ impl Headless {
         at: Option<Point<Points>>,
         down: nsh_core::time::Instant,
     ) {
-        let location = at.and_then(|p| self.screen.bounds_in_root(target).map(|b| p - b.origin));
+        let location = at.and_then(|p| self.screen.local_point(target, p));
         let since = self.clock.now().saturating_duration_since(down);
         let touch = nsh_core::TouchEvent {
             phase,
@@ -3290,11 +3295,11 @@ impl Headless {
             }
             let (x, y, applied) = (scroll.x, scroll.y, scroll.applied);
             self.engine.control().scroll(id, point(x, y), applied);
-            self.animator.scrolled(id, point(x, y));
+            self.animator.scrolled(id, point(x, y), &mut self.screen);
             self.display_frame();
         }
         self.send(id, EventKind::ScrollDragEnd, offset(&self.screen));
-        self.animator.scroll_ended(id);
+        self.animator.scroll_ended(id, &mut self.screen);
         self.send(id, EventKind::ScrollEnd, offset(&self.screen));
         self.done()
     }
@@ -3334,11 +3339,7 @@ impl Headless {
         // The pointer's place: the view's center, and the view a pointer
         // there reaches (not the view the selector names: a child over it,
         // or a dialog over the window, takes what comes).
-        let Some(page) = self
-            .screen
-            .bounds_in_root(named)
-            .map(|bounds| bounds.center())
-        else {
+        let Some(page) = self.screen.drawn_center(named) else {
             return Err(format!(
                 "`{selector}` has no place on screen to turn the wheel at; {}",
                 self.on_screen()
@@ -3355,10 +3356,7 @@ impl Headless {
             Os::MacOs | Os::Windows | Os::Linux | Os::Web
         ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
         {
-            let local = self
-                .screen
-                .bounds_in_root(listener)
-                .map_or(Point::default(), |b| page - b.origin);
+            let local = self.screen.local_point(listener, page).unwrap_or_default();
             let wheel = nsh_core::WheelEvent::new(
                 local,
                 page,
@@ -3405,7 +3403,8 @@ impl Headless {
             }
             let (x, y, applied) = (state.x, state.y, state.applied);
             self.engine.control().scroll(scroll, point(x, y), applied);
-            self.animator.scrolled(scroll, point(x, y));
+            self.animator
+                .scrolled(scroll, point(x, y), &mut self.screen);
         }
         self.display_frame();
         self.done()
@@ -4494,6 +4493,12 @@ mod tests {
     /// names as nodes. A press on a cell reaches the pad.
     #[component]
     fn Cells() -> impl IntoElement {
+        cell_pad(0.0)
+    }
+
+    /// [`Cells`] moved `shift` points right by a transform of the box
+    /// around the pad and the canvas.
+    fn cell_pad(shift: f32) -> impl IntoElement {
         let pressed = signal(0_u32);
         let touched = signal((Point::<Points>::default(), Point::<Points>::default()));
         let cell = |x: f32, label: &str, id: &str| {
@@ -4522,6 +4527,7 @@ mod tests {
                 view()
                     .w(px(200.0))
                     .h(px(40.0))
+                    .translate_x(px(shift))
                     .child(
                         view()
                             .test_id("pad")
@@ -4539,6 +4545,29 @@ mod tests {
                             .pointer_events(PointerEvents::None),
                     ),
             )
+    }
+
+    /// [`Cells`] with the box around the canvas moved right by a transform.
+    #[component]
+    fn MovedCells() -> impl IntoElement {
+        cell_pad(300.0)
+    }
+
+    #[test]
+    fn a_press_on_a_canvas_node_lands_where_its_canvas_is_drawn() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<MovedCells>())).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("id:cell-b1").unwrap();
+        app.press("id:cell-b1").unwrap();
+        app.wait_for("text:pressed: 1").unwrap();
+        // The page point is where the node shows; the pad hears it in its
+        // own box.
+        assert!(
+            app.shows("touch x: 450 local x: 150"),
+            "{:?}",
+            app.screen().texts()
+        );
     }
 
     #[test]

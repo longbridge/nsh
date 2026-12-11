@@ -576,6 +576,7 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 /// (`SplitView`), so the slots it places in the panels are its own.
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
+    super::tab_group::cancel_drag_on_escape(a);
     let me = element_ref();
     // Where it is in its root view, in the batch that moves it (also when
     // a container around it moved it without changing its frame).
