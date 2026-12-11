@@ -922,8 +922,16 @@ fn check_url(url: &str) -> Result<(), String> {
     let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
         .iter()
         .any(|prefix| {
-            url.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+            url.strip_prefix(prefix).is_some_and(|rest| {
+                // A `:` is a port only when digits end the authority: in
+                // `http://localhost:80@evil.dev` it starts the user info.
+                rest.is_empty()
+                    || rest.starts_with('/')
+                    || rest.strip_prefix(':').is_some_and(|port| {
+                        let end = port.find(['/', '?', '#']).unwrap_or(port.len());
+                        port[..end].bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
         });
     if url.starts_with("https://") || loopback {
         Ok(())
@@ -1194,6 +1202,27 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn plain_http_is_for_this_machine_not_its_user_info() {
+        // The host of these is evil.dev: "localhost:80" is a user name and
+        // password.
+        for url in [
+            "http://localhost:80@evil.dev/latest.json",
+            "http://127.0.0.1:x@evil.dev/a.tar.gz",
+            "http://[::1]:80@evil.dev/",
+        ] {
+            assert!(check_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "http://localhost",
+            "http://localhost:8080/latest.json",
+            "http://127.0.0.1/a",
+            "http://[::1]:3000/a",
+        ] {
+            assert!(check_url(url).is_ok(), "{url}");
+        }
     }
 
     fn with_channels(channels: &[(&str, &str)]) -> Config {
