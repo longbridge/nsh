@@ -2535,18 +2535,33 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("text", text),
     ("tracking", |t, v, n| {
-        let em = match t.tracking.get(v) {
-            Some(em) => *em,
-            None => {
-                let a = arbitrary(v)?;
-                return one(arb(K::LetterSpacing, &a)?);
+        // Normalize `-0.0` to `0.0` so negated zero tracking hashes identically
+        // to positive zero in text layout keys.
+        let negate = |x: f32| if x == 0.0 { 0.0 } else { -x };
+        if let Some(&em) = t.tracking.get(v) {
+            let em = if n { negate(em) } else { em };
+            return one(Decl::Set(
+                K::LetterSpacing,
+                PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(em))),
+            ));
+        }
+        let a = arbitrary(v)?;
+        let decl = arb(K::LetterSpacing, &a)?;
+        if !n {
+            return one(decl);
+        }
+        // Tailwind v4 negates arbitrary tracking via `calc(<value> * -1)`,
+        // which is only valid for lengths, never keywords like `normal`.
+        let value = match decl {
+            Decl::Set(K::LetterSpacing, PropertyValue::LetterSpacing(Some(p), None)) => {
+                PropertyValue::LetterSpacing(Some(px(negate(p.0))), None)
             }
+            Decl::Set(K::LetterSpacing, PropertyValue::LetterSpacing(None, Some(e))) => {
+                PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(negate(e.0))))
+            }
+            _ => return None,
         };
-        let em = if n { -em } else { em };
-        one(Decl::Set(
-            K::LetterSpacing,
-            PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(em))),
-        ))
+        one(Decl::Set(K::LetterSpacing, value))
     }),
     ("leading", |t, v, _| one(line_height(t, v)?)),
     ("indent", |t, v, n| {
