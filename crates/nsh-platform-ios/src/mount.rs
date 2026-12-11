@@ -5386,6 +5386,7 @@ impl Mounter {
         };
         let controller = split.controller_for_columns(self.mtm, id, &self.shared);
         split.contain();
+        split.apply_widths();
         // The columns: each the navigation controller of its stack.
         let wanted = self.split_column_stacks(id, split.triple);
         for column in 0..3 {

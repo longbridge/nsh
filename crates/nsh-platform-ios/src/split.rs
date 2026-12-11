@@ -34,16 +34,20 @@
 use std::cell::Cell;
 
 use block2::RcBlock;
-use nsh_base::ColumnVisibility;
-use nsh_core::NodeId;
+use nsh_base::{ColumnVisibility, ColumnWidth};
+use nsh_core::{
+    NodeId,
+    geometry::{Points, px},
+};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::{NSObject, NSObjectProtocol, ProtocolObject},
 };
-use objc2_core_foundation::CGSize;
+use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_ui_kit::{
-    UINavigationController, UIResponder, UISplitViewController, UISplitViewControllerColumn,
+    UINavigationController, UIResponder, UISplitViewController,
+    UISplitViewControllerAutomaticDimension, UISplitViewControllerColumn,
     UISplitViewControllerDelegate, UISplitViewControllerDisplayMode,
     UISplitViewControllerSplitBehavior, UISplitViewControllerStyle, UITraitCollection, UIView,
     UIViewAutoresizing, UIViewController, UIViewControllerTransitionCoordinator,
@@ -312,6 +316,10 @@ pub(crate) struct SplitHost {
     pub(crate) revision: u64,
     /// The request (and its revision) last applied.
     pub(crate) applied: Option<(ColumnVisibility, u64)>,
+    /// Configured sidebar (`[0]`) and content (`[1]`) column widths.
+    pub(crate) widths: [ColumnWidth; 2],
+    /// Column widths last applied to `controller`.
+    pub(crate) applied_widths: [ColumnWidth; 2],
     /// The stack of the collapsed split (its compact column), its pages
     /// the columns'.
     pub(crate) compact: StackHost,
@@ -339,6 +347,8 @@ impl SplitHost {
             requested: ColumnVisibility::Automatic,
             revision: 0,
             applied: None,
+            widths: [ColumnWidth::default(); 2],
+            applied_widths: [ColumnWidth::default(); 2],
             compact: StackHost::new(mtm, id, mounter),
             collapsed: false,
             compact_columns: 1,
@@ -348,7 +358,7 @@ impl SplitHost {
     }
 
     /// Takes prop `name` of the component (`columns`, `columnVisibility`,
-    /// `revision`).
+    /// `revision`, `sidebarWidth`, `contentWidth`).
     pub(crate) fn set_prop(&mut self, name: &str, value: Option<&nsh_core::JsonValue>) {
         match name {
             "columns" => {
@@ -362,6 +372,12 @@ impl SplitHost {
             }
             "revision" => {
                 self.revision = value.and_then(|v| v.as_u64()).unwrap_or(0);
+            }
+            "sidebarWidth" => {
+                self.widths[0] = parse_column_width(value);
+            }
+            "contentWidth" => {
+                self.widths[1] = parse_column_width(value);
             }
             _ => {}
         }
@@ -403,6 +419,7 @@ impl SplitHost {
         }
         self.columns = [None; 3];
         self.applied = None;
+        self.applied_widths = [ColumnWidth::default(); 2];
         self.shown = None;
         self.controller = Some(controller.clone());
         controller
@@ -463,6 +480,51 @@ impl SplitHost {
             UIView::animateWithDuration_animations(0.3, &block, controller.mtm());
         } else {
             apply();
+        }
+    }
+
+    /// Applies configured sidebar and content column widths to `controller`
+    /// whenever they differ from what was last applied. Unset widths leave
+    /// UIKit's automatic defaults untouched.
+    pub(crate) fn apply_widths(&mut self) {
+        let Some(controller) = self.controller.as_ref() else {
+            return;
+        };
+        // SAFETY: `UISplitViewControllerAutomaticDimension` is a constant
+        // `CGFloat` exported by UIKit since iOS 8.
+        let auto = unsafe { UISplitViewControllerAutomaticDimension };
+        let dim = |w: Option<Points>| w.map_or(auto, |p| p.0 as CGFloat);
+        if self.widths[0] != self.applied_widths[0] {
+            let next = self.widths[0];
+            let prev = self.applied_widths[0];
+            // Set the ceiling first when raising `min` past the previous `max`,
+            // so intermediate bounds never invert.
+            if let (Some(min), Some(prev_max)) = (next.min, prev.max)
+                && min > prev_max
+            {
+                controller.setMaximumPrimaryColumnWidth(dim(next.max));
+                controller.setMinimumPrimaryColumnWidth(dim(next.min));
+            } else {
+                controller.setMinimumPrimaryColumnWidth(dim(next.min));
+                controller.setMaximumPrimaryColumnWidth(dim(next.max));
+            }
+            controller.setPreferredPrimaryColumnWidth(dim(next.ideal));
+            self.applied_widths[0] = next;
+        }
+        if self.triple && self.widths[1] != self.applied_widths[1] {
+            let next = self.widths[1];
+            let prev = self.applied_widths[1];
+            if let (Some(min), Some(prev_max)) = (next.min, prev.max)
+                && min > prev_max
+            {
+                controller.setMaximumSupplementaryColumnWidth(dim(next.max));
+                controller.setMinimumSupplementaryColumnWidth(dim(next.min));
+            } else {
+                controller.setMinimumSupplementaryColumnWidth(dim(next.min));
+                controller.setMaximumSupplementaryColumnWidth(dim(next.max));
+            }
+            controller.setPreferredSupplementaryColumnWidth(dim(next.ideal));
+            self.applied_widths[1] = next;
         }
     }
 
@@ -574,6 +636,20 @@ fn remove_controller(controller: &SplitController) {
     controller.removeFromParentViewController();
 }
 
+/// Decodes a `sidebarWidth` or `contentWidth` native prop JSON (`null` or
+/// `{ min?, ideal?, max? }`) into a normalized [`ColumnWidth`].
+fn parse_column_width(value: Option<&nsh_core::JsonValue>) -> ColumnWidth {
+    let Some(obj) = value.and_then(|v| v.as_object()) else {
+        return ColumnWidth::default();
+    };
+    let field = |key: &str| obj.get(key).and_then(|v| v.as_f64()).map(|n| px(n as f32));
+    let mut width = ColumnWidth::new();
+    width.min = field("min");
+    width.ideal = field("ideal");
+    width.max = field("max");
+    width.normalized()
+}
+
 #[cfg(test)]
 mod tests {
     use objc2_ui_kit::{
@@ -629,5 +705,39 @@ mod tests {
         assert_eq!(compact_columns(ColumnVisibility::DetailOnly, true), 3);
         assert_eq!(compact_columns(ColumnVisibility::DoubleColumn, false), 1);
         assert_eq!(compact_columns(ColumnVisibility::DetailOnly, false), 2);
+    }
+
+    #[test]
+    fn parse_column_width_reads_json_and_normalizes_bounds() {
+        assert_eq!(parse_column_width(None), ColumnWidth::default());
+        assert_eq!(
+            parse_column_width(Some(&nsh_core::JsonValue::Null)),
+            ColumnWidth::default()
+        );
+        let parsed = parse_column_width(Some(&serde_json::json!({
+            "min": 180.0,
+            "ideal": 240.0,
+            "max": 360.0
+        })));
+        assert_eq!(
+            parsed,
+            ColumnWidth::new()
+                .min(px(180.0))
+                .ideal(px(240.0))
+                .max(px(360.0))
+        );
+        // Inverted min > max shrinks min to max and clamps ideal into [max, max].
+        let inverted = parse_column_width(Some(&serde_json::json!({
+            "min": 320.0,
+            "ideal": 260.0,
+            "max": 200.0
+        })));
+        assert_eq!(
+            inverted,
+            ColumnWidth::new()
+                .min(px(200.0))
+                .ideal(px(200.0))
+                .max(px(200.0))
+        );
     }
 }
