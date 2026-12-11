@@ -135,6 +135,17 @@ fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
     }
 }
 
+/// Tells the `transitionValue` of `page` that it is `presence` in its stack
+/// (1 on top at rest, 0 away). This backend moves its pages without
+/// feeding the value along the way: it gets the values the pages rest at.
+fn feed_page(surface: &Surface, page: &NshView, presence: f32) {
+    let fed = surface.anim.borrow_mut().page_moved(page.id(), presence);
+    // While a batch is applied the surface writes animations after it.
+    if fed && surface.mounter.try_borrow().is_ok() {
+        surface.write_animations();
+    }
+}
+
 fn set_shift(view: &NshView, shift: (f32, f32)) {
     let changed = std::mem::replace(&mut view.state_mut().shift, shift) != shift;
     if changed {
@@ -924,7 +935,8 @@ impl Nav {
         self.shaders.get(&id).cloned()
     }
 
-    /// Shows only the top screen of `stack`, where it belongs.
+    /// Shows only the top screen of `stack`, where it belongs, and tells
+    /// each page's `transitionValue` it is there (1 for the top, else 0).
     fn settle(&mut self, surface: &Surface, stack: NodeId) {
         let Some(st) = self.stacks.get(&stack) else {
             return;
@@ -935,6 +947,11 @@ impl Nav {
                 continue;
             }
             set_concealed(surface, &view, Some(view.id()) != top);
+            feed_page(
+                surface,
+                &view,
+                if Some(view.id()) == top { 1.0 } else { 0.0 },
+            );
             set_shift(&view, (0.0, 0.0));
             set_fade(&view, 1.0);
         }

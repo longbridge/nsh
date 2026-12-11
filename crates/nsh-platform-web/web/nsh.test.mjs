@@ -5443,6 +5443,30 @@ test("a page's slide ends on time without animation frames, and once", (t) => {
   assert.equal(done, 1, "its animation's end, later, is the same end");
 });
 
+test("pages with a transition value rest at 1 on top and 0 away when a change ends or comes with no motion", () => {
+  const { player } = fakePlayer();
+  const rests = [];
+  player.wasm.nsh_page = (id, presence) => (rests.push([id, presence]), -1);
+  const screen = (id, fed) => ({ _id: id, _screen: { animation: "none", fed }, style: {} });
+  const [below, top, plain] = [screen(2, true), screen(4, true), screen(6, false)];
+  player.views = new Map([[2, below], [4, top], [6, plain]]);
+  // A push with no motion ends at once: the page that came is on top, the one under it away.
+  player.moveScreens(below, top, true);
+  assert.deepEqual(rests, [[4, 1], [2, 0]]);
+  // A pop: the page revealed is on top again, the one that went is away; a page with no value is not told.
+  rests.length = 0;
+  player.moveScreens(top, below, false);
+  assert.deepEqual(rests, [[2, 1], [4, 0]]);
+  rests.length = 0;
+  player.moveScreens(plain, top, true);
+  assert.deepEqual(rests, [[4, 1]]);
+  // A page that is gone is not told.
+  rests.length = 0;
+  player.views.delete(2);
+  player.restPages(top, below, top);
+  assert.deepEqual(rests, [[4, 1]]);
+});
+
 test("a page's shader ends on time without animation frames", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { player } = shaderPlayer();

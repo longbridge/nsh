@@ -8134,10 +8134,10 @@ class Player {
 
   // Navigation
 
-  op_scr([, id, height, preventBack, header, animation, contentBackground]) {
+  op_scr([, id, height, preventBack, header, animation, contentBackground, fed]) {
     const el = this.view(id);
     if (!el) return;
-    el._screen = { height, preventBack, header, animation, contentBackground: contentBackground !== false };
+    el._screen = { height, preventBack, header, animation, contentBackground: contentBackground !== false, fed: !!fed };
     this.placeHeader(el);
     this.screenFill(el);
     const stack = el.parentNode;
@@ -8234,6 +8234,8 @@ class Player {
     tell("onTransitionStart");
     const ended = () => {
       tell("onTransitionEnd");
+      // The page that came is on top, the one that went is away.
+      this.restPages(top, top, old);
       done?.();
     };
     // Through the page's `transitionShader`: the page below is its lower
@@ -8282,6 +8284,13 @@ class Player {
     a.onfinish = () => finish?.();
   }
 
+  /** Tells each of `screens` that has a `transitionValue` where it rests: 1 for `top`, else 0. */
+  restPages(top, ...screens) {
+    for (const screen of screens) {
+      if (screen?._screen?.fed && this.views.has(screen._id)) this.call((w) => w.nsh_page(screen._id, screen === top ? 1 : 0));
+    }
+  }
+
   /** The batch is applied: the stacks it changed animate to their new top
    * screen, and screens removed from them leave (the top one animating out). */
   reconcileStacks() {
@@ -8296,11 +8305,14 @@ class Player {
       stack._shown = screens;
       const removed = old?._removedFrom === stack;
       let leaving = null;
+      let moving = false;
       if (old && top && old !== top && stack._frame?.[2] > 0) {
         if (!shown.includes(top)) {
+          moving = true;
           this.moveScreens(removed ? null : old, top, true);
         } else if (removed && !old._popping) {
           // Popped by the app: it slides out, then leaves.
+          moving = true;
           leaving = old;
           old._popping = true;
           this.moveScreens(old, top, false, () => {
@@ -8313,6 +8325,11 @@ class Player {
             }
           });
         }
+      }
+      // A change with no motion (the first page, a replaced one, or a stack
+      // laid out at nothing): its pages are where they rest at once.
+      if (!moving && (old !== top || screens.some((screen) => !shown.includes(screen)))) {
+        this.restPages(top, ...screens);
       }
       for (const screen of [...stack.children]) {
         if (screen._removedFrom === stack && screen !== leaving) {

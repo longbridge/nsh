@@ -282,10 +282,10 @@ nav_page().transition_value(&detail).child(detail_page());
 
 | 平台 | 值跟随 |
 |---|---|
-| iOS | UIKit 自身的动画：推入、弹出，以及手指下的侧滑返回、它的取消和完成。每帧由显示链接读取移动页面的位置，无需 JS。没有 UIKit 动画的变化（`animation` 为 `"none"`、`"fade"`、`"shared"`，或 `transitionShader`）和 `ios={{ zoomTransition }}` 会立即设为结束值。 |
+| iOS | UIKit 自身的动画：推入、弹出，以及手指下的侧滑返回、它的取消和完成。每帧由显示链接读取移动页面的位置，无需 JS；只有动画中的某个页面带有 `transitionValue` 时才运行显示链接，动画结束时随之停止。没有 UIKit 动画的变化（`animation` 为 `"none"`、`"fade"`、`"shared"`，或 `transitionShader`）和 `ios={{ zoomTransition }}` 会立即设为结束值。 |
 | Android | 页面栈自己对页面的摆放：滑动、淡入淡出，以及预测性返回手势的预览（预览只把页面移动一部分，所以手势提交前值不会降到 0）。Android 14 以下由返回键的弹出驱动。应用用 `BackHandler` 的 `"progress"` 监听来跟随手势时，栈不做预览，值在弹出提交时才变化。`transitionShader` 和 `animation="none"` 立即设为结束值。 |
 | Linux | 页面在帧时钟上的动画；没有动画的变化，或由 `transitionShader` 绘制的变化，立即设为结束值。 |
-| macOS、Windows、GPUI、Web | 值保持应用给它的数值。 |
+| macOS、Windows、GPUI、终端、Web | 只有结束值：页面在推入、弹出或没有动画的变化之后，位于顶部时设为 1，离开时设为 0。值在两者之间不变化，所以绑定到它的效果在动画结束时才变化；需要跟随手指的效果，请用上表中值会被跟随的平台。 |
 
 ## 共享元素转场
 

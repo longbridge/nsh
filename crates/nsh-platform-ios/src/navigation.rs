@@ -127,6 +127,9 @@ pub(crate) struct ScreenIvars {
     /// Suppresses intermediate `report_insets` while hiding and showing the bar
     /// to force UIKit to recompute its large-title height.
     refreshing_bar: Cell<bool>,
+    /// The page has a `transitionValue` to feed: a motion of it is read
+    /// frame by frame ([`StackDelegate::follow_motion`]), any other is not.
+    feeds: Cell<bool>,
 }
 
 define_class!(
@@ -158,6 +161,11 @@ define_class!(
 );
 
 impl ScreenController {
+    /// Whether the page has a `transitionValue` to feed.
+    pub(crate) fn set_feeds(&self, feeds: bool) {
+        self.ivars().feeds.set(feeds);
+    }
+
     /// Reports the top of the view's safe area (the bottom of the header UIKit
     /// shows, wherever it put it) as the header the content starts below.
     /// The core's estimate (the bar's height plus the status bar) is wrong
@@ -196,6 +204,7 @@ impl ScreenController {
             large_title: Cell::new(None),
             resize_large_title: Cell::new(false),
             refreshing_bar: Cell::new(false),
+            feeds: Cell::new(false),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -2353,9 +2362,11 @@ impl StackDelegate {
             self.end_after(page, closing, settles_in);
             return;
         };
-        // A zoom moves the page by scale as much as by place: its value
-        // takes the end values alone.
-        if !self.zooms(&page) {
+        // The motion is read frame by frame only while a page of it has a
+        // value to feed, and no zoom (which moves the page by scale as much
+        // as by place: its value takes the end values alone) is the motion.
+        // Any other motion costs the link nothing: none is made.
+        if (feeds(&page) || other.as_deref().is_some_and(feeds)) && !self.zooms(&page) {
             self.follow_motion(&page, other.as_deref());
         }
         let (delegate, ending, passed) = (self.retain(), page.clone(), other.clone());
@@ -2376,6 +2387,9 @@ impl StackDelegate {
             },
         );
         if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            // No completion will come: the link ends here with the motion.
+            self.stop_following();
+            self.feed_ends(&page, other.as_deref(), closing, false);
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
         }
     }
@@ -2439,10 +2453,12 @@ impl StackDelegate {
         }
     }
 
-    /// Tells the page of `controller` (when it is one) its place in the
-    /// stack, for its `transitionValue`.
+    /// Tells the page of `controller` (when it is one with a
+    /// `transitionValue`) its place in the stack.
     fn feed(&self, controller: &UIViewController, presence: f32) {
-        if let Some(screen) = controller.downcast_ref::<ScreenController>() {
+        if let Some(screen) = controller.downcast_ref::<ScreenController>()
+            && screen.ivars().feeds.get()
+        {
             let id = screen.screen_id();
             let mut pending = self.ivars().pending.borrow_mut();
             pending.retain(|(page, _)| *page != id);
@@ -2514,6 +2530,13 @@ impl StackDelegate {
             f(m);
         }
     }
+}
+
+/// Whether `controller` is a page with a `transitionValue` to feed.
+fn feeds(controller: &UIViewController) -> bool {
+    controller
+        .downcast_ref::<ScreenController>()
+        .is_some_and(|screen| screen.ivars().feeds.get())
 }
 
 /// Tells the page of `controller` (when it is one) that its transition

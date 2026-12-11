@@ -76,7 +76,7 @@
   layout, style, text color, appearing and disappearing) follow the same rule: display frames step them with
   `Live::step_frame` (iOS a text's color with `TextColor::step_frame`), deadlines with `Live::step`, since a deadline
   is the earliest end of any of the surface's transitions and would shift a longer one that has no frame. Keyframes
-  count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; a page's `transitionValue` is written by the platform's navigation code as the page moves (iOS: a display link reading the moving page's presentation layer during UIKit's transition, interactive swipe included; Android: `StackBox.place`; Linux: the motion's frame); `pan` lets drags drive animated values
+  count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; a page's `transitionValue` is written by the platform's navigation code ("Page transition values" below); `pan` lets drags drive animated values
   directly, and JS receives the velocity when the drag ends. Animated values referenced by a view's style (or `pan`, `scrollValue`, ...) are kept by its node
   (`nsh-js` `dom.rs`) and derived nodes hold their inputs, so bindings do not break when JS objects are collected. In
   Rust components `AnimatedValue` / `AnimatedNode` are `Copy` handles their owner keeps; the element's bindings, a
@@ -202,6 +202,34 @@ below, noted as leaving without leaving, and on the pop that source with the lea
 `onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
 `end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
 coordinator on iOS; a change at once sends start and end together.
+
+## Page transition values
+
+`NavPage` `transitionValue` (`ScreenConfig::transition_value`) is an animated value the platform writes with the
+page's place in its stack: 1 on top at rest, 0 not shown. The need is an app effect that follows the interactive back
+gesture: Koi (`src/app/sessions-reveal.tsx`) blurs and tints its session page as the sessions list is revealed under
+it, and with only `onTransitionStart` that effect can start when the pop commits but cannot track the finger.
+
+- The value is the platform's, not the engine's: it goes into the platform's animation graph on the UI thread through
+  `Animator::page_moved` (iOS, macOS, Windows, GPUI, Linux, the terminal; Android and the web keep the same shape in
+  their own `UiAnimation`). The graph remembers the last presence a page reported, so a value bound after its page
+  settled starts where the page is; it forgets it with the page (`Delete`).
+- Every backend writes the end values where it settles a stack (`Nav::settle`, the stack reconcile of the terminal,
+  `restPages` on the web): the top page 1, the others 0. A change with no motion writes only those.
+- Where the platform moves the pages itself, the value follows. Linux, Android: the motion's own placing (`Nav::apply`
+  and `frame`; `StackBox.place`, which includes the predictive-back preview, where the page stops part of the way).
+  iOS: a display link reads the moving page's presentation layer, since UIKit's own animation and the interactive
+  swipe both move the view and neither reports progress. The link is made when a motion starts only if a page of it
+  has a value (`ScreenController::feeds`) and it is no zoom, and is invalidated by the transition coordinator's
+  completion (or at once when UIKit gives no completion), so a stack without the prop costs no frames.
+- A swipe the user lets go ends at its start (`feed_ends` reverses the end values when the coordinator reports the
+  cancel); `onGestureCancel` still tells it.
+- A push or pop without animation ends inside the batch that sets the stack's view controllers (iOS), when the mounter
+  is borrowed: the value is kept per page, the last winning, and applied when the batch ends
+  (`PendingPresence`). On the desktops `feed_page` writes the animation graph at once unless a batch is being applied,
+  which writes it afterwards.
+- A page that the app removed is gone before its pop ends (a desktop's pop leaves its image): no value to write, so its
+  value keeps the last one it was fed.
 
 ## Pointer-driven motion follows the pointer
 

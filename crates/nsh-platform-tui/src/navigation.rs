@@ -206,6 +206,9 @@ pub(crate) fn end_batch(tree: &mut Mounter) {
             if let Some(view) = tree.get_mut(screen) {
                 view.concealed = Some(screen) != top;
             }
+            // A page's `transitionValue`: 1 on top, else 0 (no motion here).
+            tree.animator
+                .page_moved(screen, if Some(screen) == top { 1.0 } else { 0.0 });
         }
     }
     dirty.clear();

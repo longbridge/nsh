@@ -82,6 +82,11 @@ pub(crate) struct UiAnimation {
     scrolls: FxHashMap<u32, (NodeId, bool)>,
     /// Vertical scroll view id -> pull value node.
     pulls: FxHashMap<u32, NodeId>,
+    /// Page (screen) id -> its `transitionValue` node.
+    pages: FxHashMap<u32, NodeId>,
+    /// Page id -> the presence it last reported (0 to 1), for a value bound
+    /// after its page settled.
+    presences: FxHashMap<u32, f32>,
     /// Scroll view id -> its sticky cells that stick an animated value
     /// further in, with that value's node.
     sticky: FxHashMap<u32, Vec<(u32, NodeId)>>,
@@ -118,6 +123,8 @@ impl Default for UiAnimation {
             gestures: FxHashMap::default(),
             scrolls: FxHashMap::default(),
             pulls: FxHashMap::default(),
+            pages: FxHashMap::default(),
+            presences: FxHashMap::default(),
             sticky: FxHashMap::default(),
             sticky_nodes: FxHashMap::default(),
             node_sticky: FxHashMap::default(),
@@ -274,6 +281,21 @@ impl UiAnimation {
                 if self.bindings.contains_key(id) {
                     self.dirty_views.insert(*id);
                 }
+                if let MountItem::ScreenConfig { config, .. } = item {
+                    match config.transition_value {
+                        Some(node) => {
+                            // Newly bound: the value starts where the page is.
+                            if self.pages.insert(*id, node) != Some(node)
+                                && let Some(&presence) = self.presences.get(id)
+                            {
+                                self.graph.set(node, presence, &mut self.finished);
+                            }
+                        }
+                        None => {
+                            self.pages.remove(id);
+                        }
+                    }
+                }
             }
             MountItem::Remove { id } => {
                 self.detached.insert(*id);
@@ -353,6 +375,8 @@ impl UiAnimation {
                 self.gestures.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
+                self.pages.remove(id);
+                self.presences.remove(id);
                 self.detached.remove(id);
                 if let Some(prev) = self.sticky.remove(id) {
                     for (cell, node) in prev {
@@ -426,6 +450,18 @@ impl UiAnimation {
             return false;
         };
         self.graph.set(node, distance.max(0.0), &mut self.finished);
+        true
+    }
+
+    /// Page `id` of a stack is `presence` in it (1 on top at rest, 0 away):
+    /// feeds its transition value. True if a value is bound to it.
+    pub(crate) fn page_moved(&mut self, id: u32, presence: f32) -> bool {
+        let presence = presence.clamp(0.0, 1.0);
+        self.presences.insert(id, presence);
+        let Some(&node) = self.pages.get(&id) else {
+            return false;
+        };
+        self.graph.set(node, presence, &mut self.finished);
         true
     }
 

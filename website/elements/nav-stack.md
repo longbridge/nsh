@@ -299,10 +299,10 @@ last page that binds a value to it feeds it.
 
 | Platform | The value follows |
 |---|---|
-| iOS | UIKit's own motion: a push, a pop, and the swipe back under the finger, its cancel and its finish. Read each frame off the page that moves, in the display link's frame, with no JS. A change that has no UIKit motion (`animation` `"none"`, `"fade"`, `"shared"`, a `transitionShader`) and `ios={{ zoomTransition }}` set the end value at once. |
+| iOS | UIKit's own motion: a push, a pop, and the swipe back under the finger, its cancel and its finish. Read each frame off the page that moves, in the display link's frame, with no JS; the link runs only while a page of the motion has a `transitionValue`, and ends with the motion. A change that has no UIKit motion (`animation` `"none"`, `"fade"`, `"shared"`, a `transitionShader`) and `ios={{ zoomTransition }}` set the end value at once. |
 | Android | The stack's own placing of its pages: the slide, the fade, and the predictive back gesture's preview, which moves the page part of the way (the value is where the page is, so it stops short of 0 until the gesture commits). Below Android 14 the back button's pop moves it as well. While the app follows the gesture with `BackHandler`'s `"progress"` listener the stack does not preview, so the value moves when the pop commits. A `transitionShader` and `animation="none"` set the end value at once. |
 | Linux | The page's own motion on the frame clock; a change with no motion, or one a `transitionShader` draws, sets the end value at once. |
-| macOS, Windows, GPUI, the web | The value keeps what the app gave it. |
+| macOS, Windows, GPUI, the terminal, the web | The end values only: 1 as a page settles on top, 0 as it settles away, after a push, a pop or a change with no motion. The value does not move in between, so an effect bound to it changes when the motion ends; bind one that must follow the finger where the table says the value is followed. |
 
 ## Shared element transitions
 

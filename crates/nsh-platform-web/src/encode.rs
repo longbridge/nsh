@@ -1765,6 +1765,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 ScreenAnimation::None => "none",
             })
             .bool(config.content_background)
+            // Only the fact: the page tells its rest to `nsh_page`.
+            .bool(config.transition_value.is_some())
             .end();
         }
         MountItem::ModalConfig { id, config } => {

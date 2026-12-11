@@ -2457,6 +2457,19 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
     })
 }
 
+/// Page `id` of a stack rests at `presence` (1 on top, 0 away): its
+/// `transitionValue` follows.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_page(id: u32, presence: f32) -> f64 {
+    send(|app| {
+        if app.animation.page_moved(id, presence) {
+            let mut out = Out::new();
+            app.animation.outputs(&mut out, false);
+            queue_submit(out);
+        }
+    })
+}
+
 /// Scroll view `id` came to rest (`onScrollEnd`, sent or not): the snapping
 /// animated values that follow it settle.
 #[unsafe(no_mangle)]

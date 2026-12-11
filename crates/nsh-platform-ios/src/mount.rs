@@ -1492,14 +1492,12 @@ impl Mounter {
                         }
                         Native::Input(input)
                     }
-                    ViewKind::Stack => {
-                        Native::Stack(Box::new(StackHost::new(
-                            self.mtm,
-                            id,
-                            self.shared.clone(),
-                            self.pending_presence.clone(),
-                        )))
-                    }
+                    ViewKind::Stack => Native::Stack(Box::new(StackHost::new(
+                        self.mtm,
+                        id,
+                        self.shared.clone(),
+                        self.pending_presence.clone(),
+                    ))),
                     ViewKind::Screen => Native::Screen(Box::new(ScreenHost::new(
                         self.mtm,
                         id,
@@ -2234,6 +2232,9 @@ impl Mounter {
                         .navigationController()
                         .and_then(|nav| nav.topViewController())
                         .is_some_and(|top| std::ptr::eq(&*top, controller));
+                    screen
+                        .controller
+                        .set_feeds(config.transition_value.is_some());
                     screen.config = *config;
                     // Before the push that shows it: `willShow` reads this the
                     // moment the screen goes on the stack.
