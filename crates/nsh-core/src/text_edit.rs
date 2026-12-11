@@ -561,7 +561,9 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
         return (at, at);
     };
     if c == '\n' {
-        return (probe, probe);
+        // At the end of its line, or on the empty line past a trailing
+        // line break (`probe` is the break before it then).
+        return (at, at);
     }
     let kind = class_at(s, probe, c);
     let mut start = probe;
@@ -851,6 +853,18 @@ mod tests {
         assert_eq!(word_at(cjk, 0), (0, 6));
         assert_eq!(word_right(cjk, 0), 6);
         assert_eq!(word_at("don't stop", 1), (0, 5));
+    }
+
+    #[test]
+    fn a_double_click_after_a_trailing_line_break_stays_on_the_empty_line() {
+        let s = "abc\n";
+        // Past the last line break is the empty last line, as `line_at`
+        // has it: the caret stays there, not before the line break.
+        assert_eq!(word_at(s, s.len()), (4, 4));
+        assert_eq!(model(s).line_at(s.len()), (4, 4));
+        // On the line break itself it is at the end of its line.
+        assert_eq!(word_at(s, 3), (3, 3));
+        assert_eq!(word_at("\n", 1), (1, 1));
     }
 
     #[test]
