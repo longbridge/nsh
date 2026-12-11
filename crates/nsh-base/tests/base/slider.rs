@@ -452,6 +452,82 @@ fn a_drag_moves_the_thumb_natively_before_the_app_answers() {
 }
 
 #[test]
+fn a_local_rtl_track_places_min_at_the_right_and_left_raises_value() {
+    #[derive(Clone, PartialEq, Props)]
+    struct DirectionProps {
+        rtl: bool,
+    }
+    #[component]
+    fn DirectedSlider(props: DirectionProps) -> impl IntoElement {
+        let value = signal(0.0);
+        view()
+            .test_id("track-container")
+            .w(px(200.0))
+            .direction(if props.rtl {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            })
+            .child(
+                slider()
+                    .accessibility_label("Volume")
+                    .value(move || SliderValue::Single(value.get()))
+                    .step(5.0)
+                    .track_style(|style| style.w(px(200.0)).h(px(20.0)))
+                    .thumb_style(|style| style.size(px(10.0)))
+                    .on_change(move |next: &SliderValue| {
+                        if let SliderValue::Single(next) = next {
+                            value.set(*next);
+                        }
+                    }),
+            )
+            .child(text(move || format!("Value {}", value.get())))
+    }
+    let mut creates = Vec::new();
+    for rtl in [false, true] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<DirectedSlider>(
+            move || DirectionProps { rtl },
+        ));
+        config.environment.os = Os::MacOs;
+        config.environment.rtl = false;
+        let mut app = Headless::start(config).unwrap();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let observed = batches.clone();
+        app.observe(move |_, batch| {
+            let count = batch
+                .items
+                .iter()
+                .filter(|item| matches!(item, MountItem::Create { .. }))
+                .count();
+            if count > 0 {
+                observed.lock().unwrap().push(count);
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("text:Value 0").unwrap();
+        creates.push(batches.lock().unwrap().clone());
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let track = bounds("id:track-container");
+        assert_eq!(
+            bounds("label:Volume").left(),
+            if rtl { track.right() } else { track.left() }
+        );
+        app.press_key("tab").unwrap();
+        app.press_key(if rtl { "left" } else { "right" }).unwrap();
+        app.wait_for("text:Value 5").unwrap();
+    }
+    assert!(!creates[0].is_empty());
+    assert_eq!(
+        creates[0], creates[1],
+        "mirroring must not mount any view twice"
+    );
+    eprintln!(
+        "Slider creates per mount batch: LTR {:?}, local RTL {:?}",
+        creates[0], creates[1]
+    );
+}
+
+#[test]
 fn right_to_left_the_thumb_sits_from_the_right_and_a_drag_left_raises_it() {
     let mut props = controlled(40.0);
     props.refusing = true;
