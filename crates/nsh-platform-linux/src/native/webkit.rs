@@ -14,6 +14,17 @@
 //! (`NshView`) are registered once. A machine without WebKitGTK gets an
 //! error naming the library, and the view shows the placeholder of a
 //! runtime built without web views.
+//!
+//! WebKitGTK starts its web and D-Bus proxy processes in a bubblewrap
+//! sandbox, and when bubblewrap cannot set one up it ends the whole
+//! process with `g_error` ("Failed to fully launch dbus-proxy"), the
+//! first time a page loads. Bubblewrap needs unprivileged user
+//! namespaces, which some systems restrict: Ubuntu 24.04's AppArmor
+//! (`kernel.apparmor_restrict_unprivileged_userns`) denies them to
+//! programs without a profile allowing them, `bwrap` included. So before
+//! the library is opened, [`sandbox`] runs bubblewrap once as WebKit
+//! would; where it fails, WebKitGTK counts as unavailable, with
+//! bubblewrap's reason, instead of taking the app down.
 
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -172,7 +183,68 @@ api! {
 /// WebKitGTK, loaded once; the error says what is missing.
 pub(crate) fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(Api::load).as_ref().map_err(Clone::clone)
+    API.get_or_init(|| {
+        sandbox()?;
+        Api::load()
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+/// Whether WebKitGTK's bubblewrap sandbox can start here; the error says
+/// why not. WebKit ends the process when it cannot (see the module).
+///
+/// Where WebKit does not use bubblewrap (its sandbox turned off, or a
+/// Flatpak, Snap or Docker container, which WebKit leaves out) nothing is
+/// run: a failing `bwrap` there would hide pages WebKit can show, while
+/// not running it only keeps WebKit's own behavior. Neither is it where
+/// `bwrap` cannot be started at all: what WebKit does then is its own,
+/// and not the failure guarded here.
+fn sandbox() -> Result<(), String> {
+    if !uses_bubblewrap(
+        |name| std::env::var_os(name).is_some(),
+        |path| std::path::Path::new(path).exists(),
+    ) {
+        return Ok(());
+    }
+    // The least bubblewrap does for WebKit: a new user namespace, which a
+    // non-setuid `bwrap` always makes.
+    let output = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--die-with-parent", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if !output.status.success() => {
+            Err(sandbox_error(&String::from_utf8_lossy(&output.stderr)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether WebKitGTK sandboxes its processes with bubblewrap, from the
+/// environment (`var`) and the files that mark a container (`exists`).
+fn uses_bubblewrap(var: impl Fn(&str) -> bool, exists: impl Fn(&str) -> bool) -> bool {
+    !var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS")
+        && !var("SNAP")
+        && !exists("/.flatpak-info")
+        && !exists("/.dockerenv")
+}
+
+/// Why web pages cannot be shown, from bubblewrap's `stderr`.
+fn sandbox_error(stderr: &str) -> String {
+    let reason = stderr.trim();
+    let reason = if reason.is_empty() {
+        "no reason given"
+    } else {
+        reason
+    };
+    format!(
+        "WebKitGTK's sandbox cannot start, so web pages are not shown: bubblewrap failed \
+         ({reason}). It needs unprivileged user namespaces, which some systems restrict \
+         (on Ubuntu 24.04 and later, AppArmor's kernel.apparmor_restrict_unprivileged_userns); \
+         allow them for bwrap to show web pages"
+    )
 }
 
 /// The loaded library's functions; only called once a wrapper exists,
@@ -1266,9 +1338,12 @@ mod tests {
             );
         }
         let ran = crate::gtk_test::run(|| {
-            let Ok(session) = NetworkSession::new_ephemeral() else {
-                eprintln!("WebKitGTK missing: skipped");
-                return;
+            let session = match NetworkSession::new_ephemeral() {
+                Ok(session) => session,
+                Err(err) => {
+                    eprintln!("{err}: skipped");
+                    return;
+                }
             };
             let content = UserContentManager::new().unwrap();
             let web = WebView::new(&session, &content).unwrap();
@@ -1290,5 +1365,30 @@ mod tests {
         if ran.is_none() {
             eprintln!("no display: skipped");
         }
+    }
+
+    /// Bubblewrap is only tried where WebKit would use it.
+    #[test]
+    fn tries_bubblewrap_where_webkit_uses_it() {
+        let none = |_: &str| false;
+        assert!(uses_bubblewrap(none, none));
+        for var in ["WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "SNAP"] {
+            assert!(!uses_bubblewrap(|name| name == var, none), "{var}");
+        }
+        for file in ["/.flatpak-info", "/.dockerenv"] {
+            assert!(!uses_bubblewrap(none, |path| path == file), "{file}");
+        }
+    }
+
+    /// The error carries bubblewrap's reason and what to do about it.
+    #[test]
+    fn says_why_the_sandbox_cannot_start() {
+        let err = sandbox_error("bwrap: setting up uid map: Permission denied\n");
+        assert!(
+            err.contains("(bwrap: setting up uid map: Permission denied)"),
+            "{err}"
+        );
+        assert!(err.contains("allow them for bwrap"), "{err}");
+        assert!(sandbox_error("").contains("bubblewrap failed (no reason given)"));
     }
 }
