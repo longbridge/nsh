@@ -597,7 +597,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | macOS | `Info.plist` 中的 `CFBundleDocumentTypes`；Launch Services 打开应用，或把文件交给正在运行的应用 |
 | iOS、Mac Catalyst | `Info.plist` 中的 `CFBundleDocumentTypes`（按 `contentTypes`）；系统把文件的副本交给应用 |
-| Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中。带文件的第二次启动把文件交给正在运行的应用 |
+| Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.fileTypeAssociation`）。带文件的第二次启动把文件交给正在运行的应用 |
 | Linux | 桌面条目的 `MimeType`，`Exec … %U`；应用只运行一份，第二次启动把文件交给正在运行的应用 |
 | Android | 分享面板：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享来的流复制到应用缓存，再把副本的路径交给应用 |
 | Web | 不声明；它的包不包含 `fileTypes` |
@@ -711,7 +711,7 @@ Windows 登录项能容纳的长度（260 个字符）时为 `ENAMETOOLONG`，�
 | 平台 | 设置的内容 | 显示在 |
 |---|---|---|
 | macOS | 应用包的登录项（`SMAppService.mainApp`），按 bundle id 保存：应用的每个副本共用一个。 | 系统设置的“登录项” |
-| Windows | 当前用户 `Run` 键下以应用 id 命名、内容为本可执行文件路径的值。指向其他副本的值读作 `false`；`nsh package` 构建的安装程序卸载时，会删除指向所卸载副本的值。 | 设置中的启动应用、任务管理器的“启动应用” |
+| Windows | 当前用户 `Run` 键下以应用 id 命名、内容为本可执行文件路径的值。指向其他副本的值读作 `false`；`nsh package` 构建的安装程序卸载时，会删除指向所卸载副本的值。从 [MSIX](../docs/packaging.md#msix) 安装时则是包的启动任务；用户在设置或任务管理器中关闭的读作 `false`，只有用户本人能重新开启。 | 设置中的启动应用、任务管理器的“启动应用” |
 | Linux | XDG 自启动条目 `~/.config/autostart/<app id>.desktop`，启动本可执行文件。在桌面设置中关闭的条目读作 `false`，再次打开会重新写入。Flatpak 或 Snap 沙箱中不可用。 | 桌面的自启动设置 |
 
 它在独立应用中生效，包括 `nsh package` 构建的应用；`nsh run` 下读到 `false`，请在打包后的应用中检查。[`examples/tray`](https://github.com/longbridge/nsh/tree/main/examples/tray) 在托盘菜单中提供了这个选项。

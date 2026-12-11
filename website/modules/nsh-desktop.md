@@ -623,7 +623,7 @@ NSH takes opened files only for an app that declares file types.
 | --- | --- |
 | macOS | `CFBundleDocumentTypes` in `Info.plist`; Launch Services opens the app, or hands the files to the one that runs |
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
-| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`. A second launch with files hands them to the running app |
+| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
 | Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
 | Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
@@ -757,7 +757,7 @@ the change, `ENAMETOOLONG` when the app's quoted path is longer than a Windows l
 | Platform | What it sets | Shown in |
 |---|---|---|
 | macOS | The app bundle's login item (`SMAppService.mainApp`), kept for its bundle id: every copy of the app shares it. | System Settings, Login Items |
-| Windows | A value of the current user's `Run` key named by the app id, holding this executable's path. A value naming another copy reads as `false`; the installer `nsh package` builds removes it when it uninstalls the copy it names. | Settings' startup apps, Task Manager's Startup apps |
+| Windows | A value of the current user's `Run` key named by the app id, holding this executable's path. A value naming another copy reads as `false`; the installer `nsh package` builds removes it when it uninstalls the copy it names. Installed from an [MSIX](../docs/packaging.md#msix), the package's startup task instead; one the user turned off in Settings or Task Manager reads as `false`, and only they turn it on again. | Settings' startup apps, Task Manager's Startup apps |
 | Linux | An XDG autostart entry, `~/.config/autostart/<app id>.desktop`, starting this executable. One the desktop's settings turned off reads as `false`, and turning it on writes it on again. Not in a Flatpak or Snap sandbox. | The desktop's autostart settings |
 
 It works in standalone apps, those `nsh package` builds among them; under `nsh run` it reads `false`, so check it in a

@@ -584,6 +584,17 @@ impl AppConfig {
         }
     }
 
+    /// Whether the app may launch at login (`Application.setLaunchAtLogin`):
+    /// it declares no capabilities or grants `application`.
+    pub(crate) fn launch_at_login(&self) -> bool {
+        match &self.capabilities {
+            None => true,
+            Some(capabilities) => {
+                capabilities.get("application") == Some(&serde_json::Value::Bool(true))
+            }
+        }
+    }
+
     /// The links the app claims: its URL schemes (`"schemes": [...]`)
     /// and web links (`"links": [...]`), checked; those it cannot claim are
     /// left out ([`read_config`] warns of them).
@@ -3820,6 +3831,25 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// An app may launch at login unless it declares capabilities without
+    /// `application`, as the core decides (`Access::allows_application`).
+    #[test]
+    fn launching_at_login_follows_the_application_capability() {
+        let config = |json| serde_json::from_value::<super::AppConfig>(json).unwrap();
+        assert!(config(serde_json::json!({})).launch_at_login());
+        assert!(
+            config(serde_json::json!({ "capabilities": { "application": true } }))
+                .launch_at_login()
+        );
+        assert!(
+            !config(serde_json::json!({ "capabilities": { "clipboard": true } })).launch_at_login()
+        );
+        assert!(
+            !config(serde_json::json!({ "capabilities": { "application": false } }))
+                .launch_at_login()
+        );
+    }
+
     /// `nsh run --window-size` opens the window at its size, not at
     /// `nsh.json` `window.defaultSize`, which the host would otherwise
     /// resize the window to once the app loads (#3670).
