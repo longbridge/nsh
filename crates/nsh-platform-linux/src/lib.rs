@@ -21,6 +21,7 @@ mod agent;
 mod animation;
 mod app;
 mod audio;
+mod backdrop;
 mod canvas;
 mod chrome;
 mod decor;
