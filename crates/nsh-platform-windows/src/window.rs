@@ -1441,6 +1441,42 @@ fn users_pointer(msg: u32) -> bool {
     )
 }
 
+/// Whether an attached agent's pointer holds a button down
+/// ([`crate::synth::agent_holds`]): its press must not be moved or
+/// cancelled by the user's mouse in between.
+///
+/// The user's own press ends that hold and is heard: a hold the agent never
+/// let go of must not keep the mouse from the app.
+fn agent_holds(msg: u32) -> bool {
+    #[cfg(feature = "dev")]
+    {
+        if !crate::synth::agent_holds() {
+            return false;
+        }
+        let press = matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_XBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDBLCLK
+                | WM_MBUTTONDBLCLK
+                | WM_XBUTTONDBLCLK
+                | WM_POINTERDOWN
+        );
+        if press {
+            crate::synth::release_agent();
+        }
+        !press
+    }
+    #[cfg(not(feature = "dev"))]
+    {
+        let _ = msg;
+        false
+    }
+}
+
 /// Handles `msg` for `surface`; `None` for default handling.
 fn handle(
     surface: &Rc<Surface>,
@@ -1470,7 +1506,7 @@ fn handle(
         }
         return Some(LRESULT(0));
     }
-    if surface.testing() && users_pointer(msg) {
+    if users_pointer(msg) && (surface.testing() || agent_holds(msg)) {
         return None;
     }
     // A captured key down, as the thread's hook left it: its characters
@@ -2606,7 +2642,7 @@ pub(crate) fn popup_message(
         Graphics::Gdi::MapWindowPoints,
         UI::Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
     };
-    if surface.testing() && users_pointer(msg) {
+    if users_pointer(msg) && (surface.testing() || agent_holds(msg)) {
         return None;
     }
     let PopupInput {
