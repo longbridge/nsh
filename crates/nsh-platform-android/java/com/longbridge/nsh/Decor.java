@@ -576,8 +576,8 @@ final class Decor extends Drawable {
         setBlur(view, glassy ? Glass.blurRadius(fx.glass, density) : fx.backdrop.blur);
     }
 
-    /** Blurs what is behind `view` by `px` (0: no longer). */
-    private void setBlur(android.view.View view, float px) {
+    /** Blurs what is behind `view` by `px` (0: no longer), without glass. */
+    void setBlur(android.view.View view, float px) {
         if (px <= 0) {
             if (backdrop != null) {
                 backdrop.release();
@@ -590,9 +590,12 @@ final class Decor extends Drawable {
         backdrop.setBlur(px);
     }
 
-    /** Whether this draws a blurred backdrop (plain or through glass) and nothing else. */
+    /**
+     * Whether this draws a plain blurred backdrop and nothing else. Glass is
+     * not: its body and rim differ from the blur behind it.
+     */
     boolean onlyBackdrop() {
-        if (backdrop == null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
+        if (backdrop == null || glass != null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
         if (outlineWidth > 0 && Color.alpha(outlineColor) > 0) return false;
         for (int color : boxShadowColors) {
             if (Color.alpha(color) > 0) return false;

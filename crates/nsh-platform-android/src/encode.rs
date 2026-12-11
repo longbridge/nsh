@@ -2253,6 +2253,32 @@ mod tests {
         );
     }
 
+    /// The glass material and its tint close the effects record, in the
+    /// order `Effects.read` takes its last three ints: the material, whether
+    /// there is a tint, then its ARGB.
+    #[test]
+    fn glass_and_its_tint_close_the_effects_record() {
+        let tail = |style: &ViewStyle| {
+            let mut e = Encoded::default();
+            effects(&mut e, style);
+            let words: Vec<i32> = e
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            words[words.len() - 3..].to_vec()
+        };
+        assert_eq!(tail(&ViewStyle::default()), vec![0, 0, 0]);
+        let style = ViewStyle {
+            glass_effect: nsh_core::GlassEffect::Clear,
+            glass_tint_color: Some(Color::rgba(0x3b, 0x82, 0xf6, 0x80)),
+            ..ViewStyle::default()
+        };
+        assert_eq!(tail(&style), vec![2, 1, 0x803b_82f6_u32 as i32]);
+    }
+
     /// `drawImage(uri, 1, 2)` encoded for `CanvasPainter.java`: the URI,
     /// no source, the source's four floats, the file name's density, then
     /// the destination with its missing size NaN.
