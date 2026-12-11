@@ -137,6 +137,7 @@ const price = signal<[number, number]>([200, 800]);
 | `trackClass`、`trackStyle` | `.track_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 轨道：接收按压和拖动的区域。 |
 | `indicatorClass`、`indicatorStyle` | `.indicator_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 指示条：映射数值的滑轨。 |
 | `rangeClass`、`rangeStyle` | `.range_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 范围：从 `min` 到滑块（范围时在两个滑块之间），由滑块放置。 |
+| `rangeClipClass`、`rangeClipStyle` | `.range_clip_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 可选的裁剪层，铺满指示条，只包裹填充条。可设置与滑轨相同的圆角。 |
 | `thumbClass`、`thumbStyle` | `.thumb_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个滑块，以它的值为中心。 |
 | `renderThumb` | `.render_thumb(\|thumb: &SliderThumbContext\| ..)` | `(thumb: SliderThumbContext) => JSX.Element` | 无 | 每个滑块里的内容，按它是哪个滑块绘制（`{ start }`）：例如数值气泡。见[滑块里的内容](#滑块里的内容)。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 轨道之后的内容：标签、文字形式的数值。 |
@@ -157,6 +158,7 @@ const price = signal<[number, number]>([200, 800]);
 | 轨道 | 滑块控件内，第一个 | `trackClass`、`trackStyle` |
 | 指示条 | 轨道内 | `indicatorClass`、`indicatorStyle` |
 | 范围 | 指示条内，按数值放置 | `rangeClass`、`rangeStyle` |
+| 填充裁剪层 | 设置样式后铺满指示条，包裹填充条 | `rangeClipClass`、`rangeClipStyle` |
 | 滑块（范围时两个） | 指示条内，以它的值为中心 | `thumbClass`、`thumbStyle` |
 | 滑块里的内容 | 滑块内，覆盖它的区域 | 它自己的元素（`renderThumb`） |
 | 标签 | 滑块控件内，轨道之后 | 它自己的元素（`children`） |
@@ -165,6 +167,21 @@ const price = signal<[number, number]>([200, 800]);
 
 - 轨道就是滑轨（上面的例子）：`h-2 px-2 rounded-full bg-muted`，指示条 `h-full`。内边距让滑块在两端都留在滑轨内，范围的 `-ml-2` 让填充从滑轨自己的边缘开始。
 - 轨道是包住滑轨的一条带，更高，在触摸屏上手指才容易按到：`h-8 justify-center`，指示条 `h-2 rounded-full`（垂直滑块用 `w-8 items-center` 和 `w-2 h-full`）。
+
+用 `rangeClipClass` 或 `rangeClipStyle` 可以让填充沿滑轨圆角裁剪，同时让滑块伸出滑轨：
+
+```tsx
+<Slider
+  defaultValue={55}
+  trackClass="h-7 justify-center"
+  indicatorClass="h-3 rounded-full bg-muted"
+  rangeClipClass="rounded-full"
+  rangeClass="bg-primary"
+  thumbClass="size-5 rounded-full bg-background"
+/>
+```
+
+裁剪层默认隐藏溢出内容，只包裹填充条。未设置裁剪层样式时，填充条和滑块直接位于指示条内。要裁剪指示条里的所有部件，可以在指示条上设置裁剪。终端使用自己的滑轨和滑块。
 
 部件显示的状态：
 

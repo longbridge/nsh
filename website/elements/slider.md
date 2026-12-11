@@ -149,6 +149,7 @@ const price = signal<[number, number]>([200, 800]);
 | `trackClass`, `trackStyle` | `.track_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The track: the area that takes presses and drags. |
 | `indicatorClass`, `indicatorStyle` | `.indicator_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The indicator, the rail the values map onto. |
 | `rangeClass`, `rangeStyle` | `.range_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The range, from `min` to the thumb (between a range's thumbs), placed by the slider. |
+| `rangeClipClass`, `rangeClipStyle` | `.range_clip_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | Optional clip that fills the indicator and wraps the range. Set its radius to match the rail. |
 | `thumbClass`, `thumbStyle` | `.thumb_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | Each thumb, centered on its value. |
 | `renderThumb` | `.render_thumb(\|thumb: &SliderThumbContext\| ..)` | `(thumb: SliderThumbContext) => JSX.Element` | none | Content in each thumb, from which thumb it is (`{ start }`): a value bubble. See [Content in a thumb](#content-in-a-thumb). |
 | `children` | `.child(..)` | `JSX.Element` | none | The content after the track: a label, the value as text. |
@@ -169,6 +170,7 @@ const price = signal<[number, number]>([200, 800]);
 | The track | the slider, first | `trackClass`, `trackStyle` |
 | The indicator | the track | `indicatorClass`, `indicatorStyle` |
 | The range | the indicator, placed by the values | `rangeClass`, `rangeStyle` |
+| The range clip | fills the indicator and wraps the range when styled | `rangeClipClass`, `rangeClipStyle` |
 | A thumb (two on a range) | the indicator, centered on its value | `thumbClass`, `thumbStyle` |
 | A thumb's content | the thumb, over its box | its own elements (`renderThumb`) |
 | The label | the slider, after the track | its own elements (`children`) |
@@ -181,6 +183,23 @@ size. Two ways to lay them out:
   keeps the thumbs inside the rail at both ends, and the range's `-ml-2` starts the fill at the rail's own edge.
 - The track is a band around the rail, taller so a finger finds it on a touch screen: `h-8 justify-center` with an
   `h-2 rounded-full` indicator (`w-8 items-center` and `w-2 h-full` on a vertical slider).
+
+Use `rangeClipClass` or `rangeClipStyle` to clip the fill to a rounded rail while the thumbs extend beyond it:
+
+```tsx
+<Slider
+  defaultValue={55}
+  trackClass="h-7 justify-center"
+  indicatorClass="h-3 rounded-full bg-muted"
+  rangeClipClass="rounded-full"
+  rangeClass="bg-primary"
+  thumbClass="size-5 rounded-full bg-background"
+/>
+```
+
+The clip starts with hidden overflow and wraps only the range. With no clip styles, the range and thumbs
+are direct children of the indicator. Set clipping on the indicator itself to clip all its parts.
+The terminal draws its own rail and thumbs.
 
 States the parts show:
 

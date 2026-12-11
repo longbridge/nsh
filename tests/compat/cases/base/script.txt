@@ -3569,6 +3569,16 @@ touch start label:Locked 5 5
 touch move 45 5
 touch end
 expect Locked 70
+frame below:label:Clipped 0 0 200 4
+style below:label:Clipped backgroundColor #e2e8f0ff
+style below:label:Clipped borderRadius 6
+touch start parent:parent:label:Clipped 120 10
+touch end
+prop label:Clipped accessibilityValue min=0 max=100 now=60 text=60
+touch start label:Clipped 5 5
+touch move 25 5
+touch end
+prop label:Clipped accessibilityValue min=0 max=100 now=70 text=70
 covers [nsh/base] Slider
 covers [props] value
 covers [props] defaultValue
@@ -3586,6 +3596,8 @@ covers [props] Slider.indicatorClass
 covers [props] Slider.indicatorStyle
 covers [props] Slider.rangeClass
 covers [props] Slider.rangeStyle
+covers [props] Slider.rangeClipClass
+covers [props] Slider.rangeClipStyle
 covers [props] Slider.thumbClass
 covers [props] Slider.thumbStyle
 covers [props] Slider.renderThumb

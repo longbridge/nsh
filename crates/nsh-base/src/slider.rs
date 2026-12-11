@@ -233,6 +233,16 @@ pub struct SliderProps {
     /// The style of the range, over `rangeClass`.
     #[prop(default)]
     pub range_style: Prop<Style>,
+    /// Classes of a clip around only the range. The clip fills the
+    /// indicator, so `rounded-full` clips the fill to a rounded rail while
+    /// the thumbs and their focus rings can extend past it. The terminal
+    /// draws its own rail.
+    pub range_clip_class: Prop<Option<SharedString>>,
+    /// The style of the range clip, over `rangeClipClass`. Setting a style
+    /// creates the clip even without a class. With neither, the range is
+    /// a direct child of the indicator.
+    #[prop(default)]
+    pub range_clip_style: Prop<Style>,
     /// The Tailwind classes of each thumb, centered on its value on the
     /// indicator (`size-4 rounded-full bg-background`); `hover:` under the
     /// pointer, `active:` while it is dragged, `data-dragging:` while a
@@ -776,30 +786,38 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     if let Some(grid) = grid {
         return terminal_slider(ctl, grid, disabled, thumb, props.children);
     }
-    let range = view()
-        .absolute()
-        .pointer_events(PointerEvents::None)
-        .project_disabled(disabled)
-        .map(|v| match ctl.axis {
-            Axis::Horizontal => v.top(px(0.0)).bottom(px(0.0)),
-            Axis::Vertical => v.left(px(0.0)).right(px(0.0)),
-        })
-        .style_with(move |s| {
-            let start = match ctl.shown() {
-                SliderValue::Range(..) => ctl.fraction(Thumb::Start) as f32,
-                SliderValue::Single(_) => 0.0,
-            };
-            let end = ctl.fraction(Thumb::End) as f32;
-            match ctl.axis {
-                Axis::Horizontal if ctl.mirrored.get() => {
-                    s.left(relative(1.0 - end)).right(relative(start))
+    let range = move || {
+        view()
+            .absolute()
+            .pointer_events(PointerEvents::None)
+            .project_disabled(disabled)
+            .map(|v| match ctl.axis {
+                Axis::Horizontal => v.top(px(0.0)).bottom(px(0.0)),
+                Axis::Vertical => v.left(px(0.0)).right(px(0.0)),
+            })
+            .style_with(move |s| {
+                let start = match ctl.shown() {
+                    SliderValue::Range(..) => ctl.fraction(Thumb::Start) as f32,
+                    SliderValue::Single(_) => 0.0,
+                };
+                let end = ctl.fraction(Thumb::End) as f32;
+                match ctl.axis {
+                    Axis::Horizontal if ctl.mirrored.get() => {
+                        s.left(relative(1.0 - end)).right(relative(start))
+                    }
+                    Axis::Horizontal => s.left(relative(start)).right(relative(1.0 - end)),
+                    Axis::Vertical => s.bottom(relative(start)).top(relative(1.0 - end)),
                 }
-                Axis::Horizontal => s.left(relative(start)).right(relative(1.0 - end)),
-                Axis::Vertical => s.bottom(relative(start)).top(relative(1.0 - end)),
-            }
-        })
-        .app_class(props.range_class)
-        .inline_style(props.range_style);
+            })
+            .app_class(props.range_class)
+            .inline_style(props.range_style)
+    };
+    let clips_range = computed(move || {
+        props.range_clip_class.with(Option::is_some)
+            || props
+                .range_clip_style
+                .with(|style| *style != Style::default())
+    });
     let indicator = view()
         // Presses go through it to the track (or to a thumb).
         .pointer_events(PointerEvents::BoxNone)
@@ -809,7 +827,22 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         })
         .app_class(props.indicator_class)
         .inline_style(props.indicator_style)
-        .child(range)
+        .child(dynamic(move || {
+            let range = range();
+            if clips_range.get() {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .pointer_events(PointerEvents::None)
+                    .project_disabled(disabled)
+                    .app_class(props.range_clip_class)
+                    .inline_style(props.range_clip_style)
+                    .child(range)
+            } else {
+                range
+            }
+        }))
         .child(when(
             move || ctl.shown().is_range(),
             move || thumb(Thumb::Start),

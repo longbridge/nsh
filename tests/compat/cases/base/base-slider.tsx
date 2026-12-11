@@ -92,6 +92,13 @@ function App() {
       />
       <Text>{`Locked ${locked()}`}</Text>
       <View testID="enable" onPress={() => disabled.set(!disabled())} style={{ height: 20 }} />
+      <Slider
+        accessibilityLabel="Clipped"
+        defaultValue={40}
+        {...parts}
+        rangeClipClass="bg-[#e2e8f0] rounded-full"
+        rangeClipStyle={{ borderRadius: 6 }}
+      />
     </View>
   );
 }
