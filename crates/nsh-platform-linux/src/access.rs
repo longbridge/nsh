@@ -81,7 +81,7 @@ fn is_target_exposed(view: &NshView) -> bool {
 }
 
 /// Applies the `CONTROLS` relations changed in the batch.
-pub(crate) fn end_batch(surface: &Surface, views: &FxHashMap<NodeId, NshView>) {
+pub(crate) fn end_batch(surface: &Surface, views: &crate::node::NodeTable) {
     let changed = {
         let mut rel_guard = surface.relations.borrow_mut();
         let rel = &mut *rel_guard;

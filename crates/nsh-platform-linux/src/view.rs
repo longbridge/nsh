@@ -20,6 +20,7 @@
 //! children.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::rc::Rc;
 
 use gtk4::{self as gtk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 // The scroll position, extent and motion of a `ViewKind::Scroll` view.
@@ -580,7 +581,8 @@ mod imp {
     use super::*;
 
     pub(crate) struct NshView {
-        pub(crate) state: RefCell<ViewState>,
+        /// Its state, owned by the surface's node table ([`crate::node`]).
+        pub(crate) state: Rc<RefCell<ViewState>>,
         /// Called with the new size when GTK resizes the view (the root:
         /// the window's content area).
         pub(crate) resized: RefCell<Option<Resized>>,
@@ -606,7 +608,7 @@ mod imp {
     impl Default for NshView {
         fn default() -> Self {
             NshView {
-                state: RefCell::new(ViewState::new(0, ViewKind::View)),
+                state: Rc::new(RefCell::new(ViewState::new(0, ViewKind::View))),
                 resized: RefCell::new(None),
                 damage: Default::default(),
                 reader_focus: Default::default(),
@@ -1051,6 +1053,11 @@ impl NshView {
     /// whether it had it.
     pub(crate) fn set_reader_focus(&self, on: bool) -> bool {
         self.imp().reader_focus.replace(on)
+    }
+
+    /// The shared handle to its state, kept by the node table.
+    pub(crate) fn state_handle(&self) -> Rc<RefCell<ViewState>> {
+        self.imp().state.clone()
     }
 
     /// Its state.

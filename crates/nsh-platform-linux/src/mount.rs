@@ -7,14 +7,14 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, PointerEvents, ROOT_ID, ViewKind};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
-use crate::{surface::Surface, view::NshView};
+use crate::{node::NodeTable, surface::Surface, view::NshView};
 
 /// The views of a surface.
 pub(crate) struct Mounter {
     /// Every live view by node id (the root included).
-    pub(crate) views: FxHashMap<NodeId, NshView>,
+    pub(crate) views: NodeTable,
     /// The root view.
     pub(crate) root: NshView,
     /// Animates the frame changes, insertions and removals of the rest of
@@ -33,7 +33,7 @@ pub(crate) struct Mounter {
 
 impl Mounter {
     pub(crate) fn new(root: NshView) -> Self {
-        let mut views = FxHashMap::default();
+        let mut views = NodeTable::default();
         views.insert(ROOT_ID, root.clone());
         Mounter {
             views,
