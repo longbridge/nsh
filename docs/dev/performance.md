@@ -759,6 +759,23 @@ rebuild:
 `examples/bench/RowsTs.tsx --trace` (open, scroll 3,000 pt down and back, ten alternating debug runs) keeps 1,344 ops,
 1,453 mount items and 222 nodes; its first commit stays within its run-to-run spread (median 3,370 / 3,382 µs).
 
+List estimate changes in place (`core/list.rs`, 2026-12-10, macOS arm64, release with LTO off and 16 codegen units,
+medians of three alternating runs against the same tree rebuilding): `estimatedItemSize` changing rebuilt the sparse
+row index from every measured item. Offsets of unmeasured rows follow the estimate with nothing stored, and a measured
+row keeps its size, so in a list of one column each stored delta now moves by what the estimate did. Lists with a row
+measured at the old estimate (which has no delta to move) and lists of several columns still rebuild. What scrolling
+reads is the same code (`bench_list_set_estimated`, `bench_list_offset_queries` and `list_costs`; every 11th item
+unmeasured):
+
+| Benchmark | Rows × columns | Before | After |
+|---|---|---:|---:|
+| `set_estimated`, no row measured at the estimate | 65,536 × 1 | 741.9 µs | 39.3 µs |
+| `set_estimated`, some rows measured at it | 65,536 × 1 | 742.3 µs | 744.2 µs |
+| `set_estimated`, no row measured at it | 65,536 × 3 | 2,266.9 µs | 2,285.7 µs |
+| `row_prefix` + `find_row` | 65,536 × 3 | 386.5 ns | 385.8 ns |
+| `row_prefix` + `find_row`, every row at the estimate | 65,536 × 1 | 56.4 ns | 56.4 ns |
+| `list_costs` scroll frame | 100,000 × 1 | 951 ns | 945 ns |
+
 Sibling position classes looked at once per parent (`core/classes.rs`, 2026-11-23, macOS arm64, release, the change on
 `cc19b8b38` against `main` at `2c17143e7`): every child inserted or removed ran `positions_changed` over all of its
 siblings at once (cloning the list and counting them), so mounting N rows with `odd:` or `last:` classes looked at
@@ -1466,6 +1483,13 @@ size, release CLI, headless): the commit taking 50 006 diagnostics and 50 002 de
 resolving them (before: 145 ms, 53 and 52 ms, four rope lookups per position; the gutter's severities and the
 diagnostics at a point scanned every mark).
 
+DiffView hunk updates (2026-12-11, macOS arm64, debug, against `39f2c560d`). In
+`nsh test examples/gallery/App.tsx --trace`, set the viewport to 1000 × 720, open DiffView in Split, wait for syntax
+colors, then press `label:Revert change 1`. The press commits 242 → 213 mount items (40 → 11 text items), with
+30 → 0 more text items while highlighting settles. Both copies of `export default Counter;` keep their position,
+and their two text updates in each of the old batches are gone. The press commit took 20.8 ms in the baseline run
+and 10.0–12.1 ms in three runs with retained highlighting.
+
 Editor highlighting at 200 000 lines (2026-11-08, Linux x86_64, release; `bench_highlight_200k`, ignored, in
 `crates/nsh-base/src/editor/bench.rs`: the repository's Rust and TSX repeated, the controller's passes played as they
 run): the first screen's colors 25 → 2.4 ms in Rust and 259 → 13 ms in TSX (the language's regexes cold: Oniguruma's
@@ -1535,6 +1559,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   distance only when it moves and ~2.99 G after (-27%), its CPU time ~2.22 → ~2.04 s; `Mounter.outputs` gets 1000+
   values a frame there (ART allocates the array as a large object), every bound value of the page, moved or not.
   RenderThread is unchanged (~18.2 G).
+- Android, canvases out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; Stocks → LUMO's
+  detail with its live ticks, a fresh process per round, three rounds of 10 s, `top -H` per thread and `gfxinfo`
+  frames; medians): a canvas whose animated values change out of sight no longer redraws (`Mounter.heldCanvases`).
+  At the top of the page (the trade tape's and depth chart's canvases below the fold) the UI thread ~25.1 → ~19.0%,
+  the process ~118 → ~112%, 121 fps both; scrolled to the bottom (the intraday chart's pulsing ring out of sight) the
+  UI thread ~24.2 → ~17.5%, RenderThread ~48.8 → ~46.3%, the process ~117 → ~107%, ~121 → ~111 fps. What still
+  draws there every frame is in sight: the trade flow's springing bars and the price flashes.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
@@ -2688,6 +2719,38 @@ mini (Apple Silicon), median of five alternating runs, 1-minute load ~10 (others
 One canvas mount item per changed update and none per unchanged one, before and after. The plot update above
 (`bench_plot_update`, same runs): 0.794 → 0.746 ms, with `motion.update` 0.792 → 0.754 ms; 3 drawings and 60.6 /
 76.1 mount items per update both.
+
+## Canvas shadows: falling notes (macOS, Android)
+
+`examples/bench/falling-notes` draws a piano roll's notes on a Canvas every display frame (`roundRect` + `fill`, notes
+of different lengths), with a glow on every note (`shadowBlur = 16`, `shadowColor` = the note's color) or without,
+about 40 notes in view (simple) or 160 (dense): the scene of a third-party comparison with Flutter (December 2026)
+that found Canvas shadows costly. `bench.test.tsx` plays the four modes for 10 s each while `--fps` logs;
+`android_bench.py` reads `gfxinfo`, `/proc/<pid>/stat` and `meminfo` per mode on Android.
+
+macOS (MacBook, Apple M3, 120 Hz, macOS 27.2, `nsh test examples/bench/falling-notes --target macos --release --fps
+-v` with the CLI built at the dev profile, which builds the host at that profile too: the `nsh-*` crates
+unoptimized), 1280 × 800 window, medians of the per-second readings, main at `2fe9976dd`, 1-minute load ~10. The
+host's profile changes the absolute numbers, so compare runs of one profile only:
+
+| Mode | fps | process CPU | memory | main-thread drawing (drain p50) |
+| --- | --- | --- | --- | --- |
+| glow, simple | 119 | 26% | 229 MB | 0.98 ms |
+| glow, dense | 66 | 78% | 256 MB | 13.5 ms |
+| flat, dense | 119 | 31% | 218 MB | 1.12 ms |
+| flat, simple | 119 | 22% | 222 MB | 0.70 ms |
+
+Glow, dense misses half the frames: the shadow cache (`nsh-platform-apple/src/canvas_shadow.rs`) keys each shape's
+exact path, the 160 notes differ in length, and the 128 entries thrash. With every note one length the same run holds
+119 fps at about 45% CPU.
+
+Android (emulator `sdk_gphone64_arm64`, Android 14, 2560 × 1600, host GPU; packaged release): every mode runs at
+34–41 fps with the RenderThread at ~100% of a core, so the emulator measures HWUI's GL forwarding more than the
+canvas; it still shows what the glow leaves behind. After the glow modes, `dumpsys gfxinfo` lists 167.6 MB of
+scratch render targets (3,390 entries) in Skia's GPU cache, against a 196.6 MB budget: `Paint.setShadowLayer` makes
+HWUI blur each shadowed shape in an offscreen render target of its own, a moving shape makes new ones every frame,
+and the cache stays at its budget, churning, even after the glow is turned off. This is the memory (480–550 MB) and
+the dropped frames the comparison reported on devices.
 
 ## Cross-platform baseline sampler (`bench.py`)
 

@@ -320,6 +320,67 @@ fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
     assert!(!app.shows("Narrow"));
 }
 
+#[component]
+fn LongStreamingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let mut markdown = String::from("| Name | Type | Notes |\n|---|---|---|\n");
+    for n in 0..40 {
+        let notes = if n == 5 {
+            "a much longer note than the rest"
+        } else {
+            "short"
+        };
+        markdown.push_str(&format!("| n{n} | t{n} | {notes} {n} |\n"));
+    }
+    markdown.push_str("| tail | tt | being writ");
+    text_view()
+        .options(MarkdownOptions {
+            streaming: true,
+            ..Default::default()
+        })
+        .markdown(SharedString::from(markdown))
+}
+
+/// A streaming table lays its rows out in blocks of grids: rows of
+/// different blocks keep the same columns and stack without gaps.
+#[test]
+fn streaming_table_blocks_share_columns() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LongStreamingTable,
+    >()))
+    .unwrap();
+    app.wait_for("t39").unwrap();
+    let screen = app.screen();
+    let at = |s: &str| screen.layout(s).unwrap().unwrap().bounds;
+    for (a, b) in [
+        ("n1", "n38"),
+        ("t1", "t38"),
+        ("short 1", "short 38"),
+        ("t30", "t31"),
+    ] {
+        assert_eq!(at(a).origin.x, at(b).origin.x, "{a} / {b}");
+    }
+    // Row n31 starts the second block (the head is row 0). Rows round
+    // to whole points, so steps differ by at most one, block edge or not.
+    // (Rows the view culls are not on screen: steps between shown ones.)
+    let y = |n: usize| {
+        screen
+            .layout(&format!("n{n}"))
+            .unwrap()
+            .map(|l| l.bounds.origin.y.0)
+    };
+    let steps: Vec<f32> = (1..40)
+        // n5 wraps its long note onto a second line.
+        .filter(|n| *n != 5)
+        .filter_map(|n| Some(y(n + 1)? - y(n)?))
+        .collect();
+    assert!(steps.len() >= 30, "{steps:?}");
+    let (lo, hi) = steps
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(l, h), s| (l.min(*s), h.max(*s)));
+    assert!(hi - lo <= 1.0, "{steps:?}");
+}
+
 /// A Rust block streaming in, 20 lines a press, with an action.
 #[component]
 fn GrowingCode() -> impl IntoElement {
@@ -943,6 +1004,97 @@ mod streaming {
         }
     }
 
+    /// The 400-row table and 400-item list of [`bench_text_view_streaming`]
+    /// with each update split: p50/p95, updates over a 120 Hz frame
+    /// (8.3 ms), and the commit phases (`Core::take_commit_phases`) summed
+    /// and at p95. `cargo test --release -p nsh-base --test base
+    /// bench_text_view_streaming_phases -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_text_view_streaming_phases() {
+        let pct = |v: &mut Vec<f64>, p: f64| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[((v.len() - 1) as f64 * p).round() as usize]
+        };
+        for (name, source) in [
+            ("ends in a 400-row table", table(400)),
+            ("ends in a 400-item list", list(400)),
+            ("typical, 20 KB", reply(20_000)),
+        ] {
+            REPLY.set(source.clone());
+            let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+            core.set_phase_timing(true);
+            core.mount_root(&nsh_testing::windowed_root_with::<Streamed>(|| ()));
+            let batch = core.commit().expect("the first frame");
+            let host = batch
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child,
+                        ..
+                    } => Some(*child),
+                    _ => None,
+                })
+                .expect("the root's host");
+            let _ = core.take_commit_phases();
+            let start_work = core.work_counts();
+            let (mut times, mut items) = (Vec::new(), 0usize);
+            let mut phases: Vec<Vec<f64>> = vec![Vec::new(); 9];
+            let mut names = [""; 9];
+            let mut event_ms = Vec::new();
+            for _ in 0..source.len().div_ceil(24) {
+                let start = Instant::now();
+                assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+                event_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                let batch = core.commit();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                items += batch.map_or(0, |b| b.items.len());
+                for (i, (n, d)) in core.take_commit_phases().named().iter().enumerate() {
+                    names[i] = n;
+                    phases[i].push(d.as_secs_f64() * 1000.0);
+                }
+            }
+            let end_work = core.work_counts();
+            let n = times.len();
+            let over = times.iter().filter(|t| **t > 8.3).count();
+            let total: f64 = times.iter().sum();
+            let ev_total: f64 = event_ms.iter().sum();
+            let (p50, p95, max) = (pct(&mut times, 0.5), pct(&mut times, 0.95), times[n - 1]);
+            println!(
+                "{name}: {n} updates, total {total:.1} ms, p50 {p50:.2} / p95 {p95:.2} / max {max:.2} ms, over 8.3 ms: {over}, items {items}"
+            );
+            // Whether an update's own cost grows with the document: the mean
+            // over the first and the last tenth of the stream.
+            let tenth = (n / 10).max(1);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (early, late) = (mean(&event_ms[..tenth]), mean(&event_ms[n - tenth..]));
+            println!(
+                "  event (before commit): total {ev_total:.1} ms, p95 {:.2}, mean first/last tenth {early:.3} / {late:.3}",
+                pct(&mut event_ms, 0.95)
+            );
+            for (i, v) in phases.iter_mut().enumerate() {
+                let sum: f64 = v.iter().sum();
+                if sum >= 1.0 {
+                    println!(
+                        "  {:<11} total {sum:>8.1} ms, p95 {:>6.2}",
+                        names[i],
+                        pct(v, 0.95)
+                    );
+                }
+            }
+            println!(
+                "  layouts {} (hits {}), text measures {} (hits {}), list binds {}",
+                end_work.layouts - start_work.layouts,
+                end_work.layout_cache_hits - start_work.layout_cache_hits,
+                end_work.text_measures - start_work.text_measures,
+                end_work.text_cache_hits - start_work.text_cache_hits,
+                end_work.list_binds - start_work.list_binds,
+            );
+        }
+    }
+
     thread_local! {
         /// Ordered Markdown snapshots stepped through by [`Stepped`].
         static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -1024,6 +1176,29 @@ mod streaming {
             medium.iter().all(|&n| n > 0),
             "each step updates the tail: {medium:?}"
         );
+    }
+
+    #[test]
+    fn streaming_list_keeps_settled_items_mounted() {
+        // A list that is the last block: the item being written, and the
+        // one that stops being the last, are made again; the items before
+        // them keep their views however many there are.
+        let snapshots = |items: usize| {
+            let base: String = (0..items)
+                .map(|n| format!("- item `{n}` with *text*\n"))
+                .collect();
+            vec![
+                format!("Intro.\n\n{base}- tail"),
+                format!("Intro.\n\n{base}- tail with more"),
+                format!("Intro.\n\n{base}- tail with more\n- next"),
+                format!("Intro.\n\n{base}- tail with more\n- next item\n  - nested"),
+            ]
+        };
+        // Both exceed the viewport, as in the test above.
+        let short = run_steps(snapshots(60));
+        let long = run_steps(snapshots(200));
+        assert_eq!(short, long);
+        assert!(short.iter().all(|&n| n > 0), "each step updates: {short:?}");
     }
 }
 

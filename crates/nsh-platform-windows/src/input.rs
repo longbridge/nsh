@@ -1716,8 +1716,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
     let input = &surface.input;
     if MODIFIER_KEYS.contains(&event.vk) && !event.repeat {
         modifiers_changed(surface, event.modifiers);
-    } else if event.down {
-        // Before the key acts: the focus it moves shows (`focus-visible:`).
+    } else if event.down && !crate::keyboard::holds_shortcut(&event) {
+        // Before the key acts: the focus it moves shows (`focus-visible:`),
+        // unless the key is a shortcut (held with Ctrl, Alt or the Windows
+        // key, not typing AltGr's character).
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
     if !event.down {

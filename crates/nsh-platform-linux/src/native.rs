@@ -56,6 +56,8 @@ mod web;
 mod web_evaluation;
 #[cfg(feature = "webview")]
 mod web_scheme;
+#[cfg(feature = "webview")]
+mod webkit;
 
 /// A native component made by a registered factory.
 ///
@@ -345,9 +347,15 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
             Some(Host::Web(None))
         );
         if unmade {
-            let web = web::WebHost::new(surface, view, p);
-            if let Some(Host::Web(slot)) = surface.native.hosts.borrow_mut().get_mut(&view.id()) {
-                *slot = Some(web);
+            match web::WebHost::new(surface, view, p) {
+                Ok(web) => {
+                    if let Some(Host::Web(slot)) =
+                        surface.native.hosts.borrow_mut().get_mut(&view.id())
+                    {
+                        *slot = Some(web);
+                    }
+                }
+                Err(err) => log::error!(target: "js", "web view: {err}"),
             }
         }
     }
@@ -492,7 +500,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
 pub(crate) fn page_of(widget: &gtk::Widget) -> Option<gtk::Widget> {
     let mut current = Some(widget.clone());
     while let Some(w) = current {
-        if w.is::<webkit6::WebView>() {
+        if w.type_().name() == "WebKitWebView" {
             return Some(w);
         }
         if w.is::<NshView>() {

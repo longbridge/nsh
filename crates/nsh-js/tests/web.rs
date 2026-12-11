@@ -304,6 +304,55 @@ fn events_dispatch_as_in_the_dom() {
 }
 
 #[test]
+fn abort_signal_does_not_remove_readded_listener() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        const t = new EventTarget();
+        // Explicit removal then re-addition: aborting the old signal must not
+        // remove the newly added listener.
+        const c1 = new AbortController();
+        const f = () => log.push("f");
+        t.addEventListener("x", f, { signal: c1.signal });
+        t.removeEventListener("x", f);
+        t.addEventListener("x", f);
+        c1.abort();
+        t.dispatchEvent(new Event("x"));
+        // Auto-removal via `{ once: true }` then re-addition: aborting the old
+        // signal must not remove the newly added listener.
+        const c2 = new AbortController();
+        const g = () => log.push("g");
+        t.addEventListener("y", g, { signal: c2.signal, once: true });
+        t.dispatchEvent(new Event("y"));
+        t.addEventListener("y", g);
+        c2.abort();
+        t.dispatchEvent(new Event("y"));
+        // Regression guard: an active `{ signal }` listener is still removed on abort.
+        const c3 = new AbortController();
+        const h = () => log.push("h");
+        t.addEventListener("z", h, { signal: c3.signal });
+        t.dispatchEvent(new Event("z"));
+        c3.abort();
+        t.dispatchEvent(new Event("z"));
+        // Re-adding with the same signal: the stale abort algorithm is a no-op
+        // and the new registration's abort algorithm removes the active listener.
+        const c4 = new AbortController();
+        const k = () => log.push("k");
+        t.addEventListener("w", k, { signal: c4.signal });
+        t.removeEventListener("w", k);
+        t.addEventListener("w", k, { signal: c4.signal });
+        t.dispatchEvent(new Event("w"));
+        c4.abort();
+        t.dispatchEvent(new Event("w"));
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(out, r#"["f","g","g","h","k"]"#);
+}
+
+#[test]
 fn abort_signals_abort_once_and_propagate() {
     let host = Host::new().unwrap();
     host.eval_source(

@@ -1240,7 +1240,7 @@ interface PerfStats {
 const inputModality: Accessor<"keyboard" | "pointer" | null>;
 ```
 
-用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
+用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算，按住 Command、Control 或 Alt 的快捷键也不算，与浏览器判断 `:focus-visible` 一致：用鼠标选中文字后按 Cmd+C 仍是 `"pointer"`），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
 
 在手机和平板上，手指是 `"pointer"`，硬件键盘的按键是 `"keyboard"`。屏幕键盘的按键算不算由平台决定（Web 上每个 `keydown` 都算），所以依赖它的选择应来自按压和按键，而不是在屏幕键盘上打字。
 
@@ -2287,7 +2287,7 @@ scheme 以字母开头，后面是字母、数字、`+`、`-` 或 `.`，按小�
 | macOS | 应用 `Info.plist` 中的 `CFBundleURLTypes`；系统会打开应用，或把链接交给正在运行的那个 |
 | iOS、Mac Catalyst | 应用 `Info.plist` 中的 `CFBundleURLTypes`；包括启动应用的链接和运行中到达的链接 |
 | Android | `nsh package` 写入清单的 `ACTION_VIEW` intent filter；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
-| Windows | 应用每次启动时写入 `HKEY_CURRENT_USER\\Software\\Classes`；第二次启动会把 URL 交给正在运行的应用 |
+| Windows | 应用每次启动时写入 `HKEY_CURRENT_USER\\Software\\Classes`；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.protocol`）。第二次启动会把 URL 交给正在运行的应用 |
 | Linux | 应用启动时在 `~/.local/share/applications` 写入带 `x-scheme-handler/<scheme>` 的桌面文件（`<应用 id>.desktop`）。安装器为本可执行文件放在那里的条目会保留，只补上它缺少的 scheme；属于应用另一份副本的条目不会改动。只有某个 scheme 还没有任何应用处理时，应用才设为它的默认处理程序。`nsh run` 以同样方式注册开发宿主。第二次启动会把 URL 交给正在运行的应用 |
 
 ### Web 链接
@@ -3530,7 +3530,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Linux、macOS 和 iOS 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
 
 ## Accessibility
 

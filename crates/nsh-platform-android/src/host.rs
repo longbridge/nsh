@@ -67,6 +67,9 @@ pub(crate) struct Host {
     main_thread_tasks: Mutex<VecDeque<nsh_engine::MainThreadTask>>,
     seq: AtomicU64,
     ui: Mutex<UiAnimation>,
+    /// The GPU views mounted so far, on the engine thread: their props go
+    /// to the UI thread's renderers (`encode::encode`, [`crate::gpu`]).
+    gpu_views: Mutex<rustc_hash::FxHashSet<nsh_core::NodeId>>,
     epoch: Instant,
     /// What the embedding app grants loaded apps at most
     /// (`NshView.setGrantedCapabilities`).
@@ -237,6 +240,10 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.ui.lock().expect("ui").reset();
+        self.gpu_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.components
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -497,7 +504,10 @@ impl MountSink for Sink {
                 .push_back((seq, gone_pixels));
         }
         crate::component::extract_batch_steps(host, seq, &mut batch);
-        let mut encoded = encode::encode(batch, self.1);
+        let mut encoded = {
+            let mut gpu_views = host.gpu_views.lock().unwrap_or_else(|e| e.into_inner());
+            encode::encode(batch, self.1, &mut gpu_views)
+        };
         if let Some(keymap) = encoded.keymap.take() {
             host.keymap
                 .lock()
@@ -708,6 +718,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .then(|| env.get_string(&cache_dir).ok())
         .flatten()
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
+    let mut ui = UiAnimation::default();
+    ui.gpu.set_view(view.clone());
     let host = Arc::new(Host {
         view,
         density: Density::new(density),
@@ -735,7 +747,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         gone_pixels: Mutex::new(VecDeque::new()),
         main_thread_tasks: Mutex::new(VecDeque::new()),
         seq: AtomicU64::new(0),
-        ui: Mutex::new(UiAnimation::default()),
+        ui: Mutex::new(ui),
+        gpu_views: Mutex::default(),
         epoch: Instant::now(),
         granted: Mutex::new(None),
         limits: Mutex::new(nsh_engine::Limits::default()),
@@ -1695,6 +1708,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
         EventKind::EditAction => {
             EventPayload::Map(vec![("action", PayloadValue::Str(read_text()))])
         }
+        // A page's transition: `count` is 1 when it is closing.
+        EventKind::TransitionStart | EventKind::TransitionEnd | EventKind::GestureCancel => {
+            nsh_core::navigation::transition_payload(count != 0)
+        }
         // Insets: x / y carry top / bottom, `count` packs left and right.
         EventKind::Insets => EventPayload::Map(vec![
             ("top", PayloadValue::Number(x as f64)),
@@ -2520,6 +2537,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let mut refusals = Vec::new();
+    let mut gpu_events = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
         let now = host.epoch.elapsed().as_secs_f64();
@@ -2528,7 +2546,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
         } else {
             now
         };
-        if !ui.should_tick(vsync) {
+        let mut out = if !ui.should_tick(vsync) {
             vec![if ui.animating() { 1.0 } else { 0.0 }]
         } else {
             let changed = ui.tick(now, vsync);
@@ -2550,8 +2568,25 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
+        };
+        // GPU views on every frame, capped animations or not: their render
+        // thread renders, this only asks for it and takes their events.
+        if ui.gpu.tick(host.view.as_obj(), &mut gpu_events) {
+            out[0] = 1.0;
         }
+        out
     };
+    if !gpu_events.is_empty()
+        && let Some(control) = host.control()
+    {
+        for (id, name, data) in gpu_events {
+            control.dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                EventPayload::Native { name, data },
+            );
+        }
+    }
     if !refusals.is_empty()
         && let Some(control) = host.control()
     {
@@ -2610,6 +2645,56 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderWindow(
     };
     let mut ui = host.ui.lock().expect("ui");
     ui.shaders.set_window(id as u32, window).into()
+}
+
+/// GPU view `id`'s texture (`Box.java`) is `width` × `height` pixels: its
+/// frames are rendered at that size. Whether frames should come
+/// (`NshView.requestFrames`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_gpuSize(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    width: jint,
+    height: jint,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ui = host.ui.lock().expect("ui");
+    ui.gpu
+        .resized(id as NodeId, width, height, host.density.get());
+    ui.gpu.wants_frame().into()
+}
+
+/// GPU view `id`'s frames go to `surface` (its `TextureView`'s `Surface`,
+/// `width` × `height` pixels), or to none (null: the texture's surface is
+/// gone). The render thread renders into a new window at once. Whether
+/// frames should come (`NshView.requestFrames`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_gpuWindow(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    surface: JObject<'_>,
+    width: jint,
+    height: jint,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let window = if surface.is_null() {
+        None
+    } else {
+        crate::shader::NativeWindow::from_surface(&env, &surface)
+    };
+    let mut ui = host.ui.lock().expect("ui");
+    if window.is_some() {
+        ui.gpu
+            .resized(id as NodeId, width, height, host.density.get());
+    }
+    ui.gpu.set_window(id as NodeId, window);
+    ui.gpu.wants_frame().into()
 }
 
 /// Keeps the virtual list rows holding nodes `ids` rendered wherever they
