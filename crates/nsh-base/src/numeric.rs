@@ -163,6 +163,15 @@ impl Range {
         let from = self.clamp(v);
         let next = from + steps * step;
         if self.step > 0.0 {
+            // From an off-grid `max` (a value of its own), a step down
+            // reaches the last grid value below it, not the one before.
+            if steps < 0.0 && from >= self.max {
+                let whole = ((self.max - self.min) / step + 1e-9).floor();
+                let last = self.round(self.min + whole * step);
+                if last < self.max {
+                    return self.snap(last + (steps + 1.0) * step);
+                }
+            }
             // From a value off the grid (the app's), the first step lands
             // on the grid in its direction rather than one step away.
             let snapped = self.snap(next);
@@ -397,6 +406,11 @@ mod tests {
         assert_eq!(frac.snap(10.3), 10.4);
         assert_eq!(frac.snap(10.4), 10.4);
         assert_eq!(frac.step_by(10.0, 1.0), 10.4);
+        // A step down from it lands on the last whole step, not past it.
+        assert_eq!(frac.step_by(10.4, -1.0), 10.0);
+        assert_eq!(frac.step_by(10.0, -1.0), 9.0);
+        assert_eq!(r.step_by(10.0, -1.0), 9.0);
+        assert_eq!(linear(0.0, 0.3, 0.1).step_by(0.3, -1.0), 0.2);
     }
 
     #[test]
