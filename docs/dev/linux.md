@@ -90,8 +90,10 @@ works and its runner only needs GTK.
   it, for the drain after the frame. A resize GTK allocates while the engine's messages are applied (a batch shows a
   window it opened, which GTK sizes as it shows it) does not wait.
 - **Text is typeset on the engine thread** with a Pango font map of the engine's own (Pango objects are not
-  thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a fresh Fontconfig
-  configuration before it is attached to each map; configurations already used by shaping threads stay immutable.
+  thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a Fontconfig configuration
+  built once per list of registered files and attached to every map, the engines' and the main thread's: building
+  one loads the system's setup and scans each app font, too slow to repeat for each new engine. A new font gets a
+  new configuration; configurations already used by shaping threads stay immutable.
   The final layout is plain data, per glyph run the font's
   description, glyph ids and positions; the main thread loads the same fonts by description from GTK's font map and
   draws `gsk::TextNode`s where the engine put them. Hinted metrics and rounded positions are off on both sides, so
