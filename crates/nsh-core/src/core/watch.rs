@@ -198,7 +198,9 @@ impl<M: TextEngine> Core<M> {
             .collect();
         let _entered = self.components.runtime.enter();
         let mut ran = false;
-        for w in seen {
+        let leaving = seen.iter().filter(|watch| watch.last == Some(true));
+        let entering = seen.iter().filter(|watch| watch.last != Some(true));
+        for w in leaving.chain(entering) {
             // An element gone from the tree (removed, or the ref on none)
             // holds no focus: one gone with the focus inside is left, and
             // the ref's next element starts from outside, so the focus
