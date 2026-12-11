@@ -117,6 +117,8 @@ extern crate self as nsh_core;
 /// from a gate of its own.
 #[doc(hidden)]
 pub use image::header as image_header;
+#[doc(hidden)]
+pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
@@ -175,10 +177,10 @@ pub use crate::{
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
         FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
-        LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl,
-        StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration,
-        TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign,
-        ViewStyle, css_font_families, font_families, for_each_font_family,
+        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
+        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign,
+        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
+        VerticalAlign, ViewStyle, css_font_families, font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

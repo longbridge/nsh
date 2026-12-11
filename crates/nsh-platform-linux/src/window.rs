@@ -1943,6 +1943,11 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
         return;
     };
     w.tracker.normal = normal;
+    // GTK 4 clears an unmapped window's allocation, so `state_of` returns `None`
+    // once it hides. Reuse the last reported state with `visible` and `focused`
+    // cleared only after the window has reported once, keeping `WindowRef.state()`
+    // `null` before its first show.
+    let next = next.or_else(|| w.tracker.last.and_then(|seen| hidden(&window, Some(seen))));
     let Some(next) = next else {
         return;
     };
@@ -2019,7 +2024,7 @@ pub(crate) fn launch_hidden(surface: &Surface) {
     main_state_changed(surface);
 }
 
-/// The state of a hidden main window, which GTK has no size for: where it
+/// The state of a hidden window, which GTK has no size for: where it
 /// was left (`seen`, its state when it last had a size: mode and bounds),
 /// or, not shown yet (nsh.json `window.defaultVisible: false`) or changed
 /// by the app since, as GTK holds it for its next show: in its mode, at
@@ -2848,6 +2853,81 @@ mod tests {
                 WindowPlacement::new(WindowMode::Maximized, opening)
             );
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_hidden_app_window_reads_where_it_was_left() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            // Before its first show, stay unreported so `WindowRef.state()` remains `null`.
+            state_changed(&surface, 41);
+            assert_eq!(surface.windows.borrow()[&41].tracker.last, None);
+            // Once shown and hidden, GTK drops its size to zero: keep the last bounds and
+            // mode while clearing `visible` and `focused` immediately (no settle delay).
+            let mut seen = state(640.0);
+            seen.mode = WindowMode::Maximized;
+            seen.placement = WindowPlacement::new(WindowMode::Maximized, seen.bounds);
+            seen.visible = true;
+            seen.focused = true;
+            surface
+                .windows
+                .borrow_mut()
+                .get_mut(&41)
+                .expect("app window")
+                .tracker
+                .last = Some(seen);
+            state_changed(&surface, 41);
+            let windows = surface.windows.borrow();
+            let tracker = &windows[&41].tracker;
+            let left = tracker.last.expect("hidden app window state");
+            assert!(!left.visible && !left.focused);
+            assert_eq!(left.mode, seen.mode);
+            assert_eq!(left.bounds, seen.bounds);
+            assert_eq!(left.placement, seen.placement);
+            assert!(tracker.settle.is_none());
+            drop(windows);
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    #[test]
+    fn hiding_a_shown_app_window_updates_state() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&42].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            let shown = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("shown app window state");
+            hide(&surface, 42);
+            assert!(crate::gtk_test::wait_until(|| !window.is_mapped()));
+            let hidden_state = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("hidden app window state");
+            assert!(!hidden_state.visible && !hidden_state.focused);
+            assert_eq!(hidden_state.bounds, shown.bounds);
+            assert_eq!(hidden_state.placement, shown.placement);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            assert!(removed(&surface, &view));
         });
     }
 
