@@ -557,6 +557,7 @@ final class Mounter {
                     int yFlags = b.getInt();
                     float y = b.getFloat();
                     int transientFlags = b.getInt();
+                    boolean pixelated = b.getInt() != 0;
                     image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
@@ -565,6 +566,7 @@ final class Mounter {
                         image.positionX = (xFlags & 2) != 0 ? x : x * density;
                         image.positionY = (yFlags & 2) != 0 ? y : y * density;
                         image.positionFlags = (xFlags & 3) | ((yFlags & 3) << 2);
+                        image.setRendering(pixelated);
                     }
                     break;
                 }
@@ -715,14 +717,16 @@ final class Mounter {
                     int n = b.getInt();
                     int[] cells = new int[n];
                     float[] start = new float[n], end = new float[n];
+                    boolean[] pinned = new boolean[n];
                     for (int i = 0; i < n; i++) {
                         cells[i] = b.getInt();
                         start[i] = b.getFloat() * density;
                         end[i] = b.getFloat() * density;
+                        pinned[i] = b.getInt() != 0;
                     }
                     if (v instanceof ScrollBox) {
                         ScrollBox box = (ScrollBox) v;
-                        box.setSticky(cells, start, end);
+                        box.setSticky(cells, start, end, pinned);
                         markStickyDirty(box);
                     }
                     break;

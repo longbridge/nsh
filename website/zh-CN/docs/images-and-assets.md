@@ -230,6 +230,10 @@ image(photo).object_fit(ResizeMode::Cover).object_top().w(px(220.0)).h(px(160.0)
 
 Tailwind 类与 Tailwind 相同：`object-top`、`object-bottom`、`object-left`、`object-right`、`object-center`、`object-top-left`、`object-top-right`、`object-bottom-left`、`object-bottom-right`，以及任意值（`object-[25%_75%]`）。
 
+### 像素画
+
+`imageRendering` 样式即 CSS 的 `image-rendering`：`"pixelated"` 让放大的图片像素保持清晰的方块而不做平滑，16 像素的精灵图画到 64 点时仍然锐利。`"auto"`（默认）进行平滑。其他 CSS 值会被拒绝。
+
 ## 图片样式
 
 图片也是视图：它们支持圆角（也可按角设置）、边框、阴影、不透明度和变换。圆角会裁剪图片。
