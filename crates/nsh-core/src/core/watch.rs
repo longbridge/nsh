@@ -67,6 +67,8 @@ impl<M: TextEngine> Core<M> {
         self.sync_scroll_watches() || ordered || focused || measured || directed
     }
 
+    /// A changed signal requests another commit round, which applies the
+    /// dependent component bindings before this mount batch is sent.
     fn sync_direction_watches(&mut self) -> bool {
         let mut watches = self.components.executor.watches.borrow_mut();
         if !std::mem::take(&mut watches.directions_dirty) || watches.directions.is_empty() {

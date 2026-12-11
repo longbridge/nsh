@@ -622,7 +622,7 @@ impl Ctl {
 pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
     let track_ref = (axis == Axis::Horizontal).then(element_ref);
-    let rtl = track_ref.map(|track| track.observe_layout_rtl());
+    let rtl = track_ref.map(|track| track.layout_rtl());
     let ctl = Ctl {
         controlled: props.value,
         own: signal(props.default_value.get_untracked()),

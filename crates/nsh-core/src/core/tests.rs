@@ -22457,6 +22457,67 @@ mod components {
     thread_local! {
         static MEASURED_OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
         static MEASURED_HEARD: Cell<u32> = const { Cell::new(0) };
+        static DIRECTION_STAGE: Cell<Option<Signal<u8>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn DirectionProbe() -> impl IntoElement {
+        let stage = signal(0_u8);
+        DIRECTION_STAGE.set(Some(stage));
+        let target = element_ref();
+        let direction = target.layout_rtl();
+        view()
+            .child(
+                view()
+                    .direction(move || {
+                        if stage.get() == 0 {
+                            LayoutDirection::Ltr
+                        } else {
+                            LayoutDirection::Rtl
+                        }
+                    })
+                    .child(when(
+                        move || stage.get() < 3,
+                        move || {
+                            view().element_ref(&target).direction(move || {
+                                if stage.get() == 2 {
+                                    LayoutDirection::Ltr
+                                } else {
+                                    LayoutDirection::Inherit
+                                }
+                            })
+                        },
+                    )),
+            )
+            .child(when(
+                move || stage.get() == 3,
+                move || view().element_ref(&target).direction(LayoutDirection::Rtl),
+            ))
+            .child(text(move || format!("{:?}", direction.get())))
+    }
+
+    #[test]
+    fn direction_watch_follows_style_inheritance_retarget_and_detach() {
+        let mut core = core();
+        core.mount_root(&crate::element::Root::new::<DirectionProbe>(|| ()));
+        let mut labels = texts(&core.commit().unwrap());
+        assert_eq!(labels.pop().as_deref(), Some("Some(false)"));
+        for (stage, expected) in [
+            (1, "Some(true)"),
+            (2, "Some(false)"),
+            (3, "Some(true)"),
+            (4, "None"),
+        ] {
+            {
+                let _entered = core.components.runtime.enter();
+                DIRECTION_STAGE.get().unwrap().set(stage);
+            }
+            assert!(
+                texts(&core.commit().unwrap()).iter().any(|s| s == expected),
+                "stage {stage}"
+            );
+            assert!(core.commit().is_none(), "settles in one batch");
+        }
     }
 
     /// A pane that keeps its width and moves when `MEASURED_OPEN` changes,

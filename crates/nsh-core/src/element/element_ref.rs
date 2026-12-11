@@ -402,7 +402,7 @@ impl ElementRef {
     /// Watches whether the element carrying the ref lays out right to left.
     /// A ref without an element has no direction.
     #[doc(hidden)]
-    pub fn observe_layout_rtl(&self) -> ReadSignal<Option<bool>> {
+    pub fn layout_rtl(&self) -> ReadSignal<Option<bool>> {
         let rtl = signal(None);
         if let Some(target) = self.target()
             && let Some(executor) = target.0.executor.upgrade()

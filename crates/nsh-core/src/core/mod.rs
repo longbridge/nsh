@@ -6621,7 +6621,7 @@ impl<M: TextEngine> Core<M> {
             self.repass(key);
         }
         if flipped {
-            self.update_children_direction(key);
+            self.direction_changed(key);
             // Its own `direction` turned it: classes resolved for the other
             // direction (`pl-*`, `rtl:`) resolve again.
             if self.reads_direction(key) {
@@ -6738,10 +6738,15 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.flip_direction(key, rtl);
-        self.update_children_direction(key);
+        self.direction_changed(key);
     }
 
-    fn update_children_direction(&mut self, key: Key) {
+    fn direction_changed(&mut self, key: Key) {
+        self.components
+            .executor
+            .watches
+            .borrow_mut()
+            .directions_dirty = true;
         let children = self.nodes[key as usize].children.clone();
         for child in children {
             // Not one released, still listed after a deferred detach.
@@ -6755,11 +6760,6 @@ impl<M: TextEngine> Core<M> {
     /// keep their sides, as in CSS; its start / end ones move with the
     /// direction, so it is styled again when it has some.
     fn flip_direction(&mut self, key: Key, rtl: bool) {
-        self.components
-            .executor
-            .watches
-            .borrow_mut()
-            .directions_dirty = true;
         let direction = if rtl {
             taffy::Direction::Rtl
         } else {
