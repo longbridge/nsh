@@ -1353,6 +1353,41 @@ fn append_module(
     joiner.append_source(close.to_owned());
 }
 
+/// Start at modules with top-level `await` and follow static imports
+/// backwards. A cycle enters the work list at most once per module.
+/// The runtime still needs each waiting module's direct imports in order,
+/// including synchronous ones.
+fn set_waits(modules: &mut [HotModule], imports: Vec<Vec<String>>) {
+    let mut pending: Vec<_> = modules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.awaits.then_some(i))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let mut waiting: Vec<_> = modules.iter().map(|m| m.awaits).collect();
+    let mut importers = std::collections::HashMap::<&str, Vec<usize>>::new();
+    for (i, deps) in imports.iter().enumerate() {
+        for dep in deps {
+            importers.entry(dep).or_default().push(i);
+        }
+    }
+    while let Some(i) = pending.pop() {
+        if let Some(parents) = importers.remove(modules[i].id.as_str()) {
+            for parent in parents {
+                if !waiting[parent] {
+                    waiting[parent] = true;
+                    pending.push(parent);
+                }
+            }
+        }
+    }
+    for ((module, deps), waits) in modules.iter_mut().zip(imports).zip(waiting) {
+        module.waits = waits.then_some(deps);
+    }
+}
+
 /// Bundles an app for development with hot module replacement, blocking
 /// the current thread (`ui_sets` as in [`BundleOptions::ui_sets`]).
 pub fn bundle_hot(
@@ -1440,7 +1475,7 @@ pub async fn bundle_hot_async(
     })?;
     BundleError::unresolved(output.warnings, false)?;
     let mut modules = Vec::new();
-    let mut imports = std::collections::HashMap::new();
+    let mut imports = Vec::new();
     let mut entry_id = None;
     for asset in output.assets {
         let Output::Chunk(chunk) = asset else {
@@ -1476,8 +1511,7 @@ pub async fn bundle_hot_async(
             native_default_interop(&code, |spec| natives.contains(spec))
         };
         let deps = chunk.imports.iter().map(|i| i.to_string());
-        imports.insert(
-            id.clone(),
+        imports.push(
             deps.filter(|i| i.ends_with(".js") && *i != id)
                 .collect::<Vec<_>>(),
         );
@@ -1490,28 +1524,7 @@ pub async fn bundle_hot_async(
             waits: None,
         });
     }
-    // Modules that await, themselves or through a static import.
-    let mut waiting: std::collections::HashSet<String> = modules
-        .iter()
-        .filter(|m| m.awaits)
-        .map(|m| m.id.clone())
-        .collect();
-    loop {
-        let more: Vec<String> = imports
-            .iter()
-            .filter(|(id, deps)| !waiting.contains(*id) && deps.iter().any(|d| waiting.contains(d)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        waiting.extend(more);
-    }
-    for m in &mut modules {
-        if waiting.contains(&m.id) {
-            m.waits = imports.remove(&m.id);
-        }
-    }
+    set_waits(&mut modules, imports);
     let mut assets: Vec<PathBuf> = std::mem::take(&mut *assets.lock().expect("assets lock"))
         .into_iter()
         .filter_map(|p| p.strip_prefix(&app).ok().map(PathBuf::from))
@@ -1984,6 +1997,59 @@ mod tests {
         );
         assert!(code.contains("polyfilled"), "{code}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn hot_module(id: &str, awaits: bool) -> HotModule {
+        HotModule {
+            id: id.into(),
+            code: String::new(),
+            map: None,
+            embedded: false,
+            awaits,
+            waits: None,
+        }
+    }
+
+    #[test]
+    fn hot_waits_reach_importers_through_cycles_and_preserve_direct_import_order() {
+        let mut modules =
+            ["app", "a", "b", "plain", "async", "x", "y"].map(|id| hot_module(id, id == "async"));
+        let imports = vec![
+            vec!["b".into(), "plain".into(), "a".into()],
+            vec!["b".into(), "async".into()],
+            vec!["a".into()],
+            vec![],
+            vec!["plain".into()],
+            vec!["y".into()],
+            vec!["x".into()],
+        ];
+        set_waits(&mut modules, imports.clone());
+        for (i, m) in modules.iter().enumerate() {
+            let waits = matches!(m.id.as_str(), "app" | "a" | "b" | "async");
+            assert_eq!(m.waits.as_ref(), waits.then_some(&imports[i]), "{}", m.id);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hot_await_chain() {
+        let count = 2_000;
+        let mut modules: Vec<_> = (0..count)
+            .map(|i| hot_module(&format!("{i}.js"), i + 1 == count))
+            .collect();
+        let imports = (0..count)
+            .map(|i| {
+                if i + 1 < count {
+                    vec![format!("{}.js", i + 1)]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let start = Instant::now();
+        set_waits(&mut modules, imports);
+        eprintln!("await {count}: {:?}", start.elapsed());
+        assert!(modules.iter().all(|m| m.waits.is_some()));
     }
 
     #[test]
