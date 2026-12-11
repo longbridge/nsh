@@ -101,6 +101,11 @@ const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long a step on a manual clock waits in real time for an engine still
+/// running what the step sent it (on a loaded host that can take more than
+/// [`SETTLE`]). Nothing on that clock moves meanwhile, so the wait does not
+/// end at [`SETTLE`]; an engine busy this long fails the step.
+const BUSY: Duration = Duration::from_secs(30);
 /// How long [`Headless::idle`] may take at most.
 const MAX_IDLE: Duration = Duration::from_secs(10);
 /// How far a scroll moves per display frame, in points.
@@ -446,6 +451,12 @@ pub struct Headless {
     /// took up did not finish, so it may still move the clock under a later
     /// step. Every step fails from then on (`check`).
     clock_lost: Option<String>,
+    /// The last flush got no answer by its deadline: the engine was still
+    /// running what it was sent ([`Headless::flush_until_due`]).
+    flush_timed_out: bool,
+    /// The last wait on a manual clock ended while the engine was still
+    /// running what the step sent it, [`BUSY`] on: the step fails.
+    busy_cut: bool,
     /// Why the step's clock move did not happen: the engine took it up
     /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
     /// withdrawn and the clock stayed. The step fails with it (`check`).
@@ -726,6 +737,8 @@ impl Headless {
             reported: 0,
             exited: false,
             clock_lost: None,
+            flush_timed_out: false,
+            busy_cut: false,
             clock_stalled: None,
             stopped,
             stop_reported: false,
@@ -913,6 +926,7 @@ impl Headless {
     /// ([`EngineControl::flush_until_due`]), or not done by `deadline`.
     fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>, bool) {
         let (tx, rx) = crossbeam_channel::bounded(1);
+        self.flush_timed_out = false;
         self.engine
             .control()
             .flush_until_due(move |idle, due, reading| {
@@ -923,7 +937,10 @@ impl Headless {
             // Still running what it was sent: work of its own, which a
             // manual clock's wait doesn't take for quiet (its limit ends
             // the wait).
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None, true),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.flush_timed_out = true;
+                (false, None, true)
+            }
             // A gone engine sends nothing more.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.await_stop();
@@ -1867,13 +1884,23 @@ impl Headless {
     /// work keeps coming, it waits for the batches to stop for [`QUIET`],
     /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
+        let start = Instant::now();
+        let end = start + limit;
+        // While the engine is still running what it was sent, the clock
+        // does not move and nothing else can end the wait: real time is
+        // not a deterministic limit then, so the wait goes on, `BUSY` at
+        // most (#5692).
+        let busy_end = start + BUSY.max(limit);
         let clock_end = self.clock.now() + limit;
+        let mut busy = false;
+        self.busy_cut = false;
         loop {
             if self.exited || !self.errors.is_empty() || self.clock_failed() {
                 return true;
             }
-            if self.clock.now() >= clock_end || Instant::now() >= end {
+            let now = Instant::now();
+            if self.clock.now() >= clock_end || now >= if busy { busy_end } else { end } {
+                self.busy_cut = busy;
                 return false;
             }
             if self.wants_frames() {
@@ -1884,7 +1911,8 @@ impl Headless {
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
-            let (idle, _, own_work) = self.flush_until_due(end);
+            let (idle, _, own_work) = self.flush_until_due(busy_end);
+            busy = self.flush_timed_out;
             self.drain();
             // An animation that ended in the drain was reported after the
             // engine said it was idle: the next flush runs what its end
@@ -2077,7 +2105,13 @@ impl Headless {
     /// Settles after a step, answers the dialogs it showed (unless the
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
-        self.settle();
+        if !self.settle() && self.busy_cut {
+            return Err(format!(
+                "the engine was still running what this step sent it after {} s of real \
+                 time: the step did not finish",
+                BUSY.as_secs()
+            ));
+        }
         if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
             // `settle()` stops as soon as an error arrives; do a single flush of
             // events already queued by this step (such as a drag's release) so
@@ -4296,6 +4330,36 @@ mod tests {
         assert!(app.shows("logo failed: false"));
         app.press("Switch").unwrap();
         app.wait_for("text:logo failed: true").unwrap();
+    }
+
+    /// A press whose handler keeps the engine busy for longer than a
+    /// step's 2 s real-time limit (as on a loaded host), then shows `Done`.
+    #[component]
+    fn Busy() -> impl IntoElement {
+        let done = signal(false);
+        view()
+            .child(text(move || format!("Done: {}", done.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(2500) {
+                            std::hint::spin_loop();
+                        }
+                        done.set(true);
+                    })
+                    .child(text("Work")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_waits_for_the_engine_busy_past_the_real_time_limit() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Busy>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Work").unwrap();
+        assert!(app.shows("Done: true"), "{:?}", app.screen().texts());
     }
 
     /// A press that, 10 ms later, reads the bundled `asset:/data.txt` and
