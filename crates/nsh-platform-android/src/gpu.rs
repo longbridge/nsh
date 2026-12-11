@@ -272,6 +272,7 @@ impl Drop for Gpu {
 /// Drops `views` on a thread of its own: dropping them waits for the render
 /// thread to end, which may be waiting for a free buffer of a window whose
 /// frames HWUI shows, so the UI thread never waits for it.
+#[cfg(feature = "shader")]
 fn drop_off_thread(views: Option<GpuViews>) {
     let Some(views) = views else {
         return;
@@ -285,6 +286,10 @@ fn drop_off_thread(views: Option<GpuViews>) {
         log::warn!("GPU views: no thread to end them on ({e})");
     }
 }
+
+/// Without shaders the views are a stub that holds no thread to end.
+#[cfg(not(feature = "shader"))]
+fn drop_off_thread(_views: Option<GpuViews>) {}
 
 /// `NshView.gpuReady()`, from the render thread: Java asks for a frame on
 /// the UI thread.
