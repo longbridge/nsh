@@ -1298,6 +1298,14 @@ impl Host {
     /// current `performance.now()`. Callbacks requested meanwhile wait for
     /// the next frame.
     pub fn run_frame(&self) {
+        self.run_frame_at(nsh_core::time::now());
+    }
+
+    /// Runs the `requestAnimationFrame` callbacks queued so far, each with
+    /// the `performance.now()` of `at`, when the display frame began (not
+    /// when this runs). Callbacks requested meanwhile wait for the next
+    /// frame.
+    pub fn run_frame_at(&self, at: nsh_core::time::Instant) {
         self.guarded(Phase::Call, || {
             let callbacks = std::mem::take(&mut *self.shared.frames.borrow_mut());
             if callbacks.is_empty() {
@@ -1309,6 +1317,10 @@ impl Host {
                     performance.get::<_, Function>("now")?.call(())
                 })()
                 .unwrap_or(0.0);
+                // performance.now() and `at` are on the same clock: step
+                // back by how long ago the frame began.
+                let late = nsh_core::time::now().saturating_duration_since(at);
+                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
                 for (_, callback) in callbacks {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
@@ -3819,6 +3831,32 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["micro,a,b"]);
+    }
+
+    /// A frame's callbacks get the time the display frame began, all the
+    /// same, however late the engine gets to the frame (#5377).
+    #[test]
+    fn animation_frames_get_the_frame_time_not_the_run_time() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.times = [];
+            globalThis.before = performance.now();
+            requestAnimationFrame((t) => times.push(t));
+            requestAnimationFrame((t) => times.push(t));
+            "#,
+        )
+        .unwrap();
+        let frame_began = nsh_core::time::now();
+        // The engine thread is busy elsewhere before it handles the frame.
+        std::thread::sleep(Duration::from_millis(80));
+        host.run_frame_at(frame_began);
+        host.eval_source(&format!(
+            "{REPORT}const late = performance.now() - times[0];\n\
+             report(`${{times.length}} ${{times[0] === times[1]}} ${{times[0] >= before && times[0] <= before + 20}} ${{late >= 70}}`);"
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["2 true true true"]);
     }
 
     #[test]
