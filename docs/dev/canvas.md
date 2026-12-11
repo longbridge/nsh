@@ -50,12 +50,19 @@ paint's blend mode, then the shape without a shadow layer, the order Skia's shad
 the canvas's points scaled to device pixels, as is the offset; the drawing's transform is already in the path.
 The key is the path in device pixels relative to its bounds' start (1/64 pixel), the fill rule, the deviation (1/16
 pixel) and the quarter pixel the shadow's start (bounds plus offset) falls on (whole pixels from a deviation of 12):
-masks land on whole pixels, at most an eighth of a pixel from Skia's. Stretchable bands: a band of the shape that
-only straight lines across it cross (a rounded rectangle's sides between its corners) casts the same shadow farther
-than `pad = ceil(3 deviation) + 1` from its ends, so a band longer than `2 pad + 1` by a whole pixel or more is
-shrunk in the key to `2 pad + 1` plus its length's quarter pixel past whole pixels, and the mask drawn in three
-slices with its middle row repeated (unfiltered) over the whole pixels removed; across likewise, nine slices for
-both. Notes of one width but any height then share one mask. Limits as Apple's (`canvas_shadow.rs`): 128 masks,
+masks land on whole pixels, at most an eighth of a pixel from Skia's. The offset is not rounded: Skia's shadow
+layer translates by it and rasterizes the blurred mask at the subpixel position (Core Graphics rounds it, and the
+Apple cache follows that). Stretchable bands (the same algorithm and constants as `canvas_shadow.rs`): a band of
+the shape that only straight lines across it cross (a rounded rectangle's sides between its corners) casts the same
+shadow farther than `pad = ceil(3 deviation) + 1` from its ends. Gaps between neighboring point coordinates join
+into one band when the same lines (place and direction) cross both and nothing else touches the coordinate
+between them, so a path starting or bending partway along a side does not split it; points inside the band move to
+its start. A band longer than `2 pad + 1` by a whole pixel or more is shortened in the key to `2 pad + 1` plus a
+whole number of quarter pixels (whole pixels for wide blurs, rounded half to even) chosen so its far end, counting
+the start's own phase error, lands within an eighth of a pixel; points past it are keyed from the band's exact end,
+so their 1/64-pixel rounding does not depend on the length. The mask is drawn in three slices with its middle row
+repeated (unfiltered) over the whole pixels removed; across likewise, nine slices for both. Notes of one width but
+any height then share one mask. Limits as Apple's (`canvas_shadow.rs`): 128 masks,
 8 M pixels, the least recently drawn go first, but a miss does not push out a mask drawn in the last 250 ms (that
 shape keeps the shadow layer); paths over 256 elements, masks over 1024 px a side (after shrinking) and other
 shadows (strokes, text, images, gradient fills, composites other than `source-over` and `lighter`) keep the shadow

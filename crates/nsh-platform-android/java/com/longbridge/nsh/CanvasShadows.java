@@ -20,6 +20,13 @@ import java.util.ArrayList;
  * deviation of {@link #WHOLE_PIXEL_SIGMA} the mask is placed at the nearest whole pixel: half a pixel is lost in a
  * Gaussian that wide, and a shape moving by fractions of a pixel would otherwise need four masks per axis.
  *
+ * <p>The offset is not rounded. Core Graphics moves a shadow by its device offset rounded to whole pixels, and
+ * Apple's cache does so too; Skia does not: its shadow layer ({@code BlurDrawLooper} from API 31, {@code
+ * SkBlurDrawLooper} before) translates the canvas by the offset and draws the shape with a blur mask filter there,
+ * and the mask is rasterized at the shape's subpixel position (in software and on the GPU alike). So the shadow's
+ * start here is the bounds' start plus the exact device offset, and its quarter pixel picks the mask, as for a
+ * shape moved by a fraction of a pixel: cache hits and shadow-layer fallbacks fall in the same place.
+ *
  * <p>Shapes that differ only in the length of straight sides (notes of one width but many heights) share a mask:
  * a band of the shape that only straight lines across it cross casts the same shadow along all but the ends of it,
  * so the key holds the band shrunk to a fixed length and the mask is drawn with its middle row (or column) repeated
@@ -116,8 +123,8 @@ final class CanvasShadows {
 
     // The last {@link #prepare}d shadow, read by the painter.
     /**
-     * The key: verbs and coordinates (1/64 pixels from the bounds' start, bands shrunk), then {@link #TRAILER} words:
-     * the rule, deviation, quarters and the bands' middle rows.
+     * The key: verbs and coordinates (1/64 pixels from the bounds' start, bands shortened), then {@link #TRAILER}
+     * words: the rule, deviation, quarters and the bands' middle columns and rows.
      */
     final int[] key = new int[MAX_ELEMENTS * 7 + TRAILER];
     static final int TRAILER = 6;
@@ -130,74 +137,124 @@ final class CanvasShadows {
      */
     int bandColumn, bandRow, extraX, extraY;
 
-    // Scratch, so that a lookup allocates nothing: the points in device pixels, one axis's values sorted, and the
-    // gaps between them that segments block.
-    private final float[] device = new float[MAX_ELEMENTS * 6];
-    private final float[] sorted = new float[MAX_ELEMENTS * 3];
-    private final int[] blocked = new int[MAX_ELEMENTS * 3 + 1];
-    private float gapLow, gapHigh;
+    /** 1/64 of a pixel: the unit of keys and bands. */
+    private static final int UNIT = 64;
+
+    // Scratch, so that a lookup allocates nothing: the points in 1/64 pixels from the bounds' start (x, y), the
+    // path's segments, one axis's distinct coordinates, and the straight lines across two neighboring gaps.
+    private final int[] units = new int[MAX_ELEMENTS * 6];
+    /** Per segment: its start point, and its other points (first to last, contiguous); whether it is a line. */
+    private final int[] segmentFrom = new int[MAX_ELEMENTS * 2], segmentFirst = new int[MAX_ELEMENTS * 2];
+    private final int[] segmentLast = new int[MAX_ELEMENTS * 2];
+    private final boolean[] segmentLine = new boolean[MAX_ELEMENTS * 2];
+    private int segmentCount;
+    private final int[] values = new int[MAX_ELEMENTS * 3];
+    private long[] crossing = new long[MAX_ELEMENTS * 2], previous = new long[MAX_ELEMENTS * 2];
+    private int crossingCount, previousCount;
+    /** The band {@link #band} found, and the one {@link #shorten} made of it (1/64 pixels). */
+    int bandStart, bandEnd, bandLength, bandShift, bandRemoved;
 
     /**
      * Keys the shadow of filling `shape` at `scale` device pixels per view point, blurred by `sigma` device pixels and
      * moved by `offsetX`, `offsetY` device pixels. False when it is not cached: a long path, a large or non-finite
      * one.
      *
-     * <p>Stretchable bands: a row of a Gaussian shadow depends only on the shape within three deviations of it. Where
-     * a horizontal band of the shape is crossed by vertical lines only (the straight sides of a rectangle or rounded
-     * rectangle between its corners), every shadow row farther than {@code pad = ceil(3 sigma) + 1} from both of the
-     * band's ends is the same. A band longer than {@code 2 pad + 1} by at least a whole pixel is shrunk in the key
-     * to {@code 2 pad + 1} plus the quarter of a pixel (whole pixel for wide blurs) its length had past whole pixels:
-     * so the shape's far edge keeps its phase, and the length removed ({@link #extraY}) is whole pixels. The mask
-     * of that shorter shape is drawn in three slices, its middle row ({@link #bandRow}) repeated over the length
-     * removed. The same across (vertical bands crossed by horizontal lines only): together nine slices. Notes of
-     * one width, corners and blur but any height then share a mask.
+     * <p>Stretchable bands, as Apple's ({@code canvas_shadow.rs}, the same algorithm and constants): a row of a
+     * Gaussian shadow depends only on the shape within three deviations of it. Where a horizontal band of the shape
+     * is crossed by vertical lines alone (a rounded rectangle's sides between its corners; {@link #band}), every
+     * shadow row farther than {@code pad = ceil(3 sigma) + 1} from both of the band's ends is the same. A band longer
+     * than {@code 2 pad + 1} by a whole pixel or more is shortened to {@code 2 pad + 1} and a whole number of
+     * quarters of a pixel (whole pixels for wide blurs) that lands its far end within an eighth of a pixel of its
+     * place, counting the start's own rounding ({@link #shorten}); the mask of that shorter shape is drawn in three
+     * slices, its middle row ({@link #bandRow}) repeated over the whole pixels removed ({@link #extraY}). The same
+     * across: together nine slices. Notes of one width, corners and blur but any height then share a mask.
      */
     boolean prepare(Shape shape, float scale, float sigma, boolean evenOdd, float offsetX, float offsetY) {
         if (shape.overflow || shape.pointCount == 0 || !(sigma >= 0) || Float.isInfinite(sigma)) return false;
         int count = shape.pointCount;
-        float[] d = device;
-        for (int k = 0; k < count; k++) {
-            d[k] = shape.points[k] * scale;
-            if (d[k] != d[k]) return false;
+        float[] p = shape.points;
+        float loX = Float.POSITIVE_INFINITY, loY = Float.POSITIVE_INFINITY;
+        float hiX = Float.NEGATIVE_INFINITY, hiY = Float.NEGATIVE_INFINITY;
+        for (int k = 0; k < count; k += 2) {
+            float x = p[k] * scale, y = p[k + 1] * scale;
+            if (x != x || y != y) return false;
+            loX = Math.min(loX, x);
+            hiX = Math.max(hiX, x);
+            loY = Math.min(loY, y);
+            hiY = Math.max(hiY, y);
         }
-        float minX = min(d, count, 0), minY = min(d, count, 1);
-        float width = max(d, count, 0) - minX, height = max(d, count, 1) - minY;
-        // Also false for NaN and infinities.
-        if (!(width >= 0 && height >= 0 && width < 1e7f && height < 1e7f)) return false;
+        // Also false for infinities.
+        if (!(hiX - loX < 1e7f && hiY - loY < 1e7f)) return false;
+        for (int k = 0; k < count; k += 2) {
+            units[k] = round(((double) p[k] * scale - loX) * UNIT);
+            units[k + 1] = round(((double) p[k + 1] * scale - loY) * UNIT);
+        }
+        segments(shape);
+        int sigma16 = round(sigma * 16.0);
+        int m = margin(sigma16 / 16f);
         int steps = sigma >= WHOLE_PIXEL_SIGMA ? 1 : 4;
-        int pad = (int) Math.ceil(sigma * 3) + 1;
-        float bandX = shrink(shape, 0, pad, steps), bandY = shrink(shape, 1, pad, steps);
-        // Where the bands start in the key's 1/64 pixels (the shapes' starts do not move).
-        int lowX = Math.round((gapLowX - minX) * 64), lowY = Math.round((gapLowY - minY) * 64);
-        width = max(d, count, 0) - minX;
-        height = max(d, count, 1) - minY;
-        int m = margin(sigma);
-        if (!(width + 2 * m + 1 <= MAX_SIDE && height + 2 * m + 1 <= MAX_SIDE)) return false;
-        float startX = minX + offsetX, startY = minY + offsetY;
-        if (!(Math.abs(startX) < 1e7f && Math.abs(startY) < 1e7f)) return false;
-        long px = phase(startX, steps), py = phase(startY, steps);
-        originX = (int) (px >> 8);
-        quarterX = (int) (px & 0xff);
-        originY = (int) (py >> 8);
-        quarterY = (int) (py & 0xff);
+        // A band is shortened to this, so its middle row is farther than the blur reaches (three deviations,
+        // `margin` less its room of two pixels, and a pixel) from both of its ends.
+        int pad = m - 1;
+        int minLength = (2 * pad + 1) * UNIT;
+        int startX = 0, endX = 0, startY = 0, endY = 0, farX = 0, farY = 0;
+        double endRealX = 0, endRealY = 0;
         margin = m;
-        maskWidth = (int) Math.ceil(width + 2 * m + 1);
-        maskHeight = (int) Math.ceil(height + 2 * m + 1);
-        // The middle of each band, from the key's own quantities (all multiples of 1/128 of a pixel).
-        bandColumn = extraX > 0 ? (int) Math.floor(m + quarterX / 4f + lowX / 64f + bandX / 2) : -1;
-        bandRow = extraY > 0 ? (int) Math.floor(m + quarterY / 4f + lowY / 64f + bandY / 2) : -1;
-        int n = 0, at = 0;
+        for (int axis = 0; axis < 2; axis++) {
+            float lo = axis == 0 ? loX : loY, hi = axis == 0 ? hiX : hiY;
+            float shadowAt = lo + (axis == 0 ? offsetX : offsetY);
+            if (!(Math.abs(shadowAt) < 1e7f)) return false;
+            long ph = phase(shadowAt, steps);
+            int pixel = (int) (ph >> 8), quarter = (int) (ph & 0xff);
+            // What the mask's start misses the shadow's by.
+            int error = round(((double) shadowAt - pixel - quarter / 4.0) * UNIT);
+            boolean banded = band(shape, axis, count / 2, minLength)
+                    && shorten(bandStart, bandEnd, minLength, error, steps);
+            int cut = banded
+                    ? (int) Math.floor(bandStart / (double) UNIT + quarter / 4.0 + m + bandLength / (double) UNIT / 2)
+                    : -1;
+            float size = hi - lo - (banded ? bandShift / (float) UNIT : 0);
+            if (!(size + 2 * m + 1 <= MAX_SIDE)) return false;
+            if (axis == 0) {
+                originX = pixel;
+                quarterX = quarter;
+                bandColumn = cut;
+                extraX = banded ? bandRemoved : 0;
+                startX = bandStart;
+                endX = bandEnd;
+                farX = bandStart + bandLength;
+                if (banded) endRealX = endReal(shape, scale, 0, lo, bandEnd);
+            } else {
+                originY = pixel;
+                quarterY = quarter;
+                bandRow = cut;
+                extraY = banded ? bandRemoved : 0;
+                startY = bandStart;
+                endY = bandEnd;
+                farY = bandStart + bandLength;
+                if (banded) endRealY = endReal(shape, scale, 1, lo, bandEnd);
+            }
+        }
+        int n = 0, at = 0, extentX = 0, extentY = 0;
         for (int v = 0; v < shape.verbCount; v++) {
             int verb = shape.verbs[v];
             key[n++] = verb;
             int points = verb == MOVE || verb == LINE ? 1 : verb == QUAD ? 2 : verb == CUBIC ? 3 : 0;
-            for (int k = 0; k < points; k++) {
-                key[n++] = Math.round((d[at++] - minX) * 64);
-                key[n++] = Math.round((d[at++] - minY) * 64);
+            for (int k = 0; k < points; k++, at += 2) {
+                key[n++] = bandColumn < 0 ? units[at]
+                        : shifted(units[at], p[at] * scale - loX, startX, endX, endRealX, farX);
+                key[n++] = bandRow < 0 ? units[at + 1]
+                        : shifted(units[at + 1], p[at + 1] * scale - loY, startY, endY, endRealY, farY);
+                extentX = Math.max(extentX, key[n - 2]);
+                extentY = Math.max(extentY, key[n - 1]);
             }
         }
+        // The mask's size from the key, so that one key makes one size.
+        maskWidth = (int) Math.ceil(extentX / (double) UNIT + 2 * m + 1);
+        maskHeight = (int) Math.ceil(extentY / (double) UNIT + 2 * m + 1);
+        if (maskWidth > MAX_SIDE + 1 || maskHeight > MAX_SIDE + 1) return false;
         key[n++] = evenOdd ? 1 : 0;
-        key[n++] = Math.round(sigma * 16);
+        key[n++] = sigma16;
         key[n++] = quarterX;
         key[n++] = quarterY;
         key[n++] = bandColumn;
@@ -209,131 +266,183 @@ final class CanvasShadows {
         return true;
     }
 
-    /** Where the shrunk bands start (device pixels). */
-    private float gapLowX, gapLowY;
-
-    /**
-     * Shrinks the longest stretchable band of `axis` (0: x, 1: y) in {@link #device}, if one is long enough; sets
-     * {@link #extraX} or {@link #extraY} to the whole pixels removed (0: none) and returns the band's new length.
-     */
-    private float shrink(Shape shape, int axis, int pad, int steps) {
-        if (axis == 0) extraX = 0;
-        else extraY = 0;
-        if (!band(shape, axis)) return 0;
-        float length = 2 * pad + 1;
-        double over = (double) gapHigh - gapLow - length;
-        int extra = (int) Math.floor(over);
-        double part = Math.rint((over - extra) * steps);
-        if (part >= steps) {
-            extra++;
-            part = 0;
-        }
-        if (extra < 1) return 0;
-        float band = length + (float) (part / steps);
-        float[] d = device;
-        float low = gapLow, high = gapHigh;
-        for (int k = axis; k < shape.pointCount; k += 2) {
-            if (d[k] >= high) d[k] = low + band + (d[k] - high);
-        }
-        if (axis == 0) {
-            extraX = extra;
-            gapLowX = low;
-        } else {
-            extraY = extra;
-            gapLowY = low;
-        }
-        return band;
+    /** `v` rounded half away from zero, as Rust's `f64::round` (Apple's keys). */
+    static int round(double v) {
+        return (int) (v < 0 ? -Math.floor(-v + 0.5) : Math.floor(v + 0.5));
     }
 
     /**
-     * The longest gap between the values of `axis` of {@link #device}'s points that only straight lines across it
-     * (constant on the other axis, to 1/64 of a pixel) cross: in {@link #gapLow}, {@link #gapHigh}. False for none.
-     * Every other segment (a slanted line, a curve with its control points, a subpath's closing line, explicit or
-     * not) blocks the gaps between its least and greatest value.
+     * A point's coordinate in the key, its band shortened: `v` (1/64 pixels from the bounds) or, past the band, its
+     * exact distance `real - endReal` past the band's end (device pixels) from the shortened band's end `far`.
+     * Points inside the band (along its lines) move to its start. Counting the far part from the band's end and not
+     * from the bounds keeps its 1/64 rounding the same whatever the band's length: shapes of any height share a key,
+     * not only those whose heights match to 1/64 of a pixel.
      */
-    boolean band(Shape shape, int axis) {
-        int count = shape.pointCount / 2;
-        float[] d = device, v = sorted;
-        for (int k = 0; k < count; k++) v[k] = d[2 * k + axis];
-        java.util.Arrays.sort(v, 0, count);
-        int distinct = 0;
-        for (int k = 0; k < count; k++) {
-            if (distinct == 0 || v[k] != v[distinct - 1]) v[distinct++] = v[k];
+    static int shifted(int v, double real, int start, int end, double endReal, int far) {
+        if (v >= end) return far + Math.max(0, round((real - endReal) * UNIT));
+        if (v > start) return start;
+        return v;
+    }
+
+    /** The exact coordinate (device pixels from the bounds) of the points of `axis` at `end` (1/64 pixels). */
+    private double endReal(Shape shape, float scale, int axis, float lo, int end) {
+        double best = Double.POSITIVE_INFINITY;
+        for (int k = axis; k < shape.pointCount; k += 2) {
+            if (units[k] == end) best = Math.min(best, (double) shape.points[k] * scale - lo);
         }
-        if (distinct < 2) return false;
-        java.util.Arrays.fill(blocked, 0, distinct + 1, 0);
-        int other = 1 - axis;
-        int at = 0, current = -1, start = -1;
+        return best;
+    }
+
+    /** The segments of `shape` (in {@link #units}' point indices), closing every subpath, as Apple's `segments`. */
+    private void segments(Shape shape) {
+        int n = 0, at = 0, current = -1, start = -1;
+        boolean open = false;
         for (int i = 0; i < shape.verbCount; i++) {
             int verb = shape.verbs[i];
             if (verb == MOVE) {
-                if (current >= 0) segment(current, start, axis, other, distinct);
+                if (open) n = segment(n, current, start, start, true);
+                open = false;
                 current = start = at++;
-            } else if (verb == LINE) {
-                if (current >= 0) segment(current, at, axis, other, distinct);
-                current = at++;
-            } else if (verb == QUAD || verb == CUBIC) {
-                int last = at + (verb == QUAD ? 1 : 2);
-                // A curve blocks what its start, control points and end span.
-                float lo = Float.POSITIVE_INFINITY, hi = Float.NEGATIVE_INFINITY;
-                if (current >= 0) lo = hi = d[2 * current + axis];
-                for (int k = at; k <= last; k++) {
-                    float x = d[2 * k + axis];
-                    if (x < lo) lo = x;
-                    if (x > hi) hi = x;
-                }
-                block(lo, hi, distinct);
-                current = last;
-                at = last + 1;
-            } else if (current >= 0) {
-                segment(current, start, axis, other, distinct);
+            } else if (verb == CLOSE) {
+                if (current >= 0) n = segment(n, current, start, start, true);
+                open = false;
                 current = start;
+            } else {
+                int points = verb == LINE ? 1 : verb == QUAD ? 2 : 3;
+                if (current >= 0) {
+                    n = segment(n, current, at, at + points - 1, verb == LINE);
+                    open = true;
+                }
+                current = at + points - 1;
+                if (start < 0) start = at;
+                at += points;
             }
         }
-        if (current >= 0) segment(current, start, axis, other, distinct);
-        int depth = 0;
-        float best = 0;
-        boolean found = false;
+        if (open) n = segment(n, current, start, start, true);
+        segmentCount = n;
+    }
+
+    private int segment(int n, int from, int first, int last, boolean line) {
+        segmentFrom[n] = from;
+        segmentFirst[n] = first;
+        segmentLast[n] = last;
+        segmentLine[n] = line;
+        return n + 1;
+    }
+
+    /** Whether segment `s` is a straight line across `axis` (keeping its other coordinate). */
+    private boolean straight(int s, int axis) {
+        int other = 1 - axis;
+        return segmentLine[s] && units[2 * segmentFrom[s] + other] == units[2 * segmentFirst[s] + other];
+    }
+
+    private int segmentLow(int s, int axis) {
+        int lo = units[2 * segmentFrom[s] + axis];
+        for (int k = segmentFirst[s]; k <= segmentLast[s]; k++) lo = Math.min(lo, units[2 * k + axis]);
+        return lo;
+    }
+
+    private int segmentHigh(int s, int axis) {
+        int hi = units[2 * segmentFrom[s] + axis];
+        for (int k = segmentFirst[s]; k <= segmentLast[s]; k++) hi = Math.max(hi, units[2 * k + axis]);
+        return hi;
+    }
+
+    /**
+     * The longest stretch, at least `minLength` long, along `axis` (0: x) through which the path's cross-section
+     * stays the same: in {@link #bandStart}, {@link #bandEnd}; false for none. As Apple's `band`: the gaps between
+     * the distinct coordinates of the points (control points included) are its pieces; a gap counts when only
+     * straight lines across it span it (closing lines too, implicit ones included), and a curve or a slanted line
+     * over it rules it out. Neighboring gaps join when the same lines (place and direction) cross both and no other
+     * segment touches the coordinate between them: a point partway along a straight side does not split it.
+     */
+    boolean band(Shape shape, int axis, int points, int minLength) {
+        int[] v = values;
+        for (int k = 0; k < points; k++) v[k] = units[2 * k + axis];
+        java.util.Arrays.sort(v, 0, points);
+        int distinct = 0;
+        for (int k = 0; k < points; k++) {
+            if (distinct == 0 || v[k] != v[distinct - 1]) v[distinct++] = v[k];
+        }
+        boolean found = false, running = false;
+        int from = 0;
+        previousCount = 0;
         for (int k = 0; k + 1 < distinct; k++) {
-            depth += blocked[k];
-            if (depth == 0 && v[k + 1] - v[k] > best) {
-                best = v[k + 1] - v[k];
-                gapLow = v[k];
-                gapHigh = v[k + 1];
+            int start = v[k], end = v[k + 1];
+            if (!crossings(axis, start, end)) {
+                running = false;
+                continue;
+            }
+            if (!(running && sameCrossings() && !touched(axis, start))) from = start;
+            running = true;
+            long[] t = crossing;
+            crossing = previous;
+            previous = t;
+            previousCount = crossingCount;
+            if (end - from >= minLength && (!found || end - from > bandEnd - bandStart)) {
+                bandStart = from;
+                bandEnd = end;
                 found = true;
             }
         }
         return found;
     }
 
-    /** The line from point `a` to point `b` blocks what it spans unless it is straight across `axis`. */
-    private void segment(int a, int b, int axis, int other, int distinct) {
-        float[] d = device;
-        if (Math.abs(d[2 * a + other] - d[2 * b + other]) <= 1 / 64f) return;
-        float p = d[2 * a + axis], q = d[2 * b + axis];
-        block(Math.min(p, q), Math.max(p, q), distinct);
+    /** The straight lines across `axis` that span `start` to `end` (place and direction, sorted) into
+     * {@link #crossing}; false when a curve or a slanted line spans it. */
+    private boolean crossings(int axis, int start, int end) {
+        int other = 1 - axis;
+        crossingCount = 0;
+        for (int s = 0; s < segmentCount; s++) {
+            if (segmentLow(s, axis) > start || segmentHigh(s, axis) < end) continue;
+            if (!straight(s, axis)) return false;
+            int across = units[2 * segmentFrom[s] + other];
+            int direction = Integer.signum(units[2 * segmentFirst[s] + axis] - units[2 * segmentFrom[s] + axis]);
+            crossing[crossingCount++] = ((long) across << 2) | (direction + 1);
+        }
+        java.util.Arrays.sort(crossing, 0, crossingCount);
+        return true;
     }
 
-    /** Marks the gaps between the values `lo` and `hi` (both among {@link #sorted}'s) blocked. */
-    private void block(float lo, float hi, int distinct) {
-        if (!(lo < hi)) return;
-        int a = java.util.Arrays.binarySearch(sorted, 0, distinct, lo);
-        int b = java.util.Arrays.binarySearch(sorted, 0, distinct, hi);
-        if (a < 0 || b < 0) return;
-        blocked[a]++;
-        blocked[b]--;
+    private boolean sameCrossings() {
+        if (crossingCount != previousCount) return false;
+        for (int k = 0; k < crossingCount; k++) if (crossing[k] != previous[k]) return false;
+        return true;
     }
 
-    private static float min(float[] d, int count, int axis) {
-        float m = Float.POSITIVE_INFINITY;
-        for (int k = axis; k < count; k += 2) if (d[k] < m) m = d[k];
-        return m;
+    /** Whether a segment other than a straight line across `axis` reaches the coordinate `at`. */
+    private boolean touched(int axis, int at) {
+        for (int s = 0; s < segmentCount; s++) {
+            if (segmentLow(s, axis) <= at && segmentHigh(s, axis) >= at && !straight(s, axis)) return true;
+        }
+        return false;
     }
 
-    private static float max(float[] d, int count, int axis) {
-        float m = Float.NEGATIVE_INFINITY;
-        for (int k = axis; k < count; k += 2) if (d[k] > m) m = d[k];
-        return m;
+    /**
+     * Shortens a band from `start` to `end` (1/64 pixels) to `minLength` and less than a pixel, losing whole pixels,
+     * for a mask drawn with its start `error` (1/64 pixels) short of the shadow's: what the band keeps past
+     * `minLength` is a whole number of steps (`steps` per pixel, rounded half to even) that lands the band's far
+     * end, `error` included, within half a step of where it is. Sets {@link #bandLength}, {@link #bandShift} (how
+     * far the points past it move back) and {@link #bandRemoved}; false when it loses no whole pixel. As Apple's
+     * `shorten`: rounding the far end on its own would add the start's rounding to it.
+     */
+    boolean shorten(int start, int end, int minLength, int error, int steps) {
+        int excess = end - start - minLength;
+        int target = excess + error;
+        int removed = Math.floorDiv(target, UNIT);
+        int scaled = (target - removed * UNIT) * steps;
+        int kept = scaled / UNIT, rest = scaled % UNIT;
+        if (rest * 2 > UNIT || (rest * 2 == UNIT && kept % 2 == 1)) kept++;
+        if (kept >= steps) {
+            removed++;
+            kept = 0;
+        }
+        kept = kept * UNIT / steps;
+        if (removed < 1) return false;
+        bandLength = minLength + kept;
+        bandShift = excess - kept;
+        bandRemoved = removed;
+        return true;
     }
 
     /** How far past a shape its shadow mask reaches for a deviation of `sigma` (three deviations and room). */
@@ -348,7 +457,8 @@ final class CanvasShadows {
      */
     static long phase(float at, int steps) {
         double floor = Math.floor(at);
-        double step = Math.rint((at - floor) * steps);
+        // Half away from zero, as Apple's `phase` (the fraction is never negative).
+        double step = Math.floor((at - floor) * steps + 0.5);
         long pixel = (long) floor;
         if (step >= steps) return (pixel + 1) << 8;
         return (pixel << 8) | (long) (step * 4 / steps);

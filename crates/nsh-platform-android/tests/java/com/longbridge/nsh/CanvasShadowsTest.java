@@ -142,7 +142,110 @@ public final class CanvasShadowsTest {
         check("cleared", cache.size() == 0 && cache.pixels() == 0);
 
         bands();
+        shortening();
+        splitSides();
         System.out.println("ok");
+    }
+
+    /** {@link CanvasShadows#shorten}: the same cases as Apple's `shortening_keeps_whole_pixels_and_the_far_ends_quarter`. */
+    private static void shortening() {
+        CanvasShadows c = new CanvasShadows();
+        int min = 21 * 64;
+        // 3.3 px over: 3 px go, 0.3 rounds to a quarter.
+        check("3.3 px over", c.shorten(10, 10 + min + 3 * 64 + 19, min, 0, 4)
+                && c.bandRemoved == 3 && c.bandLength == min + 16 && c.bandShift == 3 * 64 + 3);
+        // A mask drawn 10/64 px short of the shadow: the far end lands within a step of its place.
+        check("start's error counted", c.shorten(10, 10 + min + 3 * 64 + 19, min, 10, 4)
+                && c.bandRemoved == 3 && c.bandLength == min + 32 && c.bandShift == 179);
+        // 2.9 px over: rounds up to 3 whole pixels.
+        check("2.9 px over", c.shorten(0, min + 2 * 64 + 58, min, 0, 4)
+                && c.bandRemoved == 3 && c.bandLength == min && c.bandShift == 3 * 64 - 6);
+        // An eighth rounds half to even: down from 0, up from 1 quarter.
+        check("an eighth past 0 quarters", c.shorten(0, min + 64 + 8, min, 0, 4) && c.bandLength == min);
+        check("an eighth past 1 quarter", c.shorten(0, min + 64 + 24, min, 0, 4) && c.bandLength == min + 32);
+        // Whole pixels for wide blurs.
+        check("whole pixels", c.shorten(0, min + 5 * 64 + 40, min, 0, 1)
+                && c.bandRemoved == 6 && c.bandLength == min && c.bandShift == 5 * 64 + 40);
+        // prepare counts the start's error: a rectangle whose shadow starts 0.15 px into a pixel (quarter 1, its
+        // mask 0.1 px late, -6/64) keeps what shorten keeps for that error.
+        CanvasShadows.Shape shape = new CanvasShadows.Shape();
+        float pad = CanvasShadows.margin(2) - 1, length = 2 * pad + 1 + 3.3f;
+        rect(shape, 0, 0.15f, 4, length);
+        check("a late-starting rectangle is keyed", c.prepare(shape, 1, 2, false, 0, 0) && c.quarterY == 1);
+        int kept = c.bandLength, removed = c.extraY;
+        CanvasShadows d = new CanvasShadows();
+        check("as shorten keeps for its error", d.shorten(0, Math.round(length * 64), (int) (2 * pad + 1) * 64, -6, 4)
+                && d.bandLength == kept && d.bandRemoved == removed);
+        // Less than a pixel over: kept as it is.
+        check("under a pixel over", !c.shorten(0, min + 30, min, 0, 4));
+        check("shorter than the minimum", !c.shorten(0, min - 1, min, 0, 4));
+    }
+
+    /**
+     * A point partway along a straight side (where a path starts, as Core Graphics starts a rounded rectangle in the
+     * middle of its right side) does not split the side's band: two heights share a key.
+     */
+    private static void splitSides() {
+        CanvasShadows cache = new CanvasShadows();
+        CanvasShadows.Shape shape = new CanvasShadows.Shape();
+        midSideRoundRect(shape, 10, 20, 20, 100, 6);
+        check("a rounded rectangle started mid-side is keyed", cache.prepare(shape, 1, 2, false, 0, 0));
+        int[] key = java.util.Arrays.copyOf(cache.key, cache.keyLength);
+        int row = cache.bandRow, extra = cache.extraY;
+        check("its band is its whole side", row >= 0 && cache.bandEnd - cache.bandStart == (100 - 12) * 64);
+        midSideRoundRect(shape, 10, 20, 20, 357, 6);
+        cache.prepare(shape, 1, 2, false, 0, 0);
+        check("started mid-side, another height: the same key", same(key, cache));
+        check("started mid-side: 257 px more removed", cache.extraY == extra + 257 && cache.bandRow == row);
+
+        // Two lines meeting in one along a side: still one band.
+        shape.reset();
+        add(shape, CanvasShadows.MOVE, 0, 0);
+        add(shape, CanvasShadows.LINE, 40, 0);
+        add(shape, CanvasShadows.LINE, 40, 120);
+        add(shape, CanvasShadows.LINE, 40, 300);
+        add(shape, CanvasShadows.LINE, 0, 300);
+        shape.add(CanvasShadows.CLOSE, new float[2], 0);
+        cache.prepare(shape, 1, 2, false, 0, 0);
+        check("a vertex along a side: one band", cache.bandEnd - cache.bandStart == 300 * 64);
+        // A curve touching the coordinate between two gaps splits them.
+        shape.reset();
+        add(shape, CanvasShadows.MOVE, 0, 0);
+        add(shape, CanvasShadows.LINE, 40, 0);
+        add(shape, CanvasShadows.LINE, 40, 120);
+        cubic(shape, 40, 120, 40, 120, 40, 120);
+        add(shape, CanvasShadows.LINE, 40, 300);
+        add(shape, CanvasShadows.LINE, 0, 300);
+        shape.add(CanvasShadows.CLOSE, new float[2], 0);
+        cache.prepare(shape, 1, 2, false, 0, 0);
+        check("a curve at a coordinate between gaps splits them", cache.bandEnd - cache.bandStart == 180 * 64);
+        // Lines crossing one gap but not the next (another place) do not join.
+        shape.reset();
+        add(shape, CanvasShadows.MOVE, 0, 0);
+        add(shape, CanvasShadows.LINE, 40, 0);
+        add(shape, CanvasShadows.LINE, 40, 120);
+        add(shape, CanvasShadows.LINE, 50, 120);
+        add(shape, CanvasShadows.LINE, 50, 300);
+        add(shape, CanvasShadows.LINE, 0, 300);
+        shape.add(CanvasShadows.CLOSE, new float[2], 0);
+        cache.prepare(shape, 1, 2, false, 0, 0);
+        check("a step in a side ends the band", cache.bandEnd - cache.bandStart == 180 * 64);
+    }
+
+    /** A rounded rectangle started in the middle of its right side, as Core Graphics builds one. */
+    private static void midSideRoundRect(CanvasShadows.Shape shape, float x, float y, float w, float h, float r) {
+        float k = 0.5523f * r;
+        shape.reset();
+        add(shape, CanvasShadows.MOVE, x + w, y + h / 2);
+        add(shape, CanvasShadows.LINE, x + w, y + h - r);
+        cubic(shape, x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+        add(shape, CanvasShadows.LINE, x + r, y + h);
+        cubic(shape, x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+        add(shape, CanvasShadows.LINE, x, y + r);
+        cubic(shape, x, y + r - k, x + r - k, y, x + r, y);
+        add(shape, CanvasShadows.LINE, x + w - r, y);
+        cubic(shape, x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+        shape.add(CanvasShadows.CLOSE, new float[2], 0);
     }
 
     /** Stretchable bands: notes of one width, corners and blur share a mask whatever their height. */
