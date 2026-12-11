@@ -56,6 +56,9 @@ mod web;
 mod web_evaluation;
 #[cfg(feature = "webview")]
 mod web_scheme;
+#[cfg(feature = "webview-dlopen")]
+#[allow(dead_code)] // Stage 1: the web view moves onto it next.
+mod webkit;
 
 /// A native component made by a registered factory.
 ///

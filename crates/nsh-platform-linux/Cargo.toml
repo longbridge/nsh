@@ -22,6 +22,10 @@ dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "r
 # Web views with WebKitGTK 6.0 (`libwebkitgtk-6.0-dev` to build,
 # `libwebkitgtk-6.0-4` to run); without it a web view shows a placeholder.
 webview = ["dep:webkit6"]
+# Work in progress (T-14687): web views on WebKitGTK opened with `dlopen` on
+# first use (`native/webkit.rs`), so hosts that show no page never load it.
+# Replaces `webview` once the web view runs on it.
+webview-dlopen = ["dep:libloading"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
 # of pages and dialogs), on naga and wgpu. Without it they draw nothing.
 shader = ["nsh-engine/shader"]
