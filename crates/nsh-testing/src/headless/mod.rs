@@ -1072,7 +1072,10 @@ impl Headless {
     /// The step `nativeEvent(<selector>, <name>)`: the registered native
     /// component the view `selector` names emits its event `name` with
     /// `data`, as its platform view does (`onNativeEvent`); then waits
-    /// until the app is quiet.
+    /// until the app is quiet. The screen does not see the component's
+    /// declared `events`, so `name` is sent as given; a name the component
+    /// did not declare finds no `on<Name>` handler and is ignored, as on a
+    /// real platform.
     pub fn native_event(
         &mut self,
         selector: &str,
