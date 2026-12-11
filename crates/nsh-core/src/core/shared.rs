@@ -207,7 +207,12 @@ impl<M: TextEngine> Core<M> {
                 while let Some(v) = inside.pop() {
                     let node = &self.nodes[v as usize];
                     subtree.push(node.id);
-                    inside.extend(node.children.iter().rev());
+                    inside.extend(
+                        node.children
+                            .iter()
+                            .rev()
+                            .filter(|&&c| self.own_child(v, c)),
+                    );
                 }
                 let style = self.mounted_view_style(k);
                 let root = self.shared_root(k);

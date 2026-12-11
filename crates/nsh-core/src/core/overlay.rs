@@ -1106,8 +1106,10 @@ impl<M: TextEngine> Core<M> {
         }
         let mut stack = std::mem::take(&mut self.overlay_scratch);
         stack.clear();
+        // Only its own children: a deferred detach leaves released ones
+        // listed ([`Core::own_child`]).
         for &c in &self.nodes[key as usize].children {
-            if self.nodes[c as usize].subtree_overlays > 0 {
+            if self.own_child(key, c) && self.nodes[c as usize].subtree_overlays > 0 {
                 stack.push(c);
             }
         }
@@ -1117,7 +1119,7 @@ impl<M: TextEngine> Core<M> {
                 self.overlay_state.queued.push(k);
             } else if through_views || node.layout.is_none() {
                 for &c in &node.children {
-                    if self.nodes[c as usize].subtree_overlays > 0 {
+                    if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                         stack.push(c);
                     }
                 }
