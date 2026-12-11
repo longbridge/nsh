@@ -399,14 +399,14 @@ function scroller() {
     nsh_scroll: () => -1,
     nsh_key_scroll: (id, kind, amount) => (p.keyScrolls.push([id, kind, amount]), -1),
   };
-  const el = {
+  const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);
     },
-  };
+  });
   const full = {
     _id: 3, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: el, isConnected: true,
     clientWidth: 300, clientHeight: 100, scrollWidth: 300, scrollHeight: 100, scrollLeft: 0, scrollTop: 0,
