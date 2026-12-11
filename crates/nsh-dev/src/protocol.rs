@@ -205,6 +205,13 @@ pub struct TestEnvironment {
     /// Whether the user asked for less motion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_motion: Option<bool>,
+    /// The text size relative to the default (`fontScale()`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub font_scale: Option<f64>,
     /// The safe area insets in points: top, right, bottom, left.
     #[serde(
         default,
