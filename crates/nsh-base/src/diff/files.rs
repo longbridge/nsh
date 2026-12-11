@@ -84,11 +84,22 @@ pub(crate) fn ready(segments: &[Segment]) -> bool {
 /// ready).
 pub(crate) fn make_highlighters(segments: &mut [Segment]) {
     for segment in segments {
-        segment.highlighter = segment
-            .syntax
-            .ready()
-            .then(|| Highlighter::with(&segment.syntax))
-            .flatten();
+        if segment.highlighter.is_none() && segment.syntax.ready() {
+            segment.highlighter = Highlighter::with(&segment.syntax);
+        }
+    }
+}
+
+/// Reuses equal segments at the same index so any jobs out for them can
+/// still return their parsers.
+pub(super) fn retain_highlighters(before: &mut [Segment], after: &mut [Segment]) {
+    for (before, after) in before.iter_mut().zip(after) {
+        if before.highlighter.is_some()
+            && before.syntax.same(&after.syntax)
+            && before.rope == after.rope
+        {
+            after.highlighter = before.highlighter.take();
+        }
     }
 }
 
@@ -585,6 +596,36 @@ rename to c.txt
 diff --git a/logo.png b/logo.png
 Binary files a/logo.png and b/logo.png differ
 ";
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn patch_updates_keep_colors_of_equal_segments() {
+        let mut before = join(PATCH, Some("rs"), false);
+        make_highlighters(&mut before.segments.0);
+        make_highlighters(&mut before.segments.1);
+        for side in [&mut before.segments.0, &mut before.segments.1] {
+            for segment in side {
+                let highlighter = segment.highlighter.as_mut().unwrap();
+                assert!(
+                    highlighter
+                        .highlight(&segment.rope, segment.lines, std::time::Duration::MAX,)
+                        .1
+                );
+            }
+        }
+        let mut after = join(&PATCH.replace("+TWO", "+let new = 1;"), Some("rs"), true);
+        retain_highlighters(&mut before.segments.0, &mut after.segments.0);
+        retain_highlighters(&mut before.segments.1, &mut after.segments.1);
+        assert!(
+            after
+                .segments
+                .0
+                .iter()
+                .all(|segment| segment.highlighter.is_some())
+        );
+        assert!(after.segments.1[0].highlighter.is_none());
+        assert!(after.segments.1[1].highlighter.is_some());
+    }
 
     #[test]
     fn files_join_with_their_lines_and_hunks_in_order() {
