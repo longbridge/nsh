@@ -466,25 +466,21 @@ impl Dt {
         if self.row_count() == 0 || self.props.data.with_untracked(|d| d.is_empty()) {
             return;
         }
-        let pending: Vec<usize> = {
+        // Measuring uses the visible rows and cell contents, independent
+        // of the other columns' widths. Lay out once after the last fit.
+        let fits: Vec<_> = {
             let st = self.st.borrow();
-            (0..st.defs.len())
-                .filter(|&def| st.defs[def].auto_fit && !st.columns.fitted(def))
+            st.defs
+                .iter()
+                .enumerate()
+                .filter(|(def, column)| column.auto_fit && !st.columns.fitted(*def))
+                .filter_map(|(def, _)| {
+                    let (width, any) = self.measure(def)?;
+                    any.then_some((def, width))
+                })
                 .collect()
         };
-        if pending.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        for def in pending {
-            let Some((width, true)) = self.measure(def) else {
-                continue;
-            };
-            let mut st = self.st.borrow_mut();
-            st.columns.mark_fitted(def);
-            changed |= st.columns.set_base(def, width);
-        }
-        if changed {
+        if self.st.borrow_mut().columns.apply_fits(&fits) {
             self.bump_layout();
         }
     }
