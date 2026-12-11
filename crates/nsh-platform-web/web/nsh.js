@@ -2077,18 +2077,26 @@ class Player {
     idle(() => this.loadSides(names, table).catch((err) => console.warn(`[nsh] preloading side modules: ${err?.message ?? err}`)));
   }
 
+  /**
+   * Downloads and compiles the side module at `url` with one request. A
+   * download that fails (the network, a server error) rejects as it is:
+   * streaming compilation rejects it with the same `TypeError` as a module
+   * served with another type, so the type is checked before, not guessed
+   * from the error.
+   */
   async compileSide(url, init) {
     // A request the page made ahead (`prefetched`): an entry's side module.
+    // Made before the app started, a failed one is made again once.
     const ahead = this.options.prefetched?.(url);
-    try {
-      return await WebAssembly.compileStreaming(ahead ?? fetch(url, init));
-    } catch (err) {
-      // Served without `application/wasm`: compiled from its bytes.
-      if (!(err instanceof TypeError)) throw err;
-      const response = await fetch(url, init);
-      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    const response = (await ahead?.catch(() => null)) ?? await fetch(url, init);
+    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    // Streaming compilation takes exactly `application/wasm`; a module
+    // served with another type is compiled from its bytes.
+    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+    if (type !== "application/wasm" || !WebAssembly.compileStreaming) {
       return WebAssembly.compile(await response.arrayBuffer());
     }
+    return WebAssembly.compileStreaming(response);
   }
 
   /**
@@ -2764,10 +2772,12 @@ class Player {
     // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
-    // Nothing comes back on failure: the component or shader keeps showing
-    // nothing, and the next one asks again; the fonts that waited are
-    // refused, unless a font asked for the decoder again meanwhile (they
-    // then wait for that load).
+    // Nothing comes back on failure: the shader keeps showing nothing, and
+    // the next one asks again; the fonts that waited are refused, unless a
+    // font asked for the decoder again meanwhile (they then wait for that
+    // load). A component asks for its part only when it is made: the part
+    // is asked for again once the page may load it (`retryParts`), and the
+    // engine then makes the components still waiting for it.
     const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
@@ -2776,11 +2786,13 @@ class Player {
         try {
           if (this.options.sides?.[gate]) await this.loadSide(gate, this.options.sides);
           else this.wasm[gate]?.();
+          this.failedParts?.delete(name);
           after();
         } catch (err) {
           console.warn("[nsh]", `${err.message ?? err} (${gate})`);
           // The runtime asks for a feature once at a time: it may ask again.
           if (lazy[1] === "feature") after();
+          else (this.failedParts ??= new Set()).add(name);
         }
       })();
       // Fonts registered as the app starts wait for the decoder: like a
@@ -3066,6 +3078,7 @@ class Player {
     addEventListener("focus", changed);
     addEventListener("blur", changed);
     this.watchPageCache(changed);
+    this.watchPartRetries();
     visualViewport?.addEventListener("resize", changed);
     visualViewport?.addEventListener("scroll", changed);
     new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ["dir", "lang"] });
@@ -3090,6 +3103,27 @@ class Player {
     };
     window.addEventListener("pagehide", cached(true));
     window.addEventListener("pageshow", cached(false));
+  }
+
+  /** Asks again for the parts whose load failed (`retryParts`) when the
+   * browser is back online or the page is shown again. */
+  watchPartRetries() {
+    const retry = () => this.retryParts();
+    addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retry);
+  }
+
+  /**
+   * Loads again each part whose load failed (`loadData`), while the page is
+   * online and shown: the components made by name that wait for one asked
+   * for it once, when they were made, and would otherwise keep showing
+   * nothing. A load that fails again waits for the next time.
+   */
+  retryParts() {
+    if (!this.failedParts?.size || navigator.onLine === false || document.visibilityState === "hidden") return;
+    const names = [...this.failedParts];
+    this.failedParts.clear();
+    for (const name of names) this.loadData(name);
   }
 
   /** The app's state (`lifecycle()`): `background` while the page is
@@ -5556,6 +5590,120 @@ class Player {
     }
   }
 
+  /**
+   * Paints, once for several views, the backdrops due this frame
+   * (`stale & 2`): the surface is painted once over the union of their
+   * boxes and each picture is copied out of it when painting reaches its
+   * view (`paintTree` with a map of stops), the pixels painting up to that
+   * view gives there. Views close to each other share one painting
+   * (`backdropSets`); the others paint their own in `paintInputs`.
+   */
+  shareBackdrops() {
+    const ratio = devicePixelRatio || 1;
+    const due = [];
+    const others = [];
+    for (const el of this.shaderViews) {
+      const s = el._shader;
+      if (!s || !el.isConnected || !el._shaderVisible || s.nav || s.failed || s.layer.role >= 3) continue;
+      const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
+      if (!(s.dirty || runs || s.stale)) continue;
+      const box = this.shaderBox(el);
+      if (!box || !this.shaderDraws(s.layer, el)) continue;
+      if (s.stale & 2) due.push({ el, box });
+      else others.push({ el, box });
+    }
+    if (due.length < 2) return;
+    const drawn = [...due, ...others];
+    for (const d of drawn) {
+      const [w, h, m] = d.box;
+      const r = d.el.getBoundingClientRect();
+      d.x = r.left - m;
+      d.y = r.top - m;
+      d.right = r.right + m;
+      d.bottom = r.bottom + m;
+      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+    }
+    const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    if (apart.length < 2) return;
+    for (const set of this.backdropSets(apart, ratio)) {
+      const { x, y, w, h, at } = set;
+      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+      const cx = c.getContext("2d");
+      const limit = 4 * w * h;
+      if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        cx.clearRect(0, 0, w, h);
+      } else {
+        const gw = Math.max(c.width || 0, w);
+        const gh = Math.max(c.height || 0, h);
+        c.width = gw * gh <= limit ? gw : w;
+        c.height = gw * gh <= limit ? gh : h;
+      }
+      cx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      const stops = new Map();
+      for (const [d, [ox, oy]] of at) {
+        const snap = () => {
+          const picture = this.pictureCanvas(d.el, 1, d.box);
+          picture.cx.setTransform(1, 0, 0, 1, 0, 0);
+          picture.cx.drawImage(c, ox, oy, d.pw, d.ph, 0, 0, d.pw, d.ph);
+        };
+        stops.set(d.el, snap);
+        d.el._shader.stale &= ~2;
+      }
+      // The surface up to each view, as it shows without a screen effect.
+      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      // Views painting never reached (in a subtree that does not show) have
+      // the whole surface, as painting up to them gives.
+      for (const snap of stops.values()) snap();
+    }
+  }
+
+  /**
+   * The sets of backdrops (`shareBackdrops`) one painting can serve: each
+   * starts on a whole pixel of their union, which covers at most twice
+   * their pixels (painting costs about as much as the pixels it covers, so
+   * views far apart paint their own). Greedy, in order; only sets of two or
+   * more, each with its union in points and pixels and where each picture
+   * starts in it.
+   */
+  backdropSets(due, ratio) {
+    const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
+    const sets = [];
+    for (const d of due) {
+      const px = d.pw * d.ph;
+      let joined = false;
+      for (const set of sets) {
+        const dx = (d.x - set.x) * ratio;
+        const dy = (d.y - set.y) * ratio;
+        if (!whole(dx) || !whole(dy)) continue;
+        const nx = dx < 0 ? d.x : set.x;
+        const nw = dx < 0 ? Math.max(set.w + Math.round(-dx), d.pw) : Math.max(set.w, Math.round(dx) + d.pw);
+        const ny = dy < 0 ? d.y : set.y;
+        const nh = dy < 0 ? Math.max(set.h + Math.round(-dy), d.ph) : Math.max(set.h, Math.round(dy) + d.ph);
+        const nown = set.own + px;
+        if (nw * nh > 2 * nown) continue;
+        set.x = nx;
+        set.y = ny;
+        set.w = nw;
+        set.h = nh;
+        set.own = nown;
+        set.members.push(d);
+        joined = true;
+        break;
+      }
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
+    }
+    const out = [];
+    for (const set of sets) {
+      if (set.members.length < 2) continue;
+      const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+    }
+    return out;
+  }
+
   /** Paints the pictures a view's shader reads that changed: its children (content, or a running transition's `to`) and what is behind it. */
   paintInputs(el) {
     const s = el._shader;
@@ -5585,11 +5733,22 @@ class Player {
    * backgrounds, rounded corners, uniform borders, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
    * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out.
+   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
+   * each is called where painting would stop at its element, which leaves
+   * the map; painting stops once the map is empty.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+    const stops = stop instanceof Map ? stop : null;
     for (const child of node.children) {
-      if (child === stop) return true;
+      if (stops) {
+        const snap = stops.get(child);
+        if (snap) {
+          snap();
+          stops.delete(child);
+          if (stops.size === 0) return true;
+        }
+      } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
       const stamp = Math.max(touched, child._touched ?? 0);
@@ -5597,7 +5756,15 @@ class Player {
       if (!cs.shown) continue;
       const alpha = opacity * cs.opacity;
       if (alpha <= 0 || cs.hidden) {
-        if (stop && child.contains(stop)) return true;
+        if (stops) {
+          for (const [el, snap] of stops) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+          if (stops.size === 0) return true;
+        } else if (stop && child.contains(stop)) return true;
         continue;
       }
       // Boxes come from the layout the first one reads (painting writes
@@ -5733,6 +5900,7 @@ class Player {
       else this.shaderLost();
     }
     let again = false;
+    let shared = false;
     const now = performance.now();
     for (const el of [...this.shaderViews]) {
       const s = el._shader;
@@ -5752,6 +5920,10 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      if (!shared) {
+        shared = true;
+        this.shareBackdrops();
+      }
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
       if (s.failed || !this.shaderDraws(s.layer, el)) continue;
