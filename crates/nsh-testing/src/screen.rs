@@ -397,6 +397,13 @@ struct View {
     corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
     clip_path: Option<nsh_core::ClipInset>,
+    /// Its `transform` and `transformOrigin`: where it is drawn, and so
+    /// where a pointer finds it, unlike its frame.
+    transform: nsh_core::Transform,
+    transform_origin: nsh_core::TransformOrigin,
+    /// The entries of its `transform` native animations drive now (by
+    /// position), as a platform's view holds them.
+    animated_transform: [Option<f32>; nsh_core::MAX_TRANSFORMS],
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
     opacity: Option<f32>,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
@@ -826,6 +833,8 @@ impl Screen {
                 view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
                     .map(|r| r.unwrap_or(style.border_radius));
                 view.clip_path = style.clip_path().copied();
+                view.transform = style.transform;
+                view.transform_origin = style.transform_origin;
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
                 view.border_widths = style.borders.widths.to_array();
@@ -2890,11 +2899,7 @@ impl Screen {
         if to == target {
             return None;
         }
-        let origin = self.bounds_in_root(to)?.origin;
-        Some((
-            to,
-            nsh_core::geometry::point(at.x - origin.x, at.y - origin.y),
-        ))
+        Some((to, self.local_point(to, at)?))
     }
 
     /// Whether a pointer can reach `id`: neither it nor a view around it
@@ -2947,17 +2952,30 @@ impl Screen {
                 && !self.is_window(*id)
                 && self.window_of(*id) == window
         });
+        // The root is the platform's, at the root's origin.
+        let local = |id: NodeId| match self.nodes.contains_key(&id) {
+            true => self.local_point(id, at),
+            false => Some(at),
+        };
         for dialog in dialogs {
-            if let Some(hit) = self.hit_in(dialog, at, &attached) {
+            if let Some(hit) = local(dialog).and_then(|p| self.hit_in(dialog, p, &attached)) {
                 return hit;
             }
         }
         if let Some(accessory) = accessory {
-            return self.hit_in(accessory, at, &attached).unwrap_or(accessory);
+            return local(accessory)
+                .and_then(|p| self.hit_in(accessory, p, &attached))
+                .unwrap_or(accessory);
         }
-        self.hit_in(window, at, &attached).unwrap_or(window)
+        local(window)
+            .and_then(|p| self.hit_in(window, p, &attached))
+            .unwrap_or(window)
     }
 
+    /// The view a pointer reaches in `id` (it or a view it holds), the
+    /// pointer at `at` in `id`'s own box ([`Screen::local_point`]): each
+    /// child takes it past its origin with its transform undone, as the
+    /// platforms hit views where they are drawn.
     fn hit_in(&self, id: NodeId, at: Point<Points>, attached: &HashSet<NodeId>) -> Option<NodeId> {
         let view = self.nodes.get(&id);
         let receives = view.map_or(PointerEvents::Auto, |v| v.pointer_events);
@@ -2966,11 +2984,11 @@ impl Screen {
         }
         let inside = id == ROOT
             || self.is_window(id)
-            || self.bounds_in_root(id).is_some_and(|b| b.contains(&at));
+            || view.is_some_and(|v| Bounds::new(Point::default(), v.frame.size).contains(&at));
         // Outside its clip path, neither it nor what it holds.
-        if let Some(clip) = view.and_then(|v| v.clip_path)
-            && let Some(b) = self.bounds_in_root(id)
-            && !clip.contains(b.size, at - b.origin)
+        if let Some(view) = view
+            && let Some(clip) = view.clip_path
+            && !clip.contains(view.frame.size, at)
         {
             return None;
         }
@@ -3016,7 +3034,11 @@ impl Screen {
                 {
                     continue;
                 }
-                if let Some(hit) = self.hit_in(child, at, attached) {
+                // A child its transform flattens to a line takes nothing.
+                if let Some(hit) = self
+                    .child_point(child, at)
+                    .and_then(|p| self.hit_in(child, p, attached))
+                {
                     return Some(hit);
                 }
             }
@@ -3375,19 +3397,147 @@ impl Screen {
         Some(Bounds::new(origin, view.frame.size))
     }
 
-    /// View `id`'s bounds in the root's points, clipped to the boxes of
-    /// the views around it that clip (a scroll view's viewport, `overflow:
-    /// hidden`): where a finger can land on it. `None` when nothing of it
+    /// View `id`'s transform as the platforms draw it: its `transform`,
+    /// the entries native animations drive at their value now, around its
+    /// `transformOrigin`, as a row-vector matrix about its top left corner.
+    /// `None` without one.
+    fn transform(&self, id: NodeId) -> Option<nsh_core::Matrix> {
+        let view = self.nodes.get(&id)?;
+        let animated = view.animated_transform.iter().any(Option::is_some);
+        let t = &view.transform;
+        if t.ops().is_empty() || (!animated && t.is_identity()) {
+            return None;
+        }
+        let m = t.matrix(|i| view.animated_transform.get(i).copied().flatten());
+        let size = view.frame.size;
+        let (offset, z) = view.transform_origin.offset(size);
+        let (x, y, z) = (
+            (offset.x + size.width / 2.0).0 as f64,
+            (offset.y + size.height / 2.0).0 as f64,
+            z.0 as f64,
+        );
+        // To the origin, transform, and back.
+        Some(shift(-x, -y, -z).mul(&m).mul(&shift(x, y, z)))
+    }
+
+    /// A point `p` of the box of `child`'s parent (in its scrolled
+    /// content) in `child`'s own box: past its origin, its transform
+    /// undone. `None` when its transform flattens it to a line.
+    fn child_point(&self, child: NodeId, p: Point<Points>) -> Option<Point<Points>> {
+        let Some(view) = self.nodes.get(&child) else {
+            return Some(p);
+        };
+        let mut local = p - view.frame.origin - self.sticky_shift_of(child);
+        if view.kind != Some(ViewKind::Modal)
+            && let Some(scroll) = view
+                .parent
+                .and_then(|parent| self.nodes.get(&parent))
+                .and_then(|parent| parent.scroll.as_ref())
+        {
+            local += Point::new(scroll.x, scroll.y);
+        }
+        match self.transform(child) {
+            Some(m) => unproject(&m, local),
+            None => Some(local),
+        }
+    }
+
+    /// Point `at` of the root in view `id`'s own box (its top left at 0,
+    /// 0), as a platform hands a view a pointer: the origins of the views
+    /// on the way, the offsets of the scroll views around it and their
+    /// transforms undone ([`Screen::bounds_in_root`] with the transforms).
+    /// `None` when a transform flattens one of them to a line.
+    pub(crate) fn local_point(&self, id: NodeId, at: Point<Points>) -> Option<Point<Points>> {
+        if let Some((text, ..)) = self.span(id) {
+            return self.local_point(text, at);
+        }
+        let view = self.nodes.get(&id)?;
+        // A modal is placed over its window, wherever it is in the tree.
+        let outer = match view.parent.filter(|_| view.kind != Some(ViewKind::Modal)) {
+            Some(parent) if self.nodes.contains_key(&parent) => self.local_point(parent, at)?,
+            _ => at,
+        };
+        self.child_point(id, outer)
+    }
+
+    /// Point `p` of view `id`'s own box in the root's points, where it is
+    /// drawn: [`Screen::local_point`] the other way.
+    pub(crate) fn point_in_root(&self, id: NodeId, p: Point<Points>) -> Option<Point<Points>> {
+        if let Some((text, ..)) = self.span(id) {
+            return self.point_in_root(text, p);
+        }
+        let view = self.nodes.get(&id)?;
+        let mut at = match self.transform(id) {
+            Some(m) => project(&m, p)?,
+            None => p,
+        };
+        at += view.frame.origin + self.sticky_shift_of(id);
+        if view.kind == Some(ViewKind::Modal) {
+            return Some(at);
+        }
+        let Some((parent, outer)) = view
+            .parent
+            .and_then(|parent| Some((parent, self.nodes.get(&parent)?)))
+        else {
+            return Some(at);
+        };
+        if let Some(scroll) = &outer.scroll {
+            at -= Point::new(scroll.x, scroll.y);
+        }
+        self.point_in_root(parent, at)
+    }
+
+    /// The center of view `id` in the root's points, where it is drawn.
+    pub(crate) fn drawn_center(&self, id: NodeId) -> Option<Point<Points>> {
+        if let Some((text, ..)) = self.span(id) {
+            return self.drawn_center(text);
+        }
+        let size = self.nodes.get(&id)?.frame.size;
+        self.point_in_root(id, Bounds::new(Point::default(), size).center())
+    }
+
+    /// The box around where view `id` is drawn, in the root's points: its
+    /// bounds ([`Screen::bounds_in_root`]) moved, scaled or turned by its
+    /// transform and those of the views around it. `None` when a
+    /// transform's perspective puts a corner at infinity.
+    pub(crate) fn drawn_bounds_in_root(&self, id: NodeId) -> Option<Bounds<Points>> {
+        if let Some((text, ..)) = self.span(id) {
+            return self.drawn_bounds_in_root(text);
+        }
+        let size = self.nodes.get(&id)?.frame.size;
+        let local = Bounds::new(Point::default(), size);
+        let corners = [
+            local.origin,
+            local.top_right(),
+            local.bottom_right(),
+            local.bottom_left(),
+        ]
+        .map(|corner| self.point_in_root(id, corner));
+        let mut corners = corners.into_iter();
+        let first = corners.next()??;
+        let (mut min, mut max) = (first, first);
+        for corner in corners {
+            let corner = corner?;
+            min = min.min(&corner);
+            max = max.max(&corner);
+        }
+        Some(Bounds::from_corners(min, max))
+    }
+
+    /// Where view `id` is drawn in the root's points
+    /// ([`Screen::drawn_bounds_in_root`]), clipped to where the views
+    /// around it that clip (a scroll view's viewport, `overflow: hidden`)
+    /// are drawn: where a finger can land on it. `None` when nothing of it
     /// is visible (a view scrolled out of view).
     pub(crate) fn visible_bounds_in_root(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let mut visible = self.bounds_in_root(id)?;
+        let mut visible = self.drawn_bounds_in_root(id)?;
         let mut at = self.nodes.get(&id).and_then(|v| v.parent);
         while let Some(parent) = at {
             let Some(p) = self.nodes.get(&parent) else {
                 break;
             };
             if (p.scroll.is_some() || (p.clips && parent != ROOT))
-                && let Some(box_) = self.bounds_in_root(parent)
+                && let Some(box_) = self.drawn_bounds_in_root(parent)
             {
                 visible = visible.intersect(&box_);
             }
@@ -3611,6 +3761,23 @@ impl Screen {
     /// stop; a disabled view of another window is not over it.
     pub(crate) fn accepts_key_focus(&self, id: NodeId) -> bool {
         self.shown().contains(&id) && self.is_tab_stop(id)
+    }
+
+    /// The entries of view `id`'s transform native animations drive now
+    /// (`AnimValues::transform`), as a platform's view takes them.
+    pub(crate) fn set_animated_transform(
+        &mut self,
+        id: NodeId,
+        values: [Option<f32>; nsh_core::MAX_TRANSFORMS],
+    ) {
+        if let Some(view) = self.nodes.get_mut(&id) {
+            view.animated_transform = values;
+        }
+    }
+
+    /// Whether the screen holds view `id`.
+    pub(crate) fn has_view(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
     }
 
     /// The view a pointer at `at` (in the root) reaches for a target `id`,
@@ -4027,6 +4194,73 @@ impl Screen {
     pub(crate) fn take_scrolled(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.scrolled)
     }
+}
+
+/// A translation by `x`, `y`, `z` (row vectors, as [`nsh_core::Matrix`]).
+fn shift(x: f64, y: f64, z: f64) -> nsh_core::Matrix {
+    let mut m = nsh_core::Matrix::IDENTITY;
+    (m.0[12], m.0[13], m.0[14]) = (x, y, z);
+    m
+}
+
+/// Where row-vector transform `m` shows point `p` of a view's plane
+/// (z = 0), perspective included; `None` when it is at infinity.
+fn project(m: &nsh_core::Matrix, p: Point<Points>) -> Option<Point<Points>> {
+    let m = &m.0;
+    let (x, y) = (p.x.0 as f64, p.y.0 as f64);
+    let w = x * m[3] + y * m[7] + m[15];
+    if w.abs() < 1e-12 {
+        return None;
+    }
+    Some(Point::new(
+        Points(((x * m[0] + y * m[4] + m[12]) / w) as f32),
+        Points(((x * m[1] + y * m[5] + m[13]) / w) as f32),
+    ))
+}
+
+/// The point of a view's plane (z = 0) that row-vector transform `m`
+/// shows at `p`, perspective included: what [`project`] inverts. `None`
+/// when `m` flattens the view to a line.
+fn unproject(m: &nsh_core::Matrix, p: Point<Points>) -> Option<Point<Points>> {
+    let m = &m.0;
+    // [x y 1] · H = [X Y W] maps the plane to the screen.
+    let h = [
+        [m[0], m[1], m[3]],
+        [m[4], m[5], m[7]],
+        [m[12], m[13], m[15]],
+    ];
+    let det = h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1])
+        - h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0])
+        + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    // The inverse: the adjugate over the determinant.
+    let inv = [
+        [
+            (h[1][1] * h[2][2] - h[1][2] * h[2][1]) / det,
+            (h[0][2] * h[2][1] - h[0][1] * h[2][2]) / det,
+            (h[0][1] * h[1][2] - h[0][2] * h[1][1]) / det,
+        ],
+        [
+            (h[1][2] * h[2][0] - h[1][0] * h[2][2]) / det,
+            (h[0][0] * h[2][2] - h[0][2] * h[2][0]) / det,
+            (h[0][2] * h[1][0] - h[0][0] * h[1][2]) / det,
+        ],
+        [
+            (h[1][0] * h[2][1] - h[1][1] * h[2][0]) / det,
+            (h[0][1] * h[2][0] - h[0][0] * h[2][1]) / det,
+            (h[0][0] * h[1][1] - h[0][1] * h[1][0]) / det,
+        ],
+    ];
+    let (x, y) = (p.x.0 as f64, p.y.0 as f64);
+    let lx = x * inv[0][0] + y * inv[1][0] + inv[2][0];
+    let ly = x * inv[0][1] + y * inv[1][1] + inv[2][1];
+    let w = x * inv[0][2] + y * inv[1][2] + inv[2][2];
+    if w.abs() < 1e-12 {
+        return None;
+    }
+    Some(Point::new(Points((lx / w) as f32), Points((ly / w) as f32)))
 }
 
 /// A [`ViewLayout`] as the test protocol carries it.

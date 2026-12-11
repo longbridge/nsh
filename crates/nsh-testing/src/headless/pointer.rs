@@ -371,7 +371,9 @@ impl Headless {
             self.cancel_press(finger);
         }
         match finger.mode {
-            Mode::Pan(view) => self.animator.pan_moved(view, point(tx, ty)),
+            Mode::Pan(view) => self
+                .animator
+                .pan_moved(view, point(tx, ty), &mut self.screen),
             Mode::Scroll(view, from, origin) => {
                 let along = if self.scroll_horizontal(view) {
                     origin.x - at.x
@@ -409,7 +411,8 @@ impl Headless {
         match finger.mode {
             Mode::Pan(view) => {
                 let (tx, ty) = (finger.at.x - finger.start.x, finger.at.y - finger.start.y);
-                self.animator.pan_moved(view, point(tx, ty));
+                self.animator
+                    .pan_moved(view, point(tx, ty), &mut self.screen);
                 self.pan_end(view, &finger);
             }
             Mode::Scroll(view, ..) => self.scroll_released(view),
@@ -495,7 +498,7 @@ impl Headless {
     }
 
     fn pan_start(&mut self, view: NodeId, finger: &Finger) {
-        self.animator.pan_began(view);
+        self.animator.pan_began(view, &mut self.screen);
         let payload = self.pan_payload(view, Point::default(), finger);
         self.send(view, EventKind::PanStart, payload);
     }
@@ -592,7 +595,7 @@ impl Headless {
         if offset < Points::ZERO {
             self.scroll_to(view, Points::ZERO);
         }
-        self.animator.scroll_ended(view);
+        self.animator.scroll_ended(view, &mut self.screen);
         self.send(view, EventKind::ScrollEnd, self.scroll_payload(view));
     }
 
@@ -609,9 +612,10 @@ impl Headless {
         }
         let (x, y, applied, horizontal) = (scroll.x, scroll.y, scroll.applied, scroll.horizontal);
         self.engine.control().scroll(view, point(x, y), applied);
-        self.animator.scrolled(view, point(x, y));
+        self.animator.scrolled(view, point(x, y), &mut self.screen);
         if !horizontal {
-            self.animator.pulled(view, Points((-y.0).max(0.0)));
+            self.animator
+                .pulled(view, Points((-y.0).max(0.0)), &mut self.screen);
         }
     }
 
@@ -652,11 +656,10 @@ impl Headless {
         }
         let pick = self.screen.view(&parsed);
         let target = self.picked(pick, selector, "view")?;
-        let bounds = self
+        let at = self
             .screen
-            .bounds_in_root(target)
+            .drawn_center(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
-        let at = bounds.center();
         // A view around the target that takes the pointer hears it with the
         // target inside (a chart's plot over its labels): only a view over
         // it (a hit layer) takes its place.
