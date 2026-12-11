@@ -61,7 +61,7 @@ use nsh_engine::{
     LocalEngine, MountSink, Os,
 };
 
-use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
+use crate::{animation::UiAnimation, encode::Out, event::key_modifiers, text::WebTextEngine};
 pub use crate::{
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
@@ -2191,18 +2191,6 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
     })
 }
 
-/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
-/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
-fn key_modifiers(bits: u32) -> Modifiers {
-    Modifiers {
-        ctrl: bits & 1 != 0,
-        alt: bits & 2 != 0,
-        shift: bits & 4 != 0,
-        cmd: bits & 8 != 0,
-        alt_graph: bits & 16 != 0,
-    }
-}
-
 /// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
 /// characters `text` fires, -1 for none, -2 for a held key's repeat.
 fn typed_match(
@@ -2295,7 +2283,7 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph, `repeat` for an
 /// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
 /// page's time origin, the clock of the touches' time).
 ///
@@ -2332,20 +2320,17 @@ pub unsafe extern "C" fn nsh_key_event(
     let key = unsafe { string(key, key_len) };
     // SAFETY: guaranteed by the caller.
     let code = unsafe { string(code, code_len) };
-    let modifiers = Modifiers {
-        ctrl: modifiers & 1 != 0,
-        alt: modifiers & 2 != 0,
-        shift: modifiers & 4 != 0,
-        cmd: modifiers & 8 != 0,
-        alt_graph: false,
-    };
-    let stroke = key_of(stroke).map(|key| Keystroke { key, modifiers });
-    let mut event = nsh_core::keyboard::KeyEvent::default();
-    event.key = nsh_core::element::SharedString::from(key);
-    event.code = nsh_core::element::SharedString::from(code);
-    event.modifiers = modifiers;
-    event.repeat = repeat != 0;
-    event.timestamp = time;
+    let modifiers = key_modifiers(modifiers);
+    // The capture stroke is the canonical shortcut key: AltGraph is not a
+    // part of it, as on the native backends.
+    let stroke = key_of(stroke).map(|key| Keystroke {
+        key,
+        modifiers: Modifiers {
+            alt_graph: false,
+            ..modifiers
+        },
+    });
+    let event = event::key_event(key, code, modifiers, repeat != 0, time);
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {

@@ -11613,7 +11613,8 @@ class Player {
     if (e.isComposing || e.keyCode === 229) return false;
     const key = typeof e.key === "string" && e.key !== "" ? e.key : "Unidentified";
     const code = typeof e.code === "string" ? e.code : "";
-    const modifiers = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
+    const modifiers = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (altGraph ? 16 : 0);
     // When the browser saw the key, on `performance.now()`'s clock, as the
     // touches' time.
     const time = typeof e.timeStamp === "number" ? e.timeStamp : performance.now();
