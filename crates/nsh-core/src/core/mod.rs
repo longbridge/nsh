@@ -1397,8 +1397,9 @@ struct TextContext<P> {
     spacers: Vec<u32>,
     /// `text.layout_hash()`, computed once per content.
     layout_hash: u64,
-    /// Platform typesetting state, created on first use.
-    prepared: Option<P>,
+    /// Platform typesetting state, created on first use or taken from an
+    /// equal text's ([`crate::text::SharedPrepared`]).
+    prepared: Option<Rc<P>>,
     /// Natural width of the widest UAX #14 unbreakable segment.
     min_content: Option<Points>,
     /// An input's [`FIELD_SAMPLE`] in its style: what its width comes from
@@ -1837,7 +1838,7 @@ pub struct Core<M: TextEngine> {
     /// Final layouts kept for Rust components' `on_text_layout` until
     /// their `TextLayout` events are dispatched ([`keep_geometry`]).
     geometries: rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
-    measure_cache: MeasureCache,
+    measure_cache: MeasureCache<M::Prepared>,
     /// Counts the commits of resizes ([`Core::mark_near_screen`]).
     resizing_commit: u32,
     /// The next layout follows a change of the viewport, or the text that
@@ -4693,6 +4694,11 @@ impl<M: TextEngine> Core<M> {
             if !self.queue.is_empty() {
                 self.flush_dirty();
             }
+        }
+        // The typesetting states equal texts shared in this commit's rounds
+        // go once it is laid out, as each block's own went in its round.
+        if self.measure_cache.resizing.is_none() {
+            self.measure_cache.shared.clear();
         }
         self.pair_shared_elements();
         if !self.shared.zoom_changed.is_empty() {
@@ -12898,7 +12904,7 @@ impl<M: TextEngine> Core<M> {
                 return None;
             };
             let had_prepared = cx.prepared.is_some();
-            let baseline = text_baseline(engine, cx, width.max(0.0));
+            let baseline = text_baseline(engine, &mut self.measure_cache, cx, width.max(0.0));
             if !had_prepared && cx.prepared.is_some() {
                 self.measure_cache.record_prepared(layout);
             }
@@ -13940,6 +13946,11 @@ impl<M: TextEngine> Core<M> {
     /// one by one as the layout reaches each. Texts with a layout already
     /// or far from the screen (estimated, `cull.rs`) are left to the
     /// layout, which may not need to prepare them.
+    ///
+    /// A text takes the typesetting state an equal text of this commit
+    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
+    /// still to be prepared make one request, and share the state the
+    /// batch returns for it.
     fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
         /// Below this many, the batch costs more than it saves.
         const MIN_BATCH: usize = 8;
@@ -13964,22 +13975,92 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let started = self.measure_cache.timing.then(crate::time::Instant::now);
-        let requests: Vec<_> = found
+        let colors_from_text = self.text_engine.draws_colors_from_text();
+        // The distinct texts to prepare, and which of them each block takes.
+        let mut texts: Vec<(
+            u64,
+            Arc<AttributedText>,
+            crate::AttachmentAlignments,
+            crate::TextOptions,
+        )> = Vec::new();
+        let mut first: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
+        let mut takes: Vec<(LayoutId, usize)> = Vec::with_capacity(found.len());
+        for node in found {
+            let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(node) else {
+                continue;
+            };
+            if let Some(shared) = self.measure_cache.shared.get(
+                cx.layout_hash,
+                &cx.text,
+                &cx.alignments,
+                &cx.options,
+                colors_from_text,
+            ) {
+                cx.prepared = Some(shared);
+                self.measure_cache.record_prepared(node);
+                continue;
+            }
+            // Equal as `SharedPrepared` matches them: colors aside when the
+            // engine draws them from the text.
+            let same = first.get(&cx.layout_hash).filter(|&&i| {
+                let (_, text, alignments, options) = &texts[i];
+                *alignments == cx.alignments
+                    && *options == cx.options
+                    && (Arc::ptr_eq(text, &cx.text)
+                        || if colors_from_text {
+                            text.same_but_colors(&cx.text)
+                        } else {
+                            **text == *cx.text
+                        })
+            });
+            let i = match same {
+                Some(&i) => i,
+                None => {
+                    first.entry(cx.layout_hash).or_insert(texts.len());
+                    texts.push((
+                        cx.layout_hash,
+                        cx.text.clone(),
+                        cx.alignments.clone(),
+                        cx.options,
+                    ));
+                    texts.len() - 1
+                }
+            };
+            takes.push((node, i));
+        }
+        if texts.is_empty() {
+            return;
+        }
+        let requests: Vec<_> = texts
             .iter()
-            .filter_map(|&node| match self.layout.get_node_context(node) {
-                Some(LeafContext::Text(t)) => Some(crate::PrepareRequest {
-                    text: &t.text,
-                    alignments: &t.alignments,
-                    options: &t.options,
-                }),
-                _ => None,
+            .map(|(_, text, alignments, options)| crate::PrepareRequest {
+                text,
+                alignments,
+                options,
             })
             .collect();
         let prepared = self.text_engine.prepare_batch(&requests);
+        debug_assert_eq!(
+            prepared.len(),
+            requests.len(),
+            "prepare_batch must return one prepared text per request"
+        );
         drop(requests);
-        for (node, prepared) in found.into_iter().zip(prepared) {
+        self.measure_cache.prepares += prepared.len() as u64;
+        let prepared: Vec<Rc<M::Prepared>> = prepared
+            .into_iter()
+            .zip(&texts)
+            .map(|(prepared, (key, text, alignments, options))| {
+                let prepared = Rc::new(prepared);
+                self.measure_cache
+                    .shared
+                    .insert(*key, text, alignments, options, &prepared);
+                prepared
+            })
+            .collect();
+        for (node, i) in takes {
             if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
-                t.prepared = Some(prepared);
+                t.prepared = Some(prepared[i].clone());
                 self.measure_cache.record_prepared(node);
             }
         }
@@ -14157,7 +14238,7 @@ impl<M: TextEngine> Core<M> {
                     // Lines broken narrower than the width they are typeset at
                     // in the box, where they go in it as the text is aligned.
                     let full = typeset(content.size.width);
-                    let width = pretty_width(engine, cx, full);
+                    let width = pretty_width(engine, cache, cx, full);
                     if width < full {
                         let spare = (content.size.width - width).max(Points::ZERO);
                         content.origin.x += match cx.text.align {
@@ -14265,11 +14346,9 @@ impl<M: TextEngine> Core<M> {
                     // a window's resize does to most text, typeset for nothing.
                     Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
                     _ => {
-                        let prepared = cx.prepared.get_or_insert_with(|| {
-                            engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
-                        });
+                        let prepared = prepared_of(engine, cache, cx);
                         let layout =
-                            engine.layout(prepared, Size::new(typeset(size.width), size.height));
+                            engine.layout(&prepared, Size::new(typeset(size.width), size.height));
                         (layout, true)
                     }
                 };
@@ -14311,8 +14390,8 @@ impl<M: TextEngine> Core<M> {
                     cx.prepared = None;
                 }
             }
-            if prepared.capacity() > MeasureCache::PREPARED_SCRATCH_CAP {
-                prepared.shrink_to(MeasureCache::PREPARED_SCRATCH_CAP);
+            if prepared.capacity() > MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP {
+                prepared.shrink_to(MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP);
             }
             self.measure_cache.prepared_layouts = prepared;
         }
@@ -16036,7 +16115,7 @@ fn commit_text<M: TextEngine>(
 /// its `numberOfLines` already keeps fewer. At least one line shows (cut).
 fn lines_in_box<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
     height: Points,
@@ -16050,10 +16129,8 @@ fn lines_in_box<M: TextEngine>(
     if measured.height.0 <= height.0 + SLACK {
         return None;
     }
-    let prepared = cx
-        .prepared
-        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
-    let layout = engine.layout(prepared, Size::new(width, measured.height));
+    let prepared = prepared_of(engine, cache, cx);
+    let layout = engine.layout(&prepared, Size::new(width, measured.height));
     let lines = engine.lines(&layout);
     let (fit, total) = match lines.as_slice() {
         [] => return None,
@@ -16205,7 +16282,7 @@ fn estimate_text(
 /// for each row a scroll makes.
 fn line_height<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     text: &AttributedText,
 ) -> Option<Points> {
     let [span] = text.spans.as_slice() else {
@@ -16265,7 +16342,7 @@ fn text_metrics(text: &AttributedText) -> (f32, f32) {
 
 fn min_content_width<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
 ) -> Points {
     if let Some(width) = cx.min_content {
@@ -16356,7 +16433,7 @@ fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
 /// are made once.
 fn leaf_measure<'a, M: TextEngine>(
     engine: &'a M,
-    cache: &'a mut MeasureCache,
+    cache: &'a mut MeasureCache<M::Prepared>,
 ) -> impl FnMut(
     taffy::LayoutInput,
     LayoutId,
@@ -16387,7 +16464,7 @@ fn leaf_measure<'a, M: TextEngine>(
 /// bottom edges without it.
 fn measure_leaf<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     input: taffy::LayoutInput,
     mut cx: Option<&mut LeafContext<M::Prepared>>,
     style: &taffy::Style,
@@ -16409,7 +16486,7 @@ fn measure_leaf<M: TextEngine>(
             .border
             .resolve_or_zero(input.parent_size.width, resolve);
         let width = output.size.width - padding.left - padding.right - border.left - border.right;
-        if let Some(baseline) = text_baseline(engine, cx, width.max(0.0)) {
+        if let Some(baseline) = text_baseline(engine, cache, cx, width.max(0.0)) {
             output.baselines.first = Some(padding.top + border.top + baseline.0);
         }
     }
@@ -16421,6 +16498,7 @@ fn measure_leaf<M: TextEngine>(
 /// measured by an estimate (`cull.rs`), which is not typeset.
 fn text_baseline<M: TextEngine>(
     engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: f32,
 ) -> Option<Points> {
@@ -16433,10 +16511,8 @@ fn text_baseline<M: TextEngine>(
     {
         return baseline;
     }
-    let prepared = cx
-        .prepared
-        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
-    let baseline = engine.first_baseline(prepared, Points(width));
+    let prepared = prepared_of(engine, cache, cx);
+    let baseline = engine.first_baseline(&prepared, Points(width));
     cx.baseline = Some((width, baseline));
     baseline
 }
@@ -16444,7 +16520,7 @@ fn text_baseline<M: TextEngine>(
 /// A leaf's size ([`measure_leaf`]).
 fn measure_leaf_size<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     input: taffy::LayoutInput,
     cx: Option<&mut LeafContext<M::Prepared>>,
     style: &taffy::Style,
@@ -16569,7 +16645,7 @@ fn measure_leaf_size<M: TextEngine>(
 /// box's ([`measure_leaf_size`]).
 fn measure_content<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: Option<&mut LeafContext<M::Prepared>>,
     known: taffy::Size<Option<f32>>,
     available: taffy::Size<AvailableSpace>,
@@ -16632,9 +16708,40 @@ fn measure_content<M: TextEngine>(
     }
 }
 
+/// `cx`'s typesetting state: its own, an equal text's
+/// ([`crate::text::SharedPrepared`]), or prepared now and kept for the
+/// next equal text.
+fn prepared_of<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &mut TextContext<M::Prepared>,
+) -> Rc<M::Prepared> {
+    if let Some(prepared) = &cx.prepared {
+        return prepared.clone();
+    }
+    let key = cx.layout_hash;
+    let shared = cache.shared.get(
+        key,
+        &cx.text,
+        &cx.alignments,
+        &cx.options,
+        engine.draws_colors_from_text(),
+    );
+    let prepared = shared.unwrap_or_else(|| {
+        cache.prepares += 1;
+        let prepared = Rc::new(engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+        cache
+            .shared
+            .insert(key, &cx.text, &cx.alignments, &cx.options, &prepared);
+        prepared
+    });
+    cx.prepared = Some(prepared.clone());
+    prepared
+}
+
 fn measure_text<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     max_width: Option<f32>,
 ) -> Size<Points> {
@@ -16689,9 +16796,8 @@ fn measure_text<M: TextEngine>(
                 );
             }
             let started = cache.timing.then(crate::time::Instant::now);
-            let prepared = cx
-                .prepared
-                .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+            let prepared = prepared_of(engine, cache, cx);
+            let prepared = &*prepared;
             // Round the width up to a device pixel so the text is never
             // laid out narrower than it measured (and wraps).
             let ratio = cache.pixel_ratio();
@@ -16758,6 +16864,7 @@ fn measure_text<M: TextEngine>(
 /// text that cannot do better keeps the box's width.
 fn pretty_width<M: TextEngine>(
     engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Points {
@@ -16766,7 +16873,7 @@ fn pretty_width<M: TextEngine>(
     {
         return p.gave;
     }
-    let out = narrower_lines(engine, cx, width).unwrap_or(width);
+    let out = narrower_lines(engine, cache, cx, width).unwrap_or(width);
     if let Some(p) = &mut cx.pretty {
         p.asked = width.0;
         p.gave = out;
@@ -16783,6 +16890,7 @@ const PRETTY_MARGIN: Points = Points(2.0);
 
 fn narrower_lines<M: TextEngine>(
     engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Option<Points> {
@@ -16799,11 +16907,12 @@ fn narrower_lines<M: TextEngine>(
         free.max_lines = 0;
         engine.prepare_with(&free, &cx.alignments, &cx.options)
     };
-    let local;
+    let (local, own);
     let prepared = match cx.pretty.as_deref_mut() {
-        _ if clamp == 0 => &*cx
-            .prepared
-            .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options)),
+        _ if clamp == 0 => {
+            own = prepared_of(engine, cache, cx);
+            &*own
+        }
         Some(p) => &*p.unclamped.get_or_insert_with(unclamped),
         None => {
             local = unclamped();
