@@ -4791,6 +4791,7 @@ impl Mounter {
                     _ => None,
                 },
                 press,
+                self.target.state_words(),
             );
             follows.push((
                 id,
