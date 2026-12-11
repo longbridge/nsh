@@ -1285,6 +1285,8 @@ What the user last gave the app input with: `"keyboard"` after a key press (a mo
 
 On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
 
+On Windows, while the system setting "Underline access keys" is on, the app reads `"keyboard"` from launch, and again whenever the setting is turned on, with no key pressed: Windows then shows focus at all times, and `focus-visible:` follows it.
+
 A menu that closes on a choice can give the focus back the way the user came: to the button that opened it when the keyboard chose (the WAI-ARIA menu button pattern), to the field the user works in when a pointer did.
 
 ```tsx

@@ -1244,6 +1244,8 @@ const inputModality: Accessor<"keyboard" | "pointer" | null>;
 
 在手机和平板上，手指是 `"pointer"`，硬件键盘的按键是 `"keyboard"`。屏幕键盘的按键算不算由平台决定（Web 上每个 `keydown` 都算），所以依赖它的选择应来自按压和按键，而不是在屏幕键盘上打字。
 
+在 Windows 上，系统设置“为访问键加下划线”（Underline access keys）打开时，应用从启动起就读到 `"keyboard"`，每次打开该设置时也会读到，无需按键：此时 Windows 始终显示焦点，`focus-visible:` 也跟随它。
+
 菜单因选中一项而关闭时，可以按用户来的方式交回焦点：键盘选的，交回打开它的按钮（WAI-ARIA 菜单按钮模式）；指针选的，交给用户正在用的输入框。
 
 ```tsx

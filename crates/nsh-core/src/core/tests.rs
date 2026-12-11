@@ -45623,22 +45623,21 @@ fn a_focus_before_any_input_shows_its_ring_but_no_tooltip() {
     // but no hint, as WinUI shows none for a focus the user did not move.
     // Windows keeps the ring hidden until a key is typed
     // (`windows_shows_the_first_focus_once_a_key_is_typed`).
-    for os in [crate::platform::Os::Linux] {
-        let mut c = core_on(os);
-        add(
-            &mut c,
-            2,
-            Tag::View,
-            ROOT_ID,
-            &[("height", StyleValue::Number(40.0))],
-        );
-        give_tooltip(&mut c, 2, 4, "Saves it");
-        c.commit();
-        c.set_states(2, FOCUSED);
-        c.commit();
-        assert!(focus_visible(&c, 2), "{os:?}");
-        assert!(!tooltip_shown(&c, 2), "{os:?}");
-    }
+    let os = crate::platform::Os::Linux;
+    let mut c = core_on(os);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(focus_visible(&c, 2), "{os:?}");
+    assert!(!tooltip_shown(&c, 2), "{os:?}");
 }
 
 #[test]
