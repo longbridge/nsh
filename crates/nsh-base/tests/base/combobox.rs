@@ -40,6 +40,8 @@ struct HarnessProps {
     /// outside asks to close the list, which it keeps open; `onClose` is
     /// logged as `close`.
     refuse_press_outside: bool,
+    /// With `controlled`, the app hears `onChange` and keeps its value.
+    keep_value: bool,
 }
 
 fn props() -> HarnessProps {
@@ -51,6 +53,7 @@ fn props() -> HarnessProps {
         default_query: None,
         cleanable: false,
         refuse_press_outside: false,
+        keep_value: false,
     }
 }
 
@@ -94,7 +97,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             v.join(",")
         }
     };
-    let controlled = props.controlled;
+    let controlled = props.controlled && !props.keep_value;
     let open = signal(false);
     on_key("f9", move |_| open.set(false));
     let refuse_press_outside = props.refuse_press_outside;
@@ -321,6 +324,27 @@ fn with_multiple_a_choice_toggles_the_item_and_the_list_stays_open() {
         app.log_ends("change:swift,rust");
         assert_eq!(app.screen().count("role:listbox").unwrap(), 1);
     }
+}
+
+#[test]
+fn with_multiple_a_value_the_app_keeps_is_what_a_choice_toggles_from() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        keep_value: true,
+        ..multiple()
+    });
+    app.open_list();
+    app.press("role:option[Rust]").unwrap();
+    app.log_ends("change:rust");
+    // The app kept its value: Rust is not selected, so choosing it asks
+    // for it again instead of for taking it out of a value nobody holds.
+    app.press("role:option[Rust]").unwrap();
+    app.log_ends("change:rust change:rust");
+    assert!(!app.selected("Rust"));
+    // Closing confirms the value the app holds.
+    app.key("escape");
+    app.gone("role:listbox");
+    app.log_ends("confirm:none");
 }
 
 #[test]
