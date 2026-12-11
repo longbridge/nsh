@@ -61256,6 +61256,84 @@ fn far_text_catches_up_when_a_resize_ends() {
     );
 }
 
+#[test]
+fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(120.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("height", StyleValue::Number(1000.0)),
+                    ("visibility", StyleValue::Str("hidden")),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 6,
+                text: "Offscreen row".into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(Points::ZERO, Points(240.0)), 0);
+    c.set_resizing(true);
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(420.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ScrollBy { id: 2, .. }))
+    );
+}
+
 /// Text above the viewport wrapping onto more lines moves what shows: the
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]
