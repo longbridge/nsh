@@ -849,6 +849,8 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
         dynamic(move || {
             shown.get().then(|| {
                 view()
+                    // Keep the spacer in layout without treating it as a reading anchor.
+                    .invisible()
                     .flex_shrink_0()
                     .h(move || Length::from(px(height())))
                     .into_element()
