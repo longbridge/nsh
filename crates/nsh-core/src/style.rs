@@ -2956,7 +2956,7 @@ impl Len {
             StyleValue::Str("auto") => Ok(Len::Auto),
             StyleValue::Str(s) => s
                 .strip_suffix('%')
-                .and_then(|p| p.trim().parse::<f32>().ok())
+                .and_then(css::number)
                 .map(|p| Len::Pct(p / 100.0))
                 .ok_or(StyleError::InvalidValue),
             StyleValue::Null => Ok(Len::Auto),
@@ -6328,5 +6328,19 @@ mod tests {
         );
         s.set("width", StyleValue::Str("50%")).unwrap();
         assert_eq!(s.layout.size.width, Dimension::percent(0.5));
+    }
+
+    #[test]
+    fn percentages_must_be_finite() {
+        // Rust's float parser reads `inf` and `NaN`; CSS has no such numbers.
+        for bad in ["NaN%", "inf%", "-inf%", "infinity%", "1e40%"] {
+            for key in ["width", "maxHeight", "left", "marginTop", "padding", "gap"] {
+                assert_eq!(
+                    Style::default().set(key, StyleValue::Str(bad)),
+                    Err(StyleError::InvalidValue),
+                    "{key}: {bad}"
+                );
+            }
+        }
     }
 }
