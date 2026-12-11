@@ -24,7 +24,7 @@
 
 use std::cmp::Ordering;
 
-use icu_normalizer::DecomposingNormalizerBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
 /// How many levels compare (`sensitivity`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,7 +169,7 @@ fn tailoring(language: &str) -> &'static [Tailored] {
             ('š', 's', 1),
             ('ž', 'z', 1),
         ],
-        "hr" | "bs" | "sl" | "sr-latn" => &[
+        "hr" | "bs" | "sl" => &[
             ('č', 'c', 1),
             ('ć', 'c', 2),
             ('đ', 'd', 1),
@@ -235,7 +235,13 @@ impl Key {
 
 fn key(text: &str, language: &str, options: &Options) -> Key {
     let tailoring = tailoring(language);
-    let lower_of = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let turkic = matches!(language, "tr" | "az");
+    let lower_of = |c: char| match c {
+        // Turkish and Azeri: `I` is the capital of `ı`, `İ` of `i`.
+        'I' if turkic => 'ı',
+        'İ' if turkic => 'i',
+        _ => c.to_lowercase().next().unwrap_or(c),
+    };
     let tailored = |c: char| tailoring.iter().find(|t| t.0 == c);
     let tailored_primary = |t: &Tailored| -> u32 {
         // An anchor that is itself tailored (Turkish `i` after `ı`).
@@ -247,6 +253,9 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
     };
     let nfd = DecomposingNormalizerBorrowed::new_nfd();
     let mut key = Key::default();
+    // Composed first, so that a letter typed as base and mark (`a\u{308}`)
+    // is the language's letter as its precomposed form is.
+    let text = ComposingNormalizerBorrowed::new_nfc().normalize(text);
     let mut chars = text.chars().peekable();
     let mut buf = [0u8; 4];
     while let Some(c) = chars.next() {
@@ -377,6 +386,13 @@ mod tests {
         assert_eq!(sorted(&["ñu", "nz", "o"], "en", o), ["ñu", "nz", "o"]);
         assert_eq!(sorted(&["i", "ı", "h", "j"], "tr", o), ["h", "ı", "i", "j"]);
         assert_eq!(sorted(&["Ç", "d", "c"], "tr", o), ["c", "Ç", "d"]);
+        assert_eq!(sorted(&["a\u{308}", "z"], "sv", o), ["z", "a\u{308}"]);
+        let base = Options {
+            sensitivity: Sensitivity::Base,
+            ..o
+        };
+        assert_eq!(compare("I", "ı", "tr", &base), Ordering::Equal);
+        assert_eq!(compare("İ", "i", "tr", &base), Ordering::Equal);
     }
 
     #[test]
