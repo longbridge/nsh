@@ -7306,8 +7306,7 @@ mod tests {
         assert!(
             app.screen()
                 .texts()
-                .iter()
-                .any(|t| *t == "keys: A:Tab:true A:F6:true A:Tab:true"),
+                .contains(&"keys: A:Tab:true A:F6:true A:Tab:true"),
         );
     }
 
