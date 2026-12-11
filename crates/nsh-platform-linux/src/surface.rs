@@ -665,6 +665,9 @@ impl Surface {
                 *self.control.borrow_mut() = Some(engine.control());
                 *self.engine.borrow_mut() = Some(engine);
                 crate::window::watch_displays(self);
+                // Makes the widgets of the first frame while the engine
+                // builds it.
+                crate::view::warm_spares();
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
         }
