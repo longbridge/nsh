@@ -439,6 +439,19 @@ impl Live {
     }
 }
 
+pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
+    let transition = style
+        .transition
+        .filter(|t| t.properties.0 != 0)
+        .map_or(0.0, |t| t.run_ms() + t.delay.max(0.0));
+    let keyframes = style.animation.as_ref().map_or(0.0, |a| {
+        a.iterations
+            .map_or(0.0, |n| a.delay.max(0.0) + n as f32 * a.duration.max(0.0))
+    });
+    let ms = transition.max(keyframes);
+    std::time::Duration::from_secs_f32(if ms.is_finite() { ms / 1000.0 } else { 0.0 })
+}
+
 /// What a style change starts, from [`restyle`] for [`Live::restyle`].
 #[non_exhaustive]
 pub struct Restyle {

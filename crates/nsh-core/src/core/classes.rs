@@ -1489,21 +1489,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// How long the transitions of view `id` run, its delay included, with
-    /// its styles now (a component waiting for its exit,
-    /// [`crate::element::ElementRef::transition_time`]); zero for a view
-    /// with none, or gone.
+    /// How long the transitions and finite keyframe animation of view `id` run,
+    /// delays included, with its styles now (a component waiting for its exit,
+    /// [`crate::element::ElementRef::transition_time`]); zero for a view with
+    /// neither, or gone.
     pub(super) fn transition_time(&self, id: NodeId) -> std::time::Duration {
         let Ok(key) = self.key(id) else {
             return std::time::Duration::ZERO;
         };
-        self.nodes[key as usize]
-            .view_style
-            .transition
-            .filter(|t| t.properties.0 != 0)
-            .map_or(std::time::Duration::ZERO, |t| {
-                std::time::Duration::from_secs_f32((t.run_ms() + t.delay.max(0.0)) / 1000.0)
-            })
+        crate::transition::settle_time(&self.nodes[key as usize].view_style)
     }
 
     /// Replaces the theme: every class is resolved again.
