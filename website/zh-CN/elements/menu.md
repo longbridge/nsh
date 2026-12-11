@@ -371,7 +371,7 @@ const filterOpen = signal(false);
 </Menu>
 ```
 
-在触摸屏上，保持打开的菜单外面的按压不归菜单：它传给手指下的内容。不论 `closeOnPressOutside` 是什么，sheet 的背景层都会关闭菜单。
+在触摸屏上，保持打开的菜单外面的按压不归菜单：它传给手指下的内容，`onCancel` 也收不到。这时要关闭菜单，请在按压到达的内容里关（或保留默认值），和保持打开的 `Popover` 一样。不论 `closeOnPressOutside` 是什么，sheet 的背景层都会关闭菜单。
 
 `Submenu` 在应用没有设置它的 `open` 时自己保存状态，并在 `onOpenChange({ open, reason })` 中报告用户引起的每次打开和关闭：`"hover"`（指针移到它的条目上，或移到所在菜单的另一个条目上）、`"focus"`（键盘焦点移到所在菜单的另一个条目上）、`"triggerPress"`（按下它的条目，或在条目上按右方向键、Return 或空格）、`"cancel"`（左方向键、Escape、返回键或它的 `back` 行），整个菜单关闭时则是菜单的原因（`"select"`、`"pressOutside"` 等）。它的条目在打开时才创建，因此应用可以在第一次打开时才开始加载条目，加载到后再显示。应用自己关闭菜单时不会报告。
 

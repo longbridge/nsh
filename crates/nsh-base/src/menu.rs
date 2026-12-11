@@ -2165,7 +2165,9 @@ fn surface(
                 // there open the menu under the pointer as it hears it.
                 .context_menu_outside(move || !parts.close_on_press_outside.get())
                 .on_press_outside(move |_: &Point<Points>| {
-                    // A touch screen's went to the overlay under it.
+                    // A touch screen's press: the backdrop took it when it
+                    // closes the menu; left open, the press went to what is
+                    // under the finger and is not reported (as `Popover`).
                     if touch {
                         return;
                     }
@@ -2222,8 +2224,8 @@ pub struct MenuProps {
     /// `onContextMenu`, the platform's) rather than only closing this one,
     /// so the app can close this menu and show that one in one click. On
     /// touch screens the press is then no press of the menu's: it goes to
-    /// what is under the finger. A sheet's backdrop closes it whatever
-    /// this says.
+    /// what is under the finger, and `onCancel` does not hear it. A
+    /// sheet's backdrop closes it whatever this says.
     #[prop(default = true)]
     pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup the items are in, or of the sheet; its

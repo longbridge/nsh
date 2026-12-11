@@ -428,7 +428,9 @@ const filterOpen = signal(false);
 </Menu>
 ```
 
-On touch screens a press outside a menu that stays open is no press of the menu's: it goes to what is under the finger.
+On touch screens a press outside a menu that stays open is no press of the menu's: it goes to what is under the finger,
+and `onCancel` does not hear it. Close such a menu there from the content the press reaches (or keep the default), as
+with a `Popover` that stays open.
 A sheet's backdrop closes the menu whatever `closeOnPressOutside` says.
 
 A `Submenu` keeps its own state unless the app sets its `open`, and reports each opening and closing the user asks for in `onOpenChange({ open,
