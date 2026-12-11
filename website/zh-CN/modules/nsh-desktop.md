@@ -979,7 +979,7 @@ type MenuItem =
 | `disabled` | `true` 时菜单项变灰（默认 `false`）。 |
 | `checked` | 设置（为 `true` 或 `false`）后菜单项带勾选标记。 |
 | `icon` | 标签旁的图片，写法与 `<Image>` 的 `src` 相同（导入的文件或 URL）。会适配到菜单的图标尺寸；各平台细节见 TypeScript 声明。iOS 标题栏菜单的 SF Symbol 名称请用 `symbol`。 |
-| `symbol` | iOS 标题栏菜单中标签旁的 SF Symbol 名称；其他平台（包括 macOS）忽略。与 `icon` 同时设置时以它为准。 |
+| `symbol` | iOS 标题栏菜单和 macOS 菜单中标签旁的 SF Symbol 名称（名称无效时显示 `icon`，如果有）；其他平台忽略。与 `icon` 同时设置时以它为准。 |
 | `destructive` | `true` 表示破坏性操作：iOS 显示为红色（`UIMenuElementAttributesDestructive`）。桌面端忽略。 |
 | `submenu` | 让菜单项成为子菜单（需要 `label`）。配合 `inline: true` 成为内联分组：在 iOS 上是带 `label` 为分组标题的 `UIMenuOptions.displayInline`；在桌面上是夹在分隔线之间的条目，不显示 `label`。 |
 | `inline` | 在设置了 `submenu` 时表示内联分组（见 `submenu`）。 |
