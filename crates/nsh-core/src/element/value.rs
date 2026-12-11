@@ -1247,7 +1247,10 @@ mod tests {
     /// named value types), and report key-scoped errors.
     #[test]
     fn generic_maps_round_trip_and_declare_ts_types() {
-        use std::collections::{BTreeMap, HashMap};
+        use std::{
+            collections::{BTreeMap, HashMap},
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
 
         use rustc_hash::FxHashMap;
 
@@ -1310,6 +1313,21 @@ mod tests {
             btree
         );
 
+        // Nested collection values (`BTreeMap<String, Vec<String>>`).
+        assert_eq!(
+            BTreeMap::<String, Vec<String>>::ts_type(&mut TsTypes::default()),
+            "Record<string, (string)[]>"
+        );
+        let nested_vec = BTreeMap::from([
+            ("tags".to_owned(), vec!["rust".to_owned(), "ts".to_owned()]),
+            ("empty".to_owned(), vec![]),
+        ]);
+        let nested_vec_json = to_json(&nested_vec).unwrap();
+        assert_eq!(
+            from_json::<BTreeMap<String, Vec<String>>>(&nested_vec_json).unwrap(),
+            nested_vec
+        );
+
         // `HashMap` with default hasher and custom hasher (`FxHashMap`).
         let hash = HashMap::from([
             ("a".to_owned(), vec!["x".to_owned(), "y".to_owned()]),
@@ -1348,6 +1366,19 @@ mod tests {
         assert_eq!(
             BTreeMap::<String, Vec<u8>>::ts_type(&mut TsTypes::default()),
             "Record<string, Uint8Array>"
+        );
+        let times = BTreeMap::from([(
+            "created".to_owned(),
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )]);
+        let times_json = to_json(&times).unwrap();
+        assert_eq!(
+            from_json::<BTreeMap<String, SystemTime>>(&times_json).unwrap(),
+            times
+        );
+        assert_eq!(
+            BTreeMap::<String, SystemTime>::ts_type(&mut TsTypes::default()),
+            "Record<string, Date>"
         );
 
         // Non-object inputs are rejected (including `undefined` and arrays).
