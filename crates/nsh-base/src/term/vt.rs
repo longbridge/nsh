@@ -301,42 +301,52 @@ impl State {
         );
     }
 
-    fn push_scrollback(&mut self, row: Row) {
+    /// Keeps the departing row and returns a spare one for the screen.
+    /// While history is growing there is no spare yet.
+    fn push_scrollback(&mut self, row: Row) -> Row {
         if self.primary.is_some() || self.max_scrollback == 0 {
-            return;
+            return row;
         }
-        if self.scrollback.len() == self.max_scrollback {
-            self.scrollback.pop_front();
-        }
+        let spare = if self.scrollback.len() == self.max_scrollback {
+            self.scrollback.pop_front().unwrap_or_default()
+        } else {
+            Row::new()
+        };
         self.scrollback.push_back(row);
+        spare
     }
 
-    /// Scrolls the region up `n` rows. Scrolling moves whole rows, so it
-    /// splits no wide character.
-    fn scroll_up(&mut self, n: usize) {
-        let blank_row = blank(self.cols, self.style);
-        for _ in 0..n.min(self.bottom + 1 - self.top) {
-            let row = self.screen.remove(self.top);
-            if self.top == 0 {
-                self.push_scrollback(row);
-            }
-            self.screen.insert(self.bottom, blank_row.clone());
+    /// A line feed at the lower margin. Only a region starting at the
+    /// top of the primary screen can add a line to history.
+    fn scroll_up(&mut self) {
+        self.screen[self.top..=self.bottom].rotate_left(1);
+        if self.top == 0 {
+            let row = std::mem::take(&mut self.screen[self.bottom]);
+            self.screen[self.bottom] = self.push_scrollback(row);
+        }
+        let row = &mut self.screen[self.bottom];
+        if row.len() == self.cols {
+            row.fill(blank_cell(self.style));
+        } else {
+            // A row from before a resize may be much wider than the screen.
+            *row = blank(self.cols, self.style);
         }
     }
 
     /// Scrolls the region down `n` rows.
     fn scroll_down(&mut self, n: usize) {
-        let blank_row = blank(self.cols, self.style);
-        for _ in 0..n.min(self.bottom + 1 - self.top) {
-            self.screen.remove(self.bottom);
-            self.screen.insert(self.top, blank_row.clone());
+        let region = &mut self.screen[self.top..=self.bottom];
+        let n = n.min(region.len());
+        region.rotate_right(n);
+        for row in &mut region[..n] {
+            row.fill(blank_cell(self.style));
         }
     }
 
     fn linefeed(&mut self) {
         self.wrap_pending = false;
         if self.y == self.bottom {
-            self.scroll_up(1);
+            self.scroll_up();
         } else if self.y + 1 < self.rows {
             self.y += 1;
         }
@@ -732,10 +742,12 @@ impl Perform for State {
 impl State {
     /// Lines that leave the region by deleting are gone, not scrollback.
     fn scroll_up_no_scrollback(&mut self, n: usize) {
-        let blank_row = blank(self.cols, self.style);
-        for _ in 0..n.min(self.bottom + 1 - self.top) {
-            self.screen.remove(self.top);
-            self.screen.insert(self.bottom, blank_row.clone());
+        let region = &mut self.screen[self.top..=self.bottom];
+        let n = n.min(region.len());
+        region.rotate_left(n);
+        let kept = region.len() - n;
+        for row in &mut region[kept..] {
+            row.fill(blank_cell(self.style));
         }
     }
 
@@ -765,6 +777,47 @@ mod tests {
     fn screen(t: &VtEmulator) -> Vec<String> {
         let first = t.line_count() - t.state.rows;
         (first..t.line_count()).map(|i| t.line(i).text()).collect()
+    }
+
+    #[test]
+    fn full_scrollback_reuses_the_oldest_row_and_handles_a_new_width() {
+        let mut t = VtEmulator::new(TerminalSize::new(4, 2), 1);
+        t.feed("中\r\nB\r\nC".as_bytes());
+        let oldest = t.state.scrollback[0].as_ptr();
+        t.feed(b"\r\n");
+        assert_eq!(t.state.screen[1].as_ptr(), oldest);
+        assert_eq!(t.line(0).text(), "B");
+        assert_eq!(screen(&t), ["C", ""]);
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"D\r\n123456");
+        assert_eq!(screen(&t), ["D", "123456"]);
+        assert_eq!(t.line(0).text(), "C");
+    }
+
+    #[test]
+    fn scrolling_a_region_keeps_its_neighbours_and_the_erase_background() {
+        let mut t = term(4, 5);
+        t.feed(b"A\r\nB\r\nC\r\nD\r\nE");
+        t.feed(b"\x1b[2;4r\x1b[44;1m\x1b[2S");
+        assert_eq!(screen(&t), ["A", "D", "    ", "    ", "E"]);
+        let blank = t.state.screen[2][0];
+        assert_eq!(blank.style.bg, Some(TerminalColor::Indexed(4)));
+        assert!(!blank.style.bold);
+        t.feed(b"\x1b[0m\x1b[99T");
+        assert_eq!(screen(&t), ["A", "", "", "", "E"]);
+        assert_eq!(t.line_count(), 5);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_terminal_output() {
+        let mut t = term(120, 40);
+        let text = b"12:34:56 request completed\r\n".repeat(100_000);
+        t.feed(&text[..5_000]);
+        let start = std::time::Instant::now();
+        t.feed(&text);
+        eprintln!("feed 100000: {:?}", start.elapsed());
+        assert_eq!(t.line(0).text(), "12:34:56 request completed");
     }
 
     #[test]
