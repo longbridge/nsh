@@ -808,6 +808,7 @@ pub(crate) fn ui_changed(changed: &NshView) {
     if tracing() {
         return;
     }
+    crate::backdrop::changed(changed.upcast_ref());
     let unmarked: Vec<NshView> = BACKDROPS.with(|b| {
         let mut unmarked = Vec::new();
         b.borrow_mut().retain(|w| {
@@ -894,6 +895,21 @@ fn draws_before(a: &gtk::Widget, b: &gtk::Widget) -> bool {
             }
         }
     }
+}
+
+/// Whether what `changed` draws shows behind `view` ([`behind`]).
+pub(crate) fn is_behind(changed: &gtk::Widget, view: &gtk::Widget) -> bool {
+    behind(changed, view)
+}
+
+/// Draws `root`'s views anew up to `view` (what is behind it), in `root`'s
+/// coordinates.
+pub(crate) fn draw_behind(view: &NshView, root: &NshView) -> Option<gsk::RenderNode> {
+    let snapshot = gtk::Snapshot::new();
+    TRACE.with(|t| *t.borrow_mut() = Some((Some(view.clone()), false)));
+    root.draw(&snapshot);
+    TRACE.with(|t| *t.borrow_mut() = None);
+    snapshot.to_node()
 }
 
 /// What is behind `view` is to be taken again, once a frame is painted.
