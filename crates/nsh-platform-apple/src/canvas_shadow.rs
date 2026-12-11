@@ -8,11 +8,11 @@
 //! rectangle at another place, frame after frame), and a shadow's coverage
 //! only depends on the shape and the blur: [`fill_shadow`] blurs a shape's
 //! shadow once into a small 8-bit mask and paints the shadow's color
-//! through it where the shadow falls ([`paint`]: a clip to the mask and a
-//! fill, which converts no pixels to the destination's color space and
-//! depth, where drawing a colored image converts all of its pixels at each
-//! draw into Core Animation's 16-bit backing stores). Shadows of every
-//! color and alpha share a mask.
+//! through it where the shadow falls ([`fill_mask`], which converts no
+//! pixels to the destination's color space and depth, where drawing a
+//! colored image converts all of its pixels at each draw into Core
+//! Animation's 16-bit backing stores). Shadows of every color and alpha
+//! share a mask.
 //!
 //! A shape is the same when its path, in the context's base space (pixels)
 //! and relative to the pixel its bounds start in, matches to 1/64 of a
@@ -69,9 +69,9 @@ use objc2_core_foundation::{
     CFData, CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColor,
-    CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPath,
-    CGPathElement, CGPathElementType,
+    CGBitmapContextCreate, CGBitmapContextGetBitsPerComponent, CGBitmapContextGetBytesPerRow,
+    CGBitmapContextGetData, CGColor, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo,
+    CGInterpolationQuality, CGPath, CGPathElement, CGPathElementType,
 };
 
 use crate::canvas_image::bitmap_context;
@@ -512,12 +512,7 @@ fn stretched(e: &Entry, size: (usize, usize), removed: [u32; 2]) -> Option<CFRet
 
 /// Paints `color` through image masks in device pixels: `paint` calls the
 /// function it is given with each mask's place (`at` plus an offset in
-/// whole pixels) and mask. Each is a clip by the mask and a fill of its
-/// rectangle: the mask's coverage is not color converted, whatever the
-/// context's color space and depth (Core Animation's backing stores are
-/// 16-bit, in the display's space), where drawing a colored image converts
-/// all its pixels at each draw, and is faster than drawing the mask as an
-/// image (`canvas_shadow::tests::dest_cost`).
+/// whole pixels) and mask ([`fill_mask`]).
 fn paint(
     cx: &CGContext,
     to_pixels: CGAffineTransform,
@@ -539,12 +534,41 @@ fn paint(
                 CGImage::height(Some(mask)) as f64,
             ),
         );
+        fill_mask(cx, rect, mask);
+    });
+    CGContext::restore_g_state(c);
+}
+
+/// Paints the fill color through `mask` over `rect`. A mask's coverage is
+/// never color converted, where a colored image is converted, all its
+/// pixels at each draw, into a context of another color space and depth
+/// (Core Animation's backing stores are 16-bit in the display's space: four
+/// times the cost of an 8-bit sRGB bitmap, `canvas_shadow::tests::dest_cost`).
+///
+/// Into a bitmap (an offscreen canvas, a tile) a clip to the mask and a fill
+/// of its rectangle cost least, about what a colored image does in 8-bit
+/// sRGB. Into the display list a layer that draws asynchronously records,
+/// which Core Animation's accelerated renderer plays, each clip and fill
+/// becomes a render pass of its own: drawing the mask as an image costs
+/// about what a colored image does there, where 160 clips took a frame
+/// six times as long (measured through a window's `CALayer`; the context
+/// of a layer that draws synchronously is no bitmap either, and there the
+/// mask drawn as an image costs 1.4 times a clip and fill and 0.6 times a
+/// colored image).
+fn fill_mask(cx: &CGContext, rect: CGRect, mask: &CGImage) {
+    let c = Some(cx);
+    #[cfg(test)]
+    let bitmap = !tests::MASKS_AS_IMAGES.get();
+    #[cfg(not(test))]
+    let bitmap = true;
+    if bitmap && CGBitmapContextGetBitsPerComponent(c) > 0 {
         CGContext::save_g_state(c);
         CGContext::clip_to_mask(c, rect, Some(mask));
         CGContext::fill_rect(c, rect);
         CGContext::restore_g_state(c);
-    });
-    CGContext::restore_g_state(c);
+    } else {
+        CGContext::draw_image(c, rect, Some(mask));
+    }
 }
 
 /// `data` (`w` × `h` bytes of coverage, rows top first) as an image mask:
@@ -1277,10 +1301,7 @@ fn draw(
                     CGPoint::new(at.0 + x[2] as f64, at.1 + y[2] as f64),
                     CGSize::new(x[3] as f64, y[3] as f64),
                 );
-                CGContext::save_g_state(c);
-                CGContext::clip_to_mask(c, rect, Some(part));
-                CGContext::fill_rect(c, rect);
-                CGContext::restore_g_state(c);
+                fill_mask(cx, rect, part);
             }
         }
     }
@@ -2253,15 +2274,25 @@ mod tests {
         unsafe { std::slice::from_raw_parts(data, W * H * 4) }.to_vec()
     }
 
+    thread_local! {
+        /// Draws masks as images into bitmaps too, as into display lists.
+        pub(super) static MASKS_AS_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn sliced_shadows_match_blurred_ones() {
         set_enabled(true);
         // Images put together at each length, then the slices drawn at
-        // once (as when those are out of room).
-        for exact in [true, false] {
-            set_strategy(true, exact);
-            sliced_shadows_match(exact);
+        // once (as when those are out of room); masks clipped and filled,
+        // then drawn as images.
+        for images in [false, true] {
+            MASKS_AS_IMAGES.set(images);
+            for exact in [true, false] {
+                set_strategy(true, exact);
+                sliced_shadows_match(exact);
+            }
         }
+        MASKS_AS_IMAGES.set(false);
         set_strategy(true, true);
     }
 

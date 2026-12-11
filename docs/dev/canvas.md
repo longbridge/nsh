@@ -167,10 +167,13 @@ every frame (a dragged card) keeps the full scans rather than paying for an inde
 **Blurred shadows on macOS and iOS** (`nsh-platform-apple` `canvas_shadow.rs`). A solid `source-over` or `lighter`
 fill with a blurred shadow draws its shadow from its coverage, which Core Graphics blurred once into an 8-bit mask,
 cached per thread (128 masks, 8 M pixels; one drawn in the last 250 ms is not evicted for another), instead of
-blurring it on the CPU per draw. The mask is painted with the shadow's color times the shape's alpha by a clip to it
-and a fill of its rectangle: its pixels are never color converted, where a colored image is converted at each draw
-into a context of another space and depth (Core Animation's backing stores are 16-bit in the display's space: four
-times the cost of an 8-bit sRGB destination), and a clip and fill is faster there than drawing the mask as an image.
+blurring it on the CPU per draw. The mask is painted with the shadow's color times the shape's alpha, its pixels
+never color converted, where a colored image is converted at each draw into a context of another space and depth
+(Core Animation's backing stores are 16-bit in the display's space: four times the cost of an 8-bit sRGB
+destination). Into a bitmap (offscreen canvases, tiles) it is a clip to the mask and a fill, the cheapest there; into
+a layer's context it is drawn as an image mask: a layer that draws asynchronously records a display list that Core
+Animation's accelerated renderer plays, where each clip and fill is a render pass of its own (160 of them took six
+times a frame, measured through a window's `CALayer`), and an image mask costs what a colored image does.
 Colors are thus not in the key: the path in device pixels to 1/64 px from its bounds, the blur, the fill rule and the
 quarter pixel the shadow starts in (the whole pixel from 24 px of blur); the mask lands on whole pixels, moved by the
 shadow offset rounded to whole device pixels as Core Graphics moves its own shadows. Shapes that differ only in the
