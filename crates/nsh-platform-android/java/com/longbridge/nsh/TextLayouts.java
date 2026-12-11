@@ -1222,7 +1222,7 @@ final class TextLayouts {
                 for (int i = at; i < next; i++) {
                     char c = text.charAt(i);
                     if (c != '\uFFFC') {
-                        out.append(c);
+                        if (c != '\u2060' || !isPaddingGlue(spanned, text, i)) out.append(c);
                         continue;
                     }
                     int copy = java.util.Arrays.binarySearch(copyAt, i);
@@ -1235,9 +1235,34 @@ final class TextLayouts {
     }
 
     /**
+     * Whether the character at {@code index} is the glue of a span's
+     * padding: a U+2060 WORD JOINER beside an empty attachment, as
+     * `AttributedText::is_padding_glue` in nsh-core. The whole text answers,
+     * not only the copied range: a range can start or end between the glue
+     * and its attachment.
+     */
+    private static boolean isPaddingGlue(Spanned spanned, CharSequence text, int index) {
+        return spanned != null && text.charAt(index) == '\u2060'
+                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1));
+    }
+
+    /** Whether an empty attachment's placeholder is at {@code index}. */
+    private static boolean emptyAttachmentAt(Spanned spanned, int index) {
+        if (index < 0 || index >= spanned.length()) return false;
+        for (Attachment attachment : spanned.getSpans(index, index + 1, Attachment.class)) {
+            if (attachment.height <= 0 && spanned.getSpanStart(attachment) == index
+                    && spanned.getSpanEnd(attachment) == index + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The characters {@code start..end} of a laid out text as a screen
-     * reader takes them: without hidden runs and attachments' placeholders
-     * (the inline views are read on their own).
+     * reader takes them: without hidden runs, attachments' placeholders
+     * (the inline views are read on their own) and the glue of spans'
+     * padding.
      */
     static String shown(CharSequence text, int start, int end) {
         return copied(text, start, end, NO_COPIES, NO_COPY_TEXTS);
