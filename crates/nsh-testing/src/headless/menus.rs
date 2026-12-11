@@ -283,9 +283,8 @@ impl Headless {
         let Some(at) = self
             .screen
             .match_inside(&parsed, target)
-            .and_then(|inner| self.screen.bounds_in_root(inner))
-            .or_else(|| self.screen.bounds_in_root(target))
-            .map(|b| b.center())
+            .and_then(|inner| self.screen.drawn_center(inner))
+            .or_else(|| self.screen.drawn_center(target))
         else {
             return Err(format!("`{selector}` has no frame to drop on"));
         };
