@@ -6569,11 +6569,13 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-gpu",
  "nsh-platform-android",
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "serde_json",
 ]
 
 [[package]]
