@@ -609,7 +609,7 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   snap or page take notches unanimated and settle on a snap point. A precision touchpad's scroll ends once the
   system's glide is spent, so a snapping view then settles on its nearest snap point (`wheel_settle`), as browsers'
   scroll snapping does, rather than moving on in the scroll's direction.
-- **`mixBlendMode` and `backdropFilter`** are drawn (unlike Linux), except inside a view that is itself drawn
+- **`mixBlendMode` and `backdropFilter`** are drawn, except inside a view that is itself drawn
   offscreen (a filtered or 3D-transformed ancestor): there the blend is normal and the backdrop unfiltered.
   `borderCurve: "continuous"` draws circular corners; Android's `elevation` is not drawn.
 - **Text**: head and middle ellipses apply to a single line only (more lines fall back to a tail ellipsis); the

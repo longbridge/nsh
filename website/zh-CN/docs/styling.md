@@ -300,7 +300,7 @@ view()
 | `backdropFilter` | 系统模糊材质，近似给定半径 | Android 12（API 31）起支持 |
 | `mixBlendMode` | 支持 | Android 10（API 29）起支持 |
 
-Web、Windows 和 Linux 对视图应用所有滤镜；macOS 视图在 iOS 支持的滤镜之外还支持 `blur()`（图片上与 iOS 相同）；GPUI 绘制颜色滤镜和 `drop-shadow()`。在 macOS 上，背景不透明时小于 1 的 `brightness()` 与 iOS 一样是一层黑色遮罩；大于 1，或背景透明时小于 1，则像 CSS 一样按颜色相乘，截图回退、着色器输入图片和页面转场中看不到这种效果。背景滤镜在 iOS、macOS 和 Android 上是模糊，在 Web 和 Windows 上支持所有滤镜；Linux 和 GPUI 不绘制背景滤镜，GPUI 以普通混合模式绘制视图。对于包含多个 `drop-shadow()` 的 `filter`，iOS、macOS 和 Android 绘制最后一个。`mixBlendMode` 让视图与其后绘制的一切混合。
+Web、Windows 和 Linux 对视图应用所有滤镜；macOS 视图在 iOS 支持的滤镜之外还支持 `blur()`（图片上与 iOS 相同）；GPUI 绘制颜色滤镜和 `drop-shadow()`。在 macOS 上，背景不透明时小于 1 的 `brightness()` 与 iOS 一样是一层黑色遮罩；大于 1，或背景透明时小于 1，则像 CSS 一样按颜色相乘，截图回退、着色器输入图片和页面转场中看不到这种效果。背景滤镜在 iOS、macOS 和 Android 上是模糊，在 Web、Windows 和 Linux 上支持所有滤镜；GPUI 不绘制背景滤镜，并以普通混合模式绘制视图。在 Linux 上，`mixBlendMode` 不支持 `plus-darker` 和 `plus-lighter`（按普通模式绘制），背景里的视频和网页视图显示的是上次重绘时的画面，窗口半透明时视图背后区域的透明度会叠加两次。对于包含多个 `drop-shadow()` 的 `filter`，iOS、macOS 和 Android 绘制最后一个。`mixBlendMode` 让视图与其后绘制的一切混合。
 
 在 iOS 上，`ios={{ backdropMaterial: "regular" }}` 选择 `backdropFilter` 模糊所使用的系统材质。
 可选值为 `"ultraThin"`（默认）、`"thin"`、`"regular"`、`"thick"` 和 `"chrome"`。
@@ -415,7 +415,7 @@ function ProgressiveBlur(props: { radius: number; style: ViewStyle }) {
 
 在 Rust 中，用 `.mask_linear(deg(90.0), [transparent_black(), black(), transparent_black()])` 让两侧渐隐，`.mask_radial([black(), transparent_black()])` 从中心径向渐隐，`.mask_none()` 清除遮罩。角度和色标向量接受信号或闭包；空色标向量清除遮罩。位置使用 `(color, percentage(0.2))` 或 `(color, px(12.0))`。
 
-带遮罩的 `backdropFilter` 只绘制模糊本身，不带系统材质的色调，半径也是精确的，iOS 和 macOS 同样如此。每一层在每帧都要模糊窗口内容，所以层数要少、面积要小。Linux 和 GPUI 不绘制 `backdropFilter`，如果上面的文字必须清晰可读，请给这块区域加上渐隐的 `backgroundImage`。
+带遮罩的 `backdropFilter` 只绘制模糊本身，不带系统材质的色调，半径也是精确的，iOS 和 macOS 同样如此。每一层在每帧都要模糊窗口内容，所以层数要少、面积要小。GPUI 不绘制 `backdropFilter`，如果上面的文字必须清晰可读，请给这块区域加上渐隐的 `backgroundImage`。
 
 GPUI 目前不绘制 `maskImage`：带遮罩的视图会完整绘制，用遮罩做的渐隐在 GPUI 上是硬边。
 

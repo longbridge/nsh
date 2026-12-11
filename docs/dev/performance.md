@@ -1964,6 +1964,31 @@ main thread, so the work is held by counts the backend's tests check on Xvfb, no
   frame (row *i* counted the *i* rows before it), and now none (`ordering_a_change_walks_past_no_rows_before_it`).
   `backdrop_ordering_cost` (ignored; `--release --ignored --nocapture`) times both orders over such a list.
 
+## Backdrop pictures on Linux
+
+`backdropFilter` and `mixBlendMode` on Linux (`nsh-platform-linux` `backdrop.rs`) draw a picture of the window's views
+behind the reader, traced again without culling, and keep it until something behind the reader changes. A view that
+only moves itself keeps the picture; a scroll offset change, an animated view or a GPU/canvas frame behind it drops it,
+so the next frame traces everything mounted behind the reader again and blurs it.
+
+Measured with `examples/bench/jank` plus a 56 pt frosted header (`backgroundColor` at 40% alpha, `backdropFilter:
+"blur(12px)"`) absolutely placed over the 10,000-row list, so the header reads the scrolled rows and the spinner.
+huacnlee-omarchy-lb (Intel, Mesa), private headless sway on the GPU (`WLR_RENDERER=gles2`), 60 Hz output, debug
+development host, `jank.py --runs 3`; main-thread time per drawn frame, worst second's p95 / max, in ms:
+
+| Scenario | Renderer | Without the backdrop (main before) | With the backdrop |
+|---|---|---|---|
+| Animation | vulkan | 1.17 / 1.85 | 2.16 / 3.16 |
+| Scroll | vulkan | 1.89 / 2.51 | 4.19 / 5.05 |
+| Animation | cairo | 0.47 / 1.07 | 1.96 / 4.90 |
+| Scroll | cairo | 1.76 / 2.26 | 5.45 / 5.95 |
+
+The trace roughly doubles to triples the frame cost of a scrolled or animated page, and stays within the 8.3 ms
+budget here; no frame was longer than one refresh (`over` 0% in every run) and the longest gap was 20.0 ms. The cost
+grows with the number of mounted views behind the reader (a recycled list keeps it bounded), not with the list's
+length. Culling the trace to the reader's box plus the blur's overflow is the next step if a heavier page goes over
+the budget.
+
 ## Continuous corners on Linux
 
 Measured on 2026-11-05 using the actual `NshView` snapshot implementation:
@@ -2010,7 +2035,8 @@ Pixel tests compare cached inset/outset shadows with vector rendering and check
 that changed radius, blur and color do not reuse stale images.
 
 The separate five-layer backdrop-blur probe (~15 FPS including full texture
-readback) is not this implementation. Linux `backdropFilter` remains unsupported.
+readback) is not this implementation. Linux draws `backdropFilter` from a re-traced
+picture of what is behind the view; see "Backdrop pictures on Linux" below.
 
 ## The browser engine (published web apps)
 
