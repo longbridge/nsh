@@ -893,6 +893,14 @@ pub(crate) struct NavIvars {
     applying: Cell<bool>,
     /// The safe area compensation is being written (`compensate_safe_area`).
     compensating: Cell<bool>,
+    /// How long, in seconds, the change of screens `reconcile` just made
+    /// without UIKit's animation runs (a fade, a shared-element move, a
+    /// shader): its pages hear `onTransitionEnd` once it is over, as no
+    /// transition coordinator tells when that is. Taken by the next
+    /// `willShow`, which UIKit calls from `setViewControllers` for a stack
+    /// on screen; one off screen leaves it to its next showing, whose end
+    /// then comes as late.
+    settles_in: Cell<f64>,
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
@@ -1345,6 +1353,7 @@ impl NavController {
             mounter,
             applying: Cell::new(false),
             compensating: Cell::new(false),
+            settles_in: Cell::new(0.0),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -1361,6 +1370,12 @@ pub(crate) struct StackDelegateIvars {
     /// The page on top after the last transition (`didShow`): the one that
     /// leaves when the next shows a page below it.
     top: RefCell<Option<Weak<UIViewController>>>,
+    /// The end of a change without UIKit's animation, waiting for its
+    /// motion (`end_after`): the page, `closing`, and which wait it is.
+    pending_end: RefCell<Option<(Retained<UIViewController>, bool, u64)>>,
+    /// Counts the waits, so a wait whose end already went out finds
+    /// another one pending (or none) and leaves it.
+    ends: Cell<u64>,
 }
 
 define_class!(
@@ -2206,6 +2221,8 @@ impl StackDelegate {
             mounter,
             editor: RefCell::new(None),
             top: RefCell::new(None),
+            pending_end: RefCell::new(None),
+            ends: Cell::new(0),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -2216,22 +2233,51 @@ impl StackDelegate {
     /// `onGestureCancel` when the user lets the swipe go and it stays. The
     /// events go out from the screen's own engine control: the mounter is
     /// busy while a batch sets the view controllers.
+    ///
+    /// What `willShow` sees differs by how the screens change, so the
+    /// page and the moment of the end are not read off one state:
+    /// - an animated `setViewControllers` that pops still lists the page
+    ///   that leaves, below which `controller` sits: the page on top
+    ///   closes when `controller` is below it, or when it is gone;
+    /// - a change without UIKit's animation (a fade, a shared-element
+    ///   move, a shader) has no coordinator: its end comes once the
+    ///   motion `reconcile` ran is over (`settles_in`);
+    /// - a swipe the user lets go calls `willShow` again for the page
+    ///   that stays, with the coordinator cancelled: the completion of
+    ///   the first call already tells the cancel.
     fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let settles_in = nav
+            .downcast_ref::<NavController>()
+            .map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
         let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let coordinator = nav.transitionCoordinator();
+        if coordinator.as_ref().is_some_and(|c| c.isCancelled())
+            || previous
+                .as_ref()
+                .is_some_and(|p| std::ptr::eq::<UIViewController>(&**p, controller))
+        {
+            return;
+        }
         let shown = nav.viewControllers();
-        let closing = previous.as_ref().is_some_and(|p| {
-            !std::ptr::eq::<UIViewController>(&**p, controller)
-                && !shown
-                    .iter()
-                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &**p))
+        let index = |c: &UIViewController| {
+            shown
+                .iter()
+                .position(|s| std::ptr::eq::<UIViewController>(&*s, c))
+        };
+        let closing = previous.as_ref().is_some_and(|p| match index(p) {
+            None => true,
+            Some(top) => index(controller).is_some_and(|below| below < top),
         });
         let page: Retained<UIViewController> = match previous.filter(|_| closing) {
             Some(leaving) => leaving,
             None => controller.retain(),
         };
+        // A change made before the motion of the last one was over: that
+        // one ends now, before this one starts.
+        self.flush_end();
         screen_transition_event(&page, EventKind::TransitionStart, closing);
-        let Some(coordinator) = nav.transitionCoordinator() else {
-            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        let Some(coordinator) = coordinator else {
+            self.end_after(page, closing, settles_in);
             return;
         };
         let ending = page.clone();
@@ -2250,6 +2296,49 @@ impl StackDelegate {
             },
         );
         if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
+    }
+
+    /// Tells `page` that its transition ended, `seconds` from now (at once
+    /// for a change without motion), unless another starts before:
+    /// [`Self::flush_end`] then sends it first.
+    fn end_after(&self, page: Retained<UIViewController>, closing: bool, seconds: f64) {
+        if seconds <= 0.0 {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+            return;
+        }
+        let wait = self.ivars().ends.get().wrapping_add(1);
+        self.ivars().ends.set(wait);
+        *self.ivars().pending_end.borrow_mut() = Some((page, closing, wait));
+        let mtm = self.mtm();
+        let delegate = MainThreadBound::new(Weak::from_retained(&self.retain()), mtm);
+        let when = DispatchTime::NOW.time((seconds * 1e9) as i64);
+        let scheduled = DispatchQueue::main().after(when, move || {
+            let mtm = MainThreadMarker::new().expect("the main queue");
+            let Some(delegate) = delegate.into_inner(mtm).load() else {
+                return;
+            };
+            let due = delegate
+                .ivars()
+                .pending_end
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.2 == wait);
+            if due {
+                delegate.flush_end();
+            }
+        });
+        if let Err(err) = scheduled {
+            log::warn!("cannot wait for the end of a page transition: {err:?}");
+            self.flush_end();
+        }
+    }
+
+    /// Sends the end still waiting for its motion, if any.
+    fn flush_end(&self) {
+        let pending = self.ivars().pending_end.borrow_mut().take();
+        if let Some((page, closing, _)) = pending {
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
         }
     }
@@ -2277,6 +2366,9 @@ fn screen_transition_event(controller: &UIViewController, kind: EventKind, closi
         );
     }
 }
+
+/// How long a `fade` or `shared` page cross-fades, in seconds.
+const FADE_SECONDS: f64 = 0.25;
 
 /// A navigation stack.
 pub(crate) struct StackHost {
@@ -2409,12 +2501,16 @@ impl StackHost {
     /// the one on top until now: through one, the screens change at once,
     /// after `before` was given the navigation controller's view, the
     /// shader and whether it pops, and answered whether it draws it (where
-    /// it cannot, the screens change with their own motion).
+    /// it cannot, the screens change with their own motion). `motion` is
+    /// how long, in seconds, the layout moves of the batch making the
+    /// change run: a shared-element page's transition lasts as long as its
+    /// heroes move.
     pub(crate) fn reconcile(
         &self,
         screens: &[(NodeId, Retained<ScreenController>, ScreenAnimation)],
         leaving: Option<ScreenAnimation>,
         shaders: (Option<&NavShader>, Option<&NavShader>),
+        motion: f64,
         before: impl FnOnce(&UIView, &NavShader, bool) -> bool,
     ) {
         let desired: Vec<Retained<UIViewController>> = screens
@@ -2452,9 +2548,23 @@ impl StackHost {
         };
         let animated =
             !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
+        // Without UIKit's animation no coordinator says when the change is
+        // over: the pages hear its end after the motion run here.
+        let settles_in = match shader {
+            Some(shader) if through => shader.duration.as_secs_f64(),
+            _ if top_changed && current.count() > 0 && fades => {
+                if animation == ScreenAnimation::Shared {
+                    FADE_SECONDS.max(motion)
+                } else {
+                    FADE_SECONDS
+                }
+            }
+            _ => 0.0,
+        };
+        self.nav.ivars().settles_in.set(settles_in);
         if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
-            fade.setDuration(0.25);
+            fade.setDuration(FADE_SECONDS);
             if let Some(view) = self.nav.view() {
                 view.layer().addAnimation_forKey(&fade, None);
             }
