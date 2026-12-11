@@ -42,7 +42,7 @@
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
-  spacers).
+  spacers and their glue).
   An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
   that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
   them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,
@@ -66,6 +66,16 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Shared and batched preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks with the
+  same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's layout hash and
+  checked against the text: equal, or equal but for colors when the engine draws them from the text). The states go when
+  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a live resize.
+  A layout (a root, or the dirty relayout boundaries) gathers the texts it has never laid out and, when the engine says
+  it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
+  `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
+  state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
+  engines prepare one text at a time, as layout first needs it.
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
@@ -240,6 +250,45 @@
   inline box), rounded on every line (`box-decoration-break: clone`), drawn behind the selection and the glyphs. CoreText
   splits runs where the background's `NshBackground` attribute changes; the web emits the boxes as elements behind
   the runs.
+- **Span padding**: horizontal padding on a nested `<Text>` takes room in the line as a zero-height attachment at each
+  end of the span (`span_padding`; `TextContext::spacers` marks them, so they place no view), in the span's style so
+  its background covers them. Each is glued to the span's characters by a U+2060 WORD JOINER on its inner side
+  (`text::PADDING_GLUE`): `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
+  word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
+  DirectWrite, the web's `wrap::glue`), so a line breaks before the leading padding and after the trailing one as
+  around the span's characters, never between them and their padding: no orphan padding box at a line's start or end
+  (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
+  before it, the space before a padded span, so an engine that breaks only between clusters could not break after
+  that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:
+  `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen
+  readers and `text_without_attachments` leave the glue out with the padding (`AttributedText::is_padding_glue`:
+  a word joiner beside an empty attachment, which macOS's link elements also skip when they map VoiceOver's label
+  offsets back into the text). The web isolates exactly these joiners as zero-width atoms and leaves them out of its
+  DOM runs (browser copy, search and selection therefore leave them out too) while hit offsets stay those of the
+  laid-out text; its wide-word splitting counts the glued padding, and its last-resort cuts cross no attachment or
+  U+2060.
+- **Baseline shift**: `verticalAlign` on a nested `<Text>` moves its characters off its parent's baseline, as CSS
+  shifts an inline box: `sub` and `super` (a fifth or a third of the parent's font size and a point, rounded down
+  to whole points, Blink's and WebKit's offsets), a length in points (`4`, `"0.25rem"`, negative lowers) or a
+  percentage of the span's own line height (`VerticalAlign::Percent`; 1.2 × its font size when it has none,
+  `approx_line_height`). `collect_text` resolves it (`VerticalAlign::baseline_shift`) into
+  `ResolvedTextStyle::baseline_shift`, added up through nested spans; `text-top`, `text-bottom` and `middle` shift no
+  span. The shift is layout (`layout_eq`, `layout_hash`), and a change rebuilds the block (`verticalAlign` lives in
+  `Rare`, so the per-node record keeps its size). An attachment with `sub`, `super` or a length, or one inside a
+  shifted span, is stored as on the baseline with `AttachmentAlignments::shift`, which `AttachmentAlignments::ascent`
+  adds, so every engine that places attachments by it (all but Android's `Attachment`, which reads the shift from
+  its encoded attachment) raises it and grows its line; its placeholder's run carries no shift of its own.
+  Engines: CoreText (macOS, iOS) sets `kCTBaselineOffsetAttributeName` on the run, which moves its glyph positions and
+  grows its line; with a fixed `lineHeight`, `tallest_attachment_line` counts a shifted run as it counts an
+  attachment, so the line grows only where the run reaches past the line height. Backgrounds and the decorations NSH
+  draws itself follow the run's glyph position. The web engine draws the run that far up, joins its box into its line
+  box (the line then as tall as its shifted boxes reach, as CSS's line box), and moves its background with it. Android
+  gives the run a `TextLayouts.Shift` span: `TextPaint.baselineShift` moves the glyphs, and as the last
+  `LineHeightSpan` of the paragraph it grows each line it is on to hold the run's font where it moved it; `TextBox`
+  moves its background and decorations. Pango (Linux), DirectWrite (Windows), GPUI and the terminal draw shifted runs
+  on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote references and
+  `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub` from the app's
+  part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
   spans inside it, `ResolvedTextStyle::hidden`. The core resolves them in `collect_text`: their characters stay in the
   text and lay out as visible ones (`hidden` is not part of `layout_eq`, so toggling it draws again without measuring,
@@ -264,7 +313,7 @@
   so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
   character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
   it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
-  box, `align-*` classes; a node field like `zIndex`, a change rebuilds the block) places it in its line:
+  box, `align-*` classes; kept in the node's `Rare`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and
   `AttributedText` structs; `TextEngine::prepare_aligned` accepts it, with a default that calls `prepare` for existing
   engines. On the baseline, a view that holds text stands on the line by the baseline of the first line of

@@ -41,7 +41,7 @@ use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
-    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
@@ -56,8 +56,12 @@ use objc2_ui_kit::{
 };
 
 use crate::{
-    bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView,
+    bottom_bar::Update as BottomBarUpdate,
+    mount::SharedMounter,
+    native_view::NshView,
+    state_words::StateWords,
     system_menu_button::keep_item_order,
+    system_tab_bar::{DOT_FONT_SIZE, DOT_GLYPH},
 };
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
@@ -1354,6 +1358,9 @@ pub(crate) struct StackDelegateIvars {
     mounter: SharedMounter,
     /// An accepted gesture ended editing; return it if the same page wins.
     editor: RefCell<Option<Weak<UIView>>>,
+    /// The page on top after the last transition (`didShow`): the one that
+    /// leaves when the next shows a page below it.
+    top: RefCell<Option<Weak<UIViewController>>>,
 }
 
 define_class!(
@@ -1397,6 +1404,7 @@ define_class!(
                 );
                 coordinator.notifyWhenInteractionChangesUsingBlock(&block);
             }
+            self.tell_transition(nav, controller);
             self.with_mounter(|m| m.stack_will_show(nav, controller, animated));
         }
 
@@ -1441,6 +1449,7 @@ define_class!(
             // UIKit may still expose the coordinator here, but the animation
             // is over. Reconcile the bar directly against the final stack.
             update_bottom_bar(nav, BottomBarUpdate::Settled);
+            *self.ivars().top.borrow_mut() = Some(Weak::new(controller));
             let stack = self.ivars().stack;
             self.with_mounter(|m| m.stack_did_show(stack));
             // UIKit installs its own pop delegate while loading the navigation
@@ -1920,6 +1929,7 @@ fn update_header_item(
     button: &UIBarButtonItem,
     target: Option<&HeaderItemTarget>,
     mounter: &SharedMounter,
+    words: &StateWords,
 ) {
     // What to show is the core's (`kept_button`, tested there); this applies it.
     let kept = nsh_core::element::header::kept_button(item);
@@ -1968,7 +1978,7 @@ fn update_header_item(
     }
     button.setEnabled(kept.enabled);
     set_shares_background(button, kept.shares_background);
-    set_badge(mtm, button, kept.badge);
+    set_badge(mtm, button, kept.badge, words);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
@@ -1993,15 +2003,40 @@ fn bar_buttons_have_badges() -> bool {
 /// The system's badge on `button`: `""` a dot, other text as given (`None`
 /// takes the one set before away). Earlier iOS versions have no such badge:
 /// there [`header_symbol`] shows a symbol's badge variant instead.
-fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<&str>) {
+///
+/// VoiceOver reads a badge as the button's value: UIKit words a text badge
+/// itself, but would read the dot's glyph, so a dot's value is the words
+/// UIKit speaks for its own dot badge (`new_items`), in the language of the
+/// app's text; any other badge clears it.
+fn set_badge(
+    mtm: MainThreadMarker,
+    button: &UIBarButtonItem,
+    badge: Option<&str>,
+    words: &StateWords,
+) {
+    use objc2_ui_kit::NSObjectUIAccessibility;
     if !bar_buttons_have_badges() {
         return;
     }
+    let value = (badge == Some("")).then(|| NSString::from_str(words.new_items));
     let badge = badge.map(|text| match text {
-        "" => UIBarButtonItemBadge::indicatorBadge(mtm),
+        "" => dot_badge(mtm),
         text => UIBarButtonItemBadge::badgeWithString(&NSString::from_str(text), mtm),
     });
     button.setBadge(badge.as_deref());
+    button.setAccessibilityValue(value.as_deref(), mtm);
+}
+
+/// A badge with no text, as a tab's: UIKit's `indicatorBadge` is as large
+/// as a one-digit badge whatever its font, but a badge with text is sized
+/// to its text, so the dot is a small glyph in the badge's red on a clear
+/// badge, in the place UIKit gives badges.
+fn dot_badge(mtm: MainThreadMarker) -> Retained<UIBarButtonItemBadge> {
+    let badge = UIBarButtonItemBadge::badgeWithString(&NSString::from_str(DOT_GLYPH), mtm);
+    badge.setBackgroundColor(Some(&UIColor::clearColor()));
+    badge.setForegroundColor(Some(&UIColor::systemRedColor()));
+    badge.setFont(Some(&UIFont::systemFontOfSize(DOT_FONT_SIZE)));
+    badge
 }
 
 /// The SF Symbol that draws `name` with a badge, for a badged symbol
@@ -2072,6 +2107,7 @@ fn make_header_item(
     item: &HeaderItem,
     mounter: SharedMounter,
     targets: &mut Vec<Option<Retained<HeaderItemTarget>>>,
+    words: &StateWords,
 ) -> Retained<UIBarButtonItem> {
     let fallback = item.label.as_deref().unwrap_or(match &item.content {
         HeaderItemContent::Label(t) => t.as_ref(),
@@ -2127,7 +2163,7 @@ fn make_header_item(
     }
     button.setEnabled(!item.disabled);
     set_shares_background(&button, item.shares_background);
-    set_badge(mtm, &button, item.badge.as_deref());
+    set_badge(mtm, &button, item.badge.as_deref(), words);
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
@@ -2169,9 +2205,53 @@ impl StackDelegate {
             stack,
             mounter,
             editor: RefCell::new(None),
+            top: RefCell::new(None),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// `willShow`: the page that comes (a push) or goes (a pop, a swipe
+    /// back starting) hears its transition start, then its end, or
+    /// `onGestureCancel` when the user lets the swipe go and it stays. The
+    /// events go out from the screen's own engine control: the mounter is
+    /// busy while a batch sets the view controllers.
+    fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let shown = nav.viewControllers();
+        let closing = previous.as_ref().is_some_and(|p| {
+            !std::ptr::eq::<UIViewController>(&**p, controller)
+                && !shown
+                    .iter()
+                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &**p))
+        });
+        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
+            Some(leaving) => leaving,
+            None => controller.retain(),
+        };
+        screen_transition_event(&page, EventKind::TransitionStart, closing);
+        let Some(coordinator) = nav.transitionCoordinator() else {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+            return;
+        };
+        let ending = page.clone();
+        let block = RcBlock::new(
+            move |context: NonNull<
+                ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+            >| {
+                // SAFETY: UIKit passes a live context to the completion.
+                let cancelled = unsafe { context.as_ref() }.isCancelled();
+                let kind = if cancelled {
+                    EventKind::GestureCancel
+                } else {
+                    EventKind::TransitionEnd
+                };
+                screen_transition_event(&ending, kind, closing);
+            },
+        );
+        if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
     }
 
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
@@ -2182,6 +2262,19 @@ impl StackDelegate {
         {
             f(m);
         }
+    }
+}
+
+/// Tells the page of `controller` (when it is one) that its transition
+/// started, ended or was cancelled (`kind`).
+fn screen_transition_event(controller: &UIViewController, kind: EventKind, closing: bool) {
+    if let Some(screen) = controller.downcast_ref::<ScreenController>() {
+        let id = screen.ivars().id;
+        screen.ivars().control.dispatch_event(
+            id,
+            kind,
+            nsh_core::navigation::transition_payload(closing),
+        );
     }
 }
 
@@ -2349,6 +2442,8 @@ impl StackHost {
             leaving
         }
         .unwrap_or_default();
+        // A page cross-fades around its shared elements.
+        let fades = matches!(animation, ScreenAnimation::Fade | ScreenAnimation::Shared);
         let shader = if pushing { shaders.0 } else { shaders.1 }
             .filter(|_| top_changed && current.count() > 0);
         let through = match (shader, self.nav.view()) {
@@ -2357,7 +2452,7 @@ impl StackHost {
         };
         let animated =
             !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
-        if !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Fade {
+        if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
             fade.setDuration(0.25);
             if let Some(view) = self.nav.view() {
@@ -2597,6 +2692,7 @@ impl ScreenHost {
         &self,
         item: impl Fn(NodeId) -> Option<Retained<UIView>>,
         press: Option<SharedMounter>,
+        words: &StateWords,
     ) {
         let mtm = self.controller.mtm();
         let c = &self.config;
@@ -2652,7 +2748,9 @@ impl ScreenHost {
                     let mut targets = Vec::new();
                     let buttons: Vec<_> = items
                         .iter()
-                        .map(|item| make_header_item(mtm, item, mounter.clone(), &mut targets))
+                        .map(|item| {
+                            make_header_item(mtm, item, mounter.clone(), &mut targets, words)
+                        })
                         .collect();
                     *kept = Some((items.to_vec(), buttons, targets));
                 } else {
@@ -2665,7 +2763,7 @@ impl ScreenHost {
                     for (item, (button, target)) in
                         items.iter().zip(buttons.iter().zip(targets.iter()))
                     {
-                        update_header_item(mtm, item, button, target.as_deref(), &mounter);
+                        update_header_item(mtm, item, button, target.as_deref(), &mounter, words);
                     }
                 }
                 *cached = items.to_vec();

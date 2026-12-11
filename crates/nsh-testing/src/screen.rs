@@ -15,7 +15,8 @@ use std::{
 use nsh_core::{
     AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
     EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, StickyCell,
+    ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -667,6 +668,17 @@ pub(crate) struct Scroll {
     pub(crate) locked: bool,
     /// How it scrolls (where a pull refreshes).
     pub(crate) behavior: nsh_core::ScrollBehavior,
+    /// Its sticky cells (`MountItem::StickyCells`).
+    pub(crate) sticky: Vec<StickyCell>,
+}
+
+impl Scroll {
+    /// The shift of sticky `cell` at the current offset, as the platforms pin it.
+    fn sticky_shift(&self, cell: NodeId) -> Option<Point<Points>> {
+        let c = self.sticky.iter().find(|c| c.cell == cell)?;
+        let origin = nsh_core::geometry::point(self.x, self.y);
+        Some(c.shift(origin, self.horizontal, Points::ZERO))
+    }
 }
 
 impl Screen {
@@ -917,6 +929,11 @@ impl Screen {
                     scroll.content = Some(*size);
                 }
                 self.pull_back(*id);
+            }
+            MountItem::StickyCells { id, cells } => {
+                if let Some(scroll) = self.scroll_mut(*id) {
+                    scroll.sticky.clone_from(cells);
+                }
             }
             MountItem::ScrollBy { id, dx, dy } => {
                 // Not clamped: the core knows its content. Reported, as
@@ -1496,7 +1513,10 @@ impl Screen {
             } else {
                 origin
             };
-            let bounds = Bounds::new(origin + view.frame.origin, view.frame.size);
+            let bounds = Bounds::new(
+                origin + view.frame.origin + self.sticky_shift_of(id),
+                view.frame.size,
+            );
             let mut content = bounds.origin;
             if let Some(scroll) = &view.scroll {
                 content -= Point::new(scroll.x, scroll.y);
@@ -1593,7 +1613,10 @@ impl Screen {
             } else {
                 (origin, clip)
             };
-            let bounds = Bounds::new(origin + view.frame.origin, view.frame.size);
+            let bounds = Bounds::new(
+                origin + view.frame.origin + self.sticky_shift_of(id),
+                view.frame.size,
+            );
             let placed = matches!(
                 view.kind,
                 Some(
@@ -2964,12 +2987,15 @@ impl Screen {
             // Header items are in the bar the platform draws over a
             // screen's content (a large title's header included), wherever
             // they are among its children: they are on top.
+            // A list's sticky cells draw over its other cells.
             let placed = |c: &NodeId| self.kind(*c) == Some(ViewKind::HeaderItem);
+            let pinned = |c: &NodeId| !placed(c) && self.is_sticky(*c);
             let order = children
                 .iter()
                 .rev()
                 .filter(|c| placed(c))
-                .chain(children.iter().rev().filter(|c| !placed(c)));
+                .chain(children.iter().rev().filter(|c| pinned(c)))
+                .chain(children.iter().rev().filter(|c| !placed(c) && !pinned(c)));
             for &child in order {
                 // A span has its text's bounds here, not its characters':
                 // the pointer reaches the text, or the last span would
@@ -3286,6 +3312,38 @@ impl Screen {
         )
     }
 
+    /// Whether `id` is a sticky cell of the scroll view it is in: the
+    /// platforms draw those over the other cells.
+    fn is_sticky(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(&id)
+            .and_then(|v| v.parent)
+            .and_then(|p| self.nodes.get(&p))
+            .and_then(|p| p.scroll.as_ref())
+            .is_some_and(|s| s.sticky.iter().any(|c| c.cell == id))
+    }
+
+    /// The sticky shifts `id` gets from the scroll views around it.
+    fn sticky_shift_of(&self, id: NodeId) -> Point<Points> {
+        let mut shift = Point::default();
+        let mut at = self.nodes.get(&id).and_then(|v| v.parent);
+        while let Some(parent) = at {
+            let Some(p) = self.nodes.get(&parent) else {
+                break;
+            };
+            if let Some(scroll) = &p.scroll
+                && let Some(s) = scroll.sticky_shift(id)
+            {
+                shift += s;
+            }
+            if p.kind == Some(ViewKind::Modal) {
+                break;
+            }
+            at = p.parent;
+        }
+        shift
+    }
+
     /// View `id`'s bounds in the root's points: its frame moved by those
     /// of the views around it and the offsets of the scroll views around
     /// it (transforms aside).
@@ -3294,7 +3352,7 @@ impl Screen {
             return self.bounds_in_root(text);
         }
         let view = self.nodes.get(&id)?;
-        let mut origin = view.frame.origin;
+        let mut origin = view.frame.origin + self.sticky_shift_of(id);
         // A modal (a window of the app's own too) is placed over its
         // window, wherever it is in the tree: what it holds is where it
         // is in it, in that window's points.
@@ -3305,7 +3363,7 @@ impl Screen {
             let Some(p) = self.nodes.get(&parent) else {
                 break;
             };
-            origin += p.frame.origin;
+            origin += p.frame.origin + self.sticky_shift_of(parent);
             if let Some(scroll) = &p.scroll {
                 origin -= nsh_core::Point::new(scroll.x, scroll.y);
             }
@@ -3494,6 +3552,21 @@ impl Screen {
         self.nodes
             .get(&id)
             .is_some_and(|v| v.events.contains(event))
+    }
+
+    /// Whether the text input `id` lets the key of `stroke` go on to its
+    /// ancestors' raw key listeners and capture rules: a function key, or
+    /// Tab on a single-line input, outside a composition
+    /// ([`nsh_core::keyboard::input_passes_key`]).
+    pub(crate) fn input_passes_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+        let Some(input) = self.nodes.get(&id).and_then(|v| v.input.as_ref()) else {
+            return false;
+        };
+        nsh_core::keyboard::input_passes_key(
+            Some(stroke),
+            input.config.multiline,
+            input.composition.is_some(),
+        )
     }
 
     /// Whether `id` or an enabled view around it captures `stroke`
@@ -4462,6 +4535,79 @@ mod tests {
         assert!(
             !screen.captures_key(4, &stroke),
             "the unrelated portal is not under that ancestor"
+        );
+    }
+
+    #[test]
+    fn pinned_sticky_cells_stay_visible_over_a_scrolled_inset_viewport() {
+        let mut screen = Screen::default();
+        let behavior = nsh_core::ScrollBehavior {
+            content_inset: nsh_core::EdgeInsets {
+                left: Points(10.0),
+                top: Points(20.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pinned = StickyCell::default();
+        pinned.cell = 4;
+        pinned.pinned = true;
+        let mut sticky = StickyCell::default();
+        sticky.cell = 6;
+        sticky.start = Points(100.0);
+        sticky.end = Points(300.0);
+        let cells = vec![pinned, sticky];
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            create(4, ViewKind::View),
+            create(5, ViewKind::View),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 0.0, 0.0, 10.0, 200.0),
+            frame(5, 2.0, 4.0, 6.0, 40.0),
+            frame(6, 0.0, 100.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 5),
+            insert(2, 6),
+            MountItem::ScrollConfig {
+                id: 2,
+                horizontal: false,
+                scrollbar_visible: false,
+                replaced: true,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: Default::default(),
+                mirrored: false,
+            },
+            MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(behavior),
+            },
+            MountItem::StickyCells { id: 2, cells },
+        ]));
+        let scroll = screen.scroll_mut(2).unwrap();
+        scroll.x = Points(100.0);
+        scroll.y = Points(300.0);
+        // The bar stays over the viewport; an ordinary sticky cell still
+        // lives in the content's leading inset across the scroll axis.
+        assert_eq!(
+            screen.bounds_in_root(4),
+            Some(Bounds::new(
+                nsh_core::geometry::point(Points::ZERO, Points::ZERO),
+                nsh_core::geometry::size(Points(10.0), Points(200.0)),
+            ))
+        );
+        assert_eq!(
+            screen.visible_bounds_in_root(5),
+            Some(Bounds::new(
+                nsh_core::geometry::point(Points(2.0), Points(4.0)),
+                nsh_core::geometry::size(Points(6.0), Points(40.0)),
+            ))
+        );
+        assert_eq!(
+            screen.bounds_in_root(6).unwrap().origin,
+            nsh_core::geometry::point(Points(-100.0), Points::ZERO)
         );
     }
 

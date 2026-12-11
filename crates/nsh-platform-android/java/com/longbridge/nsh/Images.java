@@ -28,7 +28,9 @@ import java.util.function.LongSupplier;
  * for the views that show them next. SVG images are drawn by the shared
  * rasterizer ({@link Native#svg}) at the requested size; their size is their
  * intrinsic size in points. A decode that runs out of memory fails like one
- * of bytes that are no image.
+ * of bytes that are no image. A pixel buffer ({@code ImageSrc::rgba}) is no
+ * file: its pixels are written into a bitmap of their size ({@link Pixels}),
+ * with no decode.
  */
 final class Images {
     /** {@code image}: null on errors. */
@@ -56,12 +58,16 @@ final class Images {
 
         // Only reusable bitmaps enter the shared budget. All owners change on the UI thread.
         private String cacheKey;
+        /** The URI of the pixel buffer it shows (null: none): its cache entries go when the buffer does. */
+        private String pixelSource;
         private int owners;
         private long lease;
 
         Image retain() {
             if (cacheKey != null) {
-                if (owners == 0) lease = Native.holdImage(cacheKey, this, ((Bitmap) content).getAllocationByteCount());
+                if (owners == 0) {
+                    lease = Native.holdImage(cacheKey, pixelSource, this, ((Bitmap) content).getAllocationByteCount());
+                }
                 owners++;
             }
             return this;
@@ -125,6 +131,20 @@ final class Images {
     volatile Inline inline = (handle, uri) -> null;
 
     /**
+     * The pixels of a pixel buffer a view shows ({@code ImageSrc::rgba}): its size, then its pixels written into a
+     * bitmap of that size over {@code sample}. Each is false when no source holds it any more. {@code handle}: the
+     * load's own ({@link #retain}), or 0.
+     */
+    interface Pixels {
+        boolean size(long handle, String uri, int[] size);
+
+        boolean fill(long handle, String uri, Bitmap bitmap, int sample);
+    }
+
+    /** Set by the mounter; until then pixel buffers fail. */
+    volatile Pixels pixels = null;
+
+    /**
      * The running app's disk cache of downloaded images ({@link Native#imageCacheLookup}). {@code handle}: the
      * download's own ({@link #retain}), or 0.
      */
@@ -184,17 +204,19 @@ final class Images {
         final String key;
         final String uri;
         final int maxPx, coverWidth, coverHeight, blurPx;
-        boolean cacheable;
         final List<Callback> waiters = new ArrayList<>();
+        /** A pixel buffer's copy into a bitmap ({@link #copyPixels}); null for other images, which download. */
+        Future<?> task;
+        /** The copy's own native handle, released once: by the copy, or by a cancel that comes first. */
+        final AtomicLong handle = new AtomicLong();
 
-        Inflight(String key, String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean cacheable) {
+        Inflight(String key, String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
             this.key = key;
             this.uri = uri;
             this.maxPx = maxPx;
             this.coverWidth = coverWidth;
             this.coverHeight = coverHeight;
             this.blurPx = blurPx;
-            this.cacheable = cacheable;
         }
     }
 
@@ -251,40 +273,93 @@ final class Images {
         return blurPx > 0 ? size + "@" + blurPx + "@" + uri : size + "@" + uri;
     }
 
+    /** The cache key of a load: a pixel buffer's bitmap is the same for every view size, so its key has none. */
+    private static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels) {
+        return pixels ? key(uri, 0, 0, 0, blurPx) : key(uri, maxPx, coverWidth, coverHeight, blurPx);
+    }
+
     /**
      * Requests `uri` decoded to at most `maxPx` on its longer side, blurred
      * by `blurPx`: a cached bitmap at once, or null and a callback later.
      * Animated images are not cached (each view plays its own).
      */
     Image request(String uri, int maxPx, int blurPx, Callback callback) {
-        return request(uri, maxPx, 0, 0, blurPx, true, callback);
-    }
-
-    Image request(String uri, int maxPx, int blurPx, boolean cacheable, Callback callback) {
-        return request(uri, maxPx, 0, 0, blurPx, cacheable, callback);
+        return request(uri, maxPx, 0, 0, blurPx, false, callback);
     }
 
     /**
-     * As {@link #request(String, int, int, boolean, Callback)}, for a view {@code coverWidth} × {@code coverHeight}
-     * pixels that the image covers (both 0: it does not): decoded large enough to fill it ({@link CoverDecode#side}).
+     * As {@link #request(String, int, int, Callback)}, for a view {@code coverWidth} × {@code coverHeight} pixels that
+     * the image covers (both 0: it does not): decoded large enough to fill it ({@link CoverDecode#side}).
+     * {@code pixels}: {@code uri} is a pixel buffer's ({@code ImageSrc::rgba}), whose pixels are copied into a bitmap
+     * at their own size ({@link #pixelSample}), whatever the view's.
      */
-    Image request(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean cacheable, Callback callback) {
-        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx);
-        if (cacheable) {
-            Image cached = Native.cachedImage(key);
-            if (cached != null) return cached;
-        }
+    Image request(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels, Callback callback) {
+        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels);
+        Image cached = Native.cachedImage(key);
+        if (cached != null) return cached;
         Inflight existing = inflight.get(key);
         if (existing != null) {
-            existing.cacheable &= cacheable;
             existing.waiters.add(callback);
             return null;
         }
-        Inflight request = new Inflight(key, uri, maxPx, coverWidth, coverHeight, blurPx, cacheable);
+        Inflight request = new Inflight(key, uri, maxPx, coverWidth, coverHeight, blurPx);
         request.waiters.add(callback);
         inflight.put(key, request);
-        fetch(uri, request, null);
+        if (pixels) copyPixels(request);
+        else fetch(uri, request, null);
         return null;
+    }
+
+    /** Copies the pixel buffer of {@code request} into a bitmap on the image threads, then finishes it. */
+    private void copyPixels(Inflight request) {
+        request.handle.set(retain.getAsLong());
+        request.task = POOL.submit(() -> {
+            long handle = request.handle.getAndSet(0);
+            Image image = null;
+            String error = null;
+            try {
+                image = pixelImage(pixels, handle, request.uri, request.blurPx);
+                if (image == null) error = "no pixels for " + request.uri;
+            } catch (Exception | OutOfMemoryError e) {
+                error = String.valueOf(e);
+            } finally {
+                if (handle != 0) Native.release(handle);
+            }
+            Image result = image;
+            String message = error;
+            main.post(() -> finish(request, result, message));
+        });
+    }
+
+    /** The bitmap of pixel buffer {@code uri}, blurred by {@code blurPx}; null when no source holds it any more. */
+    static Image pixelImage(Pixels pixels, long handle, String uri, int blurPx) {
+        int[] size = new int[2];
+        if (pixels == null || !pixels.size(handle, uri, size)) return null;
+        int sample = pixelSample(size[0], size[1]);
+        Bitmap bitmap = Bitmap.createBitmap(
+                Math.max(1, size[0] / sample), Math.max(1, size[1] / sample), Bitmap.Config.ARGB_8888);
+        if (!pixels.fill(handle, uri, bitmap, sample)) {
+            bitmap.recycle();
+            return null;
+        }
+        if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
+        Image image = new Image(bitmap, size[0], size[1]);
+        image.pixelSource = uri;
+        return image;
+    }
+
+    /**
+     * How many of a {@code width} × {@code height} pixel buffer's pixels a side make one of its bitmap's: 1, a buffer
+     * is shown as it is, unless it is past what a bitmap may hold ({@link CoverDecode#MAX_SIDE},
+     * {@link CoverDecode#MAX_BYTES}), which the view could not draw.
+     */
+    static int pixelSample(int width, int height) {
+        int sample = 1;
+        while (Math.max(width, height) / sample > CoverDecode.MAX_SIDE
+                || (long) (width / sample) * (height / sample) * 4 > CoverDecode.MAX_BYTES) {
+            sample *= 2;
+        }
+        return sample;
     }
 
     /** `Image.getSize` / `prefetch`: the size of `uri` in pixels (an SVG's: in points), keeping its bytes. */
@@ -602,17 +677,27 @@ final class Images {
 
     /** `callback` no longer wants `uri`; cancels the load if nobody does. */
     void cancel(String uri, int maxPx, int blurPx, Callback callback) {
-        cancel(uri, maxPx, 0, 0, blurPx, callback);
+        cancel(uri, maxPx, 0, 0, blurPx, false, callback);
     }
 
-    /** As {@link #cancel(String, int, int, Callback)}, for a load requested for a covering view. */
-    void cancel(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, Callback callback) {
-        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx);
+    /**
+     * As {@link #cancel(String, int, int, Callback)}, for a load requested for a covering view, or of a pixel buffer
+     * ({@code pixels}), as {@link #request(String, int, int, int, int, boolean, Callback)} was.
+     */
+    void cancel(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels, Callback callback) {
+        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels);
         Inflight request = inflight.get(key);
         if (request == null) return;
         request.waiters.remove(callback);
         if (!request.waiters.isEmpty()) return;
         inflight.remove(key);
+        if (request.task != null) {
+            request.task.cancel(false);
+            // A copy cancelled before it started never takes its handle.
+            long handle = request.handle.getAndSet(0);
+            if (handle != 0) Native.release(handle);
+            return;
+        }
         Download download = downloads.get(uri);
         if (download == null) return;
         download.requests.remove(request);
@@ -628,7 +713,7 @@ final class Images {
     private void finish(Inflight request, Image image, String error) {
         if (inflight.get(request.key) != request) return;
         inflight.remove(request.key);
-        if (request.cacheable && image != null && image.content instanceof Bitmap) {
+        if (image != null && image.content instanceof Bitmap) {
             // Another surface may have finished the same variant while this one decoded.
             Image cached = Native.cachedImage(request.key);
             if (cached != null) image = cached;

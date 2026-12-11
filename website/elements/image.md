@@ -109,13 +109,14 @@ Besides the [common props](./index.md#common-props) (with `style` typed as `Imag
 | `tintColor` (style) | `.tint_color(..)` | `ColorValue` | | Recolors a template image (an icon drawn in one color). |
 | `objectFit` (style) | `.object_fit(ResizeMode::Contain)` | `"cover" \| "contain" \| "fill" \| "none" \| "scale-down"` | `"cover"` | How the image fits its box, as CSS's `object-fit` (`object-*` classes): `"cover"` fills it and crops, `"contain"` fits inside it, `"fill"` stretches, `"none"` shows it at its natural size, `"scale-down"` the same, shrunk to fit where it is larger. |
 | `objectPosition` (style) | `.object_position(..)`, `.object_top()`, ... | `string` | `"center"` | Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position` (`"top"`, `"25% 75%"`, `"right 10px bottom 20%"`); a covering image is cropped around it. |
+| `imageRendering` (style) | `.image_rendering(ImageRendering::Pixelated)` | `"auto" \| "pixelated"` | `"auto"` | How the image's pixels scale, as CSS's `image-rendering`: `"pixelated"` keeps enlarged pixels sharp squares (pixel art, sprite sheets). |
 | `onLoadStart` | `.on_load_start(..)` | `() => void` | | Loading began. |
 | `onProgress` | `.on_progress(..)` | `(e: { loaded: number; total: number }) => void` | | Download progress in bytes (`total` is 0 when unknown), at most every 100 ms. |
 | `onLoad` | `.on_load(..)` | `(e: { size: PixelSize }) => void` | | Loaded; the source image's size in pixels (not the decoded, downsampled one; an SVG's size in points, [on the web as the browser measures it](../docs/images-and-assets.md#svg-images)); for an image with variants, the loaded variant's. |
 | `onError` | `.on_error(..)` | `(e: { message: string; code?: string }) => void` | | Loading failed; `code` is `"ERR_ACCESS_DENIED"` for a URL the app's capabilities do not grant. |
 | `onLoadEnd` | `.on_load_end(..)` | `() => void` | | After `onLoad` or `onError`. |
 
-`ImageStyle` adds `tintColor` to the view styles, which recolors a template image (an icon drawn in one color), and `objectPosition`, which places the image in its box ([Image position](../docs/images-and-assets.md#image-position)).
+`ImageStyle` adds `tintColor` to the view styles, which recolors a template image (an icon drawn in one color), `objectPosition`, which places the image in its box ([Image position](../docs/images-and-assets.md#image-position)), and `imageRendering`, which keeps enlarged pixel art crisp.
 
 ```tsx tabs
 <Image src={icon} style={{ width: 24, height: 24, tintColor: "#0969da" }} />

@@ -107,6 +107,10 @@ final class Native {
     static final int BACK_PROGRESS = 95;
     static final int FLOATING_CURSOR = 96;
     static final int READY = 97;
+    static final int PREFETCH = 98;
+    static final int TRANSITION_START = 99;
+    static final int TRANSITION_END = 100;
+    static final int GESTURE_CANCEL = 101;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -124,7 +128,11 @@ final class Native {
     static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
 
     static native Images.Image cachedImage(String key);
-    static native long holdImage(String key, Images.Image image, int bytes);
+    /**
+     * Keeps {@code image} as the shared cache's entry for {@code key} (or leases the one there): the lease to release.
+     * {@code pixels}: the URI of the pixel buffer it shows, whose entries go with it; null for other images.
+     */
+    static native long holdImage(String key, String pixels, Images.Image image, int bytes);
     static native void releaseImage(long lease);
 
     /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
@@ -218,6 +226,19 @@ final class Native {
      * {@code data:} URI's; null when there are none.
      */
     static native byte[] imageBytes(long handle, String uri);
+
+    /**
+     * The width and height of the pixel buffer ({@code ImageSrc::rgba}) {@code uri} a view shows, into {@code size};
+     * false when no source holds it any more. On the image threads.
+     */
+    static native boolean pixelSize(long handle, String uri, int[] size);
+
+    /**
+     * Writes the pixel buffer {@code uri} into {@code bitmap} ({@code ARGB_8888}, the buffer's size over
+     * {@code sample}), premultiplied, each {@code sample} × {@code sample} block one pixel; false when no source holds
+     * it any more. On the image threads.
+     */
+    static native boolean pixels(long handle, String uri, android.graphics.Bitmap bitmap, int sample);
 
     /** {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}); null for none. */
     static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater);

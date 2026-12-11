@@ -193,6 +193,16 @@
   Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
   the others run at the screen's rate.
 
+## Page transitions
+
+A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+`core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
+below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
+(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
+`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
+`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
+coordinator on iOS; a change at once sends start and end together.
+
 ## Pointer-driven motion follows the pointer
 
 What the pointer drives follows it in the same frame: a hover's cross line, dots and tooltip, a dragged thumb, a
