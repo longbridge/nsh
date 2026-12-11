@@ -52,6 +52,8 @@ mod runner;
 mod screen;
 mod selector;
 mod storage;
+#[cfg(any(feature = "agent", feature = "js"))]
+mod style_protocol;
 mod touch;
 mod trace;
 #[cfg(feature = "js")]

@@ -501,7 +501,10 @@ impl Driver for Headless {
     }
     fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
         self.catch_up();
-        self.screen().protocol_view_style(selector)
+        Ok(self
+            .screen()
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
     }
     fn native_component(
         &mut self,

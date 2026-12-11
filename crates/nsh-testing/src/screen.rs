@@ -467,19 +467,6 @@ pub struct ViewStyle {
     pub border_colors: [u32; 4],
 }
 
-impl From<ViewStyle> for nsh_dev::protocol::ViewStyle {
-    fn from(source: ViewStyle) -> Self {
-        let mut style = Self::default();
-        style.background_color = source.background_color;
-        style.opacity = source.opacity;
-        style.effective_opacity = source.effective_opacity;
-        style.corner_radii = source.corner_radii.map(|radius| radius.0);
-        style.border_widths = source.border_widths.map(|width| width.0);
-        style.border_colors = source.border_colors;
-        style
-    }
-}
-
 /// Where layout placed the view [`Screen::layout`] names, in the root's
 /// points (transforms aside, as [`LayoutNode`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1306,46 +1293,22 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_target(selector)?
-            .map(|id| self.view_style_at(id)))
+            .view_style_with_shadows(selector)?
+            .map(|(style, _)| style))
     }
 
-    pub(crate) fn protocol_view_style(
+    /// The same style as [`Screen::view_style`], together with its resolved
+    /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    pub fn view_style_with_shadows(
         &self,
         selector: &str,
-    ) -> Result<Option<nsh_dev::protocol::ViewStyle>, String> {
-        Ok(self.view_style_target(selector)?.map(|id| {
-            let mut style = nsh_dev::protocol::ViewStyle::from(self.view_style_at(id));
-            if let Some(effects) = self.nodes.get(&id).and_then(|v| v.effects.as_ref()) {
-                style.box_shadow = effects
-                    .box_shadows
-                    .iter()
-                    .map(|shadow| {
-                        let mut layer = nsh_dev::protocol::ViewBoxShadow::default();
-                        layer.x = shadow.offset_x.0;
-                        layer.y = shadow.offset_y.0;
-                        layer.blur = shadow.blur.0;
-                        layer.spread = shadow.spread.0;
-                        layer.color = shadow.color.0;
-                        layer.inset = shadow.inset;
-                        layer
-                    })
-                    .collect();
-            }
-            style
-        }))
-    }
-
-    fn view_style_target(&self, selector: &str) -> Result<Option<NodeId>, String> {
+    ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
-        match self.resolve(&parsed)[..] {
-            [id] => Ok(Some(id)),
-            [] => Ok(None),
-            ref all => Err(format!("`{selector}` matches {} views", all.len())),
-        }
-    }
-
-    fn view_style_at(&self, id: NodeId) -> ViewStyle {
+        let id = match self.resolve(&parsed)[..] {
+            [id] => id,
+            [] => return Ok(None),
+            ref all => return Err(format!("`{selector}` matches {} views", all.len())),
+        };
         let view = self.nodes.get(&id);
         let opacity = view.and_then(|v| v.opacity).unwrap_or(1.0);
         let mut effective = opacity;
@@ -1355,14 +1318,18 @@ impl Screen {
             effective *= v.opacity.unwrap_or(1.0);
             parent = v.parent;
         }
-        ViewStyle {
+        let style = ViewStyle {
             background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
             border_colors: view.map_or([0; 4], |v| v.border_colors),
-        }
+        };
+        let shadows = view
+            .and_then(|v| v.effects.as_ref())
+            .map_or(&[][..], |effects| effects.box_shadows.as_slice());
+        Ok(Some((style, shadows)))
     }
 
     /// The registered native component the view `selector` names hosts:

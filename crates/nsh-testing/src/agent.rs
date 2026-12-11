@@ -992,7 +992,11 @@ impl Scene for Model {
         Ok(span)
     }
     fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
-        self.lock().screen.protocol_view_style(selector)
+        Ok(self
+            .lock()
+            .screen
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
         Ok(self

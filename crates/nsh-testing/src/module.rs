@@ -1470,7 +1470,7 @@ pub struct ViewStyle {
 
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
-        Self::from(nsh_dev::protocol::ViewStyle::from(style))
+        Self::from(crate::style_protocol::view_style((style, &[])))
     }
 }
 
