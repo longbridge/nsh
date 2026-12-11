@@ -300,8 +300,8 @@ a background behind their glyphs (the `searchMatch` part, a translucent amber), 
 `currentSearchMatch` (the `currentSearchMatch` part). The text keeps its own styling (bold, links, code spans), a
 match that wraps is drawn on each of its lines, and nothing is laid out again: changing the ranges or the current
 match only redraws the matches. Selection, copying and link presses work over them as elsewhere. The ref's
-`revealSearchMatch(index?)` scrolls the scroll views around the view so the paragraph holding a match (the current
-one by default) shows in their middle.
+`revealRange(range)` scrolls the scroll views around the view so the paragraph holding a range of the plain text
+(pass the current match's) shows in their middle.
 
 The ranges are offsets into `TextView.plainText(document)` in UTF-16 code units, which is how JS strings index, so the
 matches of a plain `indexOf` loop can be passed as they are. An emoji or another character of two code units is never
@@ -320,7 +320,7 @@ const matches = () => rangesOf(text, query()); // [{ start, end }, …]
   currentSearchMatch={current()}
   styles={{ currentSearchMatch: { backgroundColor: "#facc15" } }}
 />
-// Next: current.set(current() + 1); view.revealSearchMatch(current());
+// Next: current.set(current() + 1); view.revealRange(matches()[current()]);
 ```
 
 ## Streaming AI replies
@@ -1027,7 +1027,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 
 | Method | Rust | Description |
 |---|---|---|
-| `revealSearchMatch(index?)` | `reveal_search_match(Option<u32>)` | Scrolls the scroll views around the view so the paragraph holding search match `index` (default: `currentSearchMatch`) shows in their middle, from the next frame, so a `currentSearchMatch` set just before counts. |
+| `revealRange(range)` | `reveal_range(TextViewRange)` | Scrolls the scroll views around the view so `range` of its plain text (as `searchMatches`) shows in their middle, from the next frame, so a `currentSearchMatch` set just before counts: the paragraph (heading, list item, table cell) of the first search match it meets, else the block it starts in. |
 | `selectedText({ format? })` | `selected_text(Option<TextSelectionOptions>)` | The selection of a `selectable` view: `format` `"plain"` (default, as Copy takes it), `"markdown"` or `"html"`, the selected nodes rebuilt; the source as written when all of it is selected ([As Markdown or HTML](./text-selection.md#as-markdown-or-html)). `""` when nothing is selected. |
 
 ## Accessibility

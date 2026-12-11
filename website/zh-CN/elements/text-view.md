@@ -254,7 +254,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 ## 查找文字
 
-`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。文字保持原有样式（加粗、链接、行内代码），跨行的匹配会在每一行上绘制，并且不会重新排版：修改范围或当前匹配项只会重绘匹配项。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealSearchMatch(index?)` 会滚动周围的滚动视图，让包含该匹配项（默认为当前匹配项）的段落显示在中间。
+`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。文字保持原有样式（加粗、链接、行内代码），跨行的匹配会在每一行上绘制，并且不会重新排版：修改范围或当前匹配项只会重绘匹配项。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
 
 范围是 `TextView.plainText(document)` 中以 UTF-16 码元计的偏移量，也就是 JS 字符串的索引方式，因此普通 `indexOf` 循环得到的匹配可以直接传入。由两个码元组成的 emoji 等字符不会被拆开：切到它的范围会包含整个字符。代码块、公式、图片和自定义节点中的范围计入偏移量但不会绘制。范围属于传入时的文本：文本变化后，这些范围不再显示，直到传入新的范围。
 
@@ -269,7 +269,7 @@ const matches = () => rangesOf(text, query()); // [{ start, end }, …]
   currentSearchMatch={current()}
   styles={{ currentSearchMatch: { backgroundColor: "#facc15" } }}
 />
-// 下一个：current.set(current() + 1); view.revealSearchMatch(current());
+// 下一个：current.set(current() + 1); view.revealRange(matches()[current()]);
 ```
 
 ## 流式 AI 回复
@@ -908,7 +908,7 @@ impl Abbreviations {
 
 | 方法 | Rust | 说明 |
 |---|---|---|
-| `revealSearchMatch(index?)` | `reveal_search_match(Option<u32>)` | 从下一帧起滚动周围的滚动视图，让包含搜索匹配项 `index`（默认为 `currentSearchMatch`）的段落显示在中间，因此紧挨着之前设置的 `currentSearchMatch` 也会生效。 |
+| `revealRange(range)` | `reveal_range(TextViewRange)` | 从下一帧起滚动周围的滚动视图，让纯文本中的 `range`（与 `searchMatches` 相同的偏移）显示在中间，因此紧挨着之前设置的 `currentSearchMatch` 也会生效：优先显示它碰到的第一个搜索匹配项所在的段落（标题、列表项、表格单元格），否则显示它起始处所在的块。 |
 | `selectedText({ format? })` | `selected_text(Option<TextSelectionOptions>)` | 读取 `selectable` 视图的选区：`format` 为 `"plain"`（默认，与复制相同）、`"markdown"` 或 `"html"`，由选中的节点重新生成；选中全部时返回原样的源文（[读取为 Markdown 或 HTML](./text-selection.md#读取为-markdown-或-html)）。没有选中内容时返回 `""`。 |
 
 <a id="accessibility"></a>

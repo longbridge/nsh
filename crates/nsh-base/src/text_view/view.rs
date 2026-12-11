@@ -74,7 +74,7 @@ pub struct TextViewProps {
     pub search_matches: Prop<Vec<TextViewRange>>,
     /// The match of `searchMatches` (its place, from 0) the find is on:
     /// drawn over its others (the `currentSearchMatch` part, a stronger
-    /// amber). `revealSearchMatch` brings it into view.
+    /// amber). `revealRange` with its range brings it into view.
     pub current_search_match: Prop<Option<u32>>,
     /// What a press on a link does: `"report"` (the default) reports it
     /// (`onLinkPress`) and opens nothing; `"open"` also opens a link to
@@ -291,6 +291,7 @@ pub struct TextViewApi {
     props: TextViewProps,
     reported: Rc<std::cell::RefCell<Reported>>,
     found: Found,
+    blocks: Rows,
 }
 
 #[methods]
@@ -321,20 +322,35 @@ impl TextViewApi {
             .with_untracked(|doc| selected(&doc.document(), &source, &reported, format))
     }
 
-    /// Scrolls the scroll views around the view so the paragraph (or
-    /// heading, list item, table cell) holding search match `index` (the
-    /// `currentSearchMatch` when not given) shows in their middle, from the
-    /// next frame on: a `currentSearchMatch` set just before is shown by
-    /// then. Nothing happens for a match that is not drawn.
-    pub fn reveal_search_match(&self, index: Option<u32>) {
-        let (found, current) = (self.found.clone(), self.props.current_search_match);
+    /// Scrolls the scroll views around the view so `range` of its plain
+    /// text (`TextView.plainText`, as `searchMatches`) shows in their
+    /// middle, from the next frame on, so a `currentSearchMatch` set just
+    /// before is shown by then: the paragraph (or heading, list item, table
+    /// cell) of the first search match it meets, else the block it starts
+    /// in. A range past the end reveals the last block.
+    pub fn reveal_range(&self, range: TextViewRange) {
+        let (found, blocks) = (self.found.clone(), self.blocks.clone());
+        let (matches, document) = (self.props.search_matches, self.document);
         // The blocks a new current match leaves and enters are made again
         // with the change: their texts are known once that is shown.
         request_animation_frame(move |_| {
-            let Some(index) = index.or_else(|| current.get_untracked()) else {
-                return;
+            let meets = |m: &TextViewRange| {
+                m.start < m.end
+                    && m.start < range.end.max(range.start.saturating_add(1))
+                    && m.end > range.start
             };
-            let target = found.borrow().get(&index).copied();
+            let held = matches.with_untracked(|matches| {
+                let found = found.borrow();
+                matches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| meets(m))
+                    .find_map(|(i, _)| found.get(&(i as u32)).copied())
+            });
+            let target = held.or_else(|| {
+                let block = document.with_untracked(|d| super::search::block_at(d, range.start))?;
+                blocks.borrow().get(&block).copied()
+            });
             if let Some(target) = target {
                 target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
             }
@@ -343,8 +359,12 @@ impl TextViewApi {
 }
 
 /// The texts holding each search match a view draws, by the match's place:
-/// what `revealSearchMatch` brings into view.
+/// what `revealRange` brings into view.
 type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
+
+/// The rows a view shows, by their block's place: what `revealRange`
+/// brings into view for a range outside the search matches.
+type Rows = Rc<std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>>;
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -497,6 +517,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     let found: Found = Rc::default();
     let row_found = found.clone();
+    let blocks: Rows = Rc::default();
+    let row_blocks = blocks.clone();
     let rows = computed(move || {
         shown_document.with(|d| {
             let mut kept = kept.borrow_mut();
@@ -564,6 +586,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         props,
         reported: reported.clone(),
         found: found.clone(),
+        blocks: blocks.clone(),
     });
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there.
@@ -617,6 +640,17 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             move |row, _| {
                 let plugins = row_plugins.clone();
                 let found = row_found.clone();
+                // The row's root, kept for `revealRange` by its block's place.
+                let root = element_ref();
+                let index = row.with_untracked(|r| r.index);
+                row_blocks.borrow_mut().insert(index, root);
+                let blocks = row_blocks.clone();
+                cleanup(move || {
+                    let mut blocks = blocks.borrow_mut();
+                    if blocks.get(&index) == Some(&root) {
+                        blocks.remove(&index);
+                    }
+                });
                 // The runs of a long list this row has shown (`deferred_list`):
                 // kept by the row, so a render of it again keeps them shown.
                 let shown = ShownRuns::default();
@@ -650,30 +684,33 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let code_shape = streamed_code.map(|code| {
                     computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
                 });
-                view().__pass_position(true).child(dynamic(move || {
-                    let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
-                    if !is_terminal()
-                        && props.options.get().streaming
-                        && cx.caret.is_none()
-                        && cx.render_table_actions.is_none()
-                        && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
-                    {
-                        return cx.streaming_grid(row, width, align);
-                    }
-                    if let Some(code) = streamed_code
-                        && let Some(shape) = code_shape.and_then(|shape| shape.get())
-                    {
-                        return cx.streaming_code(row, code, shape);
-                    }
-                    let row = row.get();
-                    cx.task.set(row.tasks_before);
-                    if !props.options.get().streaming
-                        && let Some(list) = cx.deferred_list(&row, &shown)
-                    {
-                        return list;
-                    }
-                    cx.block(&row.block, &row.index.to_string(), row.last, row.before)
-                }))
+                view()
+                    .__pass_position(true)
+                    .element_ref(&root)
+                    .child(dynamic(move || {
+                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+                        if !is_terminal()
+                            && props.options.get().streaming
+                            && cx.caret.is_none()
+                            && cx.render_table_actions.is_none()
+                            && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
+                        {
+                            return cx.streaming_grid(row, width, align);
+                        }
+                        if let Some(code) = streamed_code
+                            && let Some(shape) = code_shape.and_then(|shape| shape.get())
+                        {
+                            return cx.streaming_code(row, code, shape);
+                        }
+                        let row = row.get();
+                        cx.task.set(row.tasks_before);
+                        if !props.options.get().streaming
+                            && let Some(list) = cx.deferred_list(&row, &shown)
+                        {
+                            return list;
+                        }
+                        cx.block(&row.block, &row.index.to_string(), row.last, row.before)
+                    }))
             },
         ))
         .child(dynamic(move || {
@@ -816,7 +853,7 @@ struct Cx {
     links: TextViewLinks,
     context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
-    /// The texts holding search matches (`revealSearchMatch`).
+    /// The texts holding search matches (`revealRange`).
     found: Found,
 }
 
@@ -946,7 +983,7 @@ impl Cx {
         self.caret_after(el, tail)
     }
 
-    /// `el`, the text of `content`, kept for `revealSearchMatch` when it
+    /// `el`, the text of `content`, kept for `revealRange` when it
     /// holds search matches.
     fn holding_matches<E: Element>(&self, el: E, content: &[Inline]) -> E {
         fn indices(inlines: &[Inline], out: &mut Vec<u32>) {

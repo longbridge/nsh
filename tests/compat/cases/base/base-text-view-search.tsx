@@ -1,7 +1,7 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `TextView`'s
 // search matches, as the app passes them: ranges of its plain text
 // (`TextView.plainText`, UTF-16) and the current one, and the ref's
-// `revealSearchMatch`, with and without an index, called without a throw.
+// `revealRange`, on a match and on text outside one, called without a throw.
 // The matches' backgrounds and the scroll are drawn and done natively,
 // which this platform does not show: `nsh-base`'s tests and the gallery's
 // check them (as `core-reveal` checks only the call).
@@ -30,9 +30,9 @@ function App() {
       <View
         testID="reveal"
         onPress={() => {
-          view?.revealSearchMatch();
-          view?.revealSearchMatch(0);
-          called.set("revealSearchMatch");
+          view?.revealRange({ start: at, end: at + "needle".length });
+          view?.revealRange({ start: 0, end: 0 });
+          called.set("revealRange");
         }}
         style={{ height: 20 }}
       />

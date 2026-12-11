@@ -512,10 +512,10 @@ function Find() {
     const n = matches().length;
     if (!n) return;
     current.set((current() + step + n) % n);
-    view?.revealSearchMatch(current());
+    view?.revealRange(matches()[current()]);
   };
   return (
-    <Card icon="search" title="Find in a reply" subtitle="searchMatches and currentSearchMatch; revealSearchMatch scrolls to it">
+    <Card icon="search" title="Find in a reply" subtitle="searchMatches and currentSearchMatch; revealRange scrolls to it">
       <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
         <Input
           testID="find"

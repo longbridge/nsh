@@ -5937,4 +5937,4 @@ tap id:case-base-text-view-search
 expect Needle at: 1365
 expect Called: none
 tap id:reveal
-expect Called: revealSearchMatch
+expect Called: revealRange

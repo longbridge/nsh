@@ -103,6 +103,24 @@ pub(crate) fn mark(parsed: &Parsed, ranges: &[TextViewRange], current: Option<u3
     }
 }
 
+/// The place of the block of `parsed` that UTF-16 offset `at` of its plain
+/// text falls in (a blank line between blocks, the one after it), the
+/// last block past the end, none in an empty document.
+pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
+    let mut cursor = 0;
+    for (i, block) in parsed.blocks.iter().enumerate() {
+        // As `Document::plain_text`: a blank line after any text.
+        if cursor > 0 {
+            cursor += 2;
+        }
+        cursor += units(&block.plain_text());
+        if at < cursor {
+            return Some(i);
+        }
+    }
+    parsed.blocks.len().checked_sub(1)
+}
+
 /// The length of `text` in UTF-16 code units.
 fn units(text: &str) -> u32 {
     text.encode_utf16().count() as u32
@@ -394,6 +412,19 @@ mod tests {
             matches(&marked),
             [(0, false, "hello".into()), (1, true, " wo".into())]
         );
+    }
+
+    #[test]
+    fn block_at_finds_the_block_an_offset_falls_in() {
+        let doc = parsed("first\n\nsecond\n\nthird");
+        // "first\n\nsecond\n\nthird": blocks at 0..5, 7..13, 15..20.
+        assert_eq!(block_at(&doc, 0), Some(0));
+        assert_eq!(block_at(&doc, 4), Some(0));
+        assert_eq!(block_at(&doc, 6), Some(1));
+        assert_eq!(block_at(&doc, 7), Some(1));
+        assert_eq!(block_at(&doc, 15), Some(2));
+        assert_eq!(block_at(&doc, 99), Some(2));
+        assert_eq!(block_at(&parsed(""), 0), None);
     }
 
     #[test]
