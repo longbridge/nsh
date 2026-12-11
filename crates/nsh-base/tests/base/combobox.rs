@@ -935,13 +935,19 @@ fn RefHarness(props: RefHarnessProps) -> impl IntoElement {
 }
 
 fn start_ref(disabled: bool) -> Headless {
+    start_ref_on(Os::MacOs, Idiom::Desktop, disabled)
+}
+
+/// [`start_ref`] on `os` and `idiom`.
+fn start_ref_on(os: Os, idiom: Idiom, disabled: bool) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<RefHarness>(move || {
             RefHarnessProps { disabled }
         }))
     };
-    config.environment.os = Os::MacOs;
+    config.environment.os = os;
+    config.environment.idiom = idiom;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Events:").unwrap();
     app
@@ -982,4 +988,22 @@ fn focused(app: &Headless, input: NodeId) -> bool {
         .commands()
         .iter()
         .any(|(id, c)| *id == input && *c == Command::Focus)
+}
+
+#[test]
+fn focusing_the_ref_on_a_phone_leaves_the_list_closed_and_a_tap_opens_it() {
+    let mut app = start_ref_on(Os::Ios, Idiom::Phone, false);
+    let input = app.screen().id("role:combobox[Tags]").unwrap();
+    app.clear_commands();
+    app.press("text:Focus").unwrap();
+    app.settle();
+    assert!(focused(&app, input));
+    // The app's focus is no tap: the list stays closed, nothing reported.
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(app.shows("Events:"), "{:?}", app.screen().texts());
+    // The user's tap on the focused input still opens it.
+    app.press("role:combobox[Tags]").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("text:Events: open:true").unwrap();
 }

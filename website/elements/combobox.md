@@ -243,7 +243,8 @@ They come in this order: `onChange` for a choice, or `onCancel` for a close with
 
 | Method | Rust | Description |
 |---|---|---|
-| `focus()` | `focus()` (`ComboboxApi`) | Takes the keyboard focus into the input and shows the software keyboard, as a press on an `Input` does; the list stays as it is. A disabled combobox stays unfocused. |
+| `focus()` | `focus()` (`ComboboxApi`) | Takes the keyboard focus into the input and shows the software keyboard, as a press on an `Input` does. The list stays as it is, on touch screens too, where a tap that focuses the input opens it. A disabled combobox stays unfocused. |
+| `node` | `node()` (`ComponentRef`) | The combobox's host view, the `ViewRef` its `ref` gave before it had methods. |
 
 ## Parts
 
