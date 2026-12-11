@@ -880,6 +880,12 @@ which the Store reserves. The Store signs what it publishes, so submit the unsig
 packages: `--sign <cert.pfx>` signs it with `signtool` on Windows or `osslsigncode` (2.6 or newer) elsewhere, its
 password in `NSH_WINDOWS_CERT_PASSWORD`; the certificate's subject must equal `windows.publisher`.
 
+The manifest declares the app's URL schemes (`"schemes"`, [UrlScheme](../modules/nsh.md#urlscheme)) and file types
+(`"fileTypes"`, [Opening files](../modules/nsh-desktop.md#opening-files)), so links and files open the installed
+package as they open the app installed from the `.zip` or the installer. A scheme in an MSIX has 2 to 39 characters.
+A file type extension is declared once, by the first type that lists it, and only with one part (`tgz`, not
+`tar.gz`); `nsh package` warns about the extensions it leaves out.
+
 ### Sign and distribute
 
 `nsh package --target windows` writes everything a Windows release needs for direct download: the app's directory, a

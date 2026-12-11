@@ -56,7 +56,7 @@ use nsh_core::{
     Point, Points, ROOT_ID, ScreenAnimation, ScreenConfig, Size, ViewKind,
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, innermost, insets_payload,
-        modal_in_offset, modal_out_offset, pop_offsets, push_offsets,
+        modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
 use nsh_engine::ColorScheme;
@@ -460,6 +460,32 @@ fn hide(widget: &impl IsA<gtk::Widget>) {
     }
 }
 
+/// Tells the page a [`Motion::Push`] or [`Motion::Pop`] moves that its
+/// transition started or ended (`kind`), when it listens.
+fn page_event(surface: &Surface, motion: &Motion, kind: EventKind) {
+    let (page, closing) = match motion {
+        Motion::Push { entering, .. } => (entering, false),
+        Motion::Pop {
+            leaving: Leaving::View(v),
+            ..
+        } => (v, true),
+        _ => return,
+    };
+    if page.state().events.contains(kind) {
+        surface.event(page.id(), kind, transition_payload(closing));
+    }
+}
+
+/// A page that came or went at once: its transition starts and ends
+/// together.
+fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
+    for kind in [EventKind::TransitionStart, EventKind::TransitionEnd] {
+        if page.state().events.contains(kind) {
+            surface.event(page.id(), kind, transition_payload(closing));
+        }
+    }
+}
+
 fn set_shift(view: &NshView, shift: (f32, f32)) {
     let changed = std::mem::replace(&mut view.state_mut().shift, shift) != shift;
     if changed {
@@ -708,6 +734,7 @@ impl Nav {
 
     fn end(&mut self, surface: &Surface, motion: Motion) {
         self.apply(&motion, 1.0);
+        page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
             Motion::Push { stack, .. } => self.settle(stack.id()),
             Motion::Pop {
@@ -779,6 +806,7 @@ impl Nav {
         mut motion: Motion,
         shader: Option<&nsh_core::NavShader>,
     ) {
+        page_event(surface, &motion, EventKind::TransitionStart);
         self.apply(&motion, 0.0);
         if let Some(shader) = shader {
             motion.add_overlay(surface, shader);
@@ -921,6 +949,11 @@ impl Nav {
         // does not (`"none"`: at once).
         let own = Self::screen_motion(surface, animation);
         if own.is_none() && shader.is_none() {
+            // At once: the page still hears it came or went.
+            let page = if pushing { find(new) } else { find(old) };
+            if let Some(page) = page {
+                page_events_at_once(surface, &page, !pushing);
+            }
             return;
         }
         let fade = own.is_some_and(|(_, fade)| fade);
@@ -1013,7 +1046,11 @@ impl Nav {
                 };
                 self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1606,9 +1643,10 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     view.insert_before(&host, None::<&gtk::Widget>);
     nav.order.push(id);
     nav.scope_focus(surface);
-    nav.size_modal(surface, id);
-    // Animated in at the end of the batch, with the options it brings.
+    // Size the widget now, but report only after the batch decides whether
+    // this root belongs to an app window or to an in-window modal.
     nav.presenting.push(id);
+    nav.size_modal(surface, id);
 }
 
 /// Modal `id` is shown in a window of its own (`Window.open`) instead:
@@ -1925,6 +1963,25 @@ mod tests {
     fn close_modal_by_remove(surface: &Rc<Surface>, id: NodeId) {
         apply(surface, &[MountItem::Remove { id }]);
         end_batch(surface);
+    }
+
+    #[test]
+    fn a_new_modal_reports_its_host_size_only_at_batch_end() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            surface.root.state_mut().frame = frame(0.0, 0.0, 390.0, 844.0);
+            let modal = NshView::new(41, ViewKind::Modal);
+            present(&surface, &modal);
+            assert_eq!(
+                surface.nav.borrow().modals[&41].reported,
+                Reported::default()
+            );
+            end_batch(&surface);
+            assert_ne!(
+                surface.nav.borrow().modals[&41].reported,
+                Reported::default()
+            );
+        });
     }
 
     #[test]

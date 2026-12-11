@@ -74,6 +74,11 @@ const FOCUSED = 4;
 /** `KeyboardEvent.key`s of modifiers: pressed alone, they leave the input
  * modality as it is (`inputWith`). */
 const MODALITY_KEYS_SKIPPED = new Set(["Shift", "Control", "Alt", "AltGraph", "Meta", "CapsLock", "Fn", "Hyper", "Super", "OS"]);
+/** Whether keydown `e` is a shortcut, held with Command, Control or Alt
+ * and not typing AltGr's character (`Modifiers::holds_shortcut`): as
+ * browsers decide `:focus-visible`, it leaves the input modality as it is. */
+const modalityShortcut = (e) =>
+  (e.metaKey || e.ctrlKey || e.altKey) && !e.getModifierState?.("AltGraph");
 const PRESS_EVENTS = ["onPress", "onLongPress", "onPressIn", "onPressOut"];
 /** A view listening to one of these receives files dragged in from the system. */
 const FILE_DROP_EVENTS = ["onFileDrop", "onFileDragEnter", "onFileDragLeave"];
@@ -433,6 +438,7 @@ img.nsh-fill { pointer-events: none; }
 .nsh-scroll.nsh-zoom.nsh-zoom { touch-action: none; }
 .nsh-snap-x { scroll-snap-type: x mandatory; }
 .nsh-snap-y { scroll-snap-type: y mandatory; }
+.nsh-scroll-animating { scroll-snap-type: none; }
 .nsh-snap { position: absolute; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; scroll-snap-align: start; }
 .nsh-snap-stop { scroll-snap-stop: always; }
 .nsh-offscreen { position: fixed; left: -9999px; top: 0; opacity: 0; }
@@ -781,6 +787,16 @@ function setFieldSelection(field, start, end) {
  * layout types no ASCII there, the US layout's character of the same key
  * (shortcuts work on any layout, as menus' do).
  */
+/** Whether a focused `Input` field lets key `e` go on to its ancestors'
+ * raw key listeners and capture rules: a function key (F1 to F24), or Tab
+ * without Control, Option or Command on a single-line field. Never while an
+ * input method composes. */
+function fieldPassesKey(field, e) {
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) return true;
+  return e.key === "Tab" && field.tagName === "INPUT" && !e.ctrlKey && !e.altKey && !e.metaKey;
+}
+
 function keyCode(e) {
   // Some IME and webview key events carry no `key`; fall back to `code`.
   const k = typeof e.key === "string" ? e.key : "";
@@ -2743,7 +2759,8 @@ class Player {
    * first: a side module, or an export of a module published whole.
    */
   async loadData(name) {
-    // A part of nsh/base a Rust app made a component of by name, the
+    // A part of nsh/base or of the app's own UI sets (`ui_set:<set>__<part>`)
+    // a Rust app made a component of by name, the
     // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
@@ -2751,7 +2768,7 @@ class Player {
     // nothing, and the next one asks again; the fonts that waited are
     // refused, unless a font asked for the decoder again meanwhile (they
     // then wait for that load).
-    const lazy = /^(part|feature):(.+)$/.exec(name);
+    const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
       const after = () => this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));
@@ -3450,6 +3467,7 @@ class Player {
       // its place among them in the DOM.
       const kids = [];
       for (const child of host.children) {
+        if (child._pinned) continue;
         const f = (child._list ? child.firstElementChild : child)?._frame;
         if (!f || (child._id === undefined && !child._list)) continue;
         const at = kids.length;
@@ -4922,6 +4940,12 @@ class Player {
 
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
+    for (const el of this.views?.values() ?? []) {
+      if (!el._horizontal) continue;
+      for (const cell of el._tracks?.values() ?? []) {
+        if (cell._track?._pinned) this.placeTrack(cell);
+      }
+    }
   }
 
   // The app's appearance (`setColorScheme`): 0 the system's, 1 light, 2 dark.
@@ -4942,21 +4966,23 @@ class Player {
   /**
    * `src`, `objectFit`, `placeholder` (shown until the image loads,
    * then faded out over `fadeDuration`), `blurRadius` (a CSS blur) and
-   * `objectPosition` (CSS's, empty for the center).
+   * `objectPosition` (CSS's, empty for the center) and `imageRendering:
+   * "pixelated"` (`pixelated`, sharp squares when enlarged).
    * Any URL the browser loads works: `asset:/` and http(s); `data:` URIs and
    * `blob:` URLs arrive as bytes (`image_bytes`) and show from browser URLs
    * (`inlineUrl`).
    */
-  op_img([, id, uri, mode, placeholder, blur, fade, position, color]) {
+  op_img([, id, uri, mode, placeholder, blur, fade, position, color, pixelated]) {
     const el = this.view(id);
     if (!el?._img) return;
     const img = el._img;
     el._fit = mode;
     el._position = position || "";
+    el._pixelated = !!pixelated;
     // The image's and the placeholder's classes (`nsh-hidden` is their state).
     el._imgClass = `nsh-fill nsh-fit-${mode}${blur > 0 ? ` ${cssClass(`filter:blur(${blur}px);`)}` : ""}${
       position ? ` ${cssClass(`object-position:${position};`)}` : ""
-    }`;
+    }${pixelated ? ` ${cssClass("image-rendering:pixelated;")}` : ""}`;
     img.className = el._imgClass + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
     el._fade = fade;
     const ph = placeholder ? this.asset(placeholder) : "";
@@ -4987,7 +5013,7 @@ class Player {
         colored.then(() => {
           if (el._srcKey !== key || !el._img) return;
           el._srcKey = null;
-          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color]);
+          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color, pixelated]);
         });
         if (el._src) return;
         src = "";
@@ -5082,8 +5108,9 @@ class Player {
       const size =
         fit === "fill" ? "100% 100%" : fit === "scale-down" ? "contain" : fit === "none" ? "auto" : fit || "cover";
       const mask = `url(${JSON.stringify(el._src)}) ${el._position || "center"} / ${size} no-repeat`;
-      // Over the view's own background.
-      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};`, 3));
+      // Over the view's own background. `image-rendering` applies to the mask too (CSS Images 3).
+      const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
+      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
     } else {
       el._img.classList.toggle("nsh-hidden", !!el._failed);
       swapClass(el, "_tintClass", null);
@@ -5529,6 +5556,120 @@ class Player {
     }
   }
 
+  /**
+   * Paints, once for several views, the backdrops due this frame
+   * (`stale & 2`): the surface is painted once over the union of their
+   * boxes and each picture is copied out of it when painting reaches its
+   * view (`paintTree` with a map of stops), the pixels painting up to that
+   * view gives there. Views close to each other share one painting
+   * (`backdropSets`); the others paint their own in `paintInputs`.
+   */
+  shareBackdrops() {
+    const ratio = devicePixelRatio || 1;
+    const due = [];
+    const others = [];
+    for (const el of this.shaderViews) {
+      const s = el._shader;
+      if (!s || !el.isConnected || !el._shaderVisible || s.nav || s.failed || s.layer.role >= 3) continue;
+      const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
+      if (!(s.dirty || runs || s.stale)) continue;
+      const box = this.shaderBox(el);
+      if (!box || !this.shaderDraws(s.layer, el)) continue;
+      if (s.stale & 2) due.push({ el, box });
+      else others.push({ el, box });
+    }
+    if (due.length < 2) return;
+    const drawn = [...due, ...others];
+    for (const d of drawn) {
+      const [w, h, m] = d.box;
+      const r = d.el.getBoundingClientRect();
+      d.x = r.left - m;
+      d.y = r.top - m;
+      d.right = r.right + m;
+      d.bottom = r.bottom + m;
+      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+    }
+    const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    if (apart.length < 2) return;
+    for (const set of this.backdropSets(apart, ratio)) {
+      const { x, y, w, h, at } = set;
+      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+      const cx = c.getContext("2d");
+      const limit = 4 * w * h;
+      if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        cx.clearRect(0, 0, w, h);
+      } else {
+        const gw = Math.max(c.width || 0, w);
+        const gh = Math.max(c.height || 0, h);
+        c.width = gw * gh <= limit ? gw : w;
+        c.height = gw * gh <= limit ? gh : h;
+      }
+      cx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      const stops = new Map();
+      for (const [d, [ox, oy]] of at) {
+        const snap = () => {
+          const picture = this.pictureCanvas(d.el, 1, d.box);
+          picture.cx.setTransform(1, 0, 0, 1, 0, 0);
+          picture.cx.drawImage(c, ox, oy, d.pw, d.ph, 0, 0, d.pw, d.ph);
+        };
+        stops.set(d.el, snap);
+        d.el._shader.stale &= ~2;
+      }
+      // The surface up to each view, as it shows without a screen effect.
+      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      // Views painting never reached (in a subtree that does not show) have
+      // the whole surface, as painting up to them gives.
+      for (const snap of stops.values()) snap();
+    }
+  }
+
+  /**
+   * The sets of backdrops (`shareBackdrops`) one painting can serve: each
+   * starts on a whole pixel of their union, which covers at most twice
+   * their pixels (painting costs about as much as the pixels it covers, so
+   * views far apart paint their own). Greedy, in order; only sets of two or
+   * more, each with its union in points and pixels and where each picture
+   * starts in it.
+   */
+  backdropSets(due, ratio) {
+    const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
+    const sets = [];
+    for (const d of due) {
+      const px = d.pw * d.ph;
+      let joined = false;
+      for (const set of sets) {
+        const dx = (d.x - set.x) * ratio;
+        const dy = (d.y - set.y) * ratio;
+        if (!whole(dx) || !whole(dy)) continue;
+        const nx = dx < 0 ? d.x : set.x;
+        const nw = dx < 0 ? Math.max(set.w + Math.round(-dx), d.pw) : Math.max(set.w, Math.round(dx) + d.pw);
+        const ny = dy < 0 ? d.y : set.y;
+        const nh = dy < 0 ? Math.max(set.h + Math.round(-dy), d.ph) : Math.max(set.h, Math.round(dy) + d.ph);
+        const nown = set.own + px;
+        if (nw * nh > 2 * nown) continue;
+        set.x = nx;
+        set.y = ny;
+        set.w = nw;
+        set.h = nh;
+        set.own = nown;
+        set.members.push(d);
+        joined = true;
+        break;
+      }
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
+    }
+    const out = [];
+    for (const set of sets) {
+      if (set.members.length < 2) continue;
+      const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+    }
+    return out;
+  }
+
   /** Paints the pictures a view's shader reads that changed: its children (content, or a running transition's `to`) and what is behind it. */
   paintInputs(el) {
     const s = el._shader;
@@ -5558,11 +5699,22 @@ class Player {
    * backgrounds, rounded corners, uniform borders, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
    * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out.
+   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
+   * each is called where painting would stop at its element, which leaves
+   * the map; painting stops once the map is empty.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+    const stops = stop instanceof Map ? stop : null;
     for (const child of node.children) {
-      if (child === stop) return true;
+      if (stops) {
+        const snap = stops.get(child);
+        if (snap) {
+          snap();
+          stops.delete(child);
+          if (stops.size === 0) return true;
+        }
+      } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
       const stamp = Math.max(touched, child._touched ?? 0);
@@ -5570,7 +5722,15 @@ class Player {
       if (!cs.shown) continue;
       const alpha = opacity * cs.opacity;
       if (alpha <= 0 || cs.hidden) {
-        if (stop && child.contains(stop)) return true;
+        if (stops) {
+          for (const [el, snap] of stops) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+          if (stops.size === 0) return true;
+        } else if (stop && child.contains(stop)) return true;
         continue;
       }
       // Boxes come from the layout the first one reads (painting writes
@@ -5706,6 +5866,7 @@ class Player {
       else this.shaderLost();
     }
     let again = false;
+    let shared = false;
     const now = performance.now();
     for (const el of [...this.shaderViews]) {
       const s = el._shader;
@@ -5725,6 +5886,10 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      if (!shared) {
+        shared = true;
+        this.shareBackdrops();
+      }
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
       if (s.failed || !this.shaderDraws(s.layer, el)) continue;
@@ -6282,12 +6447,13 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     const tracks = (el._tracks ??= new Map());
-    const ranges = new Map(cells.map(([cellId, start, end]) => [cellId, [start, end]]));
+    const ranges = new Map(cells.map(([cellId, start, end, pinned]) => [cellId, [start, end, !!pinned]]));
     el.classList.toggle("nsh-sticky", ranges.size > 0);
     // Cells no longer sticky go back to their frames: a recycled cell
     // shows another item now. Removed ones take their tracks along.
     for (const [cellId, cell] of tracks) {
-      if (ranges.has(cellId) && this.view(cellId) === cell) continue;
+      const range = ranges.get(cellId);
+      if (range && this.view(cellId) === cell && !!cell._track?._pinned === range[2]) continue;
       tracks.delete(cellId);
       this.unstick(cell);
     }
@@ -6302,17 +6468,37 @@ class Player {
         const track = document.createElement("div");
         track.className = "nsh-track";
         track._list = el;
-        // Where the list's cells are: in it, or in its content layer; the
-        // cells of a list in the scroll view's viewport are in that list,
-        // which keeps their z-index to itself.
-        const own = el._layer ?? el;
-        const host = cell.parentNode ?? own;
-        track._page = host !== own;
-        if (track._page) host.classList.add("nsh-sticky");
-        host.insertBefore(track, cell.parentNode === host ? cell : null);
-        track.append(cell);
+        if (range[2]) {
+          // A built-in bar pins to the viewport in both axes: outside the
+          // pull/zoom layer, with a zero-size sticky anchor whose box adds
+          // no scrollable breadth of its own.
+          track._pinned = true;
+          track.style.zIndex = "6";
+          const anchor = document.createElement("div");
+          anchor.style.position = "sticky";
+          anchor.style.left = "0";
+          anchor.style.top = "0";
+          anchor.style.width = "0px";
+          anchor.style.height = "0px";
+          anchor.style.marginRight = "auto";
+          track.append(anchor);
+          anchor.append(cell);
+          track._anchor = anchor;
+          const before = el._borderOver && el._border?.parentNode === el ? el._border : null;
+          el.insertBefore(track, before);
+        } else {
+          // Where the list's cells are: in it, or in its content layer; the
+          // cells of a list in the scroll view's viewport are in that list,
+          // which keeps their z-index to itself.
+          const own = el._layer ?? el;
+          const host = cell.parentNode ?? own;
+          track._page = host !== own;
+          if (track._page) host.classList.add("nsh-sticky");
+          host.insertBefore(track, cell.parentNode === host ? cell : null);
+          track.append(cell);
+        }
         cell._track = track;
-        this.readingChanged(host);
+        this.readingChanged(track.parentNode);
         tracks.set(cellId, cell);
       }
       cell._range = range;
@@ -6328,8 +6514,23 @@ class Player {
     const track = cell._track;
     cell._track = null;
     cell._range = null;
-    if (cell.parentNode === track) track.replaceWith(cell);
-    else track.remove();
+    if (track._pinned) {
+      if (cell.parentNode === track._anchor) {
+        const layer = track._list?._layer;
+        if (layer) {
+          track.remove();
+          layer.append(cell);
+        } else {
+          track.replaceWith(cell);
+        }
+      } else {
+        track.remove();
+      }
+    } else if (cell.parentNode === track) {
+      track.replaceWith(cell);
+    } else {
+      track.remove();
+    }
     this.placeFrame(cell);
     this.readingChanged(cell.parentNode);
   }
@@ -6356,6 +6557,26 @@ class Player {
     const list = cell._track._list;
     const horizontal = !!list._horizontal;
     const [at, size] = horizontal ? [f[0], f[2]] : [f[1], f[3]];
+    if (cell._track._pinned) {
+      const track = cell._track;
+      const t = track.style;
+      const content = list._content?.[horizontal ? 0 : 1] ?? 0;
+      const rtl = horizontal && (list.dir === "rtl" || this.root?.dir === "rtl");
+      const view = list._frame?.[2] ?? list.clientWidth ?? 0;
+      const minX = rtl ? Math.min(0, view - content) : -4096;
+      t.left = horizontal ? `${minX}px` : "0px";
+      t.top = horizontal ? "0px" : "-4096px";
+      t.width = horizontal ? `${rtl ? view - minX + 4096 : content + 4096}px` : "0px";
+      t.height = horizontal ? "0px" : `${content + 4096}px`;
+      const s = cell.style;
+      s.left = `${f[0]}px`;
+      s.top = `${f[1]}px`;
+      s.right = "auto";
+      s.bottom = "auto";
+      s.width = `${f[2]}px`;
+      s.height = `${f[3]}px`;
+      return;
+    }
     // The last one's range ends past the content: it travels to its end
     // (not at all before the list's content size arrives). A page list's
     // ranges end within it, and are in the scroll view's content, where
@@ -6602,7 +6823,10 @@ class Player {
     const layer = document.createElement("div");
     layer.className = "nsh-layer";
     // Its views, and the tracks its sticky cells sit in.
-    for (const child of [...el.children]) if (child._id !== undefined || child._list) layer.append(child);
+    for (const child of [...el.children]) {
+      if (child._pinned) continue;
+      if (child._id !== undefined || child._list) layer.append(child);
+    }
     el.insertBefore(layer, el._spacer.nextSibling);
     el._layer = layer;
     el._zoom = 1;
@@ -7848,6 +8072,16 @@ class Player {
   /** Animates a stack's top screen changing from `old` to `top`:
    * pushed (`pushing`) or popped. Calls `done` when the motion ends. */
   moveScreens(old, top, pushing, done) {
+    // The page that comes or goes hears its transition start and end.
+    const page = pushing ? top : old;
+    const tell = (name) => {
+      if (page?._events?.has(name)) this.event(page._id, name, { closing: !pushing });
+    };
+    tell("onTransitionStart");
+    const ended = () => {
+      tell("onTransitionEnd");
+      done?.();
+    };
     // Through the page's `transitionShader`: the page below is its lower
     // side, the page above its upper one.
     const upper = pushing ? top : old;
@@ -7859,13 +8093,13 @@ class Player {
     if (old) old._browserMoved = null;
     if (upper?._navShader && stack && !moved) {
       if (!pushing) old.style.pointerEvents = "none";
-      if (this.shaderNav(stack, upper, upper._navShader, !pushing, done)) return;
+      if (this.shaderNav(stack, upper, upper._navShader, !pushing, ended)) return;
     }
     const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
       // At once: the screen that leaves shows no more.
       if (!pushing && old) old.style.visibility = "hidden";
-      done?.();
+      ended();
       return;
     }
     const options = { duration: motion.duration, easing: EASE_OUT_CUBIC };
@@ -7883,13 +8117,12 @@ class Player {
       old.style.pointerEvents = "none";
       if (!motion.fade && top) top.animate(shift(parallax, 0), options);
     }
-    if (!done) return;
     // Web Animations finish as the page renders, which stops with its
     // frames (a hidden tab): a timer ends the change on time without them.
     let finish = () => {
       finish = null;
       clearTimeout(timer);
-      done();
+      ended();
     };
     const timer = setTimeout(() => finish?.(), motion.duration + LATE_MS);
     a.onfinish = () => finish?.();
@@ -11278,9 +11511,14 @@ class Player {
     // What the user gives input with, told before it acts (the capture
     // phase, ahead of the app's handlers and the browser's focus moves):
     // the core shows the focus by it (`focus-visible:`), as the browser
-    // decides `:focus-visible`. Only a change crosses to the engine.
+    // decides `:focus-visible`. Only a change crosses to the engine. A
+    // modifier alone or a shortcut (`modalityShortcut`) leaves it.
     root.addEventListener("pointerdown", () => this.inputWith(1), true);
-    window.addEventListener("keydown", (e) => MODALITY_KEYS_SKIPPED.has(e.key) || this.inputWith(0), true);
+    window.addEventListener(
+      "keydown",
+      (e) => MODALITY_KEYS_SKIPPED.has(e.key) || modalityShortcut(e) || this.inputWith(0),
+      true,
+    );
     root.addEventListener("pointerdown", (e) => this.pointerDown(e));
     // A responder that blocks native scrolling (`setResponder`, a
     // `TouchClaim`'s `block_native`) keeps its touches: the browser would
@@ -11546,13 +11784,17 @@ class Player {
    * its own keys. With nothing focused (the page's body, or the root),
    * the window's root hears the keys, as `document.body` does: the newest
    * modal's root while one is presented. A system dialog keeps its keys. */
-  keyFocusView() {
+  keyFocusView(e) {
     const focus = document.activeElement;
     if (!focus || focus === document.body || focus === this.root) {
       if (this.dialogs?.length) return null;
       return this.topModal() ?? this.root;
     }
     if (!this.root.contains(focus)) return null;
+    // An `Input`'s field lets the keys it does not use go on to its
+    // ancestors: a function key, or Tab on a single-line field
+    // (`nsh_core::keyboard::input_passes_key`).
+    if (focus.classList?.contains("nsh-field") && e && fieldPassesKey(focus, e)) return this.viewOf(focus);
     if (focus.isContentEditable || focus.closest?.(".nsh-field, [contenteditable], iframe, video")) return null;
     return this.viewOf(focus);
   }
@@ -11643,7 +11885,7 @@ class Player {
     // before the browser's defaults, as the native backends do. The core
     // answers from its own logical tree (an overlay's ancestors included).
     // Native fields, pages and videos keep their own keys.
-    const keyView = this.keyFocusView();
+    const keyView = this.keyFocusView(e);
     if (keyView && this.keyInterest(keyView) && this.rawKey(keyView, true, e, keyCode(e))) {
       e.preventDefault();
       e.stopPropagation();
@@ -11823,7 +12065,7 @@ class Player {
     // the focus now.
     let captured = false;
     if (this.wasm && !e.isComposing && e.keyCode !== 229 && this.takesKeys()) {
-      const keyView = this.keyFocusView();
+      const keyView = this.keyFocusView(e);
       if (keyView && this.keyInterest(keyView)) captured = this.rawKey(keyView, false, e, keyCode(e));
     }
     if (captured) {
@@ -12486,6 +12728,7 @@ class Player {
     if (!a) {
       a = el._smooth = { fromX: 0, fromY: 0, x: 0, y: 0, start: 0, frame: 0, step: null, watch: 0 };
       a.step = (now) => this.stepScroll(el, a, now);
+      el.classList.add("nsh-scroll-animating");
       this.drive(el, 1);
     }
     a.fromX = el.scrollLeft;
@@ -12507,7 +12750,7 @@ class Player {
 
   /** One frame of `el`'s scroll animation (`animateScroll`). */
   stepScroll(el, a, now) {
-    const t = Math.min((now - a.start) / SCROLL_MS, 1);
+    const t = Math.max(0, Math.min((now - a.start) / SCROLL_MS, 1));
     const k = 1 - (1 - t) ** 3;
     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
     el.scrollTop = a.fromY + (a.y - a.fromY) * k;
@@ -12528,6 +12771,7 @@ class Player {
     cancelAnimationFrame(a.frame);
     clearTimeout(a.watch);
     el._smooth = null;
+    el.classList.remove("nsh-scroll-animating");
     this.drive(el, -1);
     if (reached) this.ownEnd(el);
   }

@@ -205,9 +205,16 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
                 .and_then(|root| root.downcast::<gtk::Window>().ok());
             let modifiers =
                 crate::keyboard::modifier_state(keys.current_event().as_ref(), modifiers);
-            let focused = window
-                .as_ref()
-                .and_then(|window| focused_view(&surface, window));
+            let focused = window.as_ref().and_then(|window| {
+                focused_view(&surface, window).or_else(|| {
+                    passing_field(
+                        &surface,
+                        GtkWindowExt::focus(window).as_ref(),
+                        keyval,
+                        modifiers,
+                    )
+                })
+            });
             crate::keyboard::released(
                 &surface,
                 window.as_ref(),
@@ -420,7 +427,9 @@ pub(crate) fn press(
             .downcast_ref::<gdk::KeyEvent>()
             .is_some_and(gdk::KeyEvent::is_modifier)
     });
-    if !modifier {
+    // Nor does a shortcut (held with Control, Alt or Super; AltGr is
+    // Level 3, no Alt).
+    if !modifier && !crate::input::modifiers(modifiers).holds_shortcut() {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
     }
     // A binding a previous press's raw dispatch reported must not leave its
@@ -448,7 +457,9 @@ pub(crate) fn press(
     // No focus at all: the window's root hears the raw keys (a browser's
     // `document.body`), with no default of a focused stop. A native field
     // keeps its keys.
-    let target = match focused_stop(surface, focus.clone()) {
+    let target = match focused_stop(surface, focus.clone())
+        .or_else(|| passing_field(surface, focus.as_ref(), keyval, modifiers))
+    {
         Some(view) => Some((view, false)),
         None => window
             .as_ref()
@@ -474,7 +485,8 @@ pub(crate) fn press(
         return false;
     };
     if !at_root
-        && (!crate::keyboard::listens(surface, &view) || crate::keyboard::native_owns(&view))
+        && (!crate::keyboard::listens(surface, &view)
+            || (crate::keyboard::native_owns(&view) && !field_passes(&view, keyval, modifiers)))
     {
         // A view with no raw keys (or a native input/content that owns its
         // keys) keeps the original path: the app's bindings (GTK's
@@ -581,6 +593,61 @@ fn is_dead_key(keyval: gdk::Key) -> bool {
         use glib::translate::IntoGlib;
         (0xfe50..=0xfe8f).contains(&keyval.into_glib())
     }
+}
+
+/// The `Input` whose field has the focus, when the key is one the field
+/// does not use: its ancestors' listeners hear it and their capture rules
+/// may take it ([`field_passes`]).
+fn passing_field(
+    surface: &Surface,
+    focus: Option<&gtk::Widget>,
+    keyval: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> Option<NshView> {
+    let view = focus?
+        .ancestor(NshView::static_type())
+        .and_downcast::<NshView>()?;
+    (crate::window::holds(surface, &view)
+        && view.state().kind == nsh_core::ViewKind::Input
+        && field_passes(&view, keyval, modifiers))
+    .then_some(view)
+}
+
+/// Whether the input `view` lets the key go on to its ancestors: a function
+/// key, or Tab without Control, Alt or Super on a single-line input, outside
+/// a composition ([`nsh_core::keyboard::input_passes_key`]).
+pub(crate) fn field_passes(view: &NshView, keyval: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    if view.state().kind != nsh_core::ViewKind::Input {
+        return false;
+    }
+    use gdk::ModifierType as M;
+    let key = if is_tab(keyval) {
+        nsh_core::keymap::Key::Tab
+    } else {
+        match keyval
+            .name()
+            .as_deref()
+            .and_then(|n| n.strip_prefix('F')?.parse::<u8>().ok())
+        {
+            Some(n @ 1..=24) => nsh_core::keymap::Key::F(n),
+            _ => return false,
+        }
+    };
+    let stroke = nsh_core::keymap::Keystroke {
+        key,
+        modifiers: nsh_core::keymap::Modifiers {
+            ctrl: modifiers.contains(M::CONTROL_MASK),
+            alt: modifiers.contains(M::ALT_MASK),
+            shift: modifiers.contains(M::SHIFT_MASK) || keyval == gdk::Key::ISO_Left_Tab,
+            cmd: modifiers.contains(M::SUPER_MASK),
+            alt_graph: false,
+        },
+    };
+    nsh_core::keyboard::input_passes_key(
+        Some(&stroke),
+        crate::text_input::multiline(view),
+        crate::text_input::is_composing(view),
+    )
 }
 
 /// Whether `keyval` is a Tab (the app's traversal).

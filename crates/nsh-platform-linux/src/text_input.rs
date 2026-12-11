@@ -1917,6 +1917,14 @@ pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
     String::new()
 }
 
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    view.state()
+        .input
+        .as_ref()
+        .is_some_and(|input| input.config.borrow().multiline)
+}
+
 /// Whether an input method is composing in `view`.
 pub(crate) fn is_composing(view: &NshView) -> bool {
     view.state()

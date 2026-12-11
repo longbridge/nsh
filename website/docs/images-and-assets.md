@@ -244,6 +244,10 @@ image(photo).object_fit(ResizeMode::Cover).object_top().w(px(220.0)).h(px(160.0)
 
 The Tailwind classes are Tailwind's: `object-top`, `object-bottom`, `object-left`, `object-right`, `object-center`, `object-top-left`, `object-top-right`, `object-bottom-left`, `object-bottom-right` and arbitrary values (`object-[25%_75%]`).
 
+### Pixel art
+
+The `imageRendering` style is CSS's `image-rendering`: `"pixelated"` scales an enlarged image's pixels as sharp squares instead of smoothing them, so a 16-pixel sprite drawn at 64 points stays crisp. `"auto"` (the default) smooths. Other CSS values are rejected.
+
 ## Styling images
 
 Images are views: they take corner radii (also per corner), borders, shadows, opacity and transforms. Corners clip the image.

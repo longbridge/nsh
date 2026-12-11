@@ -954,8 +954,8 @@ pub struct MenuAction {
     pub when: When,
     /// What it shows beside its label, the app's own image ([`menu_icon`]).
     pub icon: Option<ImageSource>,
-    /// An SF Symbol name beside its label in iOS header menus; ignored
-    /// elsewhere (including macOS). Prefer this over putting a symbol name
+    /// An SF Symbol name beside its label in iOS header menus and macOS
+    /// menus; ignored elsewhere. Prefer this over putting a symbol name
     /// in [`Self::icon`], which is an image source.
     pub symbol: Option<String>,
     /// Shown as a destructive action on iOS (red); the desktops ignore it.
@@ -995,8 +995,8 @@ pub enum MenuItem {
         /// What it shows beside its label ([`menu_icon`]), but for the
         /// top-level menus of a menu bar, which show their titles alone.
         icon: Option<ImageSource>,
-        /// An SF Symbol name beside its label in iOS header menus; ignored
-        /// elsewhere (including macOS).
+        /// An SF Symbol name beside its label in iOS header menus and macOS
+        /// menus; ignored elsewhere.
         symbol: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between

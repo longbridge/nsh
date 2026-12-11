@@ -265,6 +265,13 @@ impl Testing {
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(scale) = options.font_scale
+            && !(scale.is_finite() && scale > 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): fontScale must be a positive number, got {scale}"
+            )));
+        }
         let (network, mut server) = network_setup(options.network);
         let host_handlers = options
             .host
@@ -286,6 +293,7 @@ impl Testing {
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
+            font_scale: options.font_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -436,6 +444,10 @@ pub struct OpenOptions {
     pub locale_settings: Option<LocaleSettingsOptions>,
     /// The user asked for less motion (false).
     pub reduced_motion: Option<bool>,
+    /// The user's text size relative to the default (`fontScale()`, 1):
+    /// on a desktop the system's text size setting no longer changes the
+    /// test's layout or screenshots.
+    pub font_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -1593,10 +1605,12 @@ impl WaitOptions {
 /// How long a wait lasts when a test gives `ms` milliseconds: a negative
 /// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
 /// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
 fn wait_time(ms: f64) -> Result<Duration, JsError> {
     Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
         .ok()
-        .filter(|time| *time <= LONGEST_WAIT)
+        .filter(|time| !ms.is_nan() && *time <= LONGEST_WAIT)
         .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
@@ -1827,6 +1841,7 @@ pub(crate) struct Launch {
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
+    pub(crate) font_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.

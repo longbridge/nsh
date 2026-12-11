@@ -1008,19 +1008,11 @@ impl ScrollState {
         &'a self,
         value: impl Fn(crate::animation::NodeId) -> f32 + 'a,
     ) -> impl Iterator<Item = (NodeId, Point<Points>)> + 'a {
-        let offset = Points(self.offset() - self.lead());
+        let origin = self.origin();
+        let horizontal = self.horizontal;
         self.sticky.iter().map(move |c| {
             let extra = c.offset.map_or(0.0, &value);
-            let t = sticky_shift(Points(offset.0 + extra), c.start, c.end);
-            let zero = Points(0.0);
-            (
-                c.cell,
-                if self.horizontal {
-                    point(t, zero)
-                } else {
-                    point(zero, t)
-                },
-            )
+            (c.cell, c.shift(origin, horizontal, Points(extra)))
         })
     }
 }
@@ -1615,7 +1607,7 @@ pub fn config(
     mirrored: bool,
 ) {
     let changed = host.scroll_mut(|s, _| {
-        s.horizontal = horizontal;
+        let axis = std::mem::replace(&mut s.horizontal, horizontal) != horizontal;
         // The view shows its indicator only when it asks to, on either
         // axis: a mouse without a horizontal wheel still moves a
         // horizontal view with Shift + wheel, with the vertical wheel
@@ -1626,7 +1618,7 @@ pub fn config(
             s.live.alpha = 0.0;
         }
         let mirrored = mirrored && horizontal;
-        std::mem::replace(&mut s.mirrored, mirrored) != mirrored
+        axis || std::mem::replace(&mut s.mirrored, mirrored) != mirrored
     });
     if changed == Some(true) {
         host.relayout();
@@ -2415,6 +2407,9 @@ pub const KEY_LINE: Points = Points(40.0);
 const KEY_PAGE: f32 = 0.875;
 /// Duration of keyboard scrolls (ms); repeats retarget the running one.
 const KEY_ANIMATION: f64 = 200.0;
+/// How many viewports away Home and End jump rather than animate
+/// ([`key_scroll`]).
+const KEY_JUMP_PAGES: f32 = 3.0;
 
 /// Where a scroll key moves along an axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2507,7 +2502,21 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
     };
     let to = key_target(moved, base, viewport, min, max);
     interrupt(host);
-    animate_along(host, to, KEY_ANIMATION, false, true);
+    // Home and End from far away jump: an animation would fly through
+    // content that is not made yet (culled views, estimated text), blank
+    // for each of its frames. The core makes what shows at the edge in
+    // the batch its report brings (`edge_pin.rs`).
+    let far = matches!(moved, KeyMove::Start | KeyMove::End)
+        && (to - base).abs() > KEY_JUMP_PAGES * viewport;
+    if far {
+        if let Some(to) = host.scroll(|s, _| s.pos().with(s.horizontal, to)) {
+            moved_to(host, to);
+            emit(host, EventKind::ScrollEnd);
+            report(host);
+        }
+    } else {
+        animate_along(host, to, KEY_ANIMATION, false, true);
+    }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
     // as the backends with a key scroll of their own report it.
@@ -2675,12 +2684,14 @@ mod tests {
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: None,
+                ..Default::default()
             },
             crate::StickyCell {
                 cell: 2,
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: Some(7),
+                ..Default::default()
             },
         ];
         // Below a 56 pt header: the second sticks 56 further in.
@@ -2689,6 +2700,36 @@ mod tests {
             .map(|(c, p)| (c, p.y.0))
             .collect();
         assert_eq!(shifts, [(1, 50.0), (2, 106.0)]);
+    }
+
+    #[test]
+    fn pinned_sticky_cells_anchor_the_viewport_in_two_axes() {
+        let mut s = scroll_state((320.0, 2000.0), false);
+        s.x = Points(12.0);
+        s.y = Points(150.0);
+        s.behavior.content_inset = crate::EdgeInsets {
+            left: Points(5.0),
+            top: Points(10.0),
+            ..Default::default()
+        };
+        s.sticky = vec![
+            crate::StickyCell {
+                cell: 1,
+                pinned: true,
+                ..Default::default()
+            },
+            crate::StickyCell {
+                cell: 2,
+                start: Points(100.0),
+                end: Points(300.0),
+                ..Default::default()
+            },
+        ];
+        let shifts: Vec<_> = s.sticky_shifts_with(|_| 0.0).collect();
+        // The bar counters both the offset and the leading content inset;
+        // an ordinary sticky cell still moves only along the scroll axis.
+        assert_eq!(shifts[0], (1, pt(7.0, 140.0)));
+        assert_eq!(shifts[1], (2, pt(0.0, 40.0)));
     }
 
     #[test]
@@ -3556,6 +3597,29 @@ mod tests {
         key_scroll(&host, KeyMove::Points(KEY_LINE), true);
         assert_eq!(host.state.borrow().goal(), 1000.0 - KEY_LINE.0);
         assert_eq!(*host.key_moves.borrow(), [KeyMove::Points(KEY_LINE)]);
+    }
+
+    #[test]
+    fn home_and_end_jump_from_far_and_animate_from_near() {
+        // Far: no frames fly through content not made yet.
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        let (y, phase_idle) = {
+            let s = host.state.borrow();
+            (s.y.0, !matches!(s.live.phase, Phase::Animate { .. }))
+        };
+        assert!(phase_idle);
+        assert!(y > 90_000.0, "{y}");
+        key_scroll(&host, KeyMove::Start, false);
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End, KeyMove::Start]);
+        // Near: it animates as any key scroll.
+        let host = TestHost::new(scroll_state((300.0, 1500.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
     }
 
     #[test]
