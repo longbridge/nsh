@@ -89,6 +89,9 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   `DesktopWindowTarget` in the lower one holds a sprite of the brush per view, under everything NSH draws, clipped to the
   rectangle around its ancestors' clips (so, as with a web view, it can show past an ancestor's rounded corners), rounded
   by its largest corner radius and placed each frame from the view's `Placement`, as a composed component's visual is.
+  An overlay shown in a popup window (`popup.rs`) gets the same blur in the popup's own composition (`draw_popup` collects
+  the placements and `popup_frame` hands them to `backdrops_placed`); a `backdropFilter` there reads the popup's cleared
+  transparent pixels, so it blurs nothing (#5557).
   Views are found by drawing them, so such a window draws every frame whole instead of only what changed, and a view
   inside something drawn offscreen (a filter, a blend mode, a content shadow, a projective transform, a shader effect, a
   transition's picture) gets no blur. When the last backdrop view goes, the sprites go and the tree moves back down. It
