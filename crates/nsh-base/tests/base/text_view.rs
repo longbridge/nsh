@@ -1111,6 +1111,29 @@ mod streaming {
             "each step updates the tail: {medium:?}"
         );
     }
+
+    #[test]
+    fn streaming_list_keeps_settled_items_mounted() {
+        // A list that is the last block: the item being written, and the
+        // one that stops being the last, are made again; the items before
+        // them keep their views however many there are.
+        let snapshots = |items: usize| {
+            let base: String = (0..items)
+                .map(|n| format!("- item `{n}` with *text*\n"))
+                .collect();
+            vec![
+                format!("Intro.\n\n{base}- tail"),
+                format!("Intro.\n\n{base}- tail with more"),
+                format!("Intro.\n\n{base}- tail with more\n- next"),
+                format!("Intro.\n\n{base}- tail with more\n- next item\n  - nested"),
+            ]
+        };
+        // Both exceed the viewport, as in the test above.
+        let short = run_steps(snapshots(60));
+        let long = run_steps(snapshots(200));
+        assert_eq!(short, long);
+        assert!(short.iter().all(|&n| n > 0), "each step updates: {short:?}");
+    }
 }
 
 mod word_fade {
