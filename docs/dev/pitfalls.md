@@ -584,7 +584,8 @@ Things that were found the hard way. Read the section of the area you change bef
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
   the gallery's index ran at about half the frame rate before (#519). Box shadows no longer draw shadow layers on a
-  hardware canvas (next point); text shadows and a `<Canvas>`'s still do.
+  hardware canvas (next point); text shadows and a `<Canvas>`'s other than solid fills' (drawn from cached masks,
+  `CanvasShadows`, `docs/dev/canvas.md`) still do.
 - **Android, box shadows on a hardware canvas**: a shadow layer of the box's path, clipped by that path, is blurred
   and clipped again on every frame a box moves in. Four boxes as large as the screen, each with an outer shadow and a
   1 px inset rim, slid at 32 ms a frame on an emulator (p50; 6 ms without the shadows). `Decor.drawCachedShadow`
@@ -814,7 +815,8 @@ Things that were found the hard way. Read the section of the area you change bef
   - Shadows: a hardware canvas ignores `Paint.setShadowLayer` on shapes (text keeps its shadows) before API 28.
     `Decor` draws box shadows with the same code into a software bitmap of the smallest box with the same corners and
     stretches it in nine slices (`drawShadowSlices`, shared through an 8 MiB LRU); a `<Canvas>` drawing that sets a
-    shadow is replayed into a software bitmap of the view.
+    shadow is replayed into a software bitmap of the view, unless all its shadows are solid fills' drawn from
+    blurred masks (`CanvasShadows`), which a hardware canvas draws as bitmaps.
   Animated images other than GIFs (which play from a `Movie`) show their first frame there (`AnimatedImageDrawable` is
   API 28).
 - **Android 9, GIFs cannot play from an `AnimatedImageDrawable`**: its later frames decode on hwui's `AnimatedImageTh`, and
