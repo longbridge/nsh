@@ -730,10 +730,11 @@ impl<M: TextEngine> Core<M> {
                 if parent.kind == Kind::Scroll && valid(&parent.frame) {
                     let viewport = parent.frame.size;
                     let inset = scroll.behavior.content_inset;
-                    // The range the platforms scroll over: the content and its insets.
+                    // The range the platforms scroll over: the zoomed content and its insets.
                     let range =
                         |content: Option<Points>, viewport: Points, lead: Points, trail: Points| {
-                            let most = content.map_or(f32::INFINITY, |c| (c + trail - viewport).0);
+                            let most = content
+                                .map_or(f32::INFINITY, |c| (c * scroll.zoom + trail - viewport).0);
                             (-lead.0, most.max(-lead.0))
                         };
                     let content = (
