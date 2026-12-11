@@ -96,6 +96,9 @@ pub(crate) struct Shared {
     pub(crate) fonts: RefCell<Vec<String>>,
     /// `requestAnimationFrame` callbacks waiting for the next frame.
     frames: RefCell<Vec<(u32, Persistent<Function<'static>>)>>,
+    /// The callbacks of the frame being run that have not run yet, so that a
+    /// callback of this frame can still cancel a later one.
+    running_frames: RefCell<std::collections::VecDeque<(u32, Persistent<Function<'static>>)>>,
     next_frame_id: std::cell::Cell<u32>,
     /// Measures one line of text for `measureText` (the engine's text
     /// engine).
@@ -336,6 +339,7 @@ impl Host {
         self.evaluations.borrow_mut().clear();
         self.shared.timers.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
+        self.shared.running_frames.borrow_mut().clear();
         if self.cx.is_live() {
             if let Some(sink) = self.coverage.borrow_mut().take() {
                 let _running = self.budget.run(Phase::Load);
@@ -1311,6 +1315,7 @@ impl Host {
             if callbacks.is_empty() {
                 return;
             }
+            *self.shared.running_frames.borrow_mut() = callbacks.into();
             self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
@@ -1321,7 +1326,13 @@ impl Host {
                 // back by how long ago the frame began.
                 let late = nsh_core::time::now().saturating_duration_since(at);
                 let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
-                for (_, callback) in callbacks {
+                // Popped one at a time, with the borrow released before the
+                // call: a callback may cancel the ones after it.
+                loop {
+                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                    else {
+                        break;
+                    };
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
                 }
@@ -2078,6 +2089,7 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
         Function::new(cx.clone(), move |id: Opt<Value<'_>>| {
             if let Some(id) = handle_id(id) {
                 s.frames.borrow_mut().retain(|(i, _)| *i != id);
+                s.running_frames.borrow_mut().retain(|(i, _)| *i != id);
             }
         })?,
     )?;
@@ -3890,6 +3902,27 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
+    }
+
+    /// A frame callback cancels a later callback of the same frame: it does
+    /// not run, as when the cancel comes between frames.
+    #[test]
+    fn a_frame_callback_cancels_a_later_one_of_the_same_frame() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            let later;
+            requestAnimationFrame(() => { log.push("first"); cancelAnimationFrame(later); });
+            later = requestAnimationFrame(() => log.push("cancelled"));
+            requestAnimationFrame(() => log.push("third"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["first,third"]);
     }
 
     #[test]
