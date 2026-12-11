@@ -18,7 +18,7 @@ use crate::{
     geometry::{Corners, Points, Size},
     mount::MountItem,
     ops::{Command, EventKind, EventPayload, NodeId, ResizeMode},
-    platform::{Appearance, ColorScheme, FocusCues, InputModality},
+    platform::{Appearance, ColorScheme, InputModality},
     props::PointerEvents,
     style::{Color, PaintStyle, Style, StylePatch, TextStyle, VerticalAlign, ViewStyle},
     tailwind::{
@@ -646,18 +646,6 @@ impl<M: TextEngine> Core<M> {
         edits || self.keyboard_moves_focus()
     }
 
-    /// Whether the focus moving now is the keyboard's, by the surface's
-    /// last input: unless that was a pointer, so the keyboard's moves
-    /// count (Tab, a group's arrows, a shortcut) and so does a move the
-    /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
-    /// after a key, while a press, a tap or a move after one do not.
-    /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus, unless the platform hides focus until a key is typed
-    /// ([`FocusCues::OnKey`]); when the user asked for focus at all times
-    /// ([`FocusCues::Always`]), every move counts. `focus-visible:` ([`Self::focus_shows`]) follows it; the
-    /// hints the focus shows (`Core::focus_hints`) ask for a key first
-    /// and a platform whose tooltips follow the focus
-    /// ([`Self::focus_shows_hints`]).
     /// Whether the focus the keyboard moves shows the hint of the anchor
     /// it comes to (`Core::focus_by_keyboard`). Not on macOS and iOS:
     /// AppKit's `toolTip` and UIKit's `UIToolTipInteraction` show only
@@ -678,11 +666,23 @@ impl<M: TextEngine> Core<M> {
             )
     }
 
+    /// Whether the focus moving now is the keyboard's, by the surface's
+    /// last input: unless that was a pointer, so the keyboard's moves
+    /// count (Tab, a group's arrows, a shortcut) and so does a move the
+    /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
+    /// after a key, while a press, a tap or a move after one do not.
+    /// Before any input it counts, as a browser's `autofocus` shows its
+    /// focus; on Windows it does not, as Windows keeps the focus rectangles
+    /// of a window hidden until the keyboard is used in it, so an app's first
+    /// focus shows once a key is typed. `focus-visible:`
+    /// ([`Self::focus_shows`]) follows it; the hints the focus shows
+    /// (`Core::focus_hints`) ask for a key first and a platform whose
+    /// tooltips follow the focus ([`Self::focus_shows_hints`]).
     fn keyboard_moves_focus(&self) -> bool {
-        match self.components.environment.focus_cues {
-            FocusCues::Auto => self.modality != Some(InputModality::Pointer),
-            FocusCues::OnKey => self.modality == Some(InputModality::Keyboard),
-            FocusCues::Always => true,
+        if self.components.environment.os == crate::platform::Os::Windows {
+            self.modality == Some(InputModality::Keyboard)
+        } else {
+            self.modality != Some(InputModality::Pointer)
         }
     }
 

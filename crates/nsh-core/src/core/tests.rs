@@ -15748,26 +15748,17 @@ fn focus_shows_before_any_input() {
     assert_eq!(view_style_of(&batch, 2).unwrap().opacity, 0.5);
 }
 
-/// A core whose platform asks for `focus_cues`, with a view `2` that shows
-/// its focus by opacity.
-fn core_with_focus_cues(focus_cues: crate::platform::FocusCues) -> Core<FakeEngine> {
-    let mut c = core();
-    c.set_environment(crate::element::Environment {
-        focus_cues,
-        ..Default::default()
-    });
-    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
-    c.commit();
-    c
-}
-
 #[test]
-fn a_focus_hiding_platform_shows_the_first_focus_once_a_key_is_typed() {
+fn windows_shows_the_first_focus_once_a_key_is_typed() {
     use crate::{
-        platform::{FocusCues, InputModality},
+        platform::{InputModality, Os},
         tailwind::state::FOCUSED,
     };
-    let mut c = core_with_focus_cues(FocusCues::OnKey);
+    // An app's first focus is placed unseen, as Windows hides focus
+    // rectangles until the keyboard is used; a key shows it.
+    let mut c = core_on(Os::Windows);
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
     c.set_states(2, FOCUSED);
     c.commit();
     assert!(!focus_visible(&c, 2));
@@ -15777,12 +15768,39 @@ fn a_focus_hiding_platform_shows_the_first_focus_once_a_key_is_typed() {
 }
 
 #[test]
-fn a_focus_hiding_platform_shows_no_focus_a_press_moved() {
+fn a_windows_focus_before_any_input_shows_no_tooltip() {
     use crate::{
-        platform::{FocusCues, InputModality},
+        platform::{InputModality, Os},
         tailwind::state::FOCUSED,
     };
-    let mut c = core_with_focus_cues(FocusCues::OnKey);
+    let mut c = core_on(Os::Windows);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!tooltip_shown(&c, 2));
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+    assert!(!tooltip_shown(&c, 2));
+}
+
+#[test]
+fn windows_shows_no_focus_a_press_moved() {
+    use crate::{
+        platform::{InputModality, Os},
+        tailwind::state::FOCUSED,
+    };
+    let mut c = core_on(Os::Windows);
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
     c.set_input_modality(InputModality::Pointer);
     c.set_states(2, FOCUSED);
     c.commit();
@@ -15790,16 +15808,25 @@ fn a_focus_hiding_platform_shows_no_focus_a_press_moved() {
 }
 
 #[test]
-fn focus_cues_asked_for_at_all_times_show_every_focus() {
+fn the_other_platforms_show_the_first_focus_before_any_input() {
     use crate::{
-        platform::{FocusCues, InputModality},
+        platform::{InputModality, Os},
         tailwind::state::FOCUSED,
     };
-    let mut c = core_with_focus_cues(FocusCues::Always);
-    c.set_input_modality(InputModality::Pointer);
-    c.set_states(2, FOCUSED);
-    c.commit();
-    assert!(focus_visible(&c, 2));
+    for os in [Os::MacOs, Os::Ios, Os::Android, Os::Linux, Os::Web] {
+        let mut c = core_on(os);
+        views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.commit();
+        assert!(focus_visible(&c, 2), "{os:?}");
+        c.set_input_modality(InputModality::Pointer);
+        c.set_states(2, 0);
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.commit();
+        assert!(!focus_visible(&c, 2), "{os:?}");
+    }
 }
 
 #[test]
@@ -45594,7 +45621,9 @@ fn a_focus_before_any_input_shows_its_ring_but_no_tooltip() {
     // The app's first focus (an `autoFocus` at launch) comes after no
     // input: it shows `focus-visible:`, as a browser's `autofocus` does,
     // but no hint, as WinUI shows none for a focus the user did not move.
-    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+    // Windows keeps the ring hidden until a key is typed
+    // (`windows_shows_the_first_focus_once_a_key_is_typed`).
+    for os in [crate::platform::Os::Linux] {
         let mut c = core_on(os);
         add(
             &mut c,

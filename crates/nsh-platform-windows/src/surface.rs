@@ -442,6 +442,9 @@ pub(crate) struct Surface {
     /// The buffer a see-through window's frame collects its backdrops'
     /// placements in, kept between frames ([`Surface::keep_backdrops`]).
     backdrop_places: RefCell<Vec<crate::compose::Placement>>,
+    /// Whether "Underline access keys" was on when the settings were last
+    /// read ([`Surface::keyboard_cues_read`]).
+    keyboard_cues: Cell<bool>,
     /// Where `asset:/` image URIs resolve ([`crate::image::set_asset_base`]).
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
@@ -562,6 +565,7 @@ impl Surface {
             shader_retry: Cell::new(false),
             backdrop_readers: RefCell::default(),
             backdrop_places: RefCell::default(),
+            keyboard_cues: Cell::new(false),
             asset_base: RefCell::new(None),
             audio: Default::default(),
             image_cache: RefCell::new(None),
@@ -728,6 +732,17 @@ impl Surface {
     /// Its key ([`Surface::by_key`]).
     pub(crate) fn key(&self) -> u64 {
         self.key
+    }
+
+    /// Takes "Underline access keys" as the settings read it. Windows then
+    /// draws focus rectangles at all times, which the core only does after
+    /// keyboard input (it hides them until a key is typed, as Windows does
+    /// otherwise): turning it on is reported as that input, and shows a focus
+    /// already placed.
+    pub(crate) fn keyboard_cues_read(&self, on: bool) {
+        if self.keyboard_cues.replace(on) != on && on {
+            self.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
+        }
     }
 
     /// The empty buffer for the next see-through frame's backdrop
@@ -936,6 +951,11 @@ impl Surface {
                 }
                 *self.control.borrow_mut() = Some(engine.control());
                 *self.engine.borrow_mut() = Some(engine);
+                if self.keyboard_cues.get() {
+                    self.control(|c| {
+                        c.set_input_modality(nsh_core::platform::InputModality::Keyboard)
+                    });
+                }
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
         }
