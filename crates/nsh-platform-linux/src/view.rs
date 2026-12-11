@@ -1898,7 +1898,7 @@ mod tests {
 }
 
 /// How many blank widgets [`warm_spares`] keeps ready.
-const SPARE_TARGET: usize = 1024;
+const SPARE_TARGET: usize = 256;
 /// How long one idle pass of [`warm_spares`] may make widgets for.
 const SPARE_SLICE: std::time::Duration = std::time::Duration::from_micros(500);
 
