@@ -3006,6 +3006,23 @@ test("the raw key event carries the time the browser saw the key", () => {
   }
 });
 
+test("the raw key event carries AltGraph in the modifier bits it hands the engine", () => {
+  const { player, calls } = keyPlayer();
+  keyFocus(player, []);
+  try {
+    const altGraph = { getModifierState: (m) => m === "AltGraph" };
+    // AltGr is Ctrl and Alt with AltGraph (bits 1, 2 and 16).
+    player.keyDown(keyEvent({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, ...altGraph, preventDefault() {}, stopPropagation() {} }));
+    player.keyUp(keyEvent({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, ...altGraph, preventDefault() {}, stopPropagation() {} }));
+    // A plain Alt, and an event without `getModifierState`, leave it out.
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", altKey: true, getModifierState: () => false, preventDefault() {}, stopPropagation() {} }));
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", shiftKey: true, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(calls.map((c) => c.modifiers), [1 | 2 | 16, 1 | 2 | 16, 2, 4]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("the raw key event reports the browser's own key and code, empty when it names none", () => {
   const { player, calls } = keyPlayer();
   keyFocus(player, []);
