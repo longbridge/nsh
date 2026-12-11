@@ -288,11 +288,11 @@ of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the
 name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
 stays in the main module, which has that code anyway, and registers before the start (`prune::made_by_type`; `-v`
 lists apart a part whose gate reaches no component's `make`, which it keeps too). It leaves out the gates the app never needs
-before it is split (`prune::unused_gates`), rather than publishing side modules no page loads: when no code
-reachable from its other exports makes a component by name (`ComponentElement::by_name`, found by the symbol
-`nsh_core::element::__private::BY_NAME_MARKER` names: the stand-in `make` of such an element, kept by a test in
-`nsh-core`), the `nsh_part_*` gates go with the code only they reach; when one does, every gate
-stays, as a part is loaded when its first component is made. The `nsh_feature_shader` gate (naga's GLSL ES
+before it is split (`prune::unused_gates`), rather than publishing side modules no page loads: a part's gate
+(`nsh_part_*`, or a part of the app's own sets) stays only when code reachable from the other exports makes one of
+the components it registers by name (`ComponentElement::by_name`, told apart per component through
+`nsh_core::element::__private::TYPE_ID_MARKER`, kept by a test in `nsh-core`); the others go with the code only
+they reach, so making one component by name does not keep every part. The `nsh_feature_shader` gate (naga's GLSL ES
 back end) goes the same way when no code reachable from the other exports (and the part gates that stay) makes a shader view
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
@@ -363,7 +363,7 @@ counterpart of a TSX app's `import()`: the boundary is a component of the app's 
 the components it makes by type. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
-main module.
+main module, the smallest of them, so a large part never moves there for its place in the order.
 
 ### Historical QuickJS package sizes
 
