@@ -787,6 +787,10 @@ pub struct ImageOptions {
     /// `objectPosition`: where the image sits in its box once the resize
     /// mode has sized it ([`crate::ResizeMode::fit`]).
     pub position: crate::style::ObjectPosition,
+    /// `imageRendering`: how its pixels are scaled to the size it is drawn
+    /// at (smoothly, or as sharp squares).
+    #[doc(hidden)]
+    pub rendering: crate::style::ImageRendering,
     /// The color an SVG source's `currentColor` paints with: the element's
     /// text color, for an `svg()` the platform draws as an image (the web
     /// runtime); `None` for an image, whose `currentColor` stays the SVG's.

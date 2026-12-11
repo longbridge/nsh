@@ -1612,6 +1612,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .str(&object_position(options.position))
                 // `svg()`'s text color, for its `currentColor`.
                 .opt_str(options.current_color.map(css_color).as_deref())
+                // `imageRendering: "pixelated"`.
+                .bool(options.rendering.is_pixelated())
                 .end();
         }
         MountItem::ScrollConfig {

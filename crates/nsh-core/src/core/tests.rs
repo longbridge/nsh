@@ -2874,6 +2874,43 @@ fn object_position_reaches_the_image_item_only() {
 }
 
 #[test]
+fn image_rendering_reaches_the_image_item_only() {
+    let mut c = core();
+    let mut ops = image_ops(2, asset("asset:/a.png", &[]), None);
+    ops.push(style_op(
+        2,
+        &[("imageRendering", StyleValue::Str("pixelated"))],
+    ));
+    apply(&mut c, ops);
+    let options = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Image { id: 2, options, .. } => Some(options.clone()),
+            _ => None,
+        })
+    };
+    let first = options(&c.commit().unwrap()).expect("an image item");
+    assert!(first.rendering.is_pixelated());
+    // A change of rendering sends the image again, and no view style.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("imageRendering", StyleValue::Str("auto"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        options(&batch).map(|o| o.rendering),
+        Some(crate::ImageRendering::Auto)
+    );
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "{:?}",
+        batch.items
+    );
+}
+
+#[test]
 fn object_fit_is_a_style_classes_and_styles_share() {
     let mut c = core();
     let mut ops = image_ops(2, asset("asset:/a.png", &[]), None);

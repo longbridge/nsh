@@ -3635,6 +3635,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// How an image's pixels are scaled (CSS's `image-rendering`):
+    /// [`crate::ImageRendering::Pixelated`] keeps them sharp squares when
+    /// enlarged (pixel art, sprite sheets).
+    fn image_rendering(mut self, rendering: crate::ImageRendering) -> Self {
+        self.style().value(
+            StyleKey::ImageRendering,
+            PropertyValue::Bool(rendering.is_pixelated()),
+        );
+        self
+    }
+
     /// Where an image sits in its box once its resize mode has sized it
     /// (CSS's `object-position`; the center by default): a covering image
     /// is cropped around it.

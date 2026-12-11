@@ -294,6 +294,8 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.float(value);
                 }
                 e.int(transient_flags);
+                // `imageRendering: "pixelated"`.
+                e.bool(options.rendering.is_pixelated());
             }
             MountItem::ScrollConfig {
                 id,

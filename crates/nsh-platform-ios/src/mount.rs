@@ -3784,7 +3784,8 @@ impl Mounter {
             _ => 2,
         };
         let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
-        s.decor.set_fit(resize_mode, options.position);
+        s.decor
+            .set_fit(resize_mode, options.position, options.rendering);
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
         let same_look = s.image_options.placeholder == options.placeholder
