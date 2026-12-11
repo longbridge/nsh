@@ -439,6 +439,9 @@ pub(crate) struct Surface {
     /// per-root queries prune dead readers without depending on `NodeId` reuse
     /// ([`crate::shader::backdrop_areas_in`]).
     pub(crate) backdrop_readers: RefCell<Vec<WeakView>>,
+    /// The buffer a see-through window's frame collects its backdrops'
+    /// placements in, kept between frames ([`Surface::keep_backdrops`]).
+    backdrop_places: RefCell<Vec<crate::compose::Placement>>,
     /// Where `asset:/` image URIs resolve ([`crate::image::set_asset_base`]).
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
@@ -558,6 +561,7 @@ impl Surface {
             shader_device: RefCell::default(),
             shader_retry: Cell::new(false),
             backdrop_readers: RefCell::default(),
+            backdrop_places: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
             image_cache: RefCell::new(None),
@@ -724,6 +728,19 @@ impl Surface {
     /// Its key ([`Surface::by_key`]).
     pub(crate) fn key(&self) -> u64 {
         self.key
+    }
+
+    /// The empty buffer for the next see-through frame's backdrop
+    /// placements.
+    pub(crate) fn take_backdrops(&self) -> Vec<crate::compose::Placement> {
+        std::mem::take(&mut *self.backdrop_places.borrow_mut())
+    }
+
+    /// Keeps the buffer of a frame's backdrop placements, emptied, so the
+    /// next frame fills it again without allocating.
+    pub(crate) fn keep_backdrops(&self, mut placed: Vec<crate::compose::Placement>) {
+        placed.clear();
+        *self.backdrop_places.borrow_mut() = placed;
     }
 
     /// The window it draws into (invalid before it has one).
