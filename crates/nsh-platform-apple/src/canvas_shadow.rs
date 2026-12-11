@@ -66,6 +66,10 @@ const MAX_ELEMENTS: usize = 256;
 /// recently drawn go.
 const MAX_ENTRIES: usize = 128;
 const MAX_PIXELS: usize = 8 << 20;
+/// Images of shortened shapes at their own lengths ([`Exact`]) kept per
+/// thread, and their pixels.
+const MAX_EXACT: usize = 512;
+const MAX_EXACT_PIXELS: usize = 8 << 20;
 /// A shadow image (of the shape with its bands shortened) larger than this
 /// blurs as before (a backdrop-sized shadow is drawn once, not repeated).
 const MAX_SIDE: f64 = 1024.0;
@@ -99,6 +103,8 @@ struct Meta {
 struct Entry {
     key: Key,
     hash: u64,
+    /// Names it for its [`Exact`] images (never reused).
+    id: u64,
     image: CFRetained<CGImage>,
     /// The column and the row (from the image's bottom) stretched over what
     /// a band lost, on the axes the path was shortened on.
@@ -110,11 +116,28 @@ struct Entry {
     used_at: Instant,
 }
 
+/// A shortened shape's image at a length of its own, put together once
+/// from the slices of its entry's image: drawing one image a frame costs
+/// about half what drawing the slices does, the stretched ones through
+/// Core Graphics' scaling path (`canvas_shadow::tests::slice_cost`). Notes
+/// keep their length while they fall, so these hit frame after frame.
+struct Exact {
+    id: u64,
+    removed: [u32; 2],
+    image: CFRetained<CGImage>,
+    pixels: usize,
+    used: u64,
+    used_at: Instant,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: Vec<Entry>,
     pixels: usize,
+    exact: Vec<Exact>,
+    exact_pixels: usize,
     clock: u64,
+    next_id: u64,
     scratch: Scratch,
 }
 
@@ -129,6 +152,17 @@ struct Scratch {
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::default();
     static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether bands are shortened and shortened images put together at
+    /// their lengths: both but in benchmarks.
+    static STRATEGY: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
+}
+
+/// Shortens bands and makes [`Exact`] images or not, for benchmarks;
+/// clears the cache.
+#[cfg(test)]
+fn set_strategy(bands: bool, exact: bool) {
+    STRATEGY.set((bands, exact));
+    CACHE.with_borrow_mut(|c| *c = Cache::default());
 }
 
 /// Turns the cache on or off on this thread (off: every shadow blurs as
@@ -213,7 +247,13 @@ pub fn fill_shadow(
                     (shape.size.0 + 2.0 * m + 1.0).ceil(),
                     (shape.size.1 + 2.0 * m + 1.0).ceil(),
                 );
-                if !cache.admits(size.0 as usize * size.1 as usize, now) {
+                if !admits(
+                    &cache.entries,
+                    cache.pixels,
+                    (MAX_ENTRIES, MAX_PIXELS),
+                    size.0 as usize * size.1 as usize,
+                    now,
+                ) {
                     return false;
                 }
                 let at = (
@@ -244,30 +284,116 @@ pub fn fill_shadow(
                 let Some(parts) = slices(&image, (w as u32, h as u32), cut) else {
                     return false;
                 };
-                let pixels = w * h;
-                cache.pixels += pixels;
-                cache.insert(Entry {
+                cache.next_id += 1;
+                let entry = Entry {
                     key: Key {
                         path: cache.scratch.key.clone(),
                         meta,
                     },
                     hash,
+                    id: cache.next_id,
                     image,
                     cut,
                     parts,
-                    pixels,
+                    pixels: w * h,
                     used: clock,
                     used_at: now,
-                })
+                };
+                insert(
+                    &mut cache.entries,
+                    &mut cache.pixels,
+                    (MAX_ENTRIES, MAX_PIXELS),
+                    entry,
+                )
             }
         };
         let e = &mut cache.entries[index];
         e.used = clock;
         e.used_at = now;
         let removed = shape.bands.map(|b| b.map_or(0, |b| b.removed));
+        if removed == [0, 0] {
+            draw_image(cx, to_pixels, &e.image, shape.at);
+            return true;
+        }
+        let (id, image) = (e.id, &e.image);
+        let size = (
+            CGImage::width(Some(image)) + removed[0] as usize,
+            CGImage::height(Some(image)) + removed[1] as usize,
+        );
+        if let Some(x) = cache
+            .exact
+            .iter_mut()
+            .find(|x| x.id == id && x.removed == removed)
+        {
+            x.used = clock;
+            x.used_at = now;
+            draw_image(cx, to_pixels, &x.image, shape.at);
+            return true;
+        }
+        let e = &cache.entries[index];
+        if STRATEGY.get().1
+            && admits(
+                &cache.exact,
+                cache.exact_pixels,
+                (MAX_EXACT, MAX_EXACT_PIXELS),
+                size.0 * size.1,
+                now,
+            )
+            && let Some(image) = exact(e, size, removed)
+        {
+            draw_image(cx, to_pixels, &image, shape.at);
+            let x = Exact {
+                id,
+                removed,
+                image,
+                pixels: size.0 * size.1,
+                used: clock,
+                used_at: now,
+            };
+            insert(
+                &mut cache.exact,
+                &mut cache.exact_pixels,
+                (MAX_EXACT, MAX_EXACT_PIXELS),
+                x,
+            );
+            return true;
+        }
+        // No room: the slices, drawn at once.
         draw(cx, to_pixels, e, shape.at, removed);
         true
     })
+}
+
+/// `e`'s image at a `size` of its own, its cuts stretched over `removed`
+/// pixels.
+fn exact(e: &Entry, size: (usize, usize), removed: [u32; 2]) -> Option<CFRetained<CGImage>> {
+    let cx = bitmap_context(size.0, size.1).ok()?;
+    let identity = CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    draw(&cx, identity, e, (0.0, 0.0), removed);
+    CGBitmapContextCreateImage(Some(&cx))
+}
+
+/// Draws `image` at `at` (device pixels), unscaled.
+fn draw_image(cx: &CGContext, to_pixels: CGAffineTransform, image: &CGImage, at: (f64, f64)) {
+    let c = Some(cx);
+    let size = CGSize::new(
+        CGImage::width(Some(image)) as f64,
+        CGImage::height(Some(image)) as f64,
+    );
+    CGContext::save_g_state(c);
+    // Base space: the image's pixels land on the context's.
+    if let Some(inverse) = invert(to_pixels) {
+        CGContext::concat_ctm(c, inverse);
+    }
+    CGContext::draw_image(c, CGRect::new(CGPoint::new(at.0, at.1), size), Some(image));
+    CGContext::restore_g_state(c);
 }
 
 /// How far past a shape its shadow image reaches for a blur: three
@@ -387,10 +513,25 @@ impl Shape {
             let (pixel, q) = phase(shadow_at[axis], steps);
             quarter[axis] = q;
             at[axis] = pixel - margin;
-            // What the image's start misses the shadow's by.
-            let error = ((shadow_at[axis] - pixel - q as f64 / 4.0) * UNIT).round() as i32;
-            bands[axis] = band(elements, lo, axis, min_len, &mut scratch.band)
-                .and_then(|(start, end)| shorten(start, end, min_len, error, steps as i32));
+            // What the image's start misses the shadow's by, counted in the
+            // band's far end for quarter steps: a sharp shadow shows the two
+            // roundings added up (10 levels off for a 3 px blur, 8 counted).
+            // Whole pixels (wide blurs) do not count it: the far end of a
+            // falling note would then alternate between two lengths, two
+            // images, and a wide blur does not show the half pixel (the
+            // same 4 levels at most for a 30 px blur either way).
+            let error = if steps == 4.0 {
+                ((shadow_at[axis] - pixel - q as f64 / 4.0) * UNIT).round() as i32
+            } else {
+                0
+            };
+            let found = if STRATEGY.get().0 {
+                band(elements, lo, axis, min_len, &mut scratch.band)
+            } else {
+                None
+            };
+            bands[axis] =
+                found.and_then(|(start, end)| shorten(start, end, min_len, error, steps as i32));
             size[axis] = hi[axis] - lo[axis] - bands[axis].map_or(0.0, |b| b.shift as f64 / UNIT);
             if size[axis] + 2.0 * margin + 1.0 > MAX_SIDE {
                 return None;
@@ -477,6 +618,7 @@ fn band(
 ) -> Option<(i32, i32)> {
     let BandScratch {
         values,
+        segments: segs,
         crossing,
         previous,
     } = scratch;
@@ -489,18 +631,57 @@ fn band(
     );
     values.sort_unstable();
     values.dedup();
+    if values.last()? - values.first()? < min_len {
+        return None;
+    }
+    let other = 1 - axis;
+    segs.clear();
+    segments(elements, |line, points| {
+        let along = |p: &CGPoint| units(coord(p, axis), origin[axis]);
+        let across = |p: &CGPoint| units(coord(p, other), origin[other]);
+        let (lo, hi) = points
+            .iter()
+            .map(along)
+            .fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        let straight = line && across(&points[0]) == across(&points[1]);
+        segs.push(Segment {
+            lo,
+            hi,
+            straight,
+            across: across(&points[0]),
+            direction: (along(&points[1]) - along(&points[0])).signum(),
+        });
+        true
+    });
     let mut best: Option<(i32, i32)> = None;
     let mut run: Option<i32> = None;
     for pair in values.windows(2) {
         let (start, end) = (pair[0], pair[1]);
-        if !crossings(elements, origin, axis, start, end, crossing) {
+        // The straight lines across that span the gap (their place and
+        // direction, sorted); a curve or a slanted line over it rules it
+        // out.
+        crossing.clear();
+        let mut straight = true;
+        for g in segs.iter().filter(|g| g.lo <= start && g.hi >= end) {
+            if !g.straight {
+                straight = false;
+                break;
+            }
+            crossing.push((g.across, g.direction));
+        }
+        if !straight {
             run = None;
             continue;
         }
+        crossing.sort_unstable();
+        // Whether a segment other than a straight line across reaches the
+        // coordinate between this gap and the last.
+        let touched = || {
+            segs.iter()
+                .any(|g| !g.straight && g.lo <= start && g.hi >= start)
+        };
         run = match run {
-            Some(from) if crossing == previous && !touched(elements, origin, axis, start) => {
-                Some(from)
-            }
+            Some(from) if crossing == previous && !touched() => Some(from),
             _ => Some(start),
         };
         std::mem::swap(crossing, previous);
@@ -512,67 +693,24 @@ fn band(
     best
 }
 
+/// A segment of a path as [`band`] reads it along an axis: the range of its
+/// points along it (1/64 pixels), whether it is a straight line across it
+/// (keeping its other coordinate), that coordinate and its direction.
+struct Segment {
+    lo: i32,
+    hi: i32,
+    straight: bool,
+    across: i32,
+    direction: i32,
+}
+
 /// Buffers [`band`] reuses.
 #[derive(Default)]
 struct BandScratch {
     values: Vec<i32>,
+    segments: Vec<Segment>,
     crossing: Vec<(i32, i32)>,
     previous: Vec<(i32, i32)>,
-}
-
-/// The straight lines across `axis` that span `start` to `end` (their
-/// other coordinate and direction, sorted) into `out`; false when a curve
-/// or a slanted line spans it.
-fn crossings(
-    elements: &[Element],
-    origin: [f64; 2],
-    axis: usize,
-    start: i32,
-    end: i32,
-    out: &mut Vec<(i32, i32)>,
-) -> bool {
-    let other = 1 - axis;
-    out.clear();
-    let mut straight = true;
-    segments(elements, |line, points| {
-        let along = |p: &CGPoint| units(coord(p, axis), origin[axis]);
-        let (lo, hi) = points
-            .iter()
-            .map(along)
-            .fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
-        if lo <= start && hi >= end {
-            let across = |p: &CGPoint| units(coord(p, other), origin[other]);
-            if line && across(&points[0]) == across(&points[1]) {
-                let direction = (along(&points[1]) - along(&points[0])).signum();
-                out.push((across(&points[0]), direction));
-            } else {
-                straight = false;
-            }
-        }
-        straight
-    });
-    out.sort_unstable();
-    straight
-}
-
-/// Whether a segment other than a straight line across `axis` reaches the
-/// coordinate `at` (1/64 pixels from `origin`).
-fn touched(elements: &[Element], origin: [f64; 2], axis: usize, at: i32) -> bool {
-    let other = 1 - axis;
-    let mut touched = false;
-    segments(elements, |line, points| {
-        let along = |p: &CGPoint| units(coord(p, axis), origin[axis]);
-        let across = |p: &CGPoint| units(coord(p, other), origin[other]);
-        let (lo, hi) = points
-            .iter()
-            .map(along)
-            .fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
-        if lo <= at && hi >= at && !(line && across(&points[0]) == across(&points[1])) {
-            touched = true;
-        }
-        !touched
-    });
-    touched
 }
 
 /// Calls `visit` with each segment of `elements` (whether it is a straight
@@ -652,52 +790,93 @@ fn shorten(start: i32, end: i32, min_len: i32, error: i32, steps: i32) -> Option
     })
 }
 
-impl Cache {
-    /// Whether an image of `pixels` may go in: it fits, or the images it
-    /// would push out (least recently drawn first) are all out of use.
-    fn admits(&self, pixels: usize, now: Instant) -> bool {
-        let (mut count, mut total) = (self.entries.len() + 1, self.pixels + pixels);
-        if count <= MAX_ENTRIES && total <= MAX_PIXELS {
+/// What the eviction policy reads of a cached image.
+trait Aged {
+    fn pixels(&self) -> usize;
+    fn used(&self) -> u64;
+    fn used_at(&self) -> Instant;
+}
+
+impl Aged for Entry {
+    fn pixels(&self) -> usize {
+        self.pixels
+    }
+    fn used(&self) -> u64 {
+        self.used
+    }
+    fn used_at(&self) -> Instant {
+        self.used_at
+    }
+}
+
+impl Aged for Exact {
+    fn pixels(&self) -> usize {
+        self.pixels
+    }
+    fn used(&self) -> u64 {
+        self.used
+    }
+    fn used_at(&self) -> Instant {
+        self.used_at
+    }
+}
+
+/// Whether an image of `pixels` may join `entries` (holding `total` pixels)
+/// within `max` images and pixels: it fits, or the images it would push out
+/// (least recently drawn first) are all out of use.
+fn admits<T: Aged>(
+    entries: &[T],
+    total: usize,
+    max: (usize, usize),
+    pixels: usize,
+    now: Instant,
+) -> bool {
+    let (mut count, mut total) = (entries.len() + 1, total + pixels);
+    if count <= max.0 && total <= max.1 {
+        return true;
+    }
+    let mut order: Vec<&T> = entries.iter().collect();
+    order.sort_unstable_by_key(|e| e.used());
+    for e in order {
+        if now.duration_since(e.used_at()) < IN_USE {
+            return false;
+        }
+        count -= 1;
+        total -= e.pixels();
+        if count <= max.0 && total <= max.1 {
             return true;
         }
-        let mut order: Vec<&Entry> = self.entries.iter().collect();
-        order.sort_unstable_by_key(|e| e.used);
-        for e in order {
-            if now.duration_since(e.used_at) < IN_USE {
-                return false;
-            }
-            count -= 1;
-            total -= e.pixels;
-            if count <= MAX_ENTRIES && total <= MAX_PIXELS {
-                return true;
-            }
-        }
-        false
     }
+    false
+}
 
-    /// Adds `entry`, evicting the least recently drawn past the limits;
-    /// where it went.
-    fn insert(&mut self, entry: Entry) -> usize {
-        self.entries.push(entry);
-        let mut at = self.entries.len() - 1;
-        while self.entries.len() > MAX_ENTRIES || self.pixels > MAX_PIXELS {
-            let Some((i, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != at)
-                .min_by_key(|(_, e)| e.used)
-            else {
-                break;
-            };
-            let e = self.entries.swap_remove(i);
-            self.pixels -= e.pixels;
-            if at == self.entries.len() {
-                at = i;
-            }
+/// Adds `entry` to `entries` (holding `total` pixels), evicting the least
+/// recently drawn past `max` images and pixels; where it went.
+fn insert<T: Aged>(
+    entries: &mut Vec<T>,
+    total: &mut usize,
+    max: (usize, usize),
+    entry: T,
+) -> usize {
+    *total += entry.pixels();
+    entries.push(entry);
+    let mut at = entries.len() - 1;
+    while entries.len() > max.0 || *total > max.1 {
+        let Some((i, _)) = entries
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != at)
+            .min_by_key(|(_, e)| e.used())
+        else {
+            break;
+        };
+        let e = entries.swap_remove(i);
+        *total -= e.pixels();
+        if at == entries.len() {
+            at = i;
         }
-        at
     }
+    at
 }
 
 /// `path`'s elements in device pixels (through `to_pixels`) into `out`;
@@ -1056,6 +1235,362 @@ mod tests {
         assert_eq!(s.bands, [None, None]);
     }
 
+    /// Falling notes with a glow at 2x in a 2560 × 1500 point view, through
+    /// each strategy of the cache: µs a frame (median of 120 after 20 to
+    /// warm up).
+    ///
+    /// `cargo test -p nsh-platform-apple --release --lib -- --ignored notes_bench --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn notes_bench() {
+        let (vw, vh, scale) = (2560.0, 1500.0, 2.0);
+        let cx = bitmap_context(5120, 3000).unwrap();
+        let c = Some(&*cx);
+        CGContext::translate_ctm(c, 0.0, 3000.0);
+        CGContext::scale_ctm(c, scale, -scale);
+        let base = CGContext::ctm(c);
+        let colors: Vec<_> = [0x4f9dff, 0xff6b6b, 0xffd166, 0x06d6a0, 0xc77dff, 0xff9f1c]
+            .iter()
+            .map(|&rgb: &u32| {
+                let ch = |s: u32| ((rgb >> s) & 0xff) as f64 / 255.0;
+                (
+                    (rgb << 8) | 0xff,
+                    CGColor::new_srgb(ch(16), ch(8), ch(0), 1.0),
+                )
+            })
+            .collect();
+        for n in [40usize, 160] {
+            // Key, start, height (points) and color of each note.
+            let notes: Vec<(f64, f64, f64, usize)> = (0..n)
+                .map(|i| {
+                    let key = ((i * 37) % 52) as f64;
+                    let start = ((i * 7919) % 1700) as f64 - 200.0;
+                    let h = 30.0 + ((i * 104729) % 171) as f64;
+                    (key * vw / 52.0 + 1.0, start, h, i % 6)
+                })
+                .collect();
+            let frame = |f: usize, shadows: &dyn Fn(&CGPath, usize, f64, f64, f64)| {
+                CGContext::clear_rect(c, CGRect::new(CGPoint::ZERO, CGSize::new(vw, vh)));
+                for &(x, start, h, color) in &notes {
+                    // Falling 1.37 points a frame, wrapping.
+                    let y = (start + f as f64 * 1.37) % 1900.0 - 200.0;
+                    let path = round_rect(x, y, 22.5, h, 4.0);
+                    shadows(&path, color, x, y, h);
+                    CGContext::set_fill_color_with_color(c, Some(&colors[color].1));
+                    CGContext::add_path(c, Some(&path));
+                    CGContext::fill_path(c);
+                }
+            };
+            let run = |label: &str,
+                       frames: usize,
+                       shadows: &dyn Fn(&CGPath, usize, f64, f64, f64)| {
+                for f in 0..20 {
+                    frame(f, shadows);
+                }
+                // The thread's CPU time: other processes' load counts less.
+                let cpu = || {
+                    let mut t = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: a valid clock and a timespec to write.
+                    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+                    t.tv_sec as f64 * 1e6 + t.tv_nsec as f64 / 1e3
+                };
+                let mut times: Vec<f64> = (20..20 + frames)
+                    .map(|f| {
+                        let start = cpu();
+                        frame(f, shadows);
+                        cpu() - start
+                    })
+                    .collect();
+                times.sort_by(f64::total_cmp);
+                let (count, pixels) = CACHE.with_borrow(|c| (c.exact.len(), c.exact_pixels));
+                eprintln!(
+                    "n {n:3} {label:34} {:8.0} us (p10 {:.0}, p90 {:.0}; {count} exact, {pixels} px)",
+                    times[frames / 2],
+                    times[frames / 10],
+                    times[frames * 9 / 10]
+                );
+            };
+            let cached = |path: &CGPath, color: usize, _: f64, _: f64, _: f64| {
+                let (rgba, cg) = &colors[color];
+                CGContext::save_g_state(c);
+                let drawn = fill_shadow(
+                    &cx,
+                    path,
+                    base,
+                    false,
+                    *rgba,
+                    cg,
+                    255,
+                    16.0 * scale,
+                    CGSize::new(0.0, 0.0),
+                );
+                if !drawn {
+                    CGContext::set_shadow_with_color(
+                        c,
+                        CGSize::new(0.0, 0.0),
+                        16.0 * scale,
+                        Some(cg),
+                    );
+                    CGContext::set_fill_color_with_color(c, Some(cg));
+                    CGContext::add_path(c, Some(path));
+                    CGContext::fill_path(c);
+                }
+                CGContext::restore_g_state(c);
+            };
+            run("no shadow", 120, &|_, _, _, _, _| {});
+            // The floor: each note's exact shadow image made beforehand,
+            // drawn once at whole pixels.
+            let images: Vec<_> = notes
+                .iter()
+                .map(|&(_, _, h, _)| shadow_image(45.0, h * scale, 16.0 * scale))
+                .collect();
+            let m = margin(16.0 * scale);
+            run("floor: one premade image a note", 120, &|_, _, x, y, h| {
+                let i = notes.iter().position(|n| n.0 == x && n.2 == h).unwrap();
+                let img = &images[i];
+                CGContext::save_g_state(c);
+                CGContext::concat_ctm(c, invert(base).unwrap());
+                let at = CGPoint::new(
+                    (x * scale).floor() - m,
+                    (3000.0 - (y + h) * scale).floor() - m,
+                );
+                let size = CGSize::new(
+                    CGImage::width(Some(img)) as f64,
+                    CGImage::height(Some(img)) as f64,
+                );
+                CGContext::draw_image(c, CGRect::new(at, size), Some(img));
+                CGContext::restore_g_state(c);
+            });
+            set_enabled(true);
+            set_strategy(false, false);
+            run("(a) exact shapes (main)", 120, &cached);
+            set_strategy(true, false);
+            run("(b) bands, 3 slices", 120, &cached);
+            set_strategy(true, true);
+            run("(d) bands, exact-length images", 120, &cached);
+            set_enabled(false);
+            run("Core Graphics blur", 20, &cached);
+            set_enabled(true);
+        }
+    }
+
+    /// What keying a shape costs (`Shape::new`: its walk, bands and key).
+    #[test]
+    #[ignore = "a benchmark"]
+    fn key_cost() {
+        let mut scratch = Scratch::default();
+        let paths: Vec<_> = (0..160)
+            .map(|i| {
+                round_rect(
+                    i as f64 * 3.1,
+                    0.3 * i as f64,
+                    45.0,
+                    60.0 + (i * 13 % 340) as f64,
+                    8.0,
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        for _ in 0..100 {
+            for p in &paths {
+                std::hint::black_box(shape(&mut scratch, p, 32.0));
+            }
+        }
+        eprintln!(
+            "{:.2} us a shape",
+            start.elapsed().as_secs_f64() * 1e6 / 16000.0
+        );
+    }
+
+    /// A note's shadow alone, `w` × `h` px, blurred by Core Graphics.
+    fn shadow_image(w: f64, h: f64, blur: f64) -> CFRetained<CGImage> {
+        let m = margin(blur);
+        let (iw, ih) = ((w + 2.0 * m + 1.0).ceil(), (h + 2.0 * m + 1.0).ceil());
+        let cx = bitmap_context(iw as usize, ih as usize).unwrap();
+        let c = Some(&*cx);
+        let away = iw + 4.0 * blur + 16.0;
+        let color = CGColor::new_srgb(0.3, 0.6, 1.0, 1.0);
+        CGContext::set_shadow_with_color(c, CGSize::new(away, 0.0), blur, Some(&color));
+        CGContext::translate_ctm(c, m - away, m);
+        CGContext::add_path(c, Some(&round_rect(0.0, 0.0, w, h, 16.0)));
+        CGContext::fill_path(c);
+        CGBitmapContextCreateImage(c).unwrap()
+    }
+
+    /// `cargo test -p nsh-platform-apple --release -- --ignored slice_cost --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn slice_cost() {
+        let (vw, vh) = (5120usize, 3000usize);
+        let cx = bitmap_context(vw, vh).unwrap();
+        let c = Some(&*cx);
+        let blur = 32.0;
+        let m = margin(blur);
+        let canonical = shadow_image(90.0, 2.0 * (m - 1.0) + 1.0 + 32.0, blur);
+        let (cw, ch) = (
+            CGImage::width(Some(&canonical)) as u32,
+            CGImage::height(Some(&canonical)) as u32,
+        );
+        let cut = ch / 2;
+        let parts = slices(&canonical, (cw, ch), [None, Some(cut)]).unwrap();
+        // A taller middle (32 identical rows) for 1:1 repeats.
+        let tall_mid = CGImage::with_image_in_rect(
+            Some(&canonical),
+            CGRect::new(
+                CGPoint::new(0.0, (ch - cut - 16) as f64),
+                CGSize::new(cw as f64, 32.0),
+            ),
+        )
+        .unwrap();
+        // The slices copied into images of their own.
+        let own = |img: &CGImage| {
+            let (w, h) = (CGImage::width(Some(img)), CGImage::height(Some(img)));
+            let b = bitmap_context(w, h).unwrap();
+            CGContext::draw_image(
+                Some(&b),
+                CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+                Some(img),
+            );
+            CGBitmapContextCreateImage(Some(&b)).unwrap()
+        };
+        let copies: Vec<_> = parts.iter().map(|p| own(p)).collect();
+        let parts = &parts;
+        for n in [40usize, 160, 40, 160] {
+            let heights: Vec<f64> = (0..n).map(|i| 120.0 + ((i * 7919) % 680) as f64).collect();
+            let exact: Vec<_> = heights
+                .iter()
+                .map(|&h| shadow_image(90.0, h, blur))
+                .collect();
+            let xs: Vec<f64> = (0..n).map(|i| 20.0 + ((i * 131) % 4900) as f64).collect();
+            let frames = 30;
+            let time = |label: &str, f: &dyn Fn(usize, f64, f64, f64)| {
+                let start = Instant::now();
+                for frame in 0..frames {
+                    for i in 0..n {
+                        let y = ((i * 997 + frame * 13) % 2400) as f64;
+                        f(i, xs[i], y, heights[i]);
+                    }
+                }
+                let us = start.elapsed().as_secs_f64() * 1e6 / frames as f64;
+                eprintln!("n {n:3} {label:28} {us:8.0} us/frame");
+            };
+            let draw = |img: &CGImage, x: f64, y: f64, w: f64, h: f64| {
+                CGContext::draw_image(
+                    c,
+                    CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)),
+                    Some(img),
+                );
+            };
+            time("exact single image", &|i, x, y, _| {
+                let e = &exact[i];
+                draw(
+                    e,
+                    x,
+                    y,
+                    CGImage::width(Some(e)) as f64,
+                    CGImage::height(Some(e)) as f64,
+                );
+            });
+            let three = |x: f64, y: f64, h: f64, quality: CGInterpolationQuality| {
+                CGContext::save_g_state(c);
+                CGContext::set_interpolation_quality(c, quality);
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid, hi) = (cut as f64, 1.0 + removed, (ch - cut - 1) as f64);
+                draw(&parts[0], x, y, cw as f64, lo);
+                draw(&parts[1], x, y + lo, cw as f64, mid);
+                draw(&parts[2], x, y + lo + mid, cw as f64, hi);
+                CGContext::restore_g_state(c);
+            };
+            time("3 slices, stretch, none", &|_, x, y, h| {
+                three(x, y, h, CGInterpolationQuality::None)
+            });
+            let three_own = |x: f64, y: f64, h: f64| {
+                CGContext::save_g_state(c);
+                CGContext::set_interpolation_quality(c, CGInterpolationQuality::None);
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid, hi) = (cut as f64, 1.0 + removed, (ch - cut - 1) as f64);
+                draw(&copies[0], x, y, cw as f64, lo);
+                draw(&copies[1], x, y + lo, cw as f64, mid);
+                draw(&copies[2], x, y + lo + mid, cw as f64, hi);
+                CGContext::restore_g_state(c);
+            };
+            time("3 copied slices, stretch", &|_, x, y, h| three_own(x, y, h));
+            time("2 copied end slices", &|_, x, y, h| {
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid) = (cut as f64, 1.0 + removed);
+                draw(&copies[0], x, y, cw as f64, lo);
+                draw(
+                    &copies[2],
+                    x,
+                    y + lo + mid,
+                    cw as f64,
+                    (ch - cut - 1) as f64,
+                );
+            });
+            time("canonical image, unscaled", &|_, x, y, _| {
+                draw(&canonical, x, y, cw as f64, ch as f64);
+            });
+            time("3 slices, stretch, default", &|_, x, y, h| {
+                three(x, y, h, CGInterpolationQuality::Default)
+            });
+            time("3 slices, no state change", &|_, x, y, h| {
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid, hi) = (cut as f64, 1.0 + removed, (ch - cut - 1) as f64);
+                draw(&parts[0], x, y, cw as f64, lo);
+                draw(&parts[1], x, y + lo, cw as f64, mid);
+                draw(&parts[2], x, y + lo + mid, cw as f64, hi);
+            });
+            time("2 end slices only", &|_, x, y, h| {
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid) = (cut as f64, 1.0 + removed);
+                draw(&parts[0], x, y, cw as f64, lo);
+                draw(&parts[2], x, y + lo + mid, cw as f64, (ch - cut - 1) as f64);
+            });
+            time("ends + middle 32-row repeats", &|_, x, y, h| {
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid) = (cut as f64, 1.0 + removed);
+                draw(&parts[0], x, y, cw as f64, lo);
+                let mut at = 0.0;
+                while at < mid {
+                    let step = (mid - at).min(32.0);
+                    if step == 32.0 {
+                        draw(&tall_mid, x, y + lo + at, cw as f64, 32.0);
+                    } else {
+                        CGContext::save_g_state(c);
+                        CGContext::clip_to_rect(
+                            c,
+                            CGRect::new(CGPoint::new(x, y + lo + at), CGSize::new(cw as f64, step)),
+                        );
+                        draw(&tall_mid, x, y + lo + at, cw as f64, 32.0);
+                        CGContext::restore_g_state(c);
+                    }
+                    at += step;
+                }
+                draw(&parts[2], x, y + lo + mid, cw as f64, (ch - cut - 1) as f64);
+            });
+            time("ends + tiled middle", &|_, x, y, h| {
+                let removed = (h + 2.0 * m + 1.0).ceil() - ch as f64;
+                let (lo, mid) = (cut as f64, 1.0 + removed);
+                draw(&parts[0], x, y, cw as f64, lo);
+                CGContext::save_g_state(c);
+                CGContext::clip_to_rect(
+                    c,
+                    CGRect::new(CGPoint::new(x, y + lo), CGSize::new(cw as f64, mid)),
+                );
+                CGContext::draw_tiled_image(
+                    c,
+                    CGRect::new(CGPoint::new(x, y + lo), CGSize::new(cw as f64, 32.0)),
+                    Some(&tall_mid),
+                );
+                CGContext::restore_g_state(c);
+                draw(&parts[2], x, y + lo + mid, cw as f64, (ch - cut - 1) as f64);
+            });
+        }
+    }
+
     const W: usize = 220;
     const H: usize = 720;
 
@@ -1087,6 +1622,16 @@ mod tests {
     #[test]
     fn sliced_shadows_match_blurred_ones() {
         set_enabled(true);
+        // Images put together at each length, then the slices drawn at
+        // once (as when those are out of room).
+        for exact in [true, false] {
+            set_strategy(true, exact);
+            sliced_shadows_match(exact);
+        }
+        set_strategy(true, true);
+    }
+
+    fn sliced_shadows_match(exact: bool) {
         for blur in [3.0, 10.0, 30.0] {
             for (x, y, h) in [
                 (60.0, 50.0, 40.0),
@@ -1121,7 +1666,7 @@ mod tests {
                         // 18 thousand bytes by more than 2.
                         assert!(
                             worst <= 8 && mean < 0.5,
-                            "blur {blur}, h {h}, {offset:?}: worst {worst}, mean {mean}"
+                            "exact {exact}, blur {blur}, h {h}, {offset:?}: worst {worst}, mean {mean}"
                         );
                     }
                 }

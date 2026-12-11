@@ -174,11 +174,15 @@ that differ only in the length of straight sides share one image: a band of the 
 across it (a rectangle's or rounded rectangle's sides between the corners; points partway along them do not split
 it) casts the same shadow rows all through it but near its ends, so a band longer than `2 pad + 1`
 (`pad = ceil(1.5 blur) + 1` px, three of Core Graphics' deviations, which are half its `blur`) by a whole pixel or
-more is shortened in the key to that length and whole quarters of a pixel (whole pixels from 24 px of blur) chosen
-so the far end, the start's rounding counted, lands within an eighth of a pixel of its place, and the image is drawn in slices with
-the band's middle row, or column, stretched unfiltered over what was removed: nine slices for a rectangle, from an
-image of its corners. Notes of many lengths thus share an image per phase and color. Android's canvas
-(`CanvasShadows.java`) keys and slices shadows the same way. Strokes, text, images, gradients, other composites,
+more is shortened in the key to that length and whole quarters of a pixel chosen so the far end, the start's rounding
+counted, lands within an eighth of a pixel of its place (from 24 px of blur whole pixels, the start's rounding not
+counted: a wide blur hides the half pixel, and a falling note keeps one length rather than alternating between two),
+and the image is stretched back with the band's middle row, or column, repeated unfiltered over what was removed:
+nine slices for a rectangle, from an image of its corners. Drawing the slices each frame costs about twice one image
+(Core Graphics scales the stretched slice), so each length is put together once into an image of its own (512 images,
+8 M pixels, evicted as the blurred ones), and drawn as one image while it stays; past those limits the slices are
+drawn. Notes of many lengths thus blur once per phase and color, and draw as one image each frame. Android's canvas
+(`CanvasShadows.java`) keys and slices shadows the same way, without counting the start's rounding. Strokes, text, images, gradients, other composites,
 paths of more than 256 elements and shadows larger than 1024 px a side once shortened keep Core Graphics' own blur.
 
 Rust components record drawings with `element::Painter` (the same operations; `docs/dev/components.md`), paint with the
