@@ -7251,6 +7251,80 @@ mod tests {
         app.wait_for("ancestor b false").unwrap();
     }
 
+    /// Two panels around inputs (#5471): panel A captures Tab, Shift+Tab
+    /// and F6 and logs what it hears; panel B's input notes its focus.
+    #[component]
+    fn InputPanels() -> impl IntoElement {
+        let log = signal(String::from("keys:"));
+        let b_focused = signal(false);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .capture_keys(KeyCapture::keys(
+                        ["tab", "shift+tab", "f6"].map(|k| Keystroke::parse(k, Os::Linux).unwrap()),
+                    ))
+                    .on_key_down(move |e: &KeyEvent| {
+                        log.update(|l| {
+                            l.push_str(&format!(" A:{}:{}", e.key.as_ref(), e.default_prevented))
+                        });
+                    })
+                    .child(input().test_id("a-input").h(px(28.0)))
+                    .child(input().test_id("a-notes").multiline(true).h(px(60.0))),
+            )
+            .child(
+                input()
+                    .test_id("b-input")
+                    .h(px(28.0))
+                    .on_focus(move |_: &()| b_focused.set(true)),
+            )
+            .child(text(move || log.get()))
+            .child(text(move || format!("b focused {}", b_focused.get())))
+    }
+
+    #[test]
+    fn a_single_line_input_lets_tab_and_function_keys_reach_a_capture_rule() {
+        let mut app = start_linux(crate::windowed_root::<InputPanels>());
+        app.first_render().unwrap();
+        app.type_text("id:a-input", "x").unwrap();
+        // Typing stays the field's: the panel hears none of it.
+        app.wait_for("text:keys:").unwrap();
+        // Tab and F6 are not the field's: the panel's rule takes them, so
+        // the focus stays in the panel.
+        app.press_key("tab").unwrap();
+        app.wait_for("text:keys: A:Tab:true").unwrap();
+        app.press_key("f6").unwrap();
+        app.wait_for("text:keys: A:Tab:true A:F6:true").unwrap();
+        app.press_key("shift+tab").unwrap();
+        app.wait_for("text:keys: A:Tab:true A:F6:true A:Tab:true")
+            .unwrap();
+        // Editing keys still edit, unheard.
+        app.type_text("id:a-input", "y").unwrap();
+        app.press_key("left").unwrap();
+        assert_eq!(app.screen().input_text("id:a-input"), Ok(Some("xy")));
+        app.wait_for("b focused false").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| *t == "keys: A:Tab:true A:F6:true A:Tab:true"),
+        );
+    }
+
+    #[test]
+    fn a_multiline_input_keeps_tab_but_lets_function_keys_go() {
+        let mut app = start_linux(crate::windowed_root::<InputPanels>());
+        app.first_render().unwrap();
+        app.type_text("id:a-notes", "x").unwrap();
+        app.press_key("f6").unwrap();
+        app.wait_for("text:keys: A:F6:true").unwrap();
+        app.press_key("tab").unwrap();
+        app.type_text("id:a-notes", "y").unwrap();
+        app.press_key("f6").unwrap();
+        // Tab was the field's: only the second F6 joins the log.
+        app.wait_for("text:keys: A:F6:true A:F6:true").unwrap();
+    }
+
     /// A portaled pad in a view that hears and captures "a", and a second
     /// portal under an unrelated view.
     #[component]
