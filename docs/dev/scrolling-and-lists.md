@@ -179,15 +179,12 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   around it are measured the list follows it (a `ScrollBy`, or a retargeted `ScrollTo` while an animated scroll is in
   flight) until the rows in the viewport are all measured, the user scrolls away or the items change; an animated scroll
   that moves away from its target (farther than anchoring moved the target) once every scroll the core issued is applied
-  was taken over by the user (a wheel, a drag, the scroll bar). Platforms only apply what they get. The End key of the
-  desktops and the web (Command+Down on macOS) takes the same path on a list of its own that is not inverted: the
-  platform starts its key animation to the end it knows and tells the core (`EngineControl::key_scrolled`,
-  `Core::key_scrolled`; the web's `nsh_key_scroll`), which queues an animated `scrollToEnd` in order with the app's
-  commands (a repeat right after one queues nothing), so one press reaches the end through rows never rendered; every
-  other scroll key takes back an End not resolved yet and ends the target followed. A list in its parent's viewport and
-  an inverted one (whose End shows its first items) keep the platform's move alone. The platform reports every scroll
-  key's move, not End alone: Windows, Linux and GPUI from the shared `scroll::key_scroll` (`ScrollHost::key_scrolled`),
-  macOS and the web where they start their own key animation.
+  was taken over by the user (a wheel, a drag, the scroll bar). On native desktops a vertical Home or End key reaches
+  the core through `EngineControl::key_scrolled` before the native offset changes. A distant jump (more than three viewports) mounts
+  its destination and scrolls there in one batch. A plain scroll's edge pin follows its measured extent, including
+  a list in the scroll's viewport. An own list resolves the key in its usual command queue. Nearby moves animate
+  when motion is enabled. On the web the browser moves first and the core follows the end of a non-inverted own
+  list while its rows are measured. Relative keys release a pending document key.
 - **Reading position** (`ListRef.measureScrollPosition()`, `ElementRef::measure_scroll_position`): answered by
   the core at the commit, as `measure()` is, from the list's own row positions (`ListState::scroll_position`,
   `Core::list_scroll_position`): the row the viewport starts in and how far into it, so an app keeps a reading

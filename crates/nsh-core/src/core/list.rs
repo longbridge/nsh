@@ -834,11 +834,9 @@ pub(super) struct ListState {
     /// The target of the last scroll command, until it is reached with
     /// measured cells or the user scrolls away.
     pin: Option<Pin>,
-    /// The animated `scrollToEnd`s the End key queued for the list that
-    /// the next update resolves (`Core::key_scrolled`), by their place among
-    /// the list's queued commands: another scroll key before that takes
-    /// them back.
-    pub(super) key_ends: Vec<u32>,
+    /// The list's queued document keys, by their place among its commands.
+    /// A relative key before the next update takes them back.
+    pub(super) key_scrolls: Vec<u32>,
     /// The item the last change of columns kept at the top: while its row
     /// is still the first visible one, the next change keeps it rather than
     /// the row's first item, so resizing back and forth does not drift.
@@ -916,7 +914,7 @@ impl ListState {
             splice_anchor: 0.0,
             kept_item: None,
             pin: None,
-            key_ends: Vec::new(),
+            key_scrolls: Vec::new(),
             columns_anchor: None,
             parent: false,
             outer: None,
@@ -1667,7 +1665,7 @@ impl ListState {
     }
 
     /// Whether every item overlapping the viewport has its measured size.
-    fn viewport_measured(&self) -> bool {
+    pub(super) fn viewport_measured(&self) -> bool {
         let start = self.natural_offset();
         self.items_in(start, start + self.viewport)
             .is_none_or(|(first, last)| {
