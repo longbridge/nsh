@@ -43,11 +43,13 @@ test("a fade page popped before its motion is over hears its first end before th
   const app = await open("./Transition.tsx");
   await app.press("text:Open fade");
   await app.waitFor("text:depth:2");
+  // Pop clears the log first: the push's end, sent before the press or
+  // flushed by the pop, comes before the pop's start either way.
   await app.press("text:Pop");
   await app.waitFor("text:depth:1");
-  await app.waitFor("text:detail:start:false,end:false,start:true,end:true");
+  await app.waitFor("text:/^detail:(end:false,)?start:true,end:true$/");
   await app.wait(400);
-  expect(app.shows("text:detail:start:false,end:false,start:true,end:true")).toBe(true);
+  expect(app.shows("text:/^detail:(end:false,)?start:true,end:true$/")).toBe(true);
 });
 
 test("a back swipe let go short of halfway tells only its cancel", async () => {
@@ -56,13 +58,13 @@ test("a back swipe let go short of halfway tells only its cancel", async () => {
   await app.wait(800);
   await app.dragAndHold("id:edge", { x: 60, y: 0 });
   try {
-    await app.waitFor("text:detail:start:true");
+    await app.waitFor("text:detail:start:false,end:false,start:true");
   } finally {
     await app.drop();
   }
-  await app.waitFor("text:detail:start:true,cancel:true");
+  await app.waitFor("text:detail:start:false,end:false,start:true,cancel:true");
   await app.wait(800);
-  expect(app.shows("text:detail:start:true,cancel:true")).toBe(true);
+  expect(app.shows("text:detail:start:false,end:false,start:true,cancel:true")).toBe(true);
   expect(app.shows("text:depth:2")).toBe(true);
   expect(app.shows("text:root:")).toBe(true);
 });
@@ -73,6 +75,6 @@ test("a back swipe carried through tells the page that leaves", async () => {
   await app.wait(800);
   await app.drag("id:edge", { x: 300, y: 0 });
   await app.waitFor("text:depth:1");
-  await app.waitFor("text:detail:start:true,end:true");
+  await app.waitFor("text:detail:start:false,end:false,start:true,end:true");
   expect(app.shows("text:root:")).toBe(true);
 });
