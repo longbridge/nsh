@@ -41,13 +41,27 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 |---|---|---|
 | Linux (GTK) | read back into a `GdkMemoryTexture` drawn under the children, clipped to the rounded box; tick callback on the root (`crates/nsh-platform-linux/src/gpu.rs`) | done |
 | macOS, iOS (and Mac Catalyst) | each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill (rounded, continuous corners), no copy; a frame without a surface is read back as a CGImage. macOS ticks on the surface's display link draw callback (`crates/nsh-platform-macos/src/gpu_view.rs`), iOS on a `CADisplayLink` up to 120 Hz (`crates/nsh-platform-ios/src/gpu.rs`) | done |
-| Windows | D3D12 shared texture as a D2D bitmap | not yet: draws nothing |
-| Android, web, GPUI | readback / a canvas of its own | not yet: draws nothing |
+| Android | presented by the render thread straight into the window (`ANativeWindow`) of a `TextureView` under the children (`Box.setGpuView`), clipped to the box's shape, never read back; ticks on the `NshView`'s `Choreographer` frames, which park while its window does not show (`crates/nsh-platform-android/src/gpu.rs`) | done |
+| Windows | each frame rendered on a texture shared with the window's Direct3D 11 device (Direct3D 12 on the same adapter) and drawn as a Direct2D bitmap under the children, clipped to the rounded box as a shader's fill, no copy; the fence is signalled after `EndDraw`; a texture that cannot be opened (another adapter, no shared fences) sends the view back to frames read back into a bitmap. Ticks on the surface's frame ticker; the render thread wakes the window for events (`crates/nsh-platform-windows/src/gpu_view.rs`) | done |
+| Web, GPUI | readback / a canvas of its own | not yet: draws nothing |
 
 A view out of sight (unmapped, or outside a clipping ancestor or the window) renders nothing until it comes into sight.
+
+On Android a view renders only while it has a window (`GpuViews::show_on_window`): Android destroys a `TextureView`'s
+`SurfaceTexture` when the app goes to the background or the view leaves its window, and makes a new one when it shows
+again. Java lets go of the old window (`onSurfaceTextureDestroyed`, before the texture is released) and passes the new
+one (`onSurfaceTextureAvailable`); the render thread drops the wgpu surface made on the old window before its reference
+to that window, makes one on the new window and renders a frame into it at once, without waiting for a change. A window
+that refuses its configuration (abandoned while a frame was on its way) is let go of rather than asked for a texture,
+which wgpu does not survive on a surface never configured. Frames come only from ticks, so none is rendered while the
+window does not show; a renderer's events after the last tick ask Java for one (`NshView.gpuReady`). The `GpuViews` of a
+surface are dropped on a thread of their own: the render thread may be waiting for one of the window's buffers, which
+HWUI releases, and the UI thread never waits for it.
 
 ## Tests
 
 `crates/nsh-gpu` tests the registration, `crates/nsh-engine/src/gpu.rs` renders offscreen and reads pixels back (skipped
 where no GPU answers), `core/tests.rs` the mount items (`a_gpu_view_…`), `crates/nsh-platform-linux/src/gpu.rs` a frame
-shown by GTK, `crates/nsh-platform-macos/tests/native/gpu_view.rs` a frame shown as a layer's IOSurface (`NSH_GPU_VIEW_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored`). The compat case `tests/compat/cases/core/core-gpu-view.tsx` covers the export.
+shown by GTK, `crates/nsh-engine/src/gpu.rs` also the visibility and lock rules Android relies on
+(`a_view_out_of_sight_waits_for_sight`, `the_main_thread_does_not_wait_for_frames_held_by_the_render_thread`),
+`crates/nsh-platform-macos/tests/native/gpu_view.rs` a frame shown as a layer's IOSurface (`NSH_GPU_VIEW_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored`), `crates/nsh-platform-windows/src/gpu_view.rs` a frame drawn by Direct2D in an offscreen snapshot, clipped to its rounded box, and its event (`cargo test -p nsh-platform-windows --lib gpu_view`, on Windows; skipped where no GPU answers). The compat case `tests/compat/cases/core/core-gpu-view.tsx` covers the export.

@@ -6349,7 +6349,10 @@ impl<M: TextEngine> Core<M> {
             // move by its steps).
             let children = node.children.clone();
             for c in children {
-                self.mark(c, dirty::VIEW | dirty::ANIMATION);
+                // Not one released, still listed after a deferred detach.
+                if self.nodes.contains(c as usize) {
+                    self.mark(c, dirty::VIEW | dirty::ANIMATION);
+                }
             }
         }
         let node = &mut self.nodes[key as usize];
@@ -6741,7 +6744,10 @@ impl<M: TextEngine> Core<M> {
     fn update_children_direction(&mut self, key: Key) {
         let children = self.nodes[key as usize].children.clone();
         for child in children {
-            self.update_direction(child);
+            // Not one released, still listed after a deferred detach.
+            if self.nodes.contains(child as usize) {
+                self.update_direction(child);
+            }
         }
     }
 
@@ -8683,7 +8689,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(root) = node.root.as_mut() {
                     root.modal.animation = match a {
                         ScreenAnimation::Default => ModalAnimation::Slide,
-                        ScreenAnimation::Fade => ModalAnimation::Fade,
+                        ScreenAnimation::Fade | ScreenAnimation::Shared => ModalAnimation::Fade,
                         ScreenAnimation::None => ModalAnimation::None,
                     };
                     flags |= dirty::MODAL;
@@ -8716,7 +8722,14 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HeaderLeftItems(v) => c.left_items = v,
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
-                        ScreenProp::Animation(v) => c.animation = v,
+                        ScreenProp::Animation(v) => {
+                            c.animation = v;
+                            let heroes = &mut self.shared.heroes;
+                            heroes.retain(|&k| k != key);
+                            if v == ScreenAnimation::Shared {
+                                heroes.push(key);
+                            }
+                        }
                         ScreenProp::ZoomTransition(v) => {
                             let on = v.is_some();
                             root.zoom_transition = v;
@@ -9436,6 +9449,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty()
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
+            || !self.shared.heroes.is_empty()
         {
             self.shared_released(old_key);
         }
@@ -9565,6 +9579,11 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let child = self.key(child_id)?;
+        // A page pushed in this commit may grow its heroes out of the page
+        // below (`pair_heroes`); its `animation` may come after.
+        if self.nodes[child as usize].kind == Kind::Screen {
+            self.shared.pushed.push(child);
+        }
         let from = self.nodes[child as usize].parent;
         if from != NO_KEY {
             self.input_bar_moves(child);
@@ -10077,6 +10096,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether `c`, listed in `parent`'s children, is still its child. Until
+    /// [`Self::flush_detached_node`] compacts them, a deferred detach
+    /// ([`Self::unlink_inner`]) leaves the entries of children taken out,
+    /// or released (their keys freed), in the list: walks over the children
+    /// that can run before that flush (while Remove / Release / Create ops
+    /// are applied) skip them.
+    pub(super) fn own_child(&self, parent: Key, c: Key) -> bool {
+        self.nodes
+            .get(c as usize)
+            .is_some_and(|n| n.parent == parent)
+    }
+
     /// Compacts `parent`'s logical, ranked, and layout child vectors after
     /// deferred detaches in one linear pass.
     pub(super) fn flush_detached_node(&mut self, parent: Key) {
@@ -10238,6 +10269,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty()
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
+            || !self.shared.heroes.is_empty()
         {
             self.shared_released(key);
         }
@@ -12376,7 +12408,12 @@ impl<M: TextEngine> Core<M> {
         stack.extend(
             children
                 .iter()
-                .filter(|&&c| self.nodes[c as usize].kind != Kind::RawText)
+                // Not one released, still listed after a deferred detach.
+                .filter(|&&c| {
+                    self.nodes
+                        .get(c as usize)
+                        .is_some_and(|n| n.kind != Kind::RawText)
+                })
                 .map(|&c| (c, passes.clone())),
         );
     }

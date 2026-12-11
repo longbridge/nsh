@@ -182,7 +182,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 17);
+    assert_eq!(results.len(), 18);
 }
 
 #[test]
@@ -388,6 +388,15 @@ fn a_press_fails_on_a_view_another_covers() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 9);
+}
+
+#[test]
+fn a_press_finds_views_where_their_transforms_draw_them() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hit-transform");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 6);
 }
 
 #[test]
@@ -906,4 +915,13 @@ fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn a_list_s_sticky_cells_stay_pinned_as_it_scrolls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/sticky-list");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
 }

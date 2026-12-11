@@ -1760,7 +1760,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             };
             out.str(match config.animation {
                 ScreenAnimation::Default => "default",
-                ScreenAnimation::Fade => "fade",
+                // A page fades around its shared elements.
+                ScreenAnimation::Fade | ScreenAnimation::Shared => "fade",
                 ScreenAnimation::None => "none",
             })
             .bool(config.content_background)

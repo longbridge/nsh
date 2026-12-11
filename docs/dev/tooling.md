@@ -373,7 +373,9 @@ views that report it:
 - `press`: the match or its nearest pressable ancestor gets `PressIn`, `PressOut`, `Press`, at the match's center
   (a press of a text inside a pressable view lands on the text, as a finger does); with `app.press`'s `position` it
   is that point in the view the selector names, in points from its top left corner, checked against what draws over
-  it there as the center is (`Screen::covering`, `Native::covered`); presses of one view within 500 ms count up
+  it there as the center is (`Screen::covering`, `Native::covered`); headless, the press and what covers it go by
+  where the views are drawn, their transforms applied (animated entries at their value now), as the platforms hit
+  test; presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
@@ -862,7 +864,8 @@ side holds them, outside the app's clock). While a test holds the clock (`Scene:
 surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
 the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
-set otherwise), reach the
+set otherwise), and its text size (`TestEnvironment::font_scale`, 1 unless the test gives one, none
+with `--attach`, so a desktop's text size setting does not change a test's layout), reach the
 host in the test's setup (`TestEnvironment`, `DevServer::set_test_environment`) and its engine pins them
 (`EngineConfig::pinned`, `EnvironmentPins`: applied to every environment the platform reports), and a color scheme
 it gives (light too) is a `TestStep::SetColorScheme` once the app rendered; its clipboard is the
