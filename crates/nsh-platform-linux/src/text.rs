@@ -2888,7 +2888,7 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
     if s.range.replace(range) == range {
         return;
     }
-    view.queue_draw();
+    crate::view::queue_redraw(view);
     match range {
         Some(_) => {
             if !view.has_focus() {

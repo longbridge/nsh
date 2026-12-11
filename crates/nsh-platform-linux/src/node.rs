@@ -13,6 +13,8 @@ use crate::view::{NshView, ViewState};
 /// One live node.
 pub(crate) struct Node {
     /// Its state, shared with [`Node::view`].
+    // Read once the table owns drawing (stage 3 on).
+    #[allow(dead_code)]
     pub(crate) state: Rc<RefCell<ViewState>>,
     /// The widget that shows it.
     pub(crate) view: NshView,
@@ -62,24 +64,29 @@ impl NodeTable {
         self.node(*id).map(|n| &n.view)
     }
 
+    #[allow(dead_code)] // Used by tests and later stages.
     pub(crate) fn contains_key(&self, id: &NodeId) -> bool {
         self.node(*id).is_some()
     }
 
+    #[allow(dead_code)] // Used by tests and later stages.
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
+    #[allow(dead_code)] // Used by tests and later stages.
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Every live node's view, in id order.
+    #[allow(dead_code)] // Used by tests and later stages.
     pub(crate) fn values(&self) -> impl Iterator<Item = &NshView> {
         self.nodes.iter().flatten().map(|n| &n.view)
     }
 
     /// Every live node with its id, in id order.
+    #[allow(dead_code)] // Used by tests and later stages.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (NodeId, &NshView)> {
         self.nodes
             .iter()

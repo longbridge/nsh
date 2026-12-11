@@ -50,6 +50,7 @@ pub(crate) fn after_paint(window: &gtk::Window, f: impl FnOnce(&gtk::Window) + '
     })));
     glib::timeout_add_local_once(Duration::from_millis(500), move || run());
     if let Some(child) = window.child() {
+        crate::view::invalidate_all();
         child.queue_draw();
     }
 }

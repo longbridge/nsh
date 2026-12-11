@@ -261,6 +261,7 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
     place(&popup);
     popover.popup();
     // The window no longer draws it.
+    crate::view::invalidate_all();
     root.queue_draw();
 }
 
@@ -270,6 +271,7 @@ fn close(surface: &Surface, popup: &Rc<Popup>) {
     popup.popover.unparent();
     // Drawn in the window again while it stays there.
     if let Some(root) = popup.root.upgrade() {
+        crate::view::invalidate_all();
         root.queue_draw();
     }
     let any = OPEN.with_borrow(|o| o.iter().any(|p| p.surface == surface.key()));

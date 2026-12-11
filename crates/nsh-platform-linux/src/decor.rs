@@ -448,7 +448,7 @@ impl ContinuousShadow {
                 let weak = widget.downgrade();
                 gtk::glib::timeout_add_local_once(SETTLED, move || {
                     if let Some(widget) = weak.upgrade() {
-                        widget.queue_draw();
+                        crate::view::queue_redraw(&widget);
                     }
                 });
                 return;

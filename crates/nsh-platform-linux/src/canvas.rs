@@ -942,7 +942,7 @@ fn draw_panned(
                 if tx.send(strips).is_ok() {
                     glib::MainContext::default().invoke(move || {
                         if let Some(view) = weak.upgrade() {
-                            view.queue_draw();
+                            crate::view::queue_redraw(&view);
                         }
                     });
                 }

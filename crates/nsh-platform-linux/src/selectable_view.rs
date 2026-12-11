@@ -897,7 +897,7 @@ fn apply(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
         let view = &texts.items[i].view;
         let range = Some((range.start, range.end));
         if std::mem::replace(&mut view.state_mut().area_selection, range) != range {
-            view.queue_draw();
+            crate::view::queue_redraw(view);
         }
         highlighted.push(view.downgrade());
         drawn.push(view.clone());
@@ -968,7 +968,7 @@ fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
 fn unhighlight(old: &[glib::WeakRef<NshView>], keep: &[NshView]) {
     for view in old.iter().filter_map(glib::WeakRef::upgrade) {
         if !keep.contains(&view) && view.state_mut().area_selection.take().is_some() {
-            view.queue_draw();
+            crate::view::queue_redraw(&view);
         }
     }
 }
