@@ -5574,8 +5574,8 @@ class Player {
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!(s.dirty || runs || s.stale)) continue;
       const box = this.shaderBox(el);
-      if (!box) continue;
-      if (s.stale & 2 && this.shaderDraws(s.layer, el)) due.push({ el, box });
+      if (!box || !this.shaderDraws(s.layer, el)) continue;
+      if (s.stale & 2) due.push({ el, box });
       else others.push({ el, box });
     }
     if (due.length < 2) return;
@@ -5592,16 +5592,20 @@ class Player {
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
     const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    if (apart.length < 2) return;
     for (const set of this.backdropSets(apart, ratio)) {
       const { x, y, w, h, at } = set;
       const c = (this._sharedBackdrop ??= document.createElement("canvas"));
       const cx = c.getContext("2d");
-      if (c.width !== w || c.height !== h) {
-        c.width = w;
-        c.height = h;
-      } else {
+      const limit = 4 * w * h;
+      if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
         cx.setTransform(1, 0, 0, 1, 0, 0);
         cx.clearRect(0, 0, w, h);
+      } else {
+        const gw = Math.max(c.width || 0, w);
+        const gh = Math.max(c.height || 0, h);
+        c.width = gw * gh <= limit ? gw : w;
+        c.height = gw * gh <= limit ? gh : h;
       }
       cx.setTransform(ratio, 0, 0, ratio, 0, 0);
       const stops = new Map();
@@ -5631,31 +5635,39 @@ class Player {
    * starts in it.
    */
   backdropSets(due, ratio) {
-    const cut = (members) => {
-      const x = Math.min(...members.map((d) => d.x));
-      const y = Math.min(...members.map((d) => d.y));
-      const at = [];
-      let w = 0, h = 0;
-      for (const d of members) {
-        const ox = (d.x - x) * ratio, oy = (d.y - y) * ratio;
-        if (Math.abs(ox - Math.round(ox)) > 1e-3 || Math.abs(oy - Math.round(oy)) > 1e-3) return null;
-        at.push([d, [Math.round(ox), Math.round(oy)]]);
-        w = Math.max(w, Math.round(ox) + d.pw);
-        h = Math.max(h, Math.round(oy) + d.ph);
-      }
-      return { x, y, w, h, at };
-    };
+    const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
     const sets = [];
     for (const d of due) {
-      const set = sets.find((members) => {
-        const c = cut([...members, d]);
-        const own = [...members, d].reduce((n, m) => n + m.pw * m.ph, 0);
-        return c && c.w * c.h <= 2 * own;
-      });
-      if (set) set.push(d);
-      else sets.push([d]);
+      const px = d.pw * d.ph;
+      let joined = false;
+      for (const set of sets) {
+        const dx = (d.x - set.x) * ratio;
+        const dy = (d.y - set.y) * ratio;
+        if (!whole(dx) || !whole(dy)) continue;
+        const nx = dx < 0 ? d.x : set.x;
+        const nw = dx < 0 ? Math.max(set.w + Math.round(-dx), d.pw) : Math.max(set.w, Math.round(dx) + d.pw);
+        const ny = dy < 0 ? d.y : set.y;
+        const nh = dy < 0 ? Math.max(set.h + Math.round(-dy), d.ph) : Math.max(set.h, Math.round(dy) + d.ph);
+        const nown = set.own + px;
+        if (nw * nh > 2 * nown) continue;
+        set.x = nx;
+        set.y = ny;
+        set.w = nw;
+        set.h = nh;
+        set.own = nown;
+        set.members.push(d);
+        joined = true;
+        break;
+      }
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
     }
-    return sets.filter((members) => members.length > 1).map(cut);
+    const out = [];
+    for (const set of sets) {
+      if (set.members.length < 2) continue;
+      const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+    }
+    return out;
   }
 
   /** Paints the pictures a view's shader reads that changed: its children (content, or a running transition's `to`) and what is behind it. */
@@ -5690,14 +5702,18 @@ class Player {
    * shader canvas. Rotations, gradients and shadows are left out. `stop`
    * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
    * each is called where painting would stop at its element, which leaves
-   * the map, and painting goes on.
+   * the map; painting stops once the map is empty.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
     const stops = stop instanceof Map ? stop : null;
     for (const child of node.children) {
       if (stops) {
-        stops.get(child)?.();
-        stops.delete(child);
+        const snap = stops.get(child);
+        if (snap) {
+          snap();
+          stops.delete(child);
+          if (stops.size === 0) return true;
+        }
       } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
@@ -5707,12 +5723,13 @@ class Player {
       const alpha = opacity * cs.opacity;
       if (alpha <= 0 || cs.hidden) {
         if (stops) {
-          for (const [el, snap] of [...stops]) {
+          for (const [el, snap] of stops) {
             if (child.contains(el)) {
               snap();
               stops.delete(el);
             }
           }
+          if (stops.size === 0) return true;
         } else if (stop && child.contains(stop)) return true;
         continue;
       }

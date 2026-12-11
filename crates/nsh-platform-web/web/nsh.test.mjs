@@ -4961,11 +4961,11 @@ test("one painting stops at several views and gives each what painting up to it 
     log.length = 0;
     const shared = new Map();
     const stops = new Map([r1, r2, r3].map((el) => [el, () => shared.set(el, [...log])]));
-    assert.equal(player.paintTree(cx, host, { left: 0, top: 0 }, 1, stops, null, 0), false);
+    assert.equal(player.paintTree(cx, host, { left: 0, top: 0 }, 1, stops, null, 0), true);
     assert.equal(stops.size, 0, "every view reached");
     for (const el of [r1, r2, r3]) assert.deepEqual(shared.get(el), own.get(el), el.name);
     assert.deepEqual([...new Set(own.get(r2))], [10, 20, 40, 41], "what draws before it, its own tree not");
-    assert.equal(log.at(-1), 90, "painting goes on past them");
+    assert.ok(!log.includes(90), "painting stops once the last stop is snapped");
   } finally {
     globalThis.getComputedStyle = savedStyle;
   }
@@ -4984,6 +4984,12 @@ test("backdrops close together on whole pixels share one painting", () => {
     ],
   );
   assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
+  const rtl = [d(50, 20), d(0, 0)];
+  const rtlSets = player.backdropSets(rtl, 2);
+  assert.deepEqual(
+    rtlSets.map((s) => [s.x, s.y, s.w, s.h, s.at.map(([m, at]) => [rtl.indexOf(m), at])]),
+    [[0, 0, 180, 100, [[0, [100, 40]], [1, [0, 0]]]]],
+  );
 });
 
 test("a backdrop that meets another shader drawing this frame paints its own", () => {
@@ -5001,11 +5007,13 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   const second = reader(48, 100, 40, 40);
   const onEffect = reader(96, 100, 40, 40);
   const effect = reader(130, 90, 20, 20, 0, true);
+  const inactive = reader(0, 100, 40, 40, 0, true);
   const still = reader(40, 90, 4, 4, 0, false);
-  player.shaderViews = new Set([card, inCard, first, second, onEffect, effect, still]);
-  player.shaderDraws = () => true;
+  player.shaderViews = new Set([card, inCard, first, second, onEffect, effect, inactive, still]);
+  player.shaderDraws = (_, el) => el !== inactive;
   player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
-  player._sharedBackdrop = { getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  const shared = { width: 0, height: 0, getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  player._sharedBackdrop = shared;
   let paints = 0;
   player.paintHost = () => {
     paints += 1;
@@ -5020,6 +5028,7 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   const own = [card, inCard, first, second, onEffect].map((el) => Boolean(el._shader.stale & 2));
   assert.deepEqual(own, [true, true, false, false, true]);
   assert.equal(paints, 1);
+  assert.deepEqual([shared.width, shared.height], [88, 40]);
 });
 
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {

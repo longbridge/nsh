@@ -76,8 +76,8 @@ use nsh_core::{
 };
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
 use nsh_platform_apple::layer_reach::{
-    REACH_LAYERS, clip_rect, cluster, cut, drawn, finite, grow, intersection, keep_shareable,
-    meets, reaches, same,
+    REACH_LAYERS, clip_rect, cluster, cut, drawn, finite, fits_slack, grow, intersection,
+    keep_shareable, listed, meets, reaches, same,
 };
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
@@ -1120,20 +1120,50 @@ fn picture_hash((pixels, width, height, stride): Pixels<'_>) -> u64 {
 /// frame.
 struct Canvas {
     context: CFRetained<objc2_core_graphics::CGContext>,
-    /// Width and height in pixels, and pixels per point.
+    /// Allocated bitmap dimensions in pixels.
+    cap: (usize, usize),
+    /// Active region in pixels, and pixels per point.
     size: (usize, usize, CGFloat),
 }
 
 impl Canvas {
     /// `slot`'s canvas, made again when it is not of `size`.
     fn of(slot: &mut Option<Canvas>, size: (usize, usize, CGFloat)) -> Option<&mut Canvas> {
-        if slot.as_ref().is_none_or(|c| c.size != size) {
-            *slot = Canvas::new(size);
+        if slot
+            .as_ref()
+            .is_none_or(|c| c.cap != (size.0, size.1) || c.size != size)
+        {
+            *slot = Canvas::new((size.0, size.1), size);
         }
         slot.as_mut()
     }
 
-    fn new((pw, ph, scale): (usize, usize, CGFloat)) -> Option<Canvas> {
+    /// `slot`'s canvas for a shared picture of `(pw, ph)` pixels at `scale`,
+    /// reusing a larger backing store when it stays within 4x the pixels so
+    /// multiple clusters in one frame do not reallocate on every tick.
+    fn shared(
+        slot: &mut Option<Canvas>,
+        size @ (pw, ph, _): (usize, usize, CGFloat),
+    ) -> Option<&mut Canvas> {
+        let limit = 4usize.saturating_mul(pw.saturating_mul(ph));
+        let fits = slot.as_ref().is_some_and(|c| {
+            c.cap.0 >= pw && c.cap.1 >= ph && c.cap.0.saturating_mul(c.cap.1) <= limit
+        });
+        if fits {
+            let c = slot.as_mut()?;
+            c.size = size;
+            return Some(c);
+        }
+        let cap = slot
+            .as_ref()
+            .map(|c| (c.cap.0.max(pw), c.cap.1.max(ph)))
+            .filter(|&(w, h)| w.saturating_mul(h) <= limit)
+            .unwrap_or((pw, ph));
+        *slot = Canvas::new(cap, size);
+        slot.as_mut()
+    }
+
+    fn new((cap_w, cap_h): (usize, usize), size: (usize, usize, CGFloat)) -> Option<Canvas> {
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
             kCGColorSpaceSRGB,
@@ -1145,17 +1175,18 @@ impl Canvas {
         let context = unsafe {
             CGBitmapContextCreate(
                 std::ptr::null_mut(),
-                pw,
-                ph,
+                cap_w,
+                cap_h,
                 8,
-                pw * 4,
+                cap_w * 4,
                 Some(&space),
                 CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
             )
         }?;
         Some(Canvas {
             context,
-            size: (pw, ph, scale),
+            cap: (cap_w, cap_h),
+            size,
         })
     }
 
@@ -1184,16 +1215,18 @@ impl Canvas {
             CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGContext,
         };
         let (pw, ph, scale) = self.size;
+        let (cap_w, cap_h) = self.cap;
         let context = &self.context;
-        CGContext::clear_rect(
-            Some(context),
-            CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(pw as CGFloat, ph as CGFloat),
-            ),
+        let rect = CGRect::new(
+            CGPoint::new(0.0, (cap_h - ph) as CGFloat),
+            CGSize::new(pw as CGFloat, ph as CGFloat),
         );
+        CGContext::clear_rect(Some(context), rect);
         CGContext::save_g_state(Some(context));
-        CGContext::translate_ctm(Some(context), 0.0, ph as CGFloat);
+        if pw < cap_w || ph < cap_h {
+            CGContext::clip_to_rect(Some(context), rect);
+        }
+        CGContext::translate_ctm(Some(context), 0.0, cap_h as CGFloat);
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
@@ -1204,8 +1237,8 @@ impl Canvas {
         if data.is_null() {
             return (&[], 0, 0, 0);
         }
-        // SAFETY: the context's `stride * ph` bytes, which it keeps while
-        // `self` is borrowed and nothing draws into.
+        // SAFETY: the context's `stride * cap_h` bytes (with `ph <= cap_h`),
+        // which it keeps while `self` is borrowed and nothing draws into.
         let pixels = unsafe { std::slice::from_raw_parts(data, stride * ph) };
         (pixels, pw as u32, ph as u32, stride as u32)
     }
@@ -1299,12 +1332,12 @@ struct Due {
     view: NshView,
     /// Its window's root's layer, which its picture is taken of.
     root: Retained<CALayer>,
+    /// The reader's own layer.
+    layer: Retained<CALayer>,
     /// Its box grown by its overflow, in `root`'s points.
     area: CGRect,
     /// Its picture's pixels ([`picture_size`]).
     pixels: (usize, usize),
-    /// The layers its own picture leaves out ([`over_reader`]).
-    over: Layers,
 }
 
 /// Takes, once for several readers, the backdrops due this frame that one
@@ -1325,6 +1358,26 @@ fn share_backdrops(
     mounter: &crate::mount::Mounter,
     renderer: &Renderer,
 ) {
+    let mut candidates = 0usize;
+    for view in views {
+        let state = view.state();
+        if let Some(shader) = state.shader.as_ref()
+            && shader.backdrop_stale
+            && !is_screen(shader.role)
+            && shader
+                .view
+                .layer()
+                .is_some_and(|l| l.shader.inputs().contains(ShaderInput::Backdrop))
+        {
+            candidates += 1;
+            if candidates >= 2 {
+                break;
+            }
+        }
+    }
+    if candidates < 2 {
+        return;
+    }
     let mut due: Vec<(usize, u64, Due)> = Vec::new();
     for view in views {
         if mounter.views.get(&view.id()) != Some(view) || !view.shown() {
@@ -1358,8 +1411,7 @@ fn share_backdrops(
         let Some((pw, ph, s)) = picture_size(size, overflow, scale) else {
             continue;
         };
-        let mut over = Vec::new();
-        if s != scale || !over_reader(&layer, &root, &mut over) {
+        if s != scale {
             continue;
         }
         let area = grow(
@@ -1373,9 +1425,9 @@ fn share_backdrops(
         let reader = Due {
             view: view.clone(),
             root,
+            layer,
             area,
             pixels: (pw, ph),
-            over,
         };
         due.push((key, scale.to_bits(), reader));
     }
@@ -1389,13 +1441,44 @@ fn share_backdrops(
             continue;
         }
         let scale = f64::from_bits(group[0].1);
+        let root = group[0].2.root.clone();
         let areas: Vec<_> = group.iter().map(|(_, _, d)| (d.area, d.pixels)).collect();
         for set in cluster(&areas, scale) {
-            let mut members: Vec<&Due> = set.iter().map(|&i| &group[i].2).collect();
-            let root = group[0].2.root.clone();
-            let hide = keep_shareable(&mut members, &root, |d| (d.area, &d.over[..]));
-            if members.len() > 1 {
-                share(surface, &members, hide, scale, renderer);
+            let mut members: Vec<(&Due, Layers)> = Vec::with_capacity(set.len());
+            for &i in &set {
+                let d = &group[i].2;
+                let mut over = Vec::new();
+                if over_reader(&d.layer, &root, &mut over) {
+                    members.push((d, over));
+                }
+            }
+            if members.len() < 2 {
+                continue;
+            }
+            let hide = keep_shareable(&mut members, &root, |(d, over)| (d.area, &over[..]));
+            if members.len() < 2 {
+                continue;
+            }
+            let kept_areas: Vec<_> = members.iter().map(|(d, _)| (d.area, d.pixels)).collect();
+            if members.len() == set.len()
+                || cut(&kept_areas, scale).is_some_and(|(_, _, size)| fits_slack(&kept_areas, size))
+            {
+                let refs: Vec<&Due> = members.iter().map(|(d, _)| *d).collect();
+                share(surface, &refs, hide, scale, renderer);
+            } else {
+                for sub in cluster(&kept_areas, scale) {
+                    let mut sub_hide = Vec::new();
+                    let mut refs = Vec::with_capacity(sub.len());
+                    for &i in &sub {
+                        refs.push(members[i].0);
+                        for l in &members[i].1 {
+                            if !l.isHidden() && !listed(&sub_hide, l) {
+                                sub_hide.push(l.clone());
+                            }
+                        }
+                    }
+                    share(surface, &refs, sub_hide, scale, renderer);
+                }
             }
         }
     }
@@ -1437,7 +1520,7 @@ fn share(
         return;
     };
     let mut slot = surface.shaders.shared_canvas.borrow_mut();
-    let Some(canvas) = Canvas::of(&mut slot, (w, h, scale)) else {
+    let Some(canvas) = Canvas::shared(&mut slot, (w, h, scale)) else {
         return;
     };
     let (pixels, _, _, stride) = shared_picture(canvas, &members[0].root, union, &mut hide);
@@ -2814,6 +2897,56 @@ mod tests {
         keep_shareable(&mut members, &root, |(area, over)| (*area, &over[..]));
         let kept: Vec<_> = members.iter().map(|(area, _)| *area).collect();
         assert_eq!(kept, [area_a, area_c]);
+    }
+
+    #[test]
+    fn shared_canvas_reuses_backing_store_across_cluster_sizes_with_identical_pixels() {
+        use objc2_core_graphics::CGBitmapContextGetData;
+        fn paint(layer: &CALayer, (r, g, b): (f64, f64, f64)) {
+            let color = objc2_core_graphics::CGColor::new_srgb(r, g, b, 1.0);
+            layer.setBackgroundColor(Some(&*color));
+        }
+        let root = sublayer(None, (0.0, 0.0, 200.0, 120.0));
+        paint(&root, (0.2, 0.4, 0.8));
+        let mark = sublayer(Some(&root), (10.0, 10.0, 30.0, 20.0));
+        paint(&mark, (0.9, 0.1, 0.2));
+
+        let mut slot = None;
+        let first_ptr = {
+            let c = Canvas::shared(&mut slot, (100, 40, 1.0)).unwrap();
+            assert_eq!(c.cap, (100, 40));
+            CGBitmapContextGetData(Some(&c.context))
+        };
+        // Orthogonal second cluster grows once to cover both without thrashing.
+        let grown_ptr = {
+            let c = Canvas::shared(&mut slot, (120, 30, 1.0)).unwrap();
+            assert_eq!(c.cap, (120, 40));
+            let ptr = CGBitmapContextGetData(Some(&c.context));
+            assert_ne!(ptr, first_ptr);
+            ptr
+        };
+        // Alternating back to the first cluster reuses the same backing store
+        // and produces the exact pixels an exact-size canvas produces.
+        let union = CGRect::new(CGPoint::new(5.0, 5.0), CGSize::new(80.0, 30.0));
+        let mut hide = Vec::new();
+        let reused = Canvas::shared(&mut slot, (80, 30, 1.0)).unwrap();
+        assert_eq!(CGBitmapContextGetData(Some(&reused.context)), grown_ptr);
+        let (shared_px, sw, sh, sstride) = shared_picture(reused, &root, union, &mut hide);
+
+        let mut exact_slot = None;
+        let exact = Canvas::of(&mut exact_slot, (80, 30, 1.0)).unwrap();
+        let (exact_px, ew, eh, estride) = shared_picture(exact, &root, union, &mut hide);
+        assert_eq!((sw, sh), (ew, eh));
+        for row in 0..sh as usize {
+            assert_eq!(
+                &shared_px[row * sstride as usize..][..sw as usize * 4],
+                &exact_px[row * estride as usize..][..ew as usize * 4],
+                "row {row}"
+            );
+        }
+        // A much smaller cluster shrinks the backing store instead of holding excess memory.
+        let small = Canvas::shared(&mut slot, (10, 10, 1.0)).unwrap();
+        assert_eq!(small.cap, (10, 10));
     }
 
     #[test]

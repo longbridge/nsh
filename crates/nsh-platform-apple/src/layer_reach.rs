@@ -182,30 +182,76 @@ pub fn cut(areas: &[(CGRect, (usize, usize))], scale: CGFloat) -> Option<Cut> {
     Some((union, at, size))
 }
 
+/// Whether a shared picture of `size` pixels stays within [`SHARE_SLACK`]
+/// times the pixels of `areas`.
+pub fn fits_slack(areas: &[(CGRect, (usize, usize))], size: (usize, usize)) -> bool {
+    let own: f64 = areas
+        .iter()
+        .map(|&(_, (w, h))| (w as f64) * (h as f64))
+        .sum();
+    (size.0 as f64) * (size.1 as f64) <= SHARE_SLACK * own
+}
+
 /// Groups readers' areas (in one root's points, each with its picture's
 /// pixels at `scale`) into the sets one picture can serve ([`cut`]),
 /// whose union covers at most [`SHARE_SLACK`] times their pixels. Greedy,
 /// in order; only sets of two or more, as indices into `areas`.
 pub fn cluster(areas: &[(CGRect, (usize, usize))], scale: CGFloat) -> Vec<Vec<usize>> {
-    let pixels = |(w, h): (usize, usize)| (w * h) as f64;
-    let mut sets: Vec<Vec<usize>> = Vec::new();
-    for i in 0..areas.len() {
+    struct Set {
+        members: Vec<usize>,
+        x: CGFloat,
+        y: CGFloat,
+        w: usize,
+        h: usize,
+        own: f64,
+    }
+    let whole = |v: CGFloat| (v - v.round()).abs() < 1e-3;
+    let mut sets: Vec<Set> = Vec::new();
+    for (i, &(rect, (pw, ph))) in areas.iter().enumerate() {
+        let px = (pw as f64) * (ph as f64);
         let joined = sets.iter_mut().any(|set| {
-            let with: Vec<_> = set.iter().chain([&i]).map(|&m| areas[m]).collect();
-            let fits = cut(&with, scale).is_some_and(|(_, _, size)| {
-                pixels(size) <= SHARE_SLACK * with.iter().map(|a| pixels(a.1)).sum::<f64>()
-            });
-            if fits {
-                set.push(i);
+            let dx = (rect.origin.x - set.x) * scale;
+            let dy = (rect.origin.y - set.y) * scale;
+            if !whole(dx) || !whole(dy) {
+                return false;
             }
-            fits
+            let (nx, nw) = if dx < 0.0 {
+                (rect.origin.x, (set.w + (-dx).round() as usize).max(pw))
+            } else {
+                (set.x, set.w.max(dx.round() as usize + pw))
+            };
+            let (ny, nh) = if dy < 0.0 {
+                (rect.origin.y, (set.h + (-dy).round() as usize).max(ph))
+            } else {
+                (set.y, set.h.max(dy.round() as usize + ph))
+            };
+            let nown = set.own + px;
+            if (nw as f64) * (nh as f64) > SHARE_SLACK * nown {
+                return false;
+            }
+            set.x = nx;
+            set.y = ny;
+            set.w = nw;
+            set.h = nh;
+            set.own = nown;
+            set.members.push(i);
+            true
         });
         if !joined {
-            sets.push(vec![i]);
+            sets.push(Set {
+                members: vec![i],
+                x: rect.origin.x,
+                y: rect.origin.y,
+                w: pw,
+                h: ph,
+                own: px,
+            });
         }
     }
-    sets.retain(|set| set.len() > 1);
-    sets
+    sets.into_iter()
+        .filter(|set| set.members.len() > 1)
+        .map(|set| set.members)
+        .collect()
 }
 
 /// Whether `layer` is one of `list`.
@@ -225,11 +271,12 @@ pub fn keep_shareable<T>(
     root: &CALayer,
     reader: impl Fn(&T) -> (CGRect, &[Retained<CALayer>]),
 ) -> Vec<Retained<CALayer>> {
+    let mut hide: Vec<Retained<CALayer>> = Vec::new();
     loop {
-        let mut hide: Vec<Retained<CALayer>> = Vec::new();
+        hide.clear();
         for m in members.iter() {
             for l in reader(m).1 {
-                if !listed(&hide, l) {
+                if !l.isHidden() && !listed(&hide, l) {
                     hide.push(l.clone());
                 }
             }
@@ -270,5 +317,46 @@ mod tests {
             .map(|&(r, (w, h))| (r, (w * 2, h * 2)))
             .collect();
         assert_eq!(cluster(&fine, 4.0), [vec![0, 1, 3], vec![2, 4]]);
+        // Right-to-left order still shifts the union origin and keeps exact cuts.
+        let reversed = [
+            (rect(50.0, 20.0, 40.0, 30.0), (80, 60)),
+            (rect(0.0, 0.0, 40.0, 30.0), (80, 60)),
+        ];
+        assert_eq!(cluster(&reversed, 2.0), [vec![0, 1]]);
+        let (_, at, size) = cut(&reversed, 2.0).unwrap();
+        assert_eq!((at, size), (vec![(100, 40), (0, 0)], (180, 100)));
+        assert!(!fits_slack(
+            &[(rect(0.0, 0.0, 10.0, 10.0), (10, 10))],
+            (15, 14)
+        ));
+        assert!(fits_slack(
+            &[(rect(0.0, 0.0, 10.0, 10.0), (10, 10))],
+            (10, 20)
+        ));
+    }
+
+    #[test]
+    fn keep_shareable_ignores_already_hidden_layers() {
+        let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        let root = CALayer::new();
+        root.setFrame(rect(0.0, 0.0, 200.0, 100.0));
+        let a = CALayer::new();
+        a.setFrame(rect(0.0, 0.0, 40.0, 40.0));
+        let b = CALayer::new();
+        b.setFrame(rect(60.0, 0.0, 40.0, 40.0));
+        let hidden_overlay = CALayer::new();
+        hidden_overlay.setFrame(rect(0.0, 0.0, 200.0, 100.0));
+        hidden_overlay.setHidden(true);
+        root.addSublayer(&a);
+        root.addSublayer(&b);
+        root.addSublayer(&hidden_overlay);
+
+        let mut members = vec![
+            (a.frame(), vec![a.clone()]),
+            (b.frame(), vec![b.clone(), hidden_overlay.clone()]),
+        ];
+        let hide = keep_shareable(&mut members, &root, |(area, over)| (*area, &over[..]));
+        assert_eq!(members.len(), 2);
+        assert!(!listed(&hide, &hidden_overlay));
     }
 }

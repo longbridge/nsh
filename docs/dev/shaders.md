@@ -315,7 +315,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
     window, which iOS renders whole for every backdrop.
   - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
     (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
-    at a reader, its picture is copied out of the union, and painting goes on. A reader whose box meets another
+    at a reader, its picture is copied out of the union, and painting stops once the set is empty. A reader whose box meets another
     shader's that draws this frame, such as one inside it, paints its own in its turn, so it has what that one drew.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
     they share no picture.

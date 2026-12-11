@@ -50,7 +50,7 @@ use nsh_core::{
     shader::{ShaderInput, ShaderLayer, ShaderRole},
 };
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
-use nsh_platform_apple::layer_reach::{cluster, cut, finite, grow, keep_shareable};
+use nsh_platform_apple::layer_reach::{cluster, cut, finite, fits_slack, grow, keep_shareable};
 use objc2::{Message, rc::Retained, runtime::AnyObject, sel};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -168,16 +168,26 @@ impl Shaders {
         canvas: &mut Option<Canvas>,
         renderer: &Renderer,
     ) {
+        let mut candidates = 0usize;
+        for state in views.values() {
+            if state.backdrop_stale && state.reads(ShaderInput::Backdrop) && !is_screen(state.role)
+            {
+                candidates += 1;
+                if candidates >= 2 {
+                    break;
+                }
+            }
+        }
+        if candidates < 2 {
+            return;
+        }
         // Each reader: its id, its window, its scale, its area in the
         // window's points and its picture's pixels.
         let mut due = Vec::new();
         for (&id, state) in views.iter() {
             if !state.backdrop_stale
                 || !state.reads(ShaderInput::Backdrop)
-                || matches!(
-                    state.role,
-                    ShaderRole::Screen | ShaderRole::ScreenTransition
-                )
+                || is_screen(state.role)
                 || !crate::sight::shown(&state.host)
             {
                 continue;
@@ -226,50 +236,63 @@ impl Shaders {
                 if members.len() < 2 {
                     continue;
                 }
-                let areas: Vec<_> = members.iter().map(|(d, _)| (d.3, d.4)).collect();
-                let Some((union, at, (w, h))) = cut(&areas, scale) else {
-                    continue;
+                let kept_areas: Vec<_> = members.iter().map(|(d, _)| (d.3, d.4)).collect();
+                let subsets: Vec<Vec<usize>> = if members.len() == set.len()
+                    || cut(&kept_areas, scale)
+                        .is_some_and(|(_, _, size)| fits_slack(&kept_areas, size))
+                {
+                    vec![(0..members.len()).collect()]
+                } else {
+                    cluster(&kept_areas, scale)
                 };
-                let Some(canvas) = Canvas::of(canvas, (w, h, scale)) else {
-                    continue;
-                };
-                let (pixels, _, _, stride) = quiet(|| {
-                    let kept: Vec<_> = members
-                        .iter()
-                        .map(|(d, _)| {
-                            let opacity = d.5.opacity();
-                            d.5.setOpacity(0.0);
-                            opacity
-                        })
-                        .collect();
-                    let picture = canvas.render(&window, (union.origin.x, union.origin.y));
-                    for ((d, _), opacity) in members.iter().zip(kept) {
-                        d.5.setOpacity(opacity);
-                    }
-                    picture
-                });
-                if pixels.is_empty() {
-                    continue;
-                }
-                log::debug!(
-                    "shaders: {} backdrops from one {w} × {h} picture",
-                    members.len()
-                );
-                for ((d, _), &(x, y)) in members.iter().zip(&at) {
-                    let Some(state) = views.get_mut(&d.1) else {
+                for sub in subsets {
+                    let sub_areas: Vec<_> = sub.iter().map(|&i| kept_areas[i]).collect();
+                    let Some((union, at, (w, h))) = cut(&sub_areas, scale) else {
                         continue;
                     };
-                    let (pw, ph) = d.4;
-                    let picture = (
-                        &pixels[y * stride as usize + x * 4..],
-                        pw as u32,
-                        ph as u32,
-                        stride,
+                    let Some(canvas) = Canvas::shared(canvas, (w, h, scale)) else {
+                        continue;
+                    };
+                    let (pixels, _, _, stride) = quiet(|| {
+                        let kept: Vec<_> = sub
+                            .iter()
+                            .map(|&i| {
+                                let layer = &members[i].0.5;
+                                let opacity = layer.opacity();
+                                layer.setOpacity(0.0);
+                                opacity
+                            })
+                            .collect();
+                        let picture = canvas.render(&window, (union.origin.x, union.origin.y));
+                        for (&i, opacity) in sub.iter().zip(kept) {
+                            members[i].0.5.setOpacity(opacity);
+                        }
+                        picture
+                    });
+                    if pixels.is_empty() {
+                        continue;
+                    }
+                    log::debug!(
+                        "shaders: {} backdrops from one {w} × {h} picture",
+                        sub.len()
                     );
-                    state.backdrop_stale = false;
-                    state
-                        .view
-                        .set_input(renderer, ShaderInput::Backdrop, Some(picture));
+                    for (&i, &(x, y)) in sub.iter().zip(&at) {
+                        let d = members[i].0;
+                        let Some(state) = views.get_mut(&d.1) else {
+                            continue;
+                        };
+                        let (pw, ph) = d.4;
+                        let picture = (
+                            &pixels[y * stride as usize + x * 4..],
+                            pw as u32,
+                            ph as u32,
+                            stride,
+                        );
+                        state.backdrop_stale = false;
+                        state
+                            .view
+                            .set_input(renderer, ShaderInput::Backdrop, Some(picture));
+                    }
                 }
             }
         }
@@ -1122,20 +1145,50 @@ type Pixels<'a> = (&'a [u8], u32, u32, u32);
 /// frame.
 struct Canvas {
     context: CFRetained<objc2_core_graphics::CGContext>,
-    /// Width and height in pixels, and pixels per point.
+    /// Allocated bitmap dimensions in pixels.
+    cap: (usize, usize),
+    /// Active region in pixels, and pixels per point.
     size: (usize, usize, CGFloat),
 }
 
 impl Canvas {
     /// `slot`'s canvas, made again when it is not of `size`.
     fn of(slot: &mut Option<Canvas>, size: (usize, usize, CGFloat)) -> Option<&mut Canvas> {
-        if slot.as_ref().is_none_or(|c| c.size != size) {
-            *slot = Canvas::new(size);
+        if slot
+            .as_ref()
+            .is_none_or(|c| c.cap != (size.0, size.1) || c.size != size)
+        {
+            *slot = Canvas::new((size.0, size.1), size);
         }
         slot.as_mut()
     }
 
-    fn new((pw, ph, scale): (usize, usize, CGFloat)) -> Option<Canvas> {
+    /// `slot`'s canvas for a shared picture of `(pw, ph)` pixels at `scale`,
+    /// reusing a larger backing store when it stays within 4x the pixels so
+    /// multiple clusters in one frame do not reallocate on every tick.
+    fn shared(
+        slot: &mut Option<Canvas>,
+        size @ (pw, ph, _): (usize, usize, CGFloat),
+    ) -> Option<&mut Canvas> {
+        let limit = 4usize.saturating_mul(pw.saturating_mul(ph));
+        let fits = slot.as_ref().is_some_and(|c| {
+            c.cap.0 >= pw && c.cap.1 >= ph && c.cap.0.saturating_mul(c.cap.1) <= limit
+        });
+        if fits {
+            let c = slot.as_mut()?;
+            c.size = size;
+            return Some(c);
+        }
+        let cap = slot
+            .as_ref()
+            .map(|c| (c.cap.0.max(pw), c.cap.1.max(ph)))
+            .filter(|&(w, h)| w.saturating_mul(h) <= limit)
+            .unwrap_or((pw, ph));
+        *slot = Canvas::new(cap, size);
+        slot.as_mut()
+    }
+
+    fn new((cap_w, cap_h): (usize, usize), size: (usize, usize, CGFloat)) -> Option<Canvas> {
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
             kCGColorSpaceSRGB,
@@ -1147,17 +1200,18 @@ impl Canvas {
         let context = unsafe {
             CGBitmapContextCreate(
                 std::ptr::null_mut(),
-                pw,
-                ph,
+                cap_w,
+                cap_h,
                 8,
-                pw * 4,
+                cap_w * 4,
                 Some(&space),
                 CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
             )
         }?;
         Some(Canvas {
             context,
-            size: (pw, ph, scale),
+            cap: (cap_w, cap_h),
+            size,
         })
     }
 
@@ -1169,14 +1223,19 @@ impl Canvas {
         };
         display_tree(layer);
         let (pw, ph, scale) = self.size;
+        let (cap_w, cap_h) = self.cap;
         let context = &self.context;
-        CGContext::clear_rect(
-            Some(context),
-            CGRect::new(CGPoint::ZERO, CGSize::new(pw as CGFloat, ph as CGFloat)),
+        let rect = CGRect::new(
+            CGPoint::new(0.0, (cap_h - ph) as CGFloat),
+            CGSize::new(pw as CGFloat, ph as CGFloat),
         );
+        CGContext::clear_rect(Some(context), rect);
         CGContext::save_g_state(Some(context));
+        if pw < cap_w || ph < cap_h {
+            CGContext::clip_to_rect(Some(context), rect);
+        }
         // UIKit's layers draw y down.
-        CGContext::translate_ctm(Some(context), 0.0, ph as CGFloat);
+        CGContext::translate_ctm(Some(context), 0.0, cap_h as CGFloat);
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
@@ -1187,8 +1246,8 @@ impl Canvas {
         if data.is_null() {
             return (&[], 0, 0, 0);
         }
-        // SAFETY: the context's `stride * ph` bytes, which it keeps while
-        // `self` is borrowed and nothing draws into.
+        // SAFETY: the context's `stride * cap_h` bytes (with `ph <= cap_h`),
+        // which it keeps while `self` is borrowed and nothing draws into.
         let pixels = unsafe { std::slice::from_raw_parts(data, stride * ph) };
         (pixels, pw as u32, ph as u32, stride as u32)
     }
