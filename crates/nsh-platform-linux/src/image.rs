@@ -1295,6 +1295,22 @@ fn draw_texture(
     }
 }
 
+/// Draws `texture` at `rect`: its pixels as sharp squares when enlarged
+/// (`imageRendering: "pixelated"`), else as [`draw_texture`] draws them.
+fn draw_picture(
+    snapshot: &gtk::Snapshot,
+    texture: &gdk::Texture,
+    rect: &graphene::Rect,
+    scale: f32,
+    pixelated: bool,
+) {
+    if pixelated && texture.width() as f32 <= rect.width() * scale {
+        snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
+    } else {
+        draw_texture(snapshot, texture, rect, scale);
+    }
+}
+
 /// Draws one picture (`texture`, the frame showing) with the view's mode,
 /// tint and blur.
 fn draw_one(
@@ -1312,6 +1328,7 @@ fn draw_one(
         natural(own, source),
         (w, h),
     );
+    let pixelated = image.options.rendering.is_pixelated();
     // On the device pixel grid (the view's origin is on it): an edge
     // between two pixels is resampled across both.
     let snap = |v: f32| crate::view::snap(v, scale);
@@ -1334,12 +1351,12 @@ fn draw_one(
         Some(tint) => {
             // The mask is recorded first, then the source.
             snapshot.push_mask(gsk::MaskMode::Alpha);
-            draw_texture(snapshot, texture, &rect, scale);
+            draw_picture(snapshot, texture, &rect, scale, pixelated);
             snapshot.pop();
             snapshot.append_color(&crate::decor::rgba(tint), &rect);
             snapshot.pop();
         }
-        None => draw_texture(snapshot, texture, &rect, scale),
+        None => draw_picture(snapshot, texture, &rect, scale, pixelated),
     }
     if blur > 0.0 {
         snapshot.pop();

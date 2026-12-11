@@ -9,7 +9,6 @@ import CoreAnimated from "./core-animated";
 import CoreCanvas from "./core-canvas";
 import CoreElements from "./core-elements";
 import CoreErrorBoundary from "./core-error-boundary";
-import CorePresence from "./core-presence";
 import CoreFrameRate from "./core-frame-rate";
 import CoreList from "./core-list";
 import CoreListAnchor from "./core-list-anchor";
@@ -28,6 +27,7 @@ import CoreReveal from "./core-reveal";
 import CoreGpuView from "./core-gpu-view";
 import CoreShader from "./core-shader";
 import CoreShaderEffects from "./core-shader-effects";
+import CoreTemplates from "./core-templates";
 import AssetImports from "./asset-imports";
 import ModuleUrl from "./module-url";
 import WebLoad from "./web-load";
@@ -43,7 +43,6 @@ const cases: Record<string, () => JSX.Element> = {
   "core-canvas": CoreCanvas,
   "core-elements": CoreElements,
   "core-error-boundary": CoreErrorBoundary,
-  "core-presence": CorePresence,
   "core-frame-rate": CoreFrameRate,
   "core-list": CoreList,
   "core-list-anchor": CoreListAnchor,
@@ -62,6 +61,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-gpu-view": CoreGpuView,
   "core-shader": CoreShader,
   "core-shader-effects": CoreShaderEffects,
+  "core-templates": CoreTemplates,
   "module-url": ModuleUrl,
   "steps": Steps,
   "web-load": WebLoad,

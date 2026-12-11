@@ -33,6 +33,9 @@ use crate::{
 /// Receives JS errors: uncaught exceptions ([`Host::set_error_handler`])
 /// or unhandled promise rejections ([`Host::set_rejection_handler`]).
 pub type ErrorHandler = Box<dyn Fn(&JsError)>;
+/// Told that an extension's activation failed
+/// ([`Host::set_extension_failure_handler`]): its id and what it threw.
+pub type ExtensionFailureHandler = Rc<dyn Fn(&str, &str)>;
 type ExitHandler = Rc<dyn Fn(i32)>;
 
 /// State shared between the host and the native functions installed in JS.
@@ -575,6 +578,32 @@ impl Host {
             self.cx
                 .with(|cx| crate::chunks::failed(cx.as_raw().as_ptr(), id, message));
             self.run_jobs();
+        });
+    }
+
+    /// Gives the VM the extension packages of this run (`nsh/extensions`'
+    /// `Extensions.list()`): those its launcher loaded, whose code the host
+    /// gives as chunks named [`nsh_core::js::extension_chunk`] (with
+    /// [`Host::add_chunk_bytecode`] for a verified package's bytecode), and
+    /// those it did not (`ExtensionState::Incompatible`). Call it before
+    /// evaluating the bundle. `Extensions.activate(api)` imports the loaded
+    /// ones.
+    pub fn set_extensions(&self, extensions: Vec<nsh_core::runtime::ExtensionInfo>) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }.set(extensions)
+        });
+    }
+
+    /// Sets what is told that an extension's activation failed: its default
+    /// export threw or its promise rejected. It gets the extension's id and
+    /// what it threw (message and stack, as the VM has them). Without one,
+    /// failures are logged.
+    pub fn set_extension_failure_handler(&self, handler: ExtensionFailureHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_failure_handler(handler)
         });
     }
 
@@ -1269,6 +1298,14 @@ impl Host {
     /// current `performance.now()`. Callbacks requested meanwhile wait for
     /// the next frame.
     pub fn run_frame(&self) {
+        self.run_frame_at(nsh_core::time::now());
+    }
+
+    /// Runs the `requestAnimationFrame` callbacks queued so far, each with
+    /// the `performance.now()` of `at`, when the display frame began (not
+    /// when this runs). Callbacks requested meanwhile wait for the next
+    /// frame.
+    pub fn run_frame_at(&self, at: nsh_core::time::Instant) {
         self.guarded(Phase::Call, || {
             let callbacks = std::mem::take(&mut *self.shared.frames.borrow_mut());
             if callbacks.is_empty() {
@@ -1280,6 +1317,10 @@ impl Host {
                     performance.get::<_, Function>("now")?.call(())
                 })()
                 .unwrap_or(0.0);
+                // performance.now() and `at` are on the same clock: step
+                // back by how long ago the frame began.
+                let late = nsh_core::time::now().saturating_duration_since(at);
+                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
                 for (_, callback) in callbacks {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
@@ -3310,6 +3351,43 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.NumberFormat`'s units are written in the language's words,
+    /// with its plural, and join as browsers join them (#5484).
+    #[test]
+    fn units_use_other_languages() {
+        let host = host_with_languages(&["zh", "ja", "de", "ru"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const unit = (tag, unit, unitDisplay = "long") =>
+              new Intl.NumberFormat(tag, {{ style: "unit", unit, unitDisplay }});
+            const join = (tag, style, items) =>
+              new Intl.ListFormat(tag, {{ type: "unit", style }}).format(items);
+            report(join("zh-CN", "long", [unit("zh-CN", "hour").format(1), unit("zh-CN", "minute").format(5)]));
+            report(join("ja", "narrow", [
+              unit("ja", "hour", "narrow").format(1),
+              unit("ja", "minute", "narrow").format(5),
+              unit("ja", "second", "narrow").format(30),
+            ]));
+            report([1, 2].map((n) => unit("de", "hour").format(n)).join(" | "));
+            report([1, 2, 5, 1.5].map((n) => unit("ru", "hour").format(n)).join(" | "));
+            report(JSON.stringify(unit("zh-CN", "hour").formatToParts(1)));
+            report(JSON.stringify(unit("ru", "hour").formatToParts(-5)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1小时5分钟",
+                "1h5m30s",
+                "1 Stunde | 2 Stunden",
+                "1 час | 2 часа | 5 часов | 1,5 часа",
+                r#"[{"type":"integer","value":"1"},{"type":"unit","value":"小时"}]"#,
+                r#"[{"type":"minusSign","value":"-"},{"type":"integer","value":"5"},{"type":"literal","value":" "},{"type":"unit","value":"часов"}]"#,
+            ]
+        );
+    }
+
     /// The shipped languages write their own patterns and plural forms.
     #[test]
     fn relative_times_use_other_languages() {
@@ -3753,6 +3831,32 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["micro,a,b"]);
+    }
+
+    /// A frame's callbacks get the time the display frame began, all the
+    /// same, however late the engine gets to the frame (#5377).
+    #[test]
+    fn animation_frames_get_the_frame_time_not_the_run_time() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.times = [];
+            globalThis.before = performance.now();
+            requestAnimationFrame((t) => times.push(t));
+            requestAnimationFrame((t) => times.push(t));
+            "#,
+        )
+        .unwrap();
+        let frame_began = nsh_core::time::now();
+        // The engine thread is busy elsewhere before it handles the frame.
+        std::thread::sleep(Duration::from_millis(80));
+        host.run_frame_at(frame_began);
+        host.eval_source(&format!(
+            "{REPORT}const late = performance.now() - times[0];\n\
+             report(`${{times.length}} ${{times[0] === times[1]}} ${{times[0] >= before && times[0] <= before + 20}} ${{late >= 70}}`);"
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["2 true true true"]);
     }
 
     #[test]

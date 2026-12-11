@@ -439,11 +439,6 @@ impl Live {
     }
 }
 
-/// How long what `style` animates on its own runs, delays included: its
-/// `transition` (a spring's settle time, [`Transition::run_ms`]) and a
-/// keyframe `animation` with an end, whichever ends last; zero with neither.
-/// An endless keyframe animation counts none. What a view leaving with its
-/// exit look waits for ([`crate::element::ElementRef::transition_time`]).
 pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
     let transition = style
         .transition

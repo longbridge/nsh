@@ -9,7 +9,7 @@ order: 2
 `nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Presence, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -262,41 +262,6 @@ function Feed() {
     >
       <Posts />
     </ErrorBoundary>
-  );
-}
-```
-
-## Presence
-
-```ts
-function Presence(props: {
-  when?: unknown;
-  outOfFlow?: boolean;
-  children?: JSX.Element;
-}): JSX.Element;
-```
-
-应用移除子元素后，`Presence` 让它留在原处继续挂载，直到退场动画结束。离开中的子元素带有 `data-ending-style`，`data-ending-style:*` 类名给出它的退场外观，`transition-*` 类名让它过渡过去；这些过渡（或有终点的关键帧动画）运行完后它才离开。首次渲染之后加入的子元素在第一帧带有 `data-starting-style`，过渡从这个外观开始。
-
-- 不带 `when` 时，它保留子元素中被移除的每一个：`{show() && <Banner />}`，或 `<Each>` 移除的一行，从原来的位置离开。
-- 带 `when` 时，它在 `when` 为真值时以及之后子元素离开期间显示子元素。子元素离开前 `when` 再次变为真值，回来的是同一批子元素，状态保留，过渡反向运行。
-- 带 `outOfFlow` 时，离开中的子元素立即让出空间：后面的视图随即上移（[布局动画](../docs/animation.md#layoutanimation)可以让它们平滑移动），它自己停在最后的位置，直到退场结束。
-- 用户要求减少动态效果时，子元素立即出现和离开。
-
-```tsx
-import { Presence, signal, Text, View } from "nsh";
-
-function Notice() {
-  const shown = signal(true);
-  return (
-    <Presence when={shown()}>
-      <View
-        class="rounded-lg bg-muted p-3 transition duration-200 data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:scale-95"
-        onPress={() => shown.set(false)}
-      >
-        <Text>已保存，轻点关闭。</Text>
-      </View>
-    </Presence>
   );
 }
 ```

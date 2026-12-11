@@ -3529,7 +3529,7 @@
 	]);
 	function createDom(invoke, values, reactive, live, wake) {
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
-		let touches, measure, hot, platform, base, reduceMotion;
+		let touches, measure, hot, platform, base;
 		const prototype = Object.create(null);
 		for (const name of [
 			"focus",
@@ -3767,6 +3767,17 @@
 			else insert(parent, child);
 		};
 		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const component = (Component, props) => reactive.untracked(() => Component(props));
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
@@ -3836,129 +3847,6 @@
 				keys = next;
 			});
 		};
-		const PRESENT = 0, STARTING = 1, ENDING = 2, ENDING_OUT_OF_FLOW = 3;
-		const FIRST_FRAME_MS = 50;
-		const setPhase = (node, phase) => call(316, [node, phase]);
-		const nodesOf = (value, out = [], depth = 0) => {
-			if (depth > 64) throw new TypeError("nsh: children nested too deeply");
-			if (value === void 0 || value === null || typeof value === "boolean") return out;
-			if (values.nodeIds.has(value)) out.push(value);
-			else if (typeof value === "function") nodesOf(value(), out, depth + 1);
-			else if (Array.isArray(value)) for (const item of value) nodesOf(item, out, depth + 1);
-			else out.push(call(301, [String(value)]));
-			return out;
-		};
-		const later = (name, fn, ms) => {
-			const timer = globalThis[name];
-			if (typeof timer === "function") timer(fn, ms);
-			else fn();
-		};
-		const presence = (props) => {
-			props = props !== null && typeof props === "object" ? props : {};
-			const owner = reactive.getOwner();
-			const version = reactive.signal(0);
-			const children = !("when" in props) && "children" in props ? reactive.computed(() => memoize(props.children)) : void 0;
-			let shown = [], rendered = false, generation = 0, content = null, disposed = false;
-			const release = () => {
-				const c = content;
-				content = null;
-				c?.dispose();
-			};
-			reactive.cleanup(() => {
-				disposed = true;
-				shown = [];
-				release();
-			});
-			const render = () => {
-				content ??= reactive.runWithOwner(owner, () => reactive.root((dispose) => ({
-					dispose,
-					value: reactive.computed(() => memoize(props.children))
-				})));
-				return content.value;
-			};
-			const enter = (child, g) => {
-				if (disposed || child.phase !== STARTING || child.generation !== g || !shown.includes(child)) return;
-				child.phase = PRESENT;
-				setPhase(child.node, PRESENT);
-			};
-			const end = (child, g) => {
-				if (disposed || child.phase !== ENDING || child.generation !== g) return;
-				const i = shown.indexOf(child);
-				if (i < 0) return;
-				shown.splice(i, 1);
-				setPhase(child.node, PRESENT);
-				version.set(version() + 1);
-			};
-			const waitExit = (child, g) => {
-				const after = (ms) => {
-					ms = Number(ms);
-					later("setTimeout", () => end(child, g), Number.isFinite(ms) && ms > 0 ? ms : 0);
-				};
-				Promise.resolve(measure(child.node, "transitionTime")).then(after, () => after(0));
-			};
-			return reactive.computed(() => {
-				version();
-				if (disposed) return [];
-				const outOfFlow = Boolean(props.outOfFlow);
-				let hidden = false, value;
-				if ("when" in props) {
-					if (props.when) value = render();
-					else hidden = true;
-				} else value = children;
-				const nodes = nodesOf(value);
-				const reduced = Boolean(reduceMotion && reactive.untracked(reduceMotion));
-				const before = shown, old = before.slice(), next = [], starts = [], exits = [];
-				for (const node of nodes) {
-					const i = old.findIndex((c) => c?.node === node);
-					if (i >= 0) {
-						const child = old[i];
-						old[i] = null;
-						if (child.phase === ENDING) {
-							child.phase = PRESENT;
-							setPhase(node, PRESENT);
-						}
-						next.push(child);
-						continue;
-					}
-					const child = {
-						node,
-						phase: PRESENT,
-						generation: 0
-					};
-					if (rendered && !reduced && setPhase(node, STARTING)) {
-						child.phase = STARTING;
-						child.generation = ++generation;
-						starts.push(child);
-					}
-					next.push(child);
-				}
-				let at = 0;
-				old.forEach((child, i) => {
-					if (!child) {
-						const p = next.findIndex((c) => c.node === before[i].node);
-						if (p >= 0) at = p + 1;
-						return;
-					}
-					if (child.phase !== ENDING) {
-						if (reduced || !setPhase(child.node, outOfFlow ? ENDING_OUT_OF_FLOW : ENDING)) return;
-						child.phase = ENDING;
-						child.generation = ++generation;
-						exits.push(child);
-					}
-					next.splice(at++, 0, child);
-				});
-				rendered = true;
-				shown = next;
-				if (hidden && !shown.length) release();
-				for (const child of starts) {
-					const g = child.generation, run = () => enter(child, g);
-					later("requestAnimationFrame", run);
-					later("setTimeout", run, FIRST_FRAME_MS);
-				}
-				for (const child of exits) waitExit(child, child.generation);
-				return shown.map((c) => c.node);
-			});
-		};
 		let dispose;
 		return {
 			setMeasure(value) {
@@ -3970,10 +3858,6 @@
 			setPlatform(value) {
 				platform = value;
 			},
-			setReduceMotion(value) {
-				reduceMotion = value;
-			},
-			Presence: presence,
 			setHot(value) {
 				hot = value;
 			},
@@ -4005,7 +3889,9 @@
 				merge,
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
-				ref
+				ref,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);

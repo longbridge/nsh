@@ -276,20 +276,6 @@ let remove = move || {
 
 动效会自动遵循用户的[减少动态效果](#减少动态效果)设置：当用户要求减少动态效果时，动效会立即落在它的终点，不产生移动。
 
-在 TSX 中，[`Presence`](../modules/nsh.md#presence) 替你完成等待。照常移除子元素：它带着 `data-ending-style` 留在原处，直到这个外观触发的过渡运行完，然后离开。`outOfFlow` 让周围的视图立即补上空位。
-
-```tsx
-<Presence outOfFlow>
-  <Each of={items()}>
-    {(item) => (
-      <View class="h-12 transition-opacity duration-200 data-ending-style:opacity-0">
-        <Text>{item().title}</Text>
-      </View>
-    )}
-  </Each>
-</Presence>
-```
-
 ## 过渡
 
 指明要动画的属性和时长（Rust 中的 `.transition_all().duration(400.0)`，TSX 中的 `transitionProperty` 和 `transitionDuration`），之后这些属性的变化就会从屏幕上的当前值以原生动画过渡到新值。

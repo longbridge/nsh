@@ -730,10 +730,11 @@ impl<M: TextEngine> Core<M> {
                 if parent.kind == Kind::Scroll && valid(&parent.frame) {
                     let viewport = parent.frame.size;
                     let inset = scroll.behavior.content_inset;
-                    // The range the platforms scroll over: the content and its insets.
+                    // The range the platforms scroll over: the zoomed content and its insets.
                     let range =
                         |content: Option<Points>, viewport: Points, lead: Points, trail: Points| {
-                            let most = content.map_or(f32::INFINITY, |c| (c + trail - viewport).0);
+                            let most = content
+                                .map_or(f32::INFINITY, |c| (c * scroll.zoom + trail - viewport).0);
                             (-lead.0, most.max(-lead.0))
                         };
                     let content = (
@@ -901,14 +902,6 @@ impl<M: TextEngine> Core<M> {
             index,
             offset: Points(offset),
         })
-    }
-
-    /// Answers the renderer's `Command::TransitionTime` call `call`: how
-    /// long node `id`'s transitions run with this commit's styles, in
-    /// milliseconds (0 for a node that is gone).
-    pub(super) fn answer_transition_time(&mut self, id: NodeId, call: u32) {
-        let ms = self.transition_time(id).as_secs_f64() * 1000.0;
-        self.settle(call, Ok(Box::new(JsonValue::from(ms))));
     }
 
     /// Answers JS's `ref.measureScrollPosition()` call `call`.

@@ -827,11 +827,12 @@ mod window_tests {
         modes: &[wgpu::PresentMode],
         alpha: &[wgpu::CompositeAlphaMode],
     ) -> wgpu::SurfaceCapabilities {
-        let mut caps = wgpu::SurfaceCapabilities::default();
-        caps.formats = formats.to_vec();
-        caps.present_modes = modes.to_vec();
-        caps.alpha_modes = alpha.to_vec();
-        caps
+        wgpu::SurfaceCapabilities {
+            formats: formats.to_vec(),
+            present_modes: modes.to_vec(),
+            alpha_modes: alpha.to_vec(),
+            ..Default::default()
+        }
     }
 
     #[test]

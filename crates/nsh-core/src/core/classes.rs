@@ -316,24 +316,6 @@ impl GroupChange<'_> {
     }
 }
 
-/// `data` (sorted `data-*` names) with the attribute of presence phase
-/// `phase` in place of another phase's: what a node shows of a component's
-/// projected attributes and its `<Presence>` phase together.
-fn with_presence(data: &[&'static str], phase: crate::PresencePhase) -> Box<[&'static str]> {
-    use crate::PresencePhase as P;
-    let theirs = [P::Starting.data(), P::Ending.data()];
-    let mut out: Vec<&'static str> = data
-        .iter()
-        .copied()
-        .filter(|d| !theirs.contains(&Some(*d)))
-        .collect();
-    if let Some(name) = phase.data() {
-        out.push(name);
-        out.sort_unstable();
-    }
-    out.into_boxed_slice()
-}
-
 /// The [`state`] bits an element is in by its accessibility state `s`:
 /// selected, checked (true), indeterminate (checked mixed), expanded,
 /// pressed (true: a toggle button that is on), busy and invalid.
@@ -1045,73 +1027,6 @@ impl<M: TextEngine> Core<M> {
     /// `group-data-*:` classes inside it when it is a group. A node whose
     /// classes read none sends nothing.
     pub(super) fn set_projected_data(&mut self, key: Key, data: Box<[&'static str]>) {
-        let data = with_presence(&data, self.nodes[key as usize].rare().presence);
-        self.show_data(key, data);
-    }
-
-    /// Where `key` is as a child of `<Presence>` (`Prop::Presence`): its
-    /// `data-starting-style` / `data-ending-style` beside the attributes a
-    /// component projects, and out of flow at its last frame while it
-    /// leaves so (`PresencePhase::EndingOutOfFlow`).
-    pub(super) fn set_presence(&mut self, key: Key, phase: crate::PresencePhase) {
-        let was = self.nodes[key as usize].rare().presence;
-        if was == phase {
-            return;
-        }
-        let data = with_presence(&self.nodes[key as usize].rare().data, phase);
-        self.nodes[key as usize].set_rare(phase, |r| &mut r.presence);
-        if phase.out_of_flow() != was.out_of_flow() {
-            self.set_out_of_flow(key, phase.out_of_flow());
-        }
-        self.show_data(key, data);
-    }
-
-    /// Takes `key` out of its parent's flow at the frame it was last laid
-    /// out at, or puts it back.
-    fn set_out_of_flow(&mut self, key: Key, out: bool) {
-        let node = &self.nodes[key as usize];
-        let Some(layout) = node.layout else {
-            return;
-        };
-        if out {
-            let at = self.layout.unrounded_layout(layout);
-            // Taffy places an absolute child in its parent's padding box,
-            // and lays it out at its border box.
-            let parent = (node.parent != NO_KEY)
-                .then(|| self.nodes[node.parent as usize].layout)
-                .flatten();
-            let border = parent.map_or((0.0, 0.0), |p| {
-                let b = self.layout.unrounded_layout(p).border;
-                (b.left, b.top)
-            });
-            let frame = [
-                at.location.x - border.0,
-                at.location.y - border.1,
-                at.size.width,
-                at.size.height,
-            ];
-            let base = self.layout.style(layout).clone();
-            let node = &mut self.nodes[key as usize];
-            if node.rare().base_layout.is_none() {
-                node.rare_mut().base_layout = Some(Box::new(base));
-            }
-            node.rare_mut().out_of_flow = Some(Box::new(frame));
-            self.sync_layout_style(key);
-        } else {
-            let node = &mut self.nodes[key as usize];
-            node.rare_mut().out_of_flow = None;
-            if node.kind.derives_layout() || node.fixed_view {
-                self.sync_layout_style(key);
-            } else if let Some(base) = node.rare_mut().base_layout.take()
-                && self.layout.set_style(layout, *base)
-            {
-                self.needs_layout = true;
-            }
-        }
-    }
-
-    /// Shows `data` (sorted) as `key`'s `data-*` attributes.
-    fn show_data(&mut self, key: Key, data: Box<[&'static str]>) {
         let node = &mut self.nodes[key as usize];
         if node.rare().data == data {
             return;
@@ -1574,12 +1489,10 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// How long the transitions and finite keyframe animation of view
-    /// `id` run, delays included, with its styles now (a component waiting
-    /// for its exit, [`crate::element::ElementRef::transition_time`]; a
-    /// `<Presence>` child's, `Command::TransitionTime`):
-    /// [`crate::transition::settle_time`]; zero for a view with neither, or
-    /// gone.
+    /// How long the transitions and finite keyframe animation of view `id` run,
+    /// delays included, with its styles now (a component waiting for its exit,
+    /// [`crate::element::ElementRef::transition_time`]); zero for a view with
+    /// neither, or gone.
     pub(super) fn transition_time(&self, id: NodeId) -> std::time::Duration {
         let Ok(key) = self.key(id) else {
             return std::time::Duration::ZERO;
@@ -2862,7 +2775,12 @@ impl<M: TextEngine> Core<M> {
             {
                 self.ch_styled.push((k, node.id));
             }
-            stack.extend_from_slice(&node.children);
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
         }
     }
 
@@ -3281,6 +3199,9 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            // Its children as they are: not those a deferred detach still
+            // lists (released ones among them).
+            self.flush_detached_node(key);
             if self.nodes[key as usize].positional.has(Positional::QUEUED) {
                 self.nodes[key as usize]
                     .positional

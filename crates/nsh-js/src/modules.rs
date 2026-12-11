@@ -219,16 +219,6 @@ const NSH: &[Item] = &[
         ),
     ),
     (
-        "Presence",
-        Export::Function(dom::presence, 1),
-        Ts::function(
-            "Its children, each kept mounted in its place after it is removed while it animates\nout: it shows `data-ending-style` (`data-ending-style:opacity-0`) and goes once the\ntransitions and finite keyframe animation that look starts have run. A child added\nafter the first render shows `data-starting-style` for its first frame, which its\ntransitions run from. With `when`, its children while `when` is truthy and while they\nleave after; truthy again before they went, the same children come back, their\ntransitions running back. `outOfFlow`: a leaving child takes no room at once, kept at\nits last frame. Under reduced motion children come and go at once.",
-            &[
-                "(props: { when?: unknown; outOfFlow?: boolean; children?: JSX.Element }): JSX.Element",
-            ],
-        ),
-    ),
-    (
         "View",
         Export::Value(|cx| dom::host_component(cx, "view", true)),
         Ts::function(
@@ -480,6 +470,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         also: &[],
         moved_to: None,
         types: decl!(desktop::TYPES),
+    },
+    NativeModule {
+        name: "nsh/extensions",
+        exports: crate::extensions::EXPORTS,
+        also: &[],
+        moved_to: None,
+        types: decl!(crate::extensions::TYPES),
     },
     NativeModule {
         name: "nsh/i18n",

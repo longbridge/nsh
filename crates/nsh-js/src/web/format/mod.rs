@@ -59,6 +59,7 @@ mod list;
 mod locale;
 mod number;
 mod numbering;
+mod plural;
 mod relative;
 mod zone;
 

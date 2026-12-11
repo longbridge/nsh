@@ -193,40 +193,15 @@
   Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
   the others run at the screen's rate.
 
-## Presence
+## Page transitions
 
-`<Presence>` (`nsh`, `nsh-js`'s `dom/presence.rs`) keeps a child the app removes mounted in its place while it
-animates out, and gives a child it adds after its first render one frame of its starting look. It belongs to the
-renderer's control flow, beside `If` and `Each`: what it shows is a memo's value, an array of nodes the parent's
-insert reconciles like any other, so a leaving child stays in that array, after the child it followed, until its exit
-ends, and a run of the memo without it removes it. Its children are read in a memo of their own (Solid's
-`children()`: the compiler reads a lone child through the `children` getter, which makes it), so the presence's memo
-running again when an exit ends makes nothing again. Without `when` a child is a node: one its children drop (an
-`If`'s branch, an `Each`'s row) leaves, and the same node coming back (a row `Each` keeps) is taken back. With
-`when` the children render once under a root of their own while they show or leave, so `when` turning truthy again
-on their way out takes the same nodes, with their state, back; the root goes once none shows with `when` falsy (the
-memo's run after the last exit, or at once when they went at once under reduced motion), never while `when` is
-truthy.
-
-Each child's phase reaches the core as `Prop::Presence(PresencePhase)`: `Starting` shows `data-starting-style`,
-`Ending` and `EndingOutOfFlow` show `data-ending-style`, beside the `data-*` attributes a component projects
-(`classes.rs` `with_presence`), so the app's `data-starting-style:*` / `data-ending-style:*` classes and their
-transitions do the animating on every platform, as `nsh-base`'s popups' state looks do. `Starting` ends at the next
-`requestAnimationFrame` or after 50 ms, whichever is first (a view's first style never transitions, so the starting
-look must be on screen for a frame). A leaving child's end comes from the core: `Command::TransitionTime` answers,
-after the commit that gave it its ending look, how long its transitions and finite keyframe animation then run
-(`transition::settle_time`, which `ElementRef::transition_time` uses too), and a timer of that length removes it. Each
-phase has a generation, so a timer or an answer of an older phase does nothing. `outOfFlow` makes the ending
-`EndingOutOfFlow`: the core keeps the style JS set as `Rare::base_layout` and lays the node out absolutely at the
-frame it was last laid out at, in its parent's padding box (`Rare::out_of_flow`, `sync_layout_style`), so its
-siblings take its room in the same commit while it stays where it was. A phase back to `Present` restores its own
-layout. Under reduced motion, and for raw text, children come and go at once. Presence does not hold the focus or
-take presses away from a leaving child.
-
-The browser runtime, where app code runs on the browser's own engine, has its own copy in `web/browser/dom.js`
-(`presence`, exported as `nsh`'s `Presence` by `runtime.js`; `bootstrap.js` is generated from it): the same
-diff and generations, its phases sent through op 316 (`browser/dom.rs`, which sends nothing for raw text and says
-so) and its wait through `ref.measure`'s op 315 with `"transitionTime"`. Change both together.
+A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+`core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
+below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
+(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
+`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
+`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
+coordinator on iOS; a change at once sends start and end together.
 
 ## Pointer-driven motion follows the pointer
 
@@ -259,7 +234,7 @@ maps to what:
 | `Easing::linear_stops` (CSS `linear()` stops), `Easing::Custom` | Gap: no `linear()` stops yet. App functions as curves are out by design (easings are data evaluated natively) |
 | `Sequence` | `Animated.sequence` / `Animation::sequence` (each step starts at the exact end of the one before) |
 | `Stagger` / `StaggerOrigin` (first, last, center, index) | `Animated.stagger(ms, list, { from })` / `Animation::stagger_from`, `StaggerFrom` |
-| `Presence` / `PresencePhase` (keeps content mounted while it exits) | TSX's `<Presence>` (below, "Presence"); `createMotion({ enter })` / `motion().entering(..)` for entrances, `await play(exit)` then removing the view for exits; `nsh-base`'s popups keep themselves (`PopupPresence`). Rust components have no presence element of their own yet |
+| `Presence` / `PresencePhase` (keeps content mounted while it exits) | `createMotion({ enter })` / `motion().entering(..)` for entrances, `await play(exit)` then removing the view for exits. Gap: no presence component that keeps a removed view mounted through its exit |
 | `MotionReveal` (measured vertical reveal, clipped) | `nsh/base`'s `Collapsible` `reveal`: a clip view between zero and the content's height whose change is a layout animation of the frames it moves (`ElementRef::animate_layout`; a critically damped spring of `spring_control`'s time, or the app's `revealSpring`), the content kept until it has closed (`docs/dev/components.md` "Children, slots and rows"). Heights are not bindable to animated values, so a reveal is a layout animation, not a progress the app drives; no reveal element of its own yet |
 | Reduced motion (transitions and springs snap) | Motions land at their end; the low-level `Animated` / `timing` / `keyframes` play as written and apps choose with `reduce_motion()` |
 | `MotionTransform` (translation, scale, rotation, opacity bundle) | A `Motion`'s channels (opacity, translate X / Y, rotate, rotate X / Y, scale, scale X / Y), bound with `style={m.style}` / `bind_motion` |

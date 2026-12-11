@@ -84,6 +84,9 @@ struct Leaving {
     style: Box<ViewStyle>,
     /// The layout root it was in ([`Core::shared_root`]).
     root: NodeId,
+    /// It leaves with a hero page being popped: the shared element of its
+    /// key on the page below, which it goes back into.
+    reverse: Option<NodeId>,
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -113,6 +116,13 @@ pub(super) struct SharedElements {
     pub(super) zooming: Vec<Key>,
     /// Of those, the ones whose source may have changed in this commit.
     pub(super) zoom_changed: Vec<Key>,
+    /// The pages with `animation="shared"` (hero pages): their shared
+    /// elements are heroes.
+    pub(super) heroes: Vec<Key>,
+    /// The pages inserted in this commit: only a page pushed in it grows
+    /// its heroes out of the page below, not one already on top whose hero
+    /// view comes later (an image shown once it loads).
+    pub(super) pushed: Vec<Key>,
 }
 
 /// A shared element moving: what it lifts until its timer fires.
@@ -207,9 +217,20 @@ impl<M: TextEngine> Core<M> {
                 while let Some(v) = inside.pop() {
                     let node = &self.nodes[v as usize];
                     subtree.push(node.id);
-                    inside.extend(node.children.iter().rev());
+                    inside.extend(
+                        node.children
+                            .iter()
+                            .rev()
+                            .filter(|&&c| self.own_child(v, c)),
+                    );
                 }
                 let style = self.mounted_view_style(k);
+                let reverse = if self.shared.heroes.is_empty() {
+                    None
+                } else {
+                    self.hero_page(k, Some(key))
+                        .and_then(|page| self.shared_source(&name, page))
+                };
                 let root = self.shared_root(k);
                 self.shared.leaving.push(Leaving {
                     name,
@@ -220,6 +241,7 @@ impl<M: TextEngine> Core<M> {
                     taken,
                     style,
                     root,
+                    reverse,
                 });
             }
         }
@@ -231,6 +253,7 @@ impl<M: TextEngine> Core<M> {
         // same commit) has no options left to send: its key is freed.
         self.shared.zooming.retain(|&k| k != key);
         self.shared.zoom_changed.retain(|&k| k != key);
+        self.shared.heroes.retain(|&k| k != key);
         if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key)
             && !self.shared.zooming.is_empty()
         {
@@ -252,6 +275,14 @@ impl<M: TextEngine> Core<M> {
     /// each at its pair's frame. After the commit's rounds, before scoped
     /// frames are split.
     pub(super) fn pair_shared_elements(&mut self) {
+        // Hero pages pair across pages: a pushed one's hero with the
+        // source still showing below it, a popped one's with the source it
+        // goes back into.
+        let pushed = std::mem::take(&mut self.shared.pushed);
+        if !self.shared.heroes.is_empty() || self.shared.leaving.iter().any(|l| l.reverse.is_some())
+        {
+            self.pair_heroes(&pushed);
+        }
         if self.shared.entering.is_empty() {
             self.shared.leaving.clear();
             return;
@@ -339,6 +370,94 @@ impl<M: TextEngine> Core<M> {
             let path = union(&from, &to);
             self.lift_shared(key, id, path, &transition, fading);
         }
+    }
+
+    /// The hero pairs of this commit (`animation="shared"`), as
+    /// same-commit pairs: a shared element coming in with a page pushed
+    /// on top of its stack pairs with the view of its key
+    /// showing on the page below, which stays where it is (it is noted as
+    /// leaving without leaving: nothing of it moves, fades or goes); a
+    /// popped page's hero pairs with that view again, which then comes
+    /// back from the hero's frame to its own. Before the pairing of the
+    /// commit's own views, which then moves them.
+    fn pair_heroes(&mut self, pushed: &[Key]) {
+        // Popped: the source comes back from where the hero showed.
+        let mut sources = Vec::new();
+        for l in &self.shared.leaving {
+            let Some(source) = l.reverse else { continue };
+            let Ok(k) = self.key(source) else { continue };
+            if self.in_tree(k) && !self.shared.entering.iter().any(|&(_, id)| id == source) {
+                sources.push((k, source));
+            }
+        }
+        self.shared.entering.extend(sources);
+        // Pushed: the hero starts where its source shows.
+        let mut virtual_leaving = Vec::new();
+        for &(key, id) in &self.shared.entering {
+            if self.key(id) != Ok(key) {
+                continue;
+            }
+            let Some(name) = self.shared.views.get(&key).and_then(|s| s.key.clone()) else {
+                continue;
+            };
+            if self.shared.leaving.iter().any(|l| l.name == name) {
+                continue;
+            }
+            let Some(page) = self
+                .hero_page(key, None)
+                .filter(|page| pushed.contains(page))
+            else {
+                continue;
+            };
+            // Only on top: a page below re-keying its view flies nothing.
+            let stack = self.nodes[page as usize].parent;
+            if stack == NO_KEY || self.nodes[stack as usize].children.last() != Some(&page) {
+                continue;
+            }
+            let Some(source) = self.shared_source(&name, page) else {
+                continue;
+            };
+            let Ok(sk) = self.key(source) else { continue };
+            // Showing: one scrolled away pairs with nothing.
+            let Some(frame) = self.window_frame(sk) else {
+                continue;
+            };
+            virtual_leaving.push(Leaving {
+                name,
+                frame,
+                ancestors: Vec::new(),
+                id: source,
+                subtree: Vec::new(),
+                taken: source,
+                style: self.mounted_view_style(sk),
+                root: self.shared_root(sk),
+                reverse: None,
+            });
+        }
+        self.shared.leaving.extend(virtual_leaving);
+    }
+
+    /// The hero page `view` is on: the nearest page around it (itself
+    /// included), when it is in [`SharedElements::heroes`]. With `within`,
+    /// only a page at or inside it (the view taken out with it).
+    fn hero_page(&self, view: Key, within: Option<Key>) -> Option<Key> {
+        let mut page = view;
+        while self.nodes[page as usize].kind != super::Kind::Screen {
+            page = self.nodes[page as usize].parent;
+            if page == NO_KEY {
+                return None;
+            }
+        }
+        if let Some(within) = within {
+            let mut a = page;
+            while a != within {
+                a = self.nodes[a as usize].parent;
+                if a == NO_KEY {
+                    return None;
+                }
+            }
+        }
+        self.shared.heroes.contains(&page).then_some(page)
     }
 
     /// Shared element `key` (`id`) starts moving with `transition` across
