@@ -1358,6 +1358,9 @@ pub(crate) struct StackDelegateIvars {
     mounter: SharedMounter,
     /// An accepted gesture ended editing; return it if the same page wins.
     editor: RefCell<Option<Weak<UIView>>>,
+    /// The page on top after the last transition (`didShow`): the one that
+    /// leaves when the next shows a page below it.
+    top: RefCell<Option<Weak<UIViewController>>>,
 }
 
 define_class!(
@@ -1401,6 +1404,7 @@ define_class!(
                 );
                 coordinator.notifyWhenInteractionChangesUsingBlock(&block);
             }
+            self.tell_transition(nav, controller);
             self.with_mounter(|m| m.stack_will_show(nav, controller, animated));
         }
 
@@ -1445,6 +1449,7 @@ define_class!(
             // UIKit may still expose the coordinator here, but the animation
             // is over. Reconcile the bar directly against the final stack.
             update_bottom_bar(nav, BottomBarUpdate::Settled);
+            *self.ivars().top.borrow_mut() = Some(Weak::new(controller));
             let stack = self.ivars().stack;
             self.with_mounter(|m| m.stack_did_show(stack));
             // UIKit installs its own pop delegate while loading the navigation
@@ -2200,9 +2205,53 @@ impl StackDelegate {
             stack,
             mounter,
             editor: RefCell::new(None),
+            top: RefCell::new(None),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// `willShow`: the page that comes (a push) or goes (a pop, a swipe
+    /// back starting) hears its transition start, then its end, or
+    /// `onGestureCancel` when the user lets the swipe go and it stays. The
+    /// events go out from the screen's own engine control: the mounter is
+    /// busy while a batch sets the view controllers.
+    fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let shown = nav.viewControllers();
+        let closing = previous.as_ref().is_some_and(|p| {
+            !std::ptr::eq::<UIViewController>(&**p, controller)
+                && !shown
+                    .iter()
+                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &**p))
+        });
+        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
+            Some(leaving) => leaving,
+            None => controller.retain(),
+        };
+        screen_transition_event(&page, EventKind::TransitionStart, closing);
+        let Some(coordinator) = nav.transitionCoordinator() else {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+            return;
+        };
+        let ending = page.clone();
+        let block = RcBlock::new(
+            move |context: NonNull<
+                ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+            >| {
+                // SAFETY: UIKit passes a live context to the completion.
+                let cancelled = unsafe { context.as_ref() }.isCancelled();
+                let kind = if cancelled {
+                    EventKind::GestureCancel
+                } else {
+                    EventKind::TransitionEnd
+                };
+                screen_transition_event(&ending, kind, closing);
+            },
+        );
+        if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
     }
 
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
@@ -2213,6 +2262,19 @@ impl StackDelegate {
         {
             f(m);
         }
+    }
+}
+
+/// Tells the page of `controller` (when it is one) that its transition
+/// started, ended or was cancelled (`kind`).
+fn screen_transition_event(controller: &UIViewController, kind: EventKind, closing: bool) {
+    if let Some(screen) = controller.downcast_ref::<ScreenController>() {
+        let id = screen.ivars().id;
+        screen.ivars().control.dispatch_event(
+            id,
+            kind,
+            nsh_core::navigation::transition_payload(closing),
+        );
     }
 }
 
@@ -2380,6 +2442,8 @@ impl StackHost {
             leaving
         }
         .unwrap_or_default();
+        // A page cross-fades around its shared elements.
+        let fades = matches!(animation, ScreenAnimation::Fade | ScreenAnimation::Shared);
         let shader = if pushing { shaders.0 } else { shaders.1 }
             .filter(|_| top_changed && current.count() > 0);
         let through = match (shader, self.nav.view()) {
@@ -2388,7 +2452,7 @@ impl StackHost {
         };
         let animated =
             !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
-        if !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Fade {
+        if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
             fade.setDuration(0.25);
             if let Some(view) = self.nav.view() {

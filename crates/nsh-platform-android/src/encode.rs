@@ -1503,7 +1503,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.prevent_back);
     e.int(match c.animation {
         ScreenAnimation::Default => 0,
-        ScreenAnimation::Fade => 1,
+        // A page fades around its shared elements.
+        ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,
     });
     for id in [c.left, c.right, c.title_view] {
