@@ -264,7 +264,12 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .bind_translate_x(&motion.x)
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
-                .on_cancel(close);
+                // The top overlay's Escape comes before every binding: during
+                // a drag of a tab it cancels the drag, and the drawer stays.
+                .on_cancel(move || match a.drag.with_untracked(|d| d.is_some()) {
+                    true => a.cancel_drag(),
+                    false => close(),
+                });
             let header = dynamic(move || {
                 let info = info.get()?;
                 a.props

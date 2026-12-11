@@ -118,7 +118,12 @@ the theme's `ring` color (in a terminal, which draws no fills, one Cell across w
 in the order they open, and the indicator opens once the drag has a target, so the preview is mounted again after it, a
 row keyed by `AreaCx::indicator_shown`: a region run again keeps its node and its place), placed with the content frame the drag measured, so it draws above the handles, whose lines lie over
 the edges of the groups beside them, and no frame clips it, and the release applies one move (`PaneTree::move_panel` within a tree,
-detach and insert across trees) and one `onLayoutChange`. A gesture the system takes away drops nothing.
+detach and insert across trees) and one `onLayoutChange`. A gesture the system takes away drops nothing, and so does
+Escape: while a drag runs the area binds it (`tab_group.rs` `cancel_drag_on_escape`, `When::Always` and
+`OverFocused::Always`, so a focused field's own Escape does not keep it), the indicator, line and preview go, and the
+held pointer's moves and release do nothing. With no drag the binding is gone and Escape reaches what else takes it.
+An open overlay's Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
+and stays open; with no drag it dismisses the drawer.
 In a terminal a press on a tab arms its drag at once, as on the desktops (a terminal's pointer is a mouse), and the
 area grows into its parent's room (`flex-grow: 1`: a terminal keeps no percentage height for a box of content); a
 bottom dock's size is its basis in the column (its rows), and each dock keeps a Cell on the edge its handle hugs for
