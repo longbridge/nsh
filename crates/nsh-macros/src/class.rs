@@ -372,7 +372,7 @@ fn member_def(f: &ImplItemFn, class: &str) -> syn::Result<TokenStream2> {
                 "a class member's parameters are named",
             ));
         };
-        names.push(camel(&name.ident.to_string()));
+        names.push(crate::param_name(&name.ident)?);
         if system_param(&t.ty) {
             attrs.push(&t.attrs);
             params.push(Param::System);

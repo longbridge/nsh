@@ -170,6 +170,75 @@ fn camel(name: &str) -> String {
     out
 }
 
+/// JavaScript's reserved words, which a declaration cannot name a parameter
+/// (`stats(old: string, new: string)` does not parse).
+const JS_RESERVED: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+/// A parameter's JS name (`camel`), refused when it is a reserved word:
+/// the generated declaration would not parse, and every app's type check
+/// would fail with it.
+fn param_name(ident: &syn::Ident) -> syn::Result<String> {
+    let name = camel(&ident.to_string());
+    if JS_RESERVED.contains(&name.as_str()) {
+        return Err(syn::Error::new(
+            ident.span(),
+            format!(
+                "`{name}` is a reserved word in JavaScript and cannot name a parameter of its declaration; rename it (`{name}_text`, `{name}_value`, ...)"
+            ),
+        ));
+    }
+    Ok(name)
+}
+
 /// What makes the methods of a type's derive on the element of a
 /// `#[component]` using it: `defs` (trait impls carrying the field and
 /// variant types, made where they are in scope) and a hidden macro of the
@@ -1843,7 +1912,7 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
                     "a JS method's parameters are named",
                 ));
             };
-            let name = camel(&name.ident.to_string());
+            let name = param_name(&name.ident)?;
             let local = format_ident!("__arg{}", i);
             let ts = param_ts(ty, &arg.attrs)?;
             let is_optional = optional[i];
@@ -2564,7 +2633,7 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                     "a module function's parameters are named",
                 ));
             };
-            names.push(camel(&name.ident.to_string()));
+            names.push(param_name(&name.ident)?);
             sources.push(Source::Js(params.len()));
             params_ts.push(param_ts(ty, &arg.attrs)?);
             params.push(ty);
@@ -2774,11 +2843,7 @@ fn overloads(f: &ImplItemFn) -> syn::Result<(Vec<TokenStream2>, Vec<TokenStream2
                     "an overload's parameters are named: `fn(path: String)`",
                 ));
             };
-            params.push((
-                camel(&name.to_string()),
-                &arg.ty,
-                param_ts(&arg.ty, &arg.attrs)?,
-            ));
+            params.push((param_name(name)?, &arg.ty, param_ts(&arg.ty, &arg.attrs)?));
         }
         let mut optional = vec![false; params.len()];
         for i in (0..params.len()).rev() {
@@ -2813,6 +2878,17 @@ fn overloads(f: &ImplItemFn) -> syn::Result<(Vec<TokenStream2>, Vec<TokenStream2
 #[cfg(test)]
 mod module_tests {
     use super::*;
+
+    #[test]
+    fn a_parameter_named_with_a_js_reserved_word_is_refused() {
+        let name = |n: &str| param_name(&syn::Ident::new(n, proc_macro2::Span::call_site()));
+        assert_eq!(name("old_text").unwrap(), "oldText");
+        let raw = |n: &str| param_name(&syn::Ident::new_raw(n, proc_macro2::Span::call_site()));
+        assert_eq!(raw("type").unwrap(), "type");
+        let error = name("new").unwrap_err().to_string();
+        assert!(error.contains("`new` is a reserved word"), "{error}");
+        assert!(raw("in").is_err());
+    }
 
     #[test]
     fn module_flags_accept_order_whitespace_and_trailing_comma() {

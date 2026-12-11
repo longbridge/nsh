@@ -271,7 +271,7 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
 
 ### 不挂载视图直接统计
 
-`DiffView.stats(oldText, newText, options?)`（Rust 为 `DiffView::stats(old, new, options)`）返回的 `DiffStats`，与显示这两段文本的视图所报告的一致，无需挂载视图，适合折叠行或变更文件列表里的“+12 −3”。`options.ignoreWhitespace` 与同名属性的含义相同。它在调用线程上同步计算差异。
+`DiffView.stats(oldText, newText, options?)`（Rust 为 `DiffView::stats(old_text, new_text, options)`）返回的 `DiffStats`，与显示这两段文本的视图所报告的一致，无需挂载视图，适合折叠行或变更文件列表里的“+12 −3”。`options.ignoreWhitespace` 与同名属性的含义相同。它在调用线程上同步计算差异。
 
 ```tsx
 const { added, deleted } = DiffView.stats(before, after, { ignoreWhitespace: true });

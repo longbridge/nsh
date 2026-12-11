@@ -559,13 +559,17 @@ impl DiffViewApi {
 
 #[module]
 impl DiffView {
-    /// What `old` and `new` differ by, as a [`DiffView`] showing them
-    /// reports it (`stats()`, `onStatsChange`), without mounting one.
-    pub fn stats(old: String, new: String, options: Option<DiffStatsOptions>) -> DiffStats {
+    /// What `old_text` and `new_text` differ by, as a [`DiffView`] showing
+    /// them reports it (`stats()`, `onStatsChange`), without mounting one.
+    pub fn stats(
+        old_text: String,
+        new_text: String,
+        options: Option<DiffStatsOptions>,
+    ) -> DiffStats {
         let options = options.unwrap_or_default();
         DiffStats::of(&DiffModel::compute_with(
-            &old,
-            &new,
+            &old_text,
+            &new_text,
             options.ignore_whitespace,
         ))
     }
