@@ -1468,9 +1468,11 @@ pub struct ViewStyle {
     pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
+/// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
+/// `box_shadow` is absent here because the snapshot carries no shadow layers.
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
-        Self::from(crate::style_protocol::view_style((style, &[])))
+        Self::from(crate::style_protocol::snapshot(style))
     }
 }
 

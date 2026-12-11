@@ -1299,7 +1299,7 @@ impl Screen {
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
-    pub fn view_style_with_shadows(
+    pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
