@@ -2045,6 +2045,72 @@ fn classes_without_a_native_meaning_are_unknown() {
 }
 
 #[test]
+fn negative_arbitrary_tracking() {
+    let s = styled("-tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(-0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(-1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    let s = styled("-tracking-[0.5rem]");
+    assert_eq!(s.text.letter_spacing, Some(px(-8.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Positive arbitrary tracking stays unchanged.
+    let s = styled("tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negating a negative arbitrary length matches Tailwind v4's `calc(<v> * -1)`.
+    let s = styled("-tracking-[-0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[-1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negated zero values normalize away `-0.0`.
+    let em = styled("-tracking-[0em]").text.letter_spacing_em.unwrap();
+    assert_eq!(em, 0.0);
+    assert!(!em.is_sign_negative());
+
+    let pts = styled("-tracking-[0px]").text.letter_spacing.unwrap();
+    assert_eq!(pts, px(0.0));
+    assert!(!pts.0.is_sign_negative());
+
+    let normal = styled("-tracking-normal").text.letter_spacing_em.unwrap();
+    assert_eq!(normal, 0.0);
+    assert!(!normal.is_sign_negative());
+
+    // Named negative tracking utilities keep working.
+    assert_eq!(
+        styled("-tracking-wide").text.letter_spacing_em,
+        Some(-0.025)
+    );
+    assert_eq!(
+        styled("-tracking-tight").text.letter_spacing_em,
+        Some(0.025)
+    );
+
+    // Non-length keywords and invalid arbitrary values are rejected.
+    let theme = themed();
+    for invalid in ["-tracking-[normal]", "-tracking-[invalid]", "-tracking-[]"] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn placeholder_and_props() {
     let (style, props) = styled_with(
         "placeholder:text-zinc-400 selection:bg-blue-500 caret-blue-500 line-clamp-2 pointer-events-none object-contain select-none",

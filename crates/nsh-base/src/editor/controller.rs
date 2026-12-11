@@ -1602,8 +1602,9 @@ impl Ed {
             if viewport == Size::default() || height <= px(0.0) {
                 return;
             }
-            // Wrapped lines do not scroll sideways (the horizontal scroll
-            // view is gone, what it last reported with it).
+            // Wrapped lines do not scroll sideways: under wrap x is 0, also
+            // in the round where the wrap turned on and the effect that
+            // resets `scroll_x` has not run yet.
             let (x, beyond) = match ed.props.soft_wrap.get() {
                 true => (px(0.0), px(0.0)),
                 false => (

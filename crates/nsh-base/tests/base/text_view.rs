@@ -320,6 +320,67 @@ fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
     assert!(!app.shows("Narrow"));
 }
 
+#[component]
+fn LongStreamingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let mut markdown = String::from("| Name | Type | Notes |\n|---|---|---|\n");
+    for n in 0..40 {
+        let notes = if n == 5 {
+            "a much longer note than the rest"
+        } else {
+            "short"
+        };
+        markdown.push_str(&format!("| n{n} | t{n} | {notes} {n} |\n"));
+    }
+    markdown.push_str("| tail | tt | being writ");
+    text_view()
+        .options(MarkdownOptions {
+            streaming: true,
+            ..Default::default()
+        })
+        .markdown(SharedString::from(markdown))
+}
+
+/// A streaming table lays its rows out in blocks of grids: rows of
+/// different blocks keep the same columns and stack without gaps.
+#[test]
+fn streaming_table_blocks_share_columns() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LongStreamingTable,
+    >()))
+    .unwrap();
+    app.wait_for("t39").unwrap();
+    let screen = app.screen();
+    let at = |s: &str| screen.layout(s).unwrap().unwrap().bounds;
+    for (a, b) in [
+        ("n1", "n38"),
+        ("t1", "t38"),
+        ("short 1", "short 38"),
+        ("t30", "t31"),
+    ] {
+        assert_eq!(at(a).origin.x, at(b).origin.x, "{a} / {b}");
+    }
+    // Row n31 starts the second block (the head is row 0). Rows round
+    // to whole points, so steps differ by at most one, block edge or not.
+    // (Rows the view culls are not on screen: steps between shown ones.)
+    let y = |n: usize| {
+        screen
+            .layout(&format!("n{n}"))
+            .unwrap()
+            .map(|l| l.bounds.origin.y.0)
+    };
+    let steps: Vec<f32> = (1..40)
+        // n5 wraps its long note onto a second line.
+        .filter(|n| *n != 5)
+        .filter_map(|n| Some(y(n + 1)? - y(n)?))
+        .collect();
+    assert!(steps.len() >= 30, "{steps:?}");
+    let (lo, hi) = steps
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(l, h), s| (l.min(*s), h.max(*s)));
+    assert!(hi - lo <= 1.0, "{steps:?}");
+}
+
 /// A Rust block streaming in, 20 lines a press, with an action.
 #[component]
 fn GrowingCode() -> impl IntoElement {
