@@ -1388,8 +1388,12 @@ pub(crate) fn window_key(
         0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C,
     ];
     // Nor does a shortcut (held with Ctrl, Alt or the Windows / Command
-    // key).
-    if event.down && !MODIFIERS.contains(&event.vk) && !event.modifiers.core().holds_shortcut() {
+    // key). Ctrl+Alt alone may be AltGr typing (Windows sends it so), which
+    // counts, as the keymap's typed characters take it (`alt_graph`).
+    let m = event.modifiers;
+    let mut held = m.core();
+    held.alt_graph = m.ctrl && m.alt && !m.meta;
+    if event.down && !MODIFIERS.contains(&event.vk) && !held.holds_shortcut() {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
     if event.down && event.vk == VK_ESCAPE {
