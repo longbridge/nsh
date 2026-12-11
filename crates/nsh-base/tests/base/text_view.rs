@@ -1004,8 +1004,13 @@ mod streaming {
             println!(
                 "{name}: {n} updates, total {total:.1} ms, p50 {p50:.2} / p95 {p95:.2} / max {max:.2} ms, over 8.3 ms: {over}, items {items}"
             );
+            // Whether an update's own cost grows with the document: the mean
+            // over the first and the last tenth of the stream.
+            let tenth = (n / 10).max(1);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (early, late) = (mean(&event_ms[..tenth]), mean(&event_ms[n - tenth..]));
             println!(
-                "  event (before commit): total {ev_total:.1} ms, p95 {:.2}",
+                "  event (before commit): total {ev_total:.1} ms, p95 {:.2}, mean first/last tenth {early:.3} / {late:.3}",
                 pct(&mut event_ms, 0.95)
             );
             for (i, v) in phases.iter_mut().enumerate() {
