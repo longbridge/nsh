@@ -1020,7 +1020,7 @@ pub(crate) fn can_scroll(view: &NshView, dx: f32, dy: f32) -> bool {
 }
 
 /// How far scroll view `view` can still scroll along its axis
-/// (`horizontal`) at rest: back towards its top or left and on towards its
+/// (`horizontal`) from where it is now: back towards its top or left and on towards its
 /// bottom or right, in points (`None`: it is no scroll view). A disabled
 /// one has no room: no gesture moves it. The test agent asks it before it
 /// scrolls a view near an edge into view, so it does not pull a list
