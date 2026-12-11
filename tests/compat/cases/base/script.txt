@@ -5960,3 +5960,11 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-text-view-search
+tap id:case-base-text-view-search
+# The plain text the ranges are of: the filler paragraph (40 times 34
+# UTF-16 units, less its last space), a blank line, then "The ".
+expect Needle at: 1365
+expect Called: none
+tap id:reveal
+expect Called: revealRange
