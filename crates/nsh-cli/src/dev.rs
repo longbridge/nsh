@@ -829,10 +829,22 @@ fn normalize_event_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+fn is_excluded_path(path: &Path, src_dir: &Path, app_dir: &Path, ignored: &[PathBuf]) -> bool {
+    // Inside the app, the generated `.nsh` and installed `node_modules` are
+    // not its sources. The directories the app itself lives in are not
+    // judged: an app kept below one of that name still rebuilds. Only what
+    // follows the prefix `path` shares with the app directory is judged, so
+    // `../shared` next to the app counts as source, while `node_modules/pkg`
+    // of a project above the app stays excluded.
+    let shared = path
+        .components()
+        .zip(app_dir.components())
+        .take_while(|(a, b)| a == b)
+        .count();
     path.components()
+        .skip(shared)
         .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-        || in_nested_checkout(root, path)
+        || in_nested_checkout(src_dir, path)
         || ignored.iter().any(|dir| path.starts_with(dir))
 }
 
@@ -875,7 +887,9 @@ fn should_rebuild(
     let filter_by_inputs = !build_failed && !watch_files.is_empty();
     event.paths.iter().any(|raw| {
         let path = normalize_event_path(raw);
-        if is_excluded_path(raw, src_dir, ignored) || is_excluded_path(&path, src_dir, ignored) {
+        if is_excluded_path(raw, src_dir, app_dir, ignored)
+            || is_excluded_path(&path, src_dir, app_dir, ignored)
+        {
             return false;
         }
         if is_app_config(&path, src_dir, app_dir)
@@ -1264,6 +1278,70 @@ mod tests {
             false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Removes its directory when dropped, so a failing assertion leaves
+    /// nothing behind.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Only `.nsh` and `node_modules` inside the app are left out, not those
+    /// in the path of the directory the app is kept in, with the entry in
+    /// the app directory or in a subdirectory of it (`"entry"`).
+    #[test]
+    fn an_app_below_a_nsh_or_node_modules_directory_still_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{DataChange, ModifyKind},
+        };
+
+        let saved = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+        let no_watch_files = std::collections::HashSet::new();
+        for kept_in in [".nsh", "node_modules"] {
+            for entry_dir in ["", "app"] {
+                let kept = TempDir(std::env::temp_dir().join(format!(
+                    "nsh-kept-below-{}-{}-{}",
+                    std::process::id(),
+                    kept_in.trim_start_matches('.'),
+                    if entry_dir.is_empty() {
+                        "root"
+                    } else {
+                        entry_dir
+                    }
+                )));
+                let app = kept.0.join(kept_in).join("proj");
+                std::fs::create_dir_all(app.join(entry_dir)).unwrap();
+                std::fs::create_dir_all(kept.0.join(kept_in).join("shared")).unwrap();
+                let app = dunce::canonicalize(&app).unwrap();
+                let src = app.join(entry_dir);
+                let shared = app.parent().unwrap().join("shared");
+                let rebuilds = |path: std::path::PathBuf| {
+                    super::should_rebuild(
+                        &saved(path),
+                        &src,
+                        &app,
+                        &no_ignored,
+                        &no_watch_files,
+                        false,
+                    )
+                };
+                let case = format!("{kept_in} entry_dir={entry_dir:?}");
+                assert!(rebuilds(src.join("App.tsx")), "{case}");
+                assert!(rebuilds(app.join("lib/x.ts")), "{case}");
+                assert!(rebuilds(app.join("nsh.json")), "{case}");
+                assert!(rebuilds(shared.join("util.ts")), "{case}");
+                assert!(!rebuilds(app.join(".nsh/types/index.ts")), "{case}");
+                assert!(!rebuilds(app.join("node_modules/pkg/index.js")), "{case}");
+            }
+        }
     }
 
     #[test]

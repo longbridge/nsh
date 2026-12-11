@@ -1752,12 +1752,8 @@ pub(crate) fn of(
             .iter()
             .all(|c| installed.as_ref().is_some_and(|d| c.dir.starts_with(d)));
     let workspace = if shared {
-        // The app's own generated workspace, from before it shared one, is
-        // a build nothing uses any more.
-        let own = dir.join(".nsh/rust");
-        if own.is_dir() {
-            let _ = fs::remove_dir_all(&own);
-        }
+        // Another target can still link a local crate and use the app's
+        // workspace, including its Cargo.lock and built host.
         let workspace = shared_workspace(&crates, unify, &minimums)?;
         if IN_PREBUILD.load(std::sync::atomic::Ordering::Relaxed) {
             hold_prebuild(&workspace)?;

@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -1944,6 +1944,74 @@ test("a part of a Rust app's own UI set made by name loads its side module, then
   assert.deepEqual(announced, [gate]);
 });
 
+test("a part whose load failed is loaded again once the page is back online and shown", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  let fail = true;
+  const loads = [];
+  player.loadSide = async (name) => {
+    loads.push(name);
+    if (fail) throw new TypeError("Failed to fetch");
+  };
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  const on = new Map();
+  let onLine = false;
+  let visibility = "visible";
+  const saved = {
+    addEventListener: Object.getOwnPropertyDescriptor(globalThis, "addEventListener"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    warn: console.warn,
+  };
+  globalThis.addEventListener = (type, f) => on.set(type, f);
+  globalThis.document = {
+    get visibilityState() { return visibility; },
+    addEventListener: (type, f) => on.set(type, f),
+  };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, get: () => ({ onLine }) });
+  console.warn = () => {};
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  try {
+    player.watchPartRetries();
+    // The component made by name asked once; nothing asks again by itself.
+    await player.loadData("ui_set:app_ui__Editor");
+    assert.deepEqual(loads, [gate]);
+    assert.deepEqual(after, []);
+    // Shown again while offline: not yet.
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Back online while hidden: not yet.
+    onLine = true;
+    visibility = "hidden";
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Shown: asked again; it fails again, and the next time asks again.
+    visibility = "visible";
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 2);
+    fail = false;
+    on.get("online")();
+    await settled();
+    assert.deepEqual(loads, [gate, gate, gate]);
+    // The engine makes the components still waiting for it.
+    assert.deepEqual(after, [gate]);
+    // Loaded: nothing is asked for again.
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 3);
+  } finally {
+    for (const name of ["addEventListener", "document", "navigator"]) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+    console.warn = saved.warn;
+  }
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];
@@ -2933,6 +3001,23 @@ test("the raw key event carries the time the browser saw the key", () => {
     player.keyUp(keyEvent({ key: "a", code: "KeyA", timeStamp: 1480.75, preventDefault() {}, stopPropagation() {} }));
     // `timeStamp` is on `performance.now()`'s clock, as the touches' time.
     assert.deepEqual(calls.map((c) => c.time), [1000.25, 1480.75]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("the raw key event carries AltGraph in the modifier bits it hands the engine", () => {
+  const { player, calls } = keyPlayer();
+  keyFocus(player, []);
+  try {
+    const altGraph = { getModifierState: (m) => m === "AltGraph" };
+    // AltGr is Ctrl and Alt with AltGraph (bits 1, 2 and 16).
+    player.keyDown(keyEvent({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, ...altGraph, preventDefault() {}, stopPropagation() {} }));
+    player.keyUp(keyEvent({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, ...altGraph, preventDefault() {}, stopPropagation() {} }));
+    // A plain Alt, and an event without `getModifierState`, leave it out.
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", altKey: true, getModifierState: () => false, preventDefault() {}, stopPropagation() {} }));
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", shiftKey: true, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(calls.map((c) => c.modifiers), [1 | 2 | 16, 1 | 2 | 16, 2, 4]);
   } finally {
     delete globalThis.document;
   }
@@ -7843,6 +7928,183 @@ test("callers loading a side module at once share one load, and a loaded one is 
   assert.deepEqual(gates, ["g"]);
 });
 
+// A player whose side modules download through a fake `fetch` with the
+// real `compileSide`, on a clock the test moves (`performance.now`).
+function fetchingSidePlayer(t, answer) {
+  const player = Object.create(Player.prototype);
+  const gates = [];
+  Object.assign(player, {
+    options: {},
+    mainExports: {},
+    sideLoads: new Map(),
+    sideModules: new Map(),
+    afterGate: (gate) => gates.push(gate),
+  });
+  const requests = [];
+  const clock = { now: 0 };
+  t.mock.method(performance, "now", () => clock.now);
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    const request = { url, signal: init?.signal };
+    requests.push(request);
+    return answer(request, requests.length - 1);
+  });
+  return { player, gates, requests, clock };
+}
+
+// A request that never answers until it is aborted, as the browser's.
+const hung = ({ signal }) => new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+const wasmResponse = (body = SIDE_WASM) => new Response(body, { headers: { "Content-Type": "application/wasm" } });
+const turns = async (n = 10) => {
+  for (let i = 0; i < n; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+test("a side module download that never answers is made again by the next load that needs it", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, (request, i) => (i === 0 ? hung(request) : wasmResponse()));
+  const first = player.loadSide("nsh_part_fields", table);
+  let settled = false;
+  first.finally(() => (settled = true)).catch(() => {});
+  await turns();
+  // Nobody asks again: the download keeps waiting, however long.
+  clock.now = 10 * SIDE_STALL_MS;
+  await turns();
+  assert.equal(requests.length, 1);
+  assert.equal(settled, false);
+  // Asked again before it stalled for the threshold: the same load.
+  clock.now = SIDE_STALL_MS;
+  assert.equal(player.loadSide("nsh_part_fields", table), first);
+  await turns();
+  assert.equal(requests.length, 1);
+  // Asked again once it made no progress for longer: the hung request is
+  // aborted and made again, and every caller gets the new one.
+  clock.now = SIDE_STALL_MS + 1;
+  assert.equal(player.loadSide("nsh_part_fields", table), first);
+  await turns();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].signal.aborted, true);
+  const exports = await first;
+  assert.equal(typeof exports.g, "function");
+  assert.equal(player.sideLoads.get("nsh_part_fields"), first);
+  // The gate runs once, for the request that got the module.
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module download that keeps receiving bytes is not made again, however long it takes", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  let body;
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, () =>
+    wasmResponse(new ReadableStream({ start: (controller) => { body = controller; } })),
+  );
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  // A byte every half threshold, for many thresholds, asked again each time.
+  for (let i = 0; i < SIDE_WASM.length - 1; i++) {
+    clock.now += SIDE_STALL_MS / 2;
+    body.enqueue(SIDE_WASM.slice(i, i + 1));
+    await turns();
+    assert.equal(player.loadSide("nsh_part_fields", table), load);
+  }
+  assert.ok(clock.now > 4 * SIDE_STALL_MS);
+  assert.equal(requests.length, 1);
+  body.enqueue(SIDE_WASM.slice(SIDE_WASM.length - 1));
+  body.close();
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(gates, ["g"]);
+  // Loaded: asked again much later, nothing is requested.
+  clock.now += 10 * SIDE_STALL_MS;
+  await player.loadSide("nsh_part_fields", table);
+  assert.equal(requests.length, 1);
+});
+
+test("a side module download whose body stops arriving is made again by the next load that needs it", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, (request, i) => {
+    if (i > 0) return wasmResponse();
+    // The headers and some bytes, then nothing.
+    const body = new ReadableStream({
+      start: (controller) => {
+        controller.enqueue(SIDE_WASM.slice(0, 4));
+        request.signal.addEventListener("abort", () => controller.error(request.signal.reason));
+      },
+    });
+    return wasmResponse(body);
+  });
+  const load = player.loadSide("nsh_part_fields", table);
+  clock.now = 1000;
+  await turns();
+  clock.now = 1000 + SIDE_STALL_MS;
+  assert.equal(player.loadSide("nsh_part_fields", table), load);
+  await turns();
+  assert.equal(requests.length, 1);
+  clock.now += 1;
+  player.loadSide("nsh_part_fields", table);
+  await turns();
+  assert.equal(requests.length, 2);
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a stalled download of a side module another needs is made again when that one is asked for again", async (t) => {
+  const table = {
+    nsh_part_base: { url: "base.wasm", needs: [] },
+    nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_part_base"] },
+  };
+  let baseTries = 0;
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, (request) => {
+    if (request.url === "base.wasm" && baseTries++ === 0) return hung(request);
+    return wasmResponse();
+  });
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  clock.now = SIDE_STALL_MS + 1;
+  assert.equal(player.loadSide("nsh_part_fields", table), load);
+  await turns();
+  assert.deepEqual(requests.map((r) => r.url), ["fields.wasm", "base.wasm", "base.wasm"]);
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a stalled download made ahead, by prefetching or by the page, is made again by the next load that needs it", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  // Prefetched at a low priority, then taken over by the load.
+  const prefetching = fetchingSidePlayer(t, (request, i) => (i === 0 ? hung(request) : wasmResponse()));
+  prefetching.player.prefetchSides(table);
+  const load = prefetching.player.loadSide("nsh_part_fields", table);
+  await turns();
+  prefetching.clock.now = SIDE_STALL_MS + 1;
+  prefetching.player.loadSide("nsh_part_fields", table);
+  await turns();
+  assert.equal(prefetching.requests.length, 2);
+  assert.equal(prefetching.requests[0].signal.aborted, true);
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(prefetching.gates, ["g"]);
+  t.mock.restoreAll();
+  // Requested by the page's own script, which this player cannot abort.
+  const page = fetchingSidePlayer(t, () => wasmResponse());
+  page.player.options = { prefetched: () => new Promise(() => {}) };
+  const taken = page.player.loadSide("nsh_part_fields", table);
+  await turns();
+  page.player.options = {};
+  page.clock.now = SIDE_STALL_MS + 1;
+  page.player.loadSide("nsh_part_fields", table);
+  await turns();
+  assert.equal(page.requests.length, 1);
+  assert.equal(typeof (await taken).g, "function");
+  assert.deepEqual(page.gates, ["g"]);
+});
+
+test("a side module download that fails is forgotten at once, and the next load requests it again", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player, gates, requests } = fetchingSidePlayer(t, (request, i) =>
+    i === 0 ? Promise.reject(new TypeError("Failed to fetch")) : wasmResponse(),
+  );
+  await assert.rejects(player.loadSide("nsh_part_fields", table), /Failed to fetch/);
+  assert.equal(player.sideLoads.has("nsh_part_fields"), false);
+  assert.equal(typeof (await player.loadSide("nsh_part_fields", table)).g, "function");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(gates, ["g"]);
+});
+
 test("callers sharing a failed load all see the failure, and the next load tries once more", async () => {
   const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
   const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
@@ -7909,6 +8171,40 @@ test("a side module downloads while the side modules it needs load, and runs aft
   held.get("shared.wasm")(module);
   await load;
   assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module is downloaded once per load, whether it fails, or is served with another type", async () => {
+  const player = Object.create(Player.prototype);
+  player.options = {};
+  const requests = [];
+  let answer;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    return answer();
+  };
+  const once = async (expect) => {
+    requests.length = 0;
+    await expect(player.compileSide("fields.wasm"));
+    assert.deepEqual(requests, ["fields.wasm"]);
+  };
+  try {
+    // The network: its error, not a second request.
+    answer = () => { throw new TypeError("Failed to fetch"); };
+    await once((load) => assert.rejects(load, /Failed to fetch/));
+    answer = () => new Response("missing", { status: 404 });
+    await once((load) => assert.rejects(load, /fields\.wasm: HTTP 404/));
+    // Streamed as `application/wasm`, else compiled from its bytes.
+    for (const type of ["application/wasm", "application/octet-stream"]) {
+      answer = () => new Response(SIDE_WASM, { headers: { "Content-Type": type } });
+      await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+    }
+    // A request the page made ahead that failed is made again, once.
+    player.options = { prefetched: () => Promise.reject(new TypeError("Failed to fetch")) };
+    await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("prefetching skips on-demand side modules, and a failed prefetch leaves the load to fetch it", async () => {

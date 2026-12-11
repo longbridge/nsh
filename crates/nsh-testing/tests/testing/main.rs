@@ -401,11 +401,16 @@ fn a_press_finds_views_where_their_transforms_draw_them() {
 
 #[test]
 fn a_press_tells_an_overlay_where_it_went_down_outside() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/press-outside");
-    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 7);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -470,6 +475,20 @@ fn a_list_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_were() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_page_in_a_context_provider_or_a_fragment_is_the_stacks_page() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/wrapped-page");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
 }
 
 #[test]
@@ -823,6 +842,19 @@ fn view_styles_read_corner_radii_and_borders() {
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn native_components_are_read_and_emit_events() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/NativeComponent.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
 }
 
 #[test]
