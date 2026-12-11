@@ -848,6 +848,15 @@ Things that were found the hard way. Read the section of the area you change bef
   the first stop on screen (`ArrowEntry`, #2361). An embedded `NshView` can have host views beside it and host scroll
   views around it, which Android's handling of an unconsumed arrow reaches (`focusSearch` from `NshView`, a host
   `ScrollView`'s `arrowScroll`): `KeyDispatch.elsewhere` asks the same and leaves such an arrow to the host.
+- **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
+  the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
+  thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
+  came back, and one ticking on its own drew on in the background. The render thread lets go of the wgpu surface
+  before its `ANativeWindow` reference (`RenderView` keeps the window beside the surface), renders into a new window at
+  once, and renders only when the `NshView`'s `Choreographer` frames ask, which park while its window does not show.
+  wgpu panics when a texture is asked of a surface whose configuration failed (it has no error sink then), and a
+  window abandoned while a frame was on its way refuses its configuration: `FrameTarget::configure_window` checks
+  it in error scopes and lets the window go instead (`docs/dev/gpu-views.md`).
 
 ## Linux, GTK
 

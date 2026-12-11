@@ -458,6 +458,16 @@ final class Native {
     static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
 
     /**
+     * GPU view {@code id}'s frames go to {@code surface} (its `TextureView`'s,
+     * {@code width} × {@code height} px), rendered into it at once; null:
+     * the texture's surface is gone. Whether frames should come.
+     */
+    static native boolean gpuWindow(long handle, int id, android.view.Surface surface, int width, int height);
+
+    /** GPU view {@code id}'s texture is {@code width} × {@code height} px; whether frames should come. */
+    static native boolean gpuSize(long handle, int id, int width, int height);
+
+    /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,
      * 2 from, 3 to): {@code height} rows of {@code width} premultiplied RGBA
      * pixels {@code stride} bytes apart in a direct buffer (null: none);

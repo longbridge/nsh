@@ -70,6 +70,7 @@ final class Mounter {
     private static final int SHADER_TRANSITION = 36;
     private static final int SHADER_INPUT = 37;
     private static final int NAV_SHADER = 38;
+    private static final int GPU_VIEW = 39;
     /** The surface lays out right to left: native widgets mirror. */
     boolean rtl;
     /** The app's appearance (`nsh_core::platform::Appearance`): 0 the system's, 1 light, 2 dark. */
@@ -791,6 +792,13 @@ final class Mounter {
                     if (v instanceof Box) ((Box) v).setShader(on, role, overflow, inputs);
                     break;
                 }
+                case GPU_VIEW: {
+                    // The renderer and its props stay in libnsh, whose render
+                    // thread presents its frames to the box's texture (`gpu.rs`).
+                    View v = views.get(b.getInt());
+                    if (v instanceof Box) ((Box) v).setGpuView(true);
+                    break;
+                }
                 case SHADER_TRANSITION: {
                     View v = views.get(b.getInt());
                     float ms = b.getFloat();
@@ -1061,14 +1069,17 @@ final class Mounter {
 
     /**
      * The app stopped: its shader views stop picturing and drawing frames
-     * libnsh no longer renders (a screen shader gives the surface back), and
-     * its pages and dialogs no longer go through a shader. No {@code DELETE}
-     * follows for them.
+     * libnsh no longer renders (a screen shader gives the surface back), its
+     * GPU views let go of their textures, and its pages and dialogs no longer
+     * go through a shader. No {@code DELETE} follows for them.
      */
     void dropShaders() {
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
-            if (v instanceof Box) ((Box) v).dropShader();
+            if (v instanceof Box) {
+                ((Box) v).dropShader();
+                ((Box) v).dropGpuView();
+            }
         }
         navShaders.clear();
     }
@@ -1273,7 +1284,10 @@ final class Mounter {
         scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
-        if (v instanceof Box) ((Box) v).dropShader();
+        if (v instanceof Box) {
+            ((Box) v).dropShader();
+            ((Box) v).dropGpuView();
+        }
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
