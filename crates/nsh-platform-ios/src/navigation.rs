@@ -41,7 +41,7 @@ use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
-    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
@@ -56,8 +56,12 @@ use objc2_ui_kit::{
 };
 
 use crate::{
-    bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView,
+    bottom_bar::Update as BottomBarUpdate,
+    mount::SharedMounter,
+    native_view::NshView,
+    state_words::StateWords,
     system_menu_button::keep_item_order,
+    system_tab_bar::{DOT_FONT_SIZE, DOT_GLYPH},
 };
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
@@ -1925,6 +1929,7 @@ fn update_header_item(
     button: &UIBarButtonItem,
     target: Option<&HeaderItemTarget>,
     mounter: &SharedMounter,
+    words: &StateWords,
 ) {
     // What to show is the core's (`kept_button`, tested there); this applies it.
     let kept = nsh_core::element::header::kept_button(item);
@@ -1973,7 +1978,7 @@ fn update_header_item(
     }
     button.setEnabled(kept.enabled);
     set_shares_background(button, kept.shares_background);
-    set_badge(mtm, button, kept.badge);
+    set_badge(mtm, button, kept.badge, words);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
@@ -1998,15 +2003,40 @@ fn bar_buttons_have_badges() -> bool {
 /// The system's badge on `button`: `""` a dot, other text as given (`None`
 /// takes the one set before away). Earlier iOS versions have no such badge:
 /// there [`header_symbol`] shows a symbol's badge variant instead.
-fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<&str>) {
+///
+/// VoiceOver reads a badge as the button's value: UIKit words a text badge
+/// itself, but would read the dot's glyph, so a dot's value is the words
+/// UIKit speaks for its own dot badge (`new_items`), in the language of the
+/// app's text; any other badge clears it.
+fn set_badge(
+    mtm: MainThreadMarker,
+    button: &UIBarButtonItem,
+    badge: Option<&str>,
+    words: &StateWords,
+) {
+    use objc2_ui_kit::NSObjectUIAccessibility;
     if !bar_buttons_have_badges() {
         return;
     }
+    let value = (badge == Some("")).then(|| NSString::from_str(words.new_items));
     let badge = badge.map(|text| match text {
-        "" => UIBarButtonItemBadge::indicatorBadge(mtm),
+        "" => dot_badge(mtm),
         text => UIBarButtonItemBadge::badgeWithString(&NSString::from_str(text), mtm),
     });
     button.setBadge(badge.as_deref());
+    button.setAccessibilityValue(value.as_deref(), mtm);
+}
+
+/// A badge with no text, as a tab's: UIKit's `indicatorBadge` is as large
+/// as a one-digit badge whatever its font, but a badge with text is sized
+/// to its text, so the dot is a small glyph in the badge's red on a clear
+/// badge, in the place UIKit gives badges.
+fn dot_badge(mtm: MainThreadMarker) -> Retained<UIBarButtonItemBadge> {
+    let badge = UIBarButtonItemBadge::badgeWithString(&NSString::from_str(DOT_GLYPH), mtm);
+    badge.setBackgroundColor(Some(&UIColor::clearColor()));
+    badge.setForegroundColor(Some(&UIColor::systemRedColor()));
+    badge.setFont(Some(&UIFont::systemFontOfSize(DOT_FONT_SIZE)));
+    badge
 }
 
 /// The SF Symbol that draws `name` with a badge, for a badged symbol
@@ -2077,6 +2107,7 @@ fn make_header_item(
     item: &HeaderItem,
     mounter: SharedMounter,
     targets: &mut Vec<Option<Retained<HeaderItemTarget>>>,
+    words: &StateWords,
 ) -> Retained<UIBarButtonItem> {
     let fallback = item.label.as_deref().unwrap_or(match &item.content {
         HeaderItemContent::Label(t) => t.as_ref(),
@@ -2132,7 +2163,7 @@ fn make_header_item(
     }
     button.setEnabled(!item.disabled);
     set_shares_background(&button, item.shares_background);
-    set_badge(mtm, &button, item.badge.as_deref());
+    set_badge(mtm, &button, item.badge.as_deref(), words);
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
@@ -2661,6 +2692,7 @@ impl ScreenHost {
         &self,
         item: impl Fn(NodeId) -> Option<Retained<UIView>>,
         press: Option<SharedMounter>,
+        words: &StateWords,
     ) {
         let mtm = self.controller.mtm();
         let c = &self.config;
@@ -2716,7 +2748,9 @@ impl ScreenHost {
                     let mut targets = Vec::new();
                     let buttons: Vec<_> = items
                         .iter()
-                        .map(|item| make_header_item(mtm, item, mounter.clone(), &mut targets))
+                        .map(|item| {
+                            make_header_item(mtm, item, mounter.clone(), &mut targets, words)
+                        })
                         .collect();
                     *kept = Some((items.to_vec(), buttons, targets));
                 } else {
@@ -2729,7 +2763,7 @@ impl ScreenHost {
                     for (item, (button, target)) in
                         items.iter().zip(buttons.iter().zip(targets.iter()))
                     {
-                        update_header_item(mtm, item, button, target.as_deref(), &mounter);
+                        update_header_item(mtm, item, button, target.as_deref(), &mounter, words);
                     }
                 }
                 *cached = items.to_vec();
