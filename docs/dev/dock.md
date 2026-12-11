@@ -250,11 +250,13 @@ panel where it was, and the app persists one layout.
 
 `nsh/base`'s `SplitView` (`crates/nsh-base/src/split_view.rs`, its module doc the long version) is two or three columns
 of the app's `NavStack`s: `sidebar`, an optional `content` and `detail` (slots), with `columnVisibility` (`automatic`,
-`all`, `doubleColumn`, `detailOnly`, SwiftUI's `NavigationSplitViewVisibility`) and `onColumnVisibilityChange`. The value
-is controlled as `Sheet`'s `open` is: the component keeps its own without one, and a change the app does not take
-is shown again once the app has answered (`after_answer`), except under `automatic`, which keeps what the user
-shows. Where the room is compact one column shows, the first the visibility shows (`automatic` the sidebar):
-`ColumnVisibility::compact_column`.
+`all`, `doubleColumn`, `detailOnly`, SwiftUI's `NavigationSplitViewVisibility`), `onColumnVisibilityChange`, and
+optional `sidebarWidth` / `contentWidth` (`SplitColumnWidth`: a preferred `ideal` number or `{ min?, ideal?, max? }`,
+normalized so non-positive/non-finite fields are unset, `min > max` shrinks `min` to `max`, and `ideal` clamps into
+`[min, max]`). The visibility value is controlled as `Sheet`'s `open` is: the component keeps its own without one, and
+a change the app does not take is shown again once the app has answered (`after_answer`), except under `automatic`,
+which keeps what the user shows. Where the room is compact one column shows, the first the visibility shows
+(`automatic` the sidebar): `ColumnVisibility::compact_column`, and configured column widths are ignored.
 
 - **iOS and Mac Catalyst**: a `UISplitViewController` (`crates/nsh-platform-ios/src/split.rs`), the native component
   `SPLIT_VIEW_COMPONENT` (`nsh/split-view`). The view renders one wrapper per column, in column order, each placing
@@ -277,13 +279,12 @@ shows. Where the room is compact one column shows, the first the visibility show
   back. `nsh/mobile`'s `TabBar` follows the pages the split shows as it follows a stack's in the split's place
   (`split::bar_role`): looked for from the split's view, hidden while a page of any expanded column (or of the
   compact stack, collapsed) has `hidesBottomBarWhenPushed`.
-- **Elsewhere**: the dock area's code (`dock::area_view`, an `AreaCx` made with events of the split's own and
-  `resizable` off: its docks have no handle, and its splits provide `ShowHandles(false)` to the group they make,
-  which then places no handles, nothing a pointer drags or a screen reader adjusts; the group provides handles again
-  to its panels' content), rendered in the split's own view so the slots it
-  places in the panels are its own. The full layout is the sidebar in the left dock and the content and the detail
-  splitting the center, at fixed widths (`SIDEBAR_WIDTH`, `CONTENT_WIDTH`: iPadOS's defaults); the compact one is
-  one tab group of every column, showing the first the visibility shows; no tab bar shows. The split passes the
+- **Elsewhere**: the dock area's code (`dock::area_view`, an `AreaCx` made with events of the split's own, `resizable`
+  on, and crate-private per-column `AreaBounds`), rendered in the split's own view so the slots it places in the panels
+  are its own. The full layout is the sidebar in the left dock and the content and the detail splitting the center,
+  starting at `sidebarWidth` / `contentWidth` (`SIDEBAR_WIDTH` 200 / `CONTENT_WIDTH` 320 when unset) and clamped during
+  user resizing to their `[min, max]` bounds; the compact one is one tab group of every column, showing the first the
+  visibility shows; no tab bar shows. The split passes the
   area its `compact`: the window's horizontal size class (`horizontal_size_class()`, below 600 points of its width),
   not the area's own width, as UIKit collapses a split by its size class, so the app decides what a selection does
   by the same value on every platform. The two layouts are made once with their ids (`Layouts`), so a change of what
