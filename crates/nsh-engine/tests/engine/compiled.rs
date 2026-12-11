@@ -1707,6 +1707,68 @@ fn dialogs_render_their_parts_and_close_from_the_backdrop() {
     assert!(text_id(&batch, "in dialog").is_some());
 }
 
+const PAGE_TRANSITION_VALUE: &str = r##"import { createAnimatedValue, mount, Text, View } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+
+const nav = createNavStack(["home", "detail"]);
+const detail = createAnimatedValue(0);
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route} transitionValue={route === "detail" ? detail : undefined}>
+          <View style={{ flex: 1, opacity: route === "detail" ? detail : 1 }}>
+            <Text>{route}</Text>
+          </View>
+        </NavPage>
+      )}
+    </NavStack>
+  </View>
+));
+"##;
+
+/// A page's `transitionValue` reaches the platform as the node of the
+/// animated value it was given, on that page's options alone: the platform
+/// feeds it as the page comes and goes, with no JS per frame.
+#[test]
+fn a_page_hands_its_transition_value_to_the_platform() {
+    let (_engine, rx) = start_app(PAGE_TRANSITION_VALUE);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let value = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Animation(nsh_core::animation::AnimationOp::CreateValue {
+                node, ..
+            }) => Some(*node),
+            _ => None,
+        })
+        .expect("the animated value");
+    let nodes: Vec<(Option<std::sync::Arc<str>>, Option<u32>)> = first
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::ScreenConfig { config, .. } => {
+                Some((config.title.clone(), config.transition_value))
+            }
+            _ => None,
+        })
+        .collect();
+    let of = |title: &str| {
+        nodes
+            .iter()
+            .rev()
+            .find(|(t, _)| t.as_deref() == Some(title))
+            .map(|(_, node)| *node)
+            .unwrap_or_else(|| panic!("{title}: {nodes:?}"))
+    };
+    assert_eq!(of("detail"), Some(value));
+    assert_eq!(of("home"), None);
+}
+
 const PAGE_EVENTS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 

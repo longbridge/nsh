@@ -486,6 +486,42 @@ fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
     }
 }
 
+/// Tells the `transitionValue` of `page` that it is `presence` in its stack
+/// (1 on top at rest, 0 away), and writes what follows from it.
+fn feed_page(surface: &Surface, page: &NshView, presence: f32) {
+    let fed = surface.anim.borrow_mut().page_moved(page.id(), presence);
+    // While a batch is applied the surface writes animations after it.
+    if fed && surface.mounter.try_borrow().is_ok() {
+        surface.write_animations();
+    }
+}
+
+/// Feeds the `transitionValue`s of the pages `motion` moves at eased
+/// progress `e`: a push brings the page in and takes the one below away,
+/// a pop does the reverse. A page that is gone (its app removed it: the
+/// pop leaves its image) has no value to feed.
+fn feed(surface: &Surface, motion: &Motion, e: f32) {
+    let (coming, going) = match motion {
+        Motion::Push {
+            entering, below, ..
+        } => (Some(entering), below.as_ref()),
+        Motion::Pop { leaving, below, .. } => (
+            below.as_ref(),
+            match leaving {
+                Leaving::View(v) => Some(v),
+                Leaving::Image(_) => None,
+            },
+        ),
+        _ => return,
+    };
+    if let Some(page) = coming {
+        feed_page(surface, page, e);
+    }
+    if let Some(page) = going {
+        feed_page(surface, page, 1.0 - e);
+    }
+}
+
 fn set_shift(view: &NshView, shift: (f32, f32)) {
     let changed = std::mem::replace(&mut view.state_mut().shift, shift) != shift;
     if changed {
@@ -640,15 +676,19 @@ impl Nav {
 
     /// Puts the views of `motion` where they are at eased progress `e`;
     /// under a shader's overlay, where they end.
-    fn apply(&self, motion: &Motion, e: f32) {
+    fn apply(&self, surface: &Surface, motion: &Motion, e: f32) {
+        feed(surface, motion, e);
         self.place(motion, if motion.overlay().is_some() { 1.0 } else { e });
     }
 
     /// A frame of `motion` at eased progress `e`.
-    fn frame(&self, motion: &Motion, e: f32) {
+    fn frame(&self, surface: &Surface, motion: &Motion, e: f32) {
         match motion.overlay() {
             Some(run) => run.tick(),
-            None => self.place(motion, e),
+            None => {
+                feed(surface, motion, e);
+                self.place(motion, e);
+            }
         }
     }
 
@@ -733,10 +773,10 @@ impl Nav {
     }
 
     fn end(&mut self, surface: &Surface, motion: Motion) {
-        self.apply(&motion, 1.0);
+        self.apply(surface, &motion, 1.0);
         page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
-            Motion::Push { stack, .. } => self.settle(stack.id()),
+            Motion::Push { stack, .. } => self.settle(surface, stack.id()),
             Motion::Pop {
                 stack,
                 leaving,
@@ -751,7 +791,7 @@ impl Nav {
                     }
                     Leaving::Image(layer) => stack.remove_native(&layer),
                 }
-                self.settle(stack.id());
+                self.settle(surface, stack.id());
                 if let Some(id) = popped {
                     surface.event(id, EventKind::Dismiss, EventPayload::None);
                 }
@@ -775,8 +815,9 @@ impl Nav {
         }
     }
 
-    /// Shows only the top screen of `stack`, where it belongs.
-    fn settle(&mut self, stack: NodeId) {
+    /// Shows only the top screen of `stack`, where it belongs, and tells
+    /// each page's `transitionValue` it is there (1 for the top, else 0).
+    fn settle(&mut self, surface: &Surface, stack: NodeId) {
         let Some(st) = self.stacks.get(&stack) else {
             return;
         };
@@ -790,6 +831,11 @@ impl Nav {
             } else {
                 hide(&view);
             }
+            feed_page(
+                surface,
+                &view,
+                if Some(view.id()) == top { 1.0 } else { 0.0 },
+            );
             set_shift(&view, (0.0, 0.0));
             set_fade(&view, 1.0);
         }
@@ -807,7 +853,7 @@ impl Nav {
         shader: Option<&nsh_core::NavShader>,
     ) {
         page_event(surface, &motion, EventKind::TransitionStart);
-        self.apply(&motion, 0.0);
+        self.apply(surface, &motion, 0.0);
         if let Some(shader) = shader {
             motion.add_overlay(surface, shader);
         }
@@ -819,7 +865,7 @@ impl Nav {
                 return;
             }
         };
-        self.apply(&motion, 0.0);
+        self.apply(surface, &motion, 0.0);
         self.transitions.push(duration, motion);
         if self.ticking {
             return;
@@ -847,7 +893,7 @@ impl Nav {
         for tick in self.transitions.tick(now) {
             match tick {
                 Tick::Ended(motion) => self.end(surface, motion),
-                Tick::At(i, e) => self.frame(&self.transitions[i], e),
+                Tick::At(i, e) => self.frame(surface, &self.transitions[i], e),
             }
         }
     }
@@ -929,7 +975,7 @@ impl Nav {
             self.stacks.remove(&stack_id);
             return;
         }
-        self.settle(stack_id);
+        self.settle(surface, stack_id);
         let (Some(old), Some(new)) = (old, new) else {
             return;
         };
@@ -1051,7 +1097,7 @@ impl Nav {
                 if let Some(leaving) = &leaving {
                     page_events_at_once(surface, leaving, true);
                 }
-                self.settle(stack_id);
+                self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
         }
@@ -1826,7 +1872,7 @@ mod tests {
     use std::sync::Arc;
 
     use nsh_core::{
-        Hsla, InputConfig, MountItem, PointerEvents, ViewProps, ViewStyle,
+        Hsla, InputConfig, MountItem, PointerEvents, ScreenConfig, ViewProps, ViewStyle,
         shader::{Shader, ShaderLayer},
     };
 
@@ -2325,6 +2371,90 @@ mod tests {
     /// A page's shader goes with the page, at the end of the batch that
     /// deletes it: its leave in that batch (the stack reconciles at the
     /// end) still goes through it.
+    /// A page's `transitionValue` follows its place in the stack: 1 on top at
+    /// rest, moving through the push, and the page below goes the other way.
+    #[test]
+    fn pages_feed_their_transition_values_as_they_move() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let _window = show(&surface);
+            let (home, detail) = (3, 4);
+            let (home_value, detail_value) = (1, 2);
+            let mut items = vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Stack,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: frame(0.0, 0.0, 200.0, 200.0),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ];
+            for node in [home_value, detail_value] {
+                items.push(MountItem::Animation(
+                    nsh_core::animation::AnimationOp::CreateValue { node, value: 0.0 },
+                ));
+            }
+            let page = |id, transition_value| {
+                [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Screen,
+                    },
+                    MountItem::ScreenConfig {
+                        id,
+                        config: Box::new(ScreenConfig {
+                            transition_value: Some(transition_value),
+                            ..Default::default()
+                        }),
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    },
+                ]
+            };
+            // The surface hands a batch to its animation graph as well.
+            let apply = |items: &[MountItem]| {
+                apply(&surface, items);
+                for item in items {
+                    surface.anim.borrow_mut().apply(item);
+                }
+            };
+            items.extend(page(home, home_value));
+            apply(&items);
+            end_batch(&surface);
+            let value = |node| surface.anim.borrow().value(node);
+            // The first page is on top at rest; nothing else is shown.
+            assert_eq!((value(home_value), value(detail_value)), (1.0, 0.0));
+            apply(&page(detail, detail_value));
+            end_batch(&surface);
+            // Under way, the page that comes and the one it covers are
+            // between their places.
+            assert!(
+                wait_until(|| {
+                    let (coming, going) = (value(detail_value), value(home_value));
+                    coming > 0.0 && coming < 1.0 && going > 0.0 && going < 1.0
+                }),
+                "the pages move: {} {}",
+                value(detail_value),
+                value(home_value),
+            );
+            assert!(wait_until(|| value(detail_value) == 1.0));
+            assert_eq!(value(home_value), 0.0);
+        });
+    }
+
     #[test]
     fn a_deleted_page_takes_its_shader_along() {
         gtk_test::run(|| {

@@ -135,6 +135,8 @@ final class Mounter {
         /** `headerTitleAlign` "center". */
         boolean centerTitle;
         boolean hidesBottomBar;
+        /** A {@code transitionValue} follows the page. */
+        boolean feedsTransition;
     }
 
     /** Properties that animations can override, as last set by a style. */
@@ -2515,6 +2517,7 @@ final class Mounter {
         o.backTitle = string(objects, b.getInt());
         o.centerTitle = b.getInt() == 1;
         o.hidesBottomBar = b.getInt() != 0;
+        o.feedsTransition = b.getInt() != 0;
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
@@ -2543,9 +2546,11 @@ final class Mounter {
                     if (sv instanceof StackBox.ScreenBox && so != null) {
                         ((StackBox.ScreenBox) sv).animation = so.animation;
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
+                        ((StackBox.ScreenBox) sv).feedsTransition = so.feedsTransition;
                     }
                 }
                 stack.reconcile();
+                stack.presentAtRest();
                 bottomBarDirty = true;
             }
         }
@@ -4579,6 +4584,13 @@ final class Mounter {
         long handle = handle();
         if (handle == 0) return;
         outputs(Native.pull(handle, id, distance));
+    }
+
+    /** Page {@code id} of a stack is {@code presence} in it (1 on top at rest, 0 away). */
+    void page(int id, float presence) {
+        long handle = handle();
+        if (handle == 0) return;
+        outputs(Native.page(handle, id, presence));
     }
 
     /**

@@ -8760,6 +8760,7 @@ impl<M: TextEngine> Core<M> {
                                 zooming.push(key);
                             }
                         }
+                        ScreenProp::TransitionValue(v) => c.transition_value = v,
                         // Taken by `set_prop`.
                         ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
                     }

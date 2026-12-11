@@ -165,6 +165,10 @@ final class StackBox extends FrameLayout implements Node {
                                   List<ScreenBox> leaving, boolean started) {
         if (!NavTransition.wanted(mounter, upper.id)) return false;
         if (!started) tell(upper, Native.TRANSITION_START, !push);
+        // The shader draws the motion: the pages hold their places at its
+        // start and take those of its end in `settle`.
+        present(upper, push ? 0 : 1);
+        present(lower, push ? 1 : 0);
         // What showed stays until the shader's first frame covers it.
         lower.setVisibility(push ? VISIBLE : INVISIBLE);
         upper.setVisibility(push ? INVISIBLE : VISIBLE);
@@ -246,15 +250,34 @@ final class StackBox extends FrameLayout implements Node {
         if (t != null) t.finish();
     }
 
+    /**
+     * Tells the page's {@code transitionValue} how far it is in the stack: 1 on top at rest, 0
+     * away, between as it comes and goes (the slide, the back gesture's preview). Only where the
+     * page has a value, and only when it changed.
+     */
+    private void present(ScreenBox page, float presence) {
+        if (!page.feedsTransition || page.presence == presence) return;
+        page.presence = presence;
+        mounter.page(page.id, presence);
+    }
+
+    /** Gives the pages the values of rest, unless a transition moves them. */
+    void presentAtRest() {
+        if (transition != null || navTransition != null || navPending != null || backProgress >= 0) return;
+        for (int i = 0; i < shown.size(); i++) present(shown.get(i), i == shown.size() - 1 ? 1 : 0);
+    }
+
     /** Only the top screen is visible; covered screens are `GONE` and removed screens leave. */
     private void settle(List<ScreenBox> leaving) {
         for (ScreenBox s : leaving) {
+            present(s, 0);
             s.setLayerType(LAYER_TYPE_NONE, null);
             removeView(s);
         }
         for (int i = 0; i < shown.size(); i++) {
             ScreenBox s = shown.get(i);
             boolean top = i == shown.size() - 1;
+            present(s, top ? 1 : 0);
             s.setTranslationX(0);
             s.setAlpha(1);
             s.setLayerType(LAYER_TYPE_NONE, null);
@@ -337,7 +360,9 @@ final class StackBox extends FrameLayout implements Node {
      * part of their position, so a fractional offset each frame blurs every
      * shadow the screens draw again, frame after frame.
      */
-    private static void place(View lower, View upper, float t, float w, boolean fade) {
+    private void place(ScreenBox lower, ScreenBox upper, float t, float w, boolean fade) {
+        present(upper, 1 - t);
+        present(lower, t);
         if (fade) {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
@@ -519,6 +544,10 @@ final class StackBox extends FrameLayout implements Node {
         final Toolbar toolbar;
         int animation;
         boolean hidesBottomBar;
+        /** A {@code transitionValue} follows this page ({@link StackBox#present}). */
+        boolean feedsTransition;
+        /** What {@code transitionValue} last got (NaN: nothing yet). */
+        float presence = Float.NaN;
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;

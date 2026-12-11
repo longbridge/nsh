@@ -978,6 +978,7 @@ Pairs form within one update, so a view on a page pushed onto a `NavStack` does 
 | Motions, keyframes, `timing` / `spring` / `decay`, composites | UI thread | none; your code hears when they end |
 | `interpolate`, arithmetic, `diffClamp` | UI thread | none |
 | `scrollValue`, `pan` / `pinch` / `rotation` | UI thread | none; your code hears start and end |
+| `transitionValue` (a [page](../elements/nav-stack.md#following-a-transition)'s place in its stack) | UI thread | none; your code hears `onTransitionStart` and `onTransitionEnd` |
 | Layout animations | UI thread | none |
 | `requestAnimationFrame` loops (`request_animation_frame` in Rust), `onScroll` handlers, `PanResponder` | your code, then an update | every frame |
 

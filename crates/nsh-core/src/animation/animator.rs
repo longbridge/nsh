@@ -75,6 +75,11 @@ pub struct Animator {
     scrolls: FxHashMap<u32, (NodeId, bool)>,
     /// Vertical scroll view id -> pull value node.
     pulls: FxHashMap<u32, NodeId>,
+    /// Page (screen) id -> its `transitionValue` node.
+    pages: FxHashMap<u32, NodeId>,
+    /// Page id -> the presence it last reported, for a value bound after
+    /// its page settled (a batch binds it after the stack placed the page).
+    presences: FxHashMap<u32, f32>,
     /// Scroll views with sticky cells that stick an animated value further
     /// in (`StickyCell::offset`): pinned again on the graph's frames.
     sticky: Vec<u32>,
@@ -106,6 +111,8 @@ impl Default for Animator {
             gestures: FxHashMap::default(),
             scrolls: FxHashMap::default(),
             pulls: FxHashMap::default(),
+            pages: FxHashMap::default(),
+            presences: FxHashMap::default(),
             sticky: Vec::new(),
             canvas_args: Vec::new(),
             component_slots: FxHashMap::default(),
@@ -270,6 +277,19 @@ impl Animator {
                     }
                 }
             }
+            MountItem::ScreenConfig { id, config } => match config.transition_value {
+                Some(node) => {
+                    // Newly bound: the value starts where the page is.
+                    if self.pages.insert(*id, node) != Some(node)
+                        && let Some(&presence) = self.presences.get(id)
+                    {
+                        self.graph.set(node, presence, &mut self.finished);
+                    }
+                }
+                None => {
+                    self.pages.remove(id);
+                }
+            },
             MountItem::StickyCells { id, cells } => {
                 self.invalidate_wants_frames();
                 let animated = cells.iter().any(|c| c.offset.is_some());
@@ -295,6 +315,8 @@ impl Animator {
                 self.gestures.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
+                self.pages.remove(id);
+                self.presences.remove(id);
                 let sticky_len = self.sticky.len();
                 self.sticky.retain(|v| v != id);
                 if old.is_some() || self.sticky.len() != sticky_len {
@@ -432,6 +454,19 @@ impl Animator {
         };
         self.graph
             .set(node, distance.0.max(0.0), &mut self.finished);
+        true
+    }
+
+    /// Page `id` of a stack is `presence` in it, 1 on top at rest and 0 away
+    /// (`transitionValue`): feeds its value. False if no value is bound to
+    /// the page.
+    pub fn page_moved(&mut self, id: u32, presence: f32) -> bool {
+        let presence = presence.clamp(0.0, 1.0);
+        self.presences.insert(id, presence);
+        let Some(&node) = self.pages.get(&id) else {
+            return false;
+        };
+        self.graph.set(node, presence, &mut self.finished);
         true
     }
 
@@ -792,6 +827,42 @@ mod tests {
             cells: vec![cell(None)],
         });
         assert!(a.sticky_views().is_empty());
+    }
+
+    #[test]
+    fn a_page_feeds_its_transition_value_until_it_is_unbound_or_deleted() {
+        let mut a = Animator::default();
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.0,
+        }));
+        assert!(!a.page_moved(7, 0.5), "no value bound yet");
+        let bound = |transition_value| MountItem::ScreenConfig {
+            id: 7,
+            config: Box::new(crate::ScreenConfig {
+                transition_value,
+                ..Default::default()
+            }),
+        };
+        // Bound after its page settled, it starts where the page is.
+        a.apply(&bound(Some(2)));
+        assert_eq!(a.value(2), 0.5);
+        assert!(a.page_moved(7, 0.25));
+        assert_eq!(a.value(2), 0.25);
+        // A value never leaves 0..=1, whatever a platform measured.
+        assert!(a.page_moved(7, 1.5));
+        assert_eq!(a.value(2), 1.0);
+        a.apply(&bound(None));
+        assert!(!a.page_moved(7, 0.0));
+        assert_eq!(a.value(2), 1.0);
+        a.apply(&bound(Some(2)));
+        assert!(a.page_moved(7, 0.75));
+        a.apply(&MountItem::Delete { id: 7 });
+        assert!(!a.page_moved(7, 0.0), "a deleted page has no value");
+        // What the deleted page reported is forgotten with it.
+        a.apply(&MountItem::Delete { id: 7 });
+        a.apply(&bound(Some(2)));
+        assert_eq!(a.value(2), 0.75);
     }
 
     #[test]

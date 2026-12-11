@@ -1989,6 +1989,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "rotation"
             | "scrollValue"
             | "pullValue"
+            | "transitionValue"
             | "stickyHeaderOffset"
             | "uniforms"
     ) || name.starts_with('$')
@@ -2308,6 +2309,7 @@ fn set_prop(
         "rotation",
         "scrollValue",
         "pullValue",
+        "transitionValue",
         "stickyHeaderOffset",
         "uniforms",
         "tooltip",

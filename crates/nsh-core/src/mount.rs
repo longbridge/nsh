@@ -506,6 +506,11 @@ pub struct ScreenConfig {
     /// }}`, iOS 18+): the shared element of that key showing outside the
     /// page, as the core found it when it sent the options.
     pub zoom_source: Option<NodeId>,
+    /// The animated value fed with the page's place in the stack
+    /// (`transitionValue`): 1 on top at rest, 0 away, moving in between as
+    /// the page comes and goes. The platform writes it on the UI thread into
+    /// its animation graph, never through the engine.
+    pub transition_value: Option<crate::animation::NodeId>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -561,6 +566,7 @@ impl Default for ScreenConfig {
             prevent_back: false,
             animation: ScreenAnimation::Default,
             zoom_source: None,
+            transition_value: None,
             left: None,
             right: None,
             right_system_item: None,

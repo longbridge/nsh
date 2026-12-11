@@ -10061,6 +10061,62 @@ fn a_screen_keeps_the_bottom_bar_unless_it_says_otherwise() {
 }
 
 #[test]
+fn a_screen_hands_its_transition_value_to_the_platform() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let node = |c: &mut Core<FakeEngine>| {
+        c.commit()
+            .unwrap()
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { id: 3, config } => Some(config.transition_value),
+                _ => None,
+            })
+    };
+    assert_eq!(node(&mut c), Some(None), "a page feeds no value unasked");
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 3,
+            prop: Prop::Screen(crate::ScreenProp::TransitionValue(Some(5))),
+        }],
+    );
+    assert_eq!(node(&mut c), Some(Some(5)));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 3,
+            prop: Prop::Screen(crate::ScreenProp::TransitionValue(None)),
+        }],
+    );
+    assert_eq!(node(&mut c), Some(None), "unbinding it goes back to none");
+}
+
+#[test]
 fn modals_lay_out_at_the_reported_size() {
     let mut c = core();
     apply(

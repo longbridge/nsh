@@ -232,6 +232,7 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | 返回按钮和侧滑返回会弹出页面。见[离开页面](#leaving-a-page)。 |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | 交互式返回手势会弹出页面：iOS 的侧滑返回、Android 跟随手指的预测性返回。返回按钮在任何情况下都会弹出页面。 |
 | `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。`"shared"` 让页面中的共享元素从下层页面里带相同 `sharedElement` 键的视图展开，页面弹出时再缩回，页面其余部分淡入淡出。见[共享元素转场](#共享元素转场)。 |
+| `transitionValue` | `.transition_value(&value)` | `AnimatedValue` | 无 | 由平台写入页面在栈中位置的[动画值](../docs/animation.md)：页面静止位于顶部时为 1，不显示时为 0，进出过程中介于两者之间，每帧无需 JS。见[跟随转场](#following-a-transition)。 |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | 无 | 页面通过一个 WGSL 着色器进入和离开，取代它的 `animation`：`shade(uv)` 以 `sample_from` 读取下面的页面、以 `sample_to` 读取这个页面，`nsh.progress` 在 `duration` 毫秒内（默认 350）从 0 走到 1，页面离开时从 1 回到 0。系统要求减少动态效果时，页面使用自己的 `animation`。见 [Shader](./shader.md)。 |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | 无 | iOS 和 Android：页面位于顶部时的状态栏。见[状态栏](../modules/nsh-base.md#status-bar)。 |
 | `ios={{ supportedOrientations }}`、`android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | 应用自身的 | 页面显示时屏幕可以采用的方向：例如应用保持竖屏，而某个查看器页面可以旋转，或者相反。在显示中的页面里，最近显示且设置了它的页面决定方向；它离开后，下面那个页面的设置重新生效。保留在未显示的标签页（`display: none`）中的页面不参与决定。iOS：由 `nsh package` 打包的应用的窗口根控制器（嵌入原生应用时为宿主的控制器，它在 `supportedInterfaceOrientations` 中返回 `NshAppView.supportedInterfaceOrientations`，见 [iOS](../docs/ios.md#nshappview)）。Android：Activity 请求的方向，没有页面设置时恢复为原来的值。在两个平台上，`landscape-left` 都是设备顺时针转动、主屏幕一侧在左边（UIKit 的 `landscapeLeft`）。 |
@@ -250,6 +251,41 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 | `onTransitionStart` | `.on_transition_start(..)` | 页面开始进入（`{ closing: false }`：被推入）或离开（`{ closing: true }`：被弹出，或返回手势开始）。 |
 | `onTransitionEnd` | `.on_transition_end(..)` | 页面的转场结束。立即进入或离开的页面会同时收到这两个事件。`onDismiss` 仍表示它的路由已移除。 |
 | `onGestureCancel` | `.on_gesture_cancel(..)` | 用户松开返回手势而没有弹出页面，页面保留（`{ closing: true }`）。 |
+
+<a id="following-a-transition"></a>
+
+## 跟随转场
+
+`transitionValue` 把一个动画值绑定到页面在栈中的位置，与 `transitionShader` 的 `nsh.progress` 同向：页面静止位于顶部时为 1，不显示时（尚未推入、已弹出、位于上方页面之下）为 0。推入使该页面的值从 0 变到 1，弹出则从 1 变到 0，被覆盖或露出的下方页面反向变化。平台在 UI 线程把它写入与 `pan`、`scrollValue` 相同的动画图，绑定到它的效果（透明度、变换、模糊、着色器的 uniform）随转场和返回手势的手指一起移动，你的代码每帧无需工作。`onTransitionStart`（`closing`）仍告诉方向，`onGestureCancel` 告诉用户松开了返回手势，此时值回到 1。
+
+```tsx
+const detail = createAnimatedValue(0);
+// 详情页覆盖时，下方的列表变暗；页面离开时恢复。
+const dim = detail.interpolate({ inputRange: [0, 1], outputRange: [1, 0.6] });
+
+<NavPage>
+  <View style={{ flex: 1, opacity: dim }}>…</View>
+</NavPage>
+<NavPage transitionValue={detail}>
+  <Detail />
+</NavPage>
+```
+
+```rust
+let detail = animated_value(0.0);
+let dim = detail.interpolate(&[0.0, 1.0], &[1.0, 0.6]);
+nav_page().child(view().flex_1().bind_opacity(&dim).child(list_page()));
+nav_page().transition_value(&detail).child(detail_page());
+```
+
+这个值属于该页面，应用中的任何元素都可以读取它，包括下方的页面。只把它交给一个页面：最后绑定它的页面负责写入。
+
+| 平台 | 值跟随 |
+|---|---|
+| iOS | UIKit 自身的动画：推入、弹出，以及手指下的侧滑返回、它的取消和完成。每帧由显示链接读取移动页面的位置，无需 JS。没有 UIKit 动画的变化（`animation` 为 `"none"`、`"fade"`、`"shared"`，或 `transitionShader`）和 `ios={{ zoomTransition }}` 会立即设为结束值。 |
+| Android | 页面栈自己对页面的摆放：滑动、淡入淡出，以及预测性返回手势的预览（预览只把页面移动一部分，所以手势提交前值不会降到 0）。Android 14 以下由返回键的弹出驱动。应用用 `BackHandler` 的 `"progress"` 监听来跟随手势时，栈不做预览，值在弹出提交时才变化。`transitionShader` 和 `animation="none"` 立即设为结束值。 |
+| Linux | 页面在帧时钟上的动画；没有动画的变化，或由 `transitionShader` 绘制的变化，立即设为结束值。 |
+| macOS、Windows、GPUI、Web | 值保持应用给它的数值。 |
 
 ## 共享元素转场
 

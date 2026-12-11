@@ -1120,6 +1120,11 @@ pub(crate) fn orientations<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Mo
     Some(ModalProp::Orientations(orientation_bits(input)))
 }
 
+/// A page's `transitionValue`: an animated value.
+pub(crate) fn transition_value<I: HostInput>(input: &I, _: &mut HostCx) -> Option<ScreenProp> {
+    Some(ScreenProp::TransitionValue(input.animated_node()))
+}
+
 /// A page's `supportedOrientations`: the orientation names.
 pub(crate) fn page_orientations<I: HostInput>(input: &I, _: &mut HostCx) -> Option<ScreenProp> {
     Some(ScreenProp::Orientations(orientation_bits(input)))

@@ -523,6 +523,12 @@ final class Native {
     static native float[] pull(long handle, int id, float distance);
 
     /**
+     * A page of a stack is {@code presence} in it (1 on top at rest, 0 away): its transition value
+     * follows. Returns bound values when one changed, else null.
+     */
+    static native float[] page(long handle, int id, float presence);
+
+    /**
      * A scroll view came to rest: the snapping animated values that follow it settle. Returns
      * bound values when one starts moving, else null.
      */

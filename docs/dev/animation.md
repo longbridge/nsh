@@ -76,7 +76,7 @@
   layout, style, text color, appearing and disappearing) follow the same rule: display frames step them with
   `Live::step_frame` (iOS a text's color with `TextColor::step_frame`), deadlines with `Live::step`, since a deadline
   is the earliest end of any of the surface's transitions and would shift a longer one that has no frame. Keyframes
-  count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; `pan` lets drags drive animated values
+  count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; a page's `transitionValue` is written by the platform's navigation code as the page moves (iOS: a display link reading the moving page's presentation layer during UIKit's transition, interactive swipe included; Android: `StackBox.place`; Linux: the motion's frame); `pan` lets drags drive animated values
   directly, and JS receives the velocity when the drag ends. Animated values referenced by a view's style (or `pan`, `scrollValue`, ...) are kept by its node
   (`nsh-js` `dom.rs`) and derived nodes hold their inputs, so bindings do not break when JS objects are collected. In
   Rust components `AnimatedValue` / `AnimatedNode` are `Copy` handles their owner keeps; the element's bindings, a

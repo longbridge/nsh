@@ -331,7 +331,12 @@ pub(crate) struct SplitHost {
 }
 
 impl SplitHost {
-    pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, mounter: SharedMounter) -> Self {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        id: NodeId,
+        mounter: SharedMounter,
+        pending: crate::navigation::PendingPresence,
+    ) -> Self {
         let holder = UIView::new(mtm);
         holder.setAutoresizingMask(
             UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
@@ -346,7 +351,7 @@ impl SplitHost {
             applied: None,
             widths: [SplitColumnWidth::default(); 2],
             applied_widths: [SplitColumnWidth::default(); 2],
-            compact: StackHost::new(mtm, id, mounter),
+            compact: StackHost::new(mtm, id, mounter, pending),
             collapsed: false,
             compact_columns: 1,
             shown: None,

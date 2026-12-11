@@ -1277,6 +1277,22 @@ impl NavPage {
         })
     }
 
+    /// Follows the page's place in the stack with an animated value (TS:
+    /// `transitionValue`): 1 while it is on top at rest, 0 while it is not
+    /// shown, and between as it comes and goes, a swipe back or predictive
+    /// back following the finger. Effects bound to it (the page below
+    /// coming into focus, a blur, a tint) run with no engine work per frame.
+    pub fn transition_value(mut self, value: &super::AnimatedValue) -> Self {
+        if let Some(node) = value.node().live() {
+            set(
+                &mut self.0,
+                Prop::Screen(ScreenProp::TransitionValue(Some(node.id()))),
+            );
+            self.0.attrs.rare_mut().bound.push(node);
+        }
+        self
+    }
+
     /// What the status bar shows while the screen is up (iOS and Android;
     /// TS: `statusBar`): over the screens below it and the app's default,
     /// field by field, as a view controller's `preferredStatusBarStyle`.

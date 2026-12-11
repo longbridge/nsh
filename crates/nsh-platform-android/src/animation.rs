@@ -118,6 +118,11 @@ pub(crate) struct UiAnimation {
     offsets: FxHashMap<u32, (f32, f32)>,
     /// Vertical scroll view id -> pull value node.
     pulls: FxHashMap<u32, NodeId>,
+    /// Page (screen) id -> its `transitionValue` node.
+    pages: FxHashMap<u32, NodeId>,
+    /// Page id -> the presence it last reported (0 to 1), for a value bound
+    /// after its page settled (as [`Self::offsets`] are for scroll values).
+    presences: FxHashMap<u32, f32>,
     /// Scroll view id -> its sticky cells that stick an animated value
     /// further in, with that value's node.
     sticky: FxHashMap<u32, Vec<(u32, NodeId)>>,
@@ -161,6 +166,8 @@ impl Default for UiAnimation {
             scrolls: FxHashMap::default(),
             offsets: FxHashMap::default(),
             pulls: FxHashMap::default(),
+            pages: FxHashMap::default(),
+            presences: FxHashMap::default(),
             sticky: FxHashMap::default(),
             sticky_nodes: FxHashMap::default(),
             node_sticky: FxHashMap::default(),
@@ -362,6 +369,21 @@ impl UiAnimation {
                     }
                 }
             }
+            MountItem::ScreenConfig { id, config } => match config.transition_value {
+                Some(node) => {
+                    let bound = self.pages.insert(id, node);
+                    // Newly bound: the value starts where the page is.
+                    if bound != Some(node)
+                        && let Some(&presence) = self.presences.get(&id)
+                    {
+                        self.next_tick = None;
+                        self.graph.set(node, presence, &mut self.finished);
+                    }
+                }
+                None => {
+                    self.pages.remove(&id);
+                }
+            },
             MountItem::StickyCells { id, cells } => {
                 // `ScrollBox.setSticky` forgets offsets for previous and new
                 // cells and may reset translation on unstuck cells.
@@ -420,6 +442,8 @@ impl UiAnimation {
                 self.scrolls.remove(&id);
                 self.offsets.remove(&id);
                 self.pulls.remove(&id);
+                self.pages.remove(&id);
+                self.presences.remove(&id);
                 self.mirrored.remove(&id);
                 if let Some(prev) = self.sticky.remove(&id) {
                     for (cell, node) in prev {
@@ -513,6 +537,19 @@ impl UiAnimation {
         self.next_tick = None;
         self.graph
             .set(node, if horizontal { x } else { y }, &mut self.finished);
+        true
+    }
+
+    /// Page `id` of a stack is `presence` in it (1 on top at rest, 0 away):
+    /// feeds its transition value. True if a value is bound to it.
+    pub(crate) fn page_moved(&mut self, id: u32, presence: f32) -> bool {
+        let presence = presence.clamp(0.0, 1.0);
+        self.presences.insert(id, presence);
+        let Some(&node) = self.pages.get(&id) else {
+            return false;
+        };
+        self.next_tick = None;
+        self.graph.set(node, presence, &mut self.finished);
         true
     }
 
@@ -833,6 +870,39 @@ mod tests {
             keyboard_dismiss: Default::default(),
             mirrored: false,
         }
+    }
+
+    /// A page's transition value starts at the presence its page last
+    /// reported, moves with it, and is forgotten with the page.
+    #[test]
+    fn a_page_feeds_its_transition_value() {
+        let screen = |value| MountItem::ScreenConfig {
+            id: 6,
+            config: Box::new(nsh_core::ScreenConfig {
+                transition_value: value,
+                ..Default::default()
+            }),
+        };
+        let mut anim = UiAnimation::default();
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.0,
+        }));
+        assert!(!anim.page_moved(6, 1.0), "no value bound yet");
+        anim.apply(screen(Some(1)));
+        assert_eq!(anim.graph.value(1), Some(1.0));
+        assert!(anim.page_moved(6, 0.4));
+        assert_eq!(anim.graph.value(1), Some(0.4));
+        anim.apply(screen(None));
+        assert!(!anim.page_moved(6, 0.0));
+        assert_eq!(anim.graph.value(1), Some(0.4));
+        anim.apply(MountItem::Delete { id: 6 });
+        anim.apply(screen(Some(1)));
+        assert_eq!(
+            anim.graph.value(1),
+            Some(0.4),
+            "a deleted page is forgotten"
+        );
     }
 
     /// Java scrolls a looping carousel to its middle copy while it applies

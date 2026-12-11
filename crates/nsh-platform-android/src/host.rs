@@ -2916,6 +2916,26 @@ extern "system" fn Java_com_longbridge_nsh_Native_pull(
     finish_outputs(&mut env, host, ui)
 }
 
+/// A page of a stack is `presence` in it (1 on top at rest, 0 away): its
+/// transition value learns it. Returns bound values when one changed, else
+/// null.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_page(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    presence: jfloat,
+) -> jfloatArray {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ui = host.ui.lock().expect("ui");
+    if !ui.page_moved(id as u32, presence) {
+        return std::ptr::null_mut();
+    }
+    finish_outputs(&mut env, host, ui)
+}
+
 /// A scroll view came to rest: the snapping values that follow its scroll
 /// value settle. Returns bound values when one starts moving, else null.
 #[unsafe(no_mangle)]

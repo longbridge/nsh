@@ -35,8 +35,10 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
-use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
+use objc2_foundation::{
+    NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString,
+};
+use objc2_quartz_core::{CADisplayLink, CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
@@ -1376,6 +1378,25 @@ pub(crate) struct StackDelegateIvars {
     /// Counts the waits, so a wait whose end already went out finds
     /// another one pending (or none) and leaves it.
     ends: Cell<u64>,
+    /// The pages UIKit's motion under way moves, with the display link that
+    /// reads how far (`follow:`), to feed their `transitionValue`s.
+    motion: RefCell<Option<PageMotion>>,
+    /// Presences a batch kept the mounter from taking ([`Self::feed`]).
+    pending: PendingPresence,
+}
+
+/// The presences a stack's delegate could not hand to the mounter because a
+/// batch held it, by page (the last one wins): the mounter applies them
+/// when the batch ends.
+pub(crate) type PendingPresence = Rc<RefCell<Vec<(NodeId, f32)>>>;
+
+/// A transition UIKit runs ([`StackDelegate::follow_motion`]): the page that
+/// comes or goes, the one it moves over or reveals, and the link reading
+/// where the first one is until the motion ends.
+struct PageMotion {
+    moving: Weak<UIViewController>,
+    other: Option<Weak<UIViewController>>,
+    link: Retained<CADisplayLink>,
 }
 
 define_class!(
@@ -1472,6 +1493,40 @@ define_class!(
             // use the mounted swipe-back policy.
             if let Some(pop) = nav.interactivePopGestureRecognizer() {
                 pop.setDelegate(Some(ProtocolObject::from_ref(self)));
+            }
+        }
+    }
+
+    impl StackDelegate {
+        /// A frame of the motion UIKit runs (the swipe back following the
+        /// finger, a cancel or a finish settling, a push or a pop): the
+        /// pages' `transitionValue`s follow how far the page that moves has
+        /// gone. Read off what is on screen (the layer's presentation), as
+        /// UIKit's own animation and an interactive one both move the view.
+        #[unsafe(method(follow:))]
+        fn follow(&self, _link: &CADisplayLink) {
+            let (moving, other) = match &*self.ivars().motion.borrow() {
+                Some(m) => (m.moving.load(), m.other.as_ref().and_then(Weak::load)),
+                None => return,
+            };
+            let Some(moving) = moving else {
+                self.stop_following();
+                return;
+            };
+            let Some(view) = moving.viewIfLoaded() else {
+                return;
+            };
+            let width = view.bounds().size.width;
+            if width <= 0.0 {
+                return;
+            }
+            let layer = view.layer();
+            // SAFETY: the presentation layer is only read.
+            let shown = unsafe { layer.presentationLayer() }.unwrap_or_else(|| layer.clone());
+            let away = (shown.frame().origin.x.abs() / width).clamp(0.0, 1.0) as f32;
+            self.feed(&moving, 1.0 - away);
+            if let Some(other) = other {
+                self.feed(&other, away);
             }
         }
     }
@@ -2215,7 +2270,12 @@ fn system_bar_item(item: HeaderSystemItem) -> UIBarButtonSystemItem {
 }
 
 impl StackDelegate {
-    fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        stack: NodeId,
+        mounter: SharedMounter,
+        pending: PendingPresence,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(StackDelegateIvars {
             stack,
             mounter,
@@ -2223,6 +2283,8 @@ impl StackDelegate {
             top: RefCell::new(None),
             pending_end: RefCell::new(None),
             ends: Cell::new(0),
+            motion: RefCell::new(None),
+            pending,
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -2268,19 +2330,35 @@ impl StackDelegate {
             None => true,
             Some(top) => index(controller).is_some_and(|below| below < top),
         });
-        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
+        let page: Retained<UIViewController> = match previous.clone().filter(|_| closing) {
             Some(leaving) => leaving,
             None => controller.retain(),
+        };
+        // The page the moving one goes over (a pop), or leaves under it (a
+        // push).
+        let other = if closing {
+            Some(controller.retain())
+        } else {
+            previous
         };
         // A change made before the motion of the last one was over: that
         // one ends now, before this one starts.
         self.flush_end();
         screen_transition_event(&page, EventKind::TransitionStart, closing);
         let Some(coordinator) = coordinator else {
+            // No motion of UIKit's (none, or a motion of NSH's own): the
+            // pages take their places at once.
+            self.stop_following();
+            self.feed_ends(&page, other.as_deref(), closing, false);
             self.end_after(page, closing, settles_in);
             return;
         };
-        let ending = page.clone();
+        // A zoom moves the page by scale as much as by place: its value
+        // takes the end values alone.
+        if !self.zooms(&page) {
+            self.follow_motion(&page, other.as_deref());
+        }
+        let (delegate, ending, passed) = (self.retain(), page.clone(), other.clone());
         let block = RcBlock::new(
             move |context: NonNull<
                 ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
@@ -2293,10 +2371,94 @@ impl StackDelegate {
                     EventKind::TransitionEnd
                 };
                 screen_transition_event(&ending, kind, closing);
+                delegate.stop_following();
+                delegate.feed_ends(&ending, passed.as_deref(), closing, cancelled);
             },
         );
         if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
+    }
+
+    /// Has the pages' `transitionValue`s follow the motion UIKit runs for
+    /// `moving` (over or away from `other`), until it ends.
+    fn follow_motion(&self, moving: &UIViewController, other: Option<&UIViewController>) {
+        self.stop_following();
+        // SAFETY: `follow:` is implemented by this class; the link retains
+        // its target, and `stop_following` invalidates the link when the
+        // motion ends.
+        let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(self, sel!(follow:)) };
+        crate::animation::full_rate(&link);
+        // SAFETY: the main run loop and its common modes, which keep the
+        // link running while a scroll view is tracking.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        *self.ivars().motion.borrow_mut() = Some(PageMotion {
+            moving: Weak::from_retained(&moving.retain()),
+            other: other.map(|o| Weak::from_retained(&o.retain())),
+            link,
+        });
+    }
+
+    /// Whether `controller` is a page that zooms (`ios={{ zoomTransition }}`).
+    fn zooms(&self, controller: &UIViewController) -> bool {
+        let Some(screen) = controller.downcast_ref::<ScreenController>() else {
+            return false;
+        };
+        let id = screen.screen_id();
+        self.ivars()
+            .mounter
+            .get(self.mtm())
+            .try_borrow()
+            .ok()
+            .and_then(|m| m.as_ref().map(|m| m.page_zooms(id)))
+            .unwrap_or(false)
+    }
+
+    /// The motion `follow_motion` reads is over (or another begins).
+    fn stop_following(&self) {
+        if let Some(motion) = self.ivars().motion.borrow_mut().take() {
+            motion.link.invalidate();
+        }
+    }
+
+    /// Gives the pages of a transition the values of its end: the page that
+    /// moved is on top when it came (`closing` false) and away when it went;
+    /// the other is the reverse. A swipe the user let go (`cancelled`)
+    /// ends where it began.
+    fn feed_ends(
+        &self,
+        moving: &UIViewController,
+        other: Option<&UIViewController>,
+        closing: bool,
+        cancelled: bool,
+    ) {
+        let present = if closing == cancelled { 1.0 } else { 0.0 };
+        self.feed(moving, present);
+        if let Some(other) = other {
+            self.feed(other, 1.0 - present);
+        }
+    }
+
+    /// Tells the page of `controller` (when it is one) its place in the
+    /// stack, for its `transitionValue`.
+    fn feed(&self, controller: &UIViewController, presence: f32) {
+        if let Some(screen) = controller.downcast_ref::<ScreenController>() {
+            let id = screen.screen_id();
+            let mut pending = self.ivars().pending.borrow_mut();
+            pending.retain(|(page, _)| *page != id);
+            // The mounter is held while a batch sets the view controllers
+            // (a change without animation ends right there): the value
+            // waits for the batch's end, which applies it.
+            let mounter = self.ivars().mounter.get(self.mtm());
+            match mounter.try_borrow_mut() {
+                Ok(mut m) if m.is_some() => {
+                    drop(pending);
+                    if let Some(m) = m.as_mut() {
+                        m.page_presence(id, presence);
+                    }
+                }
+                _ => pending.push((id, presence)),
+            }
         }
     }
 
@@ -2392,10 +2554,15 @@ pub(crate) struct StackHost {
 }
 
 impl StackHost {
-    pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, mounter: SharedMounter) -> Self {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        id: NodeId,
+        mounter: SharedMounter,
+        pending: PendingPresence,
+    ) -> Self {
         let container = NshView::new(mtm);
         let nav = NavController::new(mtm, id, mounter.clone());
-        let delegate = StackDelegate::new(mtm, id, mounter);
+        let delegate = StackDelegate::new(mtm, id, mounter, pending);
         // SAFETY: the delegate lives as long as the stack.
         unsafe { nav.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
         keep_in_window(&nav.navigationBar());

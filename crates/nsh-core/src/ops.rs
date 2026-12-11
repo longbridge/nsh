@@ -2485,6 +2485,16 @@ pub enum ScreenProp {
     /// as without it.
     #[prop(ios = "zoomTransition", on = SCREEN)]
     ZoomTransition(Option<Arc<str>>),
+    /// `transitionValue`: an animated value the platform feeds with the
+    /// page's place in the stack, on the UI thread with no engine work per
+    /// frame: 1 while it is on top at rest, 0 while it is not shown (before
+    /// a push, after a pop, under the page above it), the way `nsh.progress`
+    /// of a `transitionShader` runs. A push takes it from 0 to 1 and a pop
+    /// from 1 to 0, the swipe back and the predictive back following the
+    /// finger (and returning to 1 when the user lets go). A change with no
+    /// motion sets the end value at once.
+    #[prop(js = "transitionValue", with = crate::js::host_values::transition_value, reset = ScreenProp::TransitionValue(None), ts = "AnimatedValue", on = SCREEN)]
+    TransitionValue(Option<crate::animation::NodeId>),
     /// `statusBar`: what the status bar shows while the page or dialog is
     /// up (iOS and Android; ignored on the desktops and the web), as a view
     /// controller's `preferredStatusBarStyle` decides it on iOS. The most

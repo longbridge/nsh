@@ -1541,6 +1541,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // Only the fact: the value is fed from the graph (`Native.page`).
+    e.bool(c.transition_value.is_some());
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {

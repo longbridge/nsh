@@ -245,6 +245,7 @@ the props' snake-case names.
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | The back buttons and the swipe back pop the page. See [Leaving a page](#leaving-a-page). |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | The interactive back gesture pops the page: iOS swipe back, Android predictive back that follows the finger. The back buttons pop either way. |
 | `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades. See [Shared element transitions](#shared-element-transitions). |
+| `transitionValue` | `.transition_value(&value)` | `AnimatedValue` | none | An [animated value](../docs/animation.md) the platform feeds with the page's place in the stack: 1 while the page is on top at rest, 0 while it is not shown, and between as it comes and goes, with no JS per frame. See [Following a transition](#following-a-transition). |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | none | The page enters and leaves through a WGSL shader in place of its `animation`: `shade(uv)` reads the page below as `sample_from` and this page as `sample_to` while `nsh.progress` runs from 0 to 1 over `duration` milliseconds (350 by default), and from 1 back to 0 as the page leaves. When the system asks for less motion, the page takes its own `animation`. See [Shader](./shader.md). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the page is on top. See [Status bar](../modules/nsh-base.md#status-bar). |
 | `ios={{ supportedOrientations }}`, `android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | the app's | The orientations the screen may take while the page is shown: a viewer that rotates in an app kept upright, or the reverse. Of the pages displayed, the one shown most recently with a setting decides, and the one under it applies again when it goes; a page kept in a tab that is not shown (`display: none`) does not decide. iOS: the window's root controller in an app made by `nsh package` (an app embedded in a native one: the host's controller, which returns `NshAppView.supportedInterfaceOrientations` from its `supportedInterfaceOrientations`, [iOS](../docs/ios.md#nshappview)). Android: the activity's requested orientation, given back when no page sets one. `landscape-left` is the device turned clockwise, its home side on the left (UIKit's `landscapeLeft`), on both. |
@@ -261,6 +262,47 @@ the props' snake-case names.
 | `onTransitionStart` | `.on_transition_start(..)` | The page started to come in (`{ closing: false }`: pushed) or go (`{ closing: true }`: popped, or a back gesture began). |
 | `onTransitionEnd` | `.on_transition_end(..)` | The page's motion ended. A page that comes or goes at once hears both events together. `onDismiss` still says its route is gone. |
 | `onGestureCancel` | `.on_gesture_cancel(..)` | The user let a back gesture go without popping the page, which stays (`{ closing: true }`). |
+
+## Following a transition
+
+`transitionValue` binds an animated value to a page's place in the stack, the way `nsh.progress` runs for a
+`transitionShader`: 1 while the page is on top at rest, 0 while it is not shown (before it is pushed, after it is
+popped, under the page above it). A push takes the page's value from 0 to 1 and a pop takes it from 1 to 0, and the
+page below the one that moves goes the other way. The platform writes it on the UI thread into the same graph as
+`pan` and `scrollValue`, so what is bound to it (opacity, a transform, a blur, a shader's uniform) moves with the
+transition and with the finger of a back gesture, with no work of your code per frame. `onTransitionStart`
+(`closing`) still tells the direction, and `onGestureCancel` that the user let a back gesture go: the value then
+returns to 1.
+
+```tsx
+const detail = createAnimatedValue(0);
+// The list under the detail page dims as the page covers it, and clears as it goes.
+const dim = detail.interpolate({ inputRange: [0, 1], outputRange: [1, 0.6] });
+
+<NavPage>
+  <View style={{ flex: 1, opacity: dim }}>…</View>
+</NavPage>
+<NavPage transitionValue={detail}>
+  <Detail />
+</NavPage>
+```
+
+```rust
+let detail = animated_value(0.0);
+let dim = detail.interpolate(&[0.0, 1.0], &[1.0, 0.6]);
+nav_page().child(view().flex_1().bind_opacity(&dim).child(list_page()));
+nav_page().transition_value(&detail).child(detail_page());
+```
+
+The value is the page's, and any element of the app may read it, the page below included. Give it to one page: the
+last page that binds a value to it feeds it.
+
+| Platform | The value follows |
+|---|---|
+| iOS | UIKit's own motion: a push, a pop, and the swipe back under the finger, its cancel and its finish. Read each frame off the page that moves, in the display link's frame, with no JS. A change that has no UIKit motion (`animation` `"none"`, `"fade"`, `"shared"`, a `transitionShader`) and `ios={{ zoomTransition }}` set the end value at once. |
+| Android | The stack's own placing of its pages: the slide, the fade, and the predictive back gesture's preview, which moves the page part of the way (the value is where the page is, so it stops short of 0 until the gesture commits). Below Android 14 the back button's pop moves it as well. While the app follows the gesture with `BackHandler`'s `"progress"` listener the stack does not preview, so the value moves when the pop commits. A `transitionShader` and `animation="none"` set the end value at once. |
+| Linux | The page's own motion on the frame clock; a change with no motion, or one a `transitionShader` draws, sets the end value at once. |
+| macOS, Windows, GPUI, the web | The value keeps what the app gave it. |
 
 ## Shared element transitions
 

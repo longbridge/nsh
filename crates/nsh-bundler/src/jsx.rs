@@ -2465,6 +2465,7 @@ mod tests {
             "rotation",
             "scrollValue",
             "stickyHeaderOffset",
+            "transitionValue",
             "uniforms",
         ]
         .into();

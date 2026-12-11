@@ -774,6 +774,9 @@ pub(crate) struct Mounter {
     anim_scratch_views: Vec<NodeId>,
     /// Image views waiting for their frame before loading.
     pending_images: Vec<NodeId>,
+    /// Pages' presences their stacks could not hand over while a batch was
+    /// applied: given to `page_presence` when it ends.
+    pending_presence: crate::navigation::PendingPresence,
     /// The display scale images were last requested at.
     image_scale: CGFloat,
     target: Retained<EventTarget>,
@@ -972,6 +975,7 @@ impl Mounter {
             anim_scratch_nodes: Vec::new(),
             anim_scratch_views: Vec::new(),
             pending_images: Vec::new(),
+            pending_presence: Default::default(),
             image_scale: 0.0,
             animator: Animator::new(&target),
             target,
@@ -1108,6 +1112,11 @@ impl Mounter {
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
+        // The pushes and pops it made without animation ended inside it.
+        let pending = std::mem::take(&mut *self.pending_presence.borrow_mut());
+        for (id, presence) in pending {
+            self.page_presence(id, presence);
+        }
         self.batch_motion = 0.0;
         self.apply_orientations();
         if backdrop_changed {
@@ -1484,7 +1493,12 @@ impl Mounter {
                         Native::Input(input)
                     }
                     ViewKind::Stack => {
-                        Native::Stack(Box::new(StackHost::new(self.mtm, id, self.shared.clone())))
+                        Native::Stack(Box::new(StackHost::new(
+                            self.mtm,
+                            id,
+                            self.shared.clone(),
+                            self.pending_presence.clone(),
+                        )))
                     }
                     ViewKind::Screen => Native::Screen(Box::new(ScreenHost::new(
                         self.mtm,
@@ -2210,11 +2224,24 @@ impl Mounter {
                 }) = self.slot_mut(id)
                 {
                     let hides = config.hides_bottom_bar_when_pushed;
+                    // A value bound to a page already shown starts at its
+                    // place: 1 on top of its stack, else 0.
+                    let bound = config
+                        .transition_value
+                        .filter(|&n| screen.config.transition_value != Some(n));
+                    let controller: &objc2_ui_kit::UIViewController = &screen.controller;
+                    let on_top = controller
+                        .navigationController()
+                        .and_then(|nav| nav.topViewController())
+                        .is_some_and(|top| std::ptr::eq(&*top, controller));
                     screen.config = *config;
                     // Before the push that shows it: `willShow` reads this the
                     // moment the screen goes on the stack.
                     screen.set_hides_bottom_bar(hides);
                     screen.set_zoom_source(zoom.as_deref());
+                    if let Some(node) = bound {
+                        self.animator.set(node, if on_top { 1.0 } else { 0.0 });
+                    }
                     self.dirty_headers.push(id);
                     if let Some(&stack) = self.hosts.get(&id) {
                         self.dirty_stacks.push(stack);
@@ -2278,7 +2305,12 @@ impl Mounter {
                 if &*name == nsh_core::platform::SPLIT_VIEW_COMPONENT =>
             {
                 // NSH's own split: the mounter keeps it, as it does stacks.
-                let split = crate::split::SplitHost::new(self.mtm, id, self.shared.clone());
+                let split = crate::split::SplitHost::new(
+                    self.mtm,
+                    id,
+                    self.shared.clone(),
+                    self.pending_presence.clone(),
+                );
                 if let Some(Slot {
                     native: Native::Component(host),
                     ..
@@ -5131,6 +5163,30 @@ impl Mounter {
         let c = &screen.config;
         nav.setNavigationBarHidden_animated(!c.header_visible, animated);
         crate::navigation::style_bar(&nav.navigationBar(), c);
+    }
+
+    /// Whether page `id` zooms from a view (`ios={{ zoomTransition }}`).
+    pub(crate) fn page_zooms(&self, id: NodeId) -> bool {
+        matches!(self.slot(id), Some(Slot { native: Native::Screen(screen), .. })
+            if screen.config.zoom_source.is_some())
+    }
+
+    /// Page `id` is `presence` in its stack (1 on top at rest, 0 away): its
+    /// `transitionValue` follows, and what is bound to it moves.
+    pub(crate) fn page_presence(&mut self, id: NodeId, presence: f32) {
+        let Some(Slot {
+            native: Native::Screen(screen),
+            ..
+        }) = self.slot(id)
+        else {
+            return;
+        };
+        let Some(node) = screen.config.transition_value else {
+            return;
+        };
+        self.animator.set(node, presence.clamp(0.0, 1.0));
+        self.apply_animations();
+        self.report_finished();
     }
 
     /// A stack finished a transition: screens the user popped (back button,
