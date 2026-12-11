@@ -59,6 +59,20 @@ final class CanvasBox extends Box {
         if (painter.setSlot(slot, value)) invalidateInside();
     }
 
+    /**
+     * Sets animated value {@code slot} without drawing again: the canvas is out of sight ({@code Mounter.held}),
+     * where HWUI would still draw a window frame for it. Returns whether the drawing changed, so it is to be
+     * drawn ({@link #showHeld}) once it comes into sight.
+     */
+    boolean holdSlot(int slot, float value) {
+        return painter.setSlot(slot, value);
+    }
+
+    /** Draws the values {@link #holdSlot} kept out of sight. */
+    void showHeld() {
+        invalidateInside();
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);

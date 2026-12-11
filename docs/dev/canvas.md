@@ -139,7 +139,10 @@ macOS also size their content layer to the 32-point-tile-aligned bounds from `Da
 layer when `Damage::None`), skipping unshadowed `source-over` paints with constant transparent colors or zero
 `globalAlpha` so stacked per-mark canvases do not allocate full-view backing stores.
 On Linux, a canvas out of sight (outside a clipping ancestor or the window) is not
-drawn until it comes into sight: its animations ask for no frames. Android, the web runtime and the GPUI backend (which rasterizes the drawing, text outlines
+drawn until it comes into sight: its animations ask for no frames. On Android (`Mounter.heldCanvases`) the animated
+values of a canvas out of sight (its parent not shown or wholly off screen) reach its painter without invalidating it,
+as a bound look out of sight is held: HWUI draws a window frame for any view invalidated, seen or not. The canvas
+draws once before the frame it comes into sight in (the held values' pre-draw listener). Android, the web runtime and the GPUI backend (which rasterizes the drawing, text outlines
 included, with tiny-skia into a pixmap in device pixels: `nsh-platform-gpui` `canvas.rs`) still redraw the
 whole canvas. Numbers:
 `docs/dev/performance.md`. The web runtime redraws a canvas once per display frame (`web/nsh.js` `drawSoon`): the
