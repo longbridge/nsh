@@ -85,6 +85,7 @@ impl ScrollHost for Host<'_> {
         self.view.invalidate_culled();
         self.view.queue_allocate();
         self.view.queue_draw();
+        crate::backdrop::changed(self.view.upcast_ref());
         pin_sticky(self.surface, self.view);
         let scrolled =
             self.surface

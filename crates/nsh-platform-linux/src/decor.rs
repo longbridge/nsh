@@ -7,11 +7,8 @@
 //! children, as UIKit draws layer borders: the core places content inside
 //! the border, so only overflowing children reach under it. Filters ([`push_filters`]) wrap all of it.
 //!
-//! Not drawn: `mixBlendMode` and `backdropFilter` need what lies behind the
-//! view, which a widget's snapshot does not have (GTK 4.22's copy / paste
-//! nodes could provide it, but the bindings are built for 4.14 and the
-//! experimental copy/paste blur path is not part of the renderer); the
-//! background color still draws, so frosted bars stay readable.
+//! `mixBlendMode` and `backdropFilter` need what lies behind the view, which
+//! a widget's snapshot does not have: [`crate::backdrop`] draws it.
 //! Android's `elevation` is Android only.
 //!
 //! `borderCurve: "continuous"` draws everything rounded through a path
@@ -962,14 +959,19 @@ fn stroke(
 /// Pushes the view's filters around everything it draws; returns how many
 /// pushes to pop.
 pub(crate) fn push_filters(snapshot: &gtk::Snapshot, state: &ViewState) -> usize {
+    match &state.style.effects {
+        Some(effects) => push_filter_list(snapshot, &effects.filters),
+        None => 0,
+    }
+}
+
+/// Pushes the filters of a list (`filter`'s or `backdropFilter`'s) and
+/// returns how many pops they need.
+pub(crate) fn push_filter_list(snapshot: &gtk::Snapshot, f: &[Filter]) -> usize {
     let mut pushes = 0;
-    let Some(effects) = &state.style.effects else {
-        return pushes;
-    };
     // CSS applies the first filter first: it is the innermost push, so
     // the list is pushed from its end. Neighboring color filters make one
     // matrix.
-    let f = &effects.filters[..];
     let mut end = f.len();
     while end > 0 {
         if f[end - 1].color_matrix().is_some() {
