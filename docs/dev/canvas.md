@@ -164,6 +164,36 @@ widths, dimensions, text positions or image destinations, a slot-dependent clip,
 operation other than `source-over`. The index is made only once a drawing outlives a frame, so a scene recorded
 every frame (a dragged card) keeps the full scans rather than paying for an index it cannot reuse.
 
+**Blurred shadows on macOS and iOS** (`nsh-platform-apple` `canvas_shadow.rs`). A solid `source-over` or `lighter`
+fill with a blurred shadow draws its shadow from its coverage, which Core Graphics blurred once into an 8-bit mask,
+cached per thread (128 masks, 8 M pixels; one drawn in the last 250 ms is not evicted for another), instead of
+blurring it on the CPU per draw. The mask is painted with the shadow's color times the shape's alpha, its pixels
+never color converted, where a colored image is converted at each draw into a context of another space and depth
+(Core Animation's backing stores are 16-bit in the display's space: four times the cost of an 8-bit sRGB
+destination). Into a bitmap (offscreen canvases, tiles) it is a clip to the mask and a fill, the cheapest there; into
+a layer's context it is drawn as an image mask: a layer that draws asynchronously records a display list that Core
+Animation's accelerated renderer plays, where each clip and fill is a render pass of its own (160 of them took six
+times a frame, measured through a window's `CALayer`), and an image mask costs what a colored image does.
+Colors are thus not in the key: the path in device pixels to 1/64 px from its bounds, the blur, the fill rule and the
+quarter pixel the shadow starts in (the whole pixel from 24 px of blur); the mask lands on whole pixels, moved by the
+shadow offset rounded to whole device pixels as Core Graphics moves its own shadows. Shapes that differ only in the
+length of straight sides share one mask: a band of the path crossed only by straight lines across it (a rectangle's
+or rounded rectangle's sides between the corners; points partway along them do not split it) casts the same shadow
+rows all through it but near its ends, so a band longer than `2 pad + 1` (`pad = ceil(1.5 blur) + 1` px, three of
+Core Graphics' deviations, which are half its `blur`) by a whole pixel or more is shortened in the key to that length
+and whole quarters of a pixel chosen so the far end, the start's rounding counted, lands within an eighth of a pixel
+of its place (from 24 px of blur whole pixels, the start's rounding not counted: a wide blur hides the half pixel, and
+a falling note keeps one length rather than alternating between two). Each length drawn gets a mask of its own (512
+masks, 8 M pixels, evicted as the blurred ones), its bytes copied from the shortened mask with the band's middle row,
+or column, repeated over what was removed, and is painted as one mask while it stays; past those limits the shortened
+mask is painted in slices, the middle ones stretched unfiltered (nine for a rectangle), which costs about twice as
+much. Masks not drawn for a second go: canvas replays sweep every thread's cache at most every 250 ms, with shadows or
+without, so a glow turned off gives its memory back; memory pressure and the app going out of sight
+(`trim_on_memory_pressure`, `trim_background_caches`) empty them. Notes of many lengths and colors thus blur once
+per phase, and paint one mask each a frame. Android's canvas (`CanvasShadows.java`) keys and slices shadows the same
+way, without counting the start's rounding. Strokes, text, images, gradients, other composites, paths of more than
+256 elements and shadows larger than 1024 px a side once shortened keep Core Graphics' own blur.
+
 Rust components record drawings with `element::Painter` (the same operations; `docs/dev/components.md`), paint with the
 canvas view's paint properties (`Painter::fill_style_from_view` and the like: `Drawing::view_paints` names the
 operations whose value is the view's `fill` / `stroke` / `strokeWidth` / `strokeDasharray`, which the core resolves,
