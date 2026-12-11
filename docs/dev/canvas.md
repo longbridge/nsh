@@ -39,6 +39,31 @@
   into the `drawRect:` context, keeping its own transform and path in view space; Android `CanvasPainter.java` interprets an `int[]` (`encode.rs`) for `CanvasBox.java` and offscreen renders. Not
   supported: `getImageData` / `putImageData`, filters.
 
+**Cached shadow blurs (Android).** `Paint.setShadowLayer` makes Skia blur a mask of each shadowed shape every
+time it is drawn, on the CPU (RenderThread on a hardware canvas), then upload it as a texture; Skia's own mask cache
+is keyed on the shape's subpixel position, so shapes moving every frame (a glow on every falling note) blur and
+upload every frame. A `CanvasBox`'s painter instead draws a fill's shadow from a blurred `ALPHA_8` mask in
+`CanvasShadows.UI` (one cache for the UI thread, shared by every canvas): a miss fills the shape with a
+`BlurMaskFilter` in software once, a hit draws the mask's bitmap in the shadow's color times `globalAlpha`, with the
+paint's blend mode, then the shape without a shadow layer, the order Skia's shadow layer draws in. The blur matches
+`setShadowLayer`'s: Canvas's deviation is `shadowBlur / 2` taken as a Skia radius (deviation `0.57735 r + 0.5`), in
+the canvas's points scaled to device pixels, as is the offset; the drawing's transform is already in the path.
+The key is the path in device pixels relative to its bounds' start (1/64 pixel), the fill rule, the deviation (1/16
+pixel) and the quarter pixel the shadow's start (bounds plus offset) falls on (whole pixels from a deviation of 12):
+masks land on whole pixels, at most an eighth of a pixel from Skia's. Stretchable bands: a band of the shape that
+only straight lines across it cross (a rounded rectangle's sides between its corners) casts the same shadow farther
+than `pad = ceil(3 deviation) + 1` from its ends, so a band longer than `2 pad + 1` by a whole pixel or more is
+shrunk in the key to `2 pad + 1` plus its length's quarter pixel past whole pixels, and the mask drawn in three
+slices with its middle row repeated (unfiltered) over the whole pixels removed; across likewise, nine slices for
+both. Notes of one width but any height then share one mask. Limits as Apple's (`canvas_shadow.rs`): 128 masks,
+8 M pixels, the least recently drawn go first, but a miss does not push out a mask drawn in the last 250 ms (that
+shape keeps the shadow layer); paths over 256 elements, masks over 1024 px a side (after shrinking) and other
+shadows (strokes, text, images, gradient fills, composites other than `source-over` and `lighter`) keep the shadow
+layer. `Caches` clears it under memory pressure. Offscreen renders keep shadow layers. Before API 28 a hardware
+canvas ignores shadow layers on shapes, so a drawing whose shadows are all such fills (`shadowsFromMasks`) stays
+on the hardware canvas, a shadow the cache refuses blurred for that draw alone; others replay in software as before.
+`CanvasShadowsTest` covers the keys, bands and eviction.
+
 QuickJS's `new Path2D(svg)` keeps the SVG source and parses it on the path's first use (a fill, stroke, clip or hit
 test) into an immutable `Path`, cached and shared by the path's recording snapshots, copies and `addPath` segments; a
 path that is never drawn is never parsed. A drawing using that SVG path alone keeps the same geometry; a composite
