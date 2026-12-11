@@ -70,6 +70,18 @@ How conflicts resolve:
 3. **`style` wins over classes.** A style key is the CSS property of its name, the one the classes set, so it replaces only that property: `style={{ paddingLeft: 8 }}` replaces `pl-4` and keeps `pr-4`.
 4. `!` makes a class important: `!p-0`.
 
+This order also matters for Grid shorthands. `row-span-2` sets both row boundaries, so
+`row-start-1 row-span-2` replaces the explicit start with an automatically placed span.
+If another item occupies row 1 in the same column, the span can start in row 2.
+Put `row-start-1` last to keep the explicit start, or specify both lines with `row-[1_/_3]`.
+
+```tsx
+<View class="grid grid-cols-2 grid-rows-[40px_40px_40px]">
+  <View class="col-start-2 row-start-1"><Text>Occupied</Text></View>
+  <View class="col-start-2 row-span-2 row-start-1"><Text>Pinned span</Text></View>
+</View>
+```
+
 Rust components (`nsh/base`'s and those of an app's own crate) accept `class` and `classList` from TSX too; your classes are merged after the component's own styles and win at equal rank.
 
 ## Variants
