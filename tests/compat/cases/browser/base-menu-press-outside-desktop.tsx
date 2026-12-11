@@ -8,14 +8,18 @@ import { Menu, MenuItem } from "nsh/base";
 
 function App() {
   const open = signal(false);
-  const log = signal("Log: none");
+  // Two lines: the menu's `onCancel` may come after the row's
+  // `onContextMenu` for the same click.
+  const cancel = signal("Cancel: none");
+  const row = signal("Row: none");
   return (
     <View style={{ flex: 1, paddingTop: 300, paddingLeft: 20, gap: 8 }}>
-      <Text>{log()}</Text>
+      <Text>{cancel()}</Text>
+      <Text>{row()}</Text>
       <Menu
         open={open()}
         onOpenChange={(e) => open.set(e.open)}
-        onCancel={() => log.set("Log: cancel")}
+        onCancel={() => cancel.set("Cancel: heard")}
         closeOnPressOutside={false}
         trigger={<View style={{ height: 30, width: 100 }}><Text>KeptMenu</Text></View>}
       >
@@ -25,7 +29,7 @@ function App() {
         testID="row"
         onContextMenu={() => {
           open.set(false);
-          log.set("Log: row menu");
+          row.set("Row: menu");
         }}
         style={{ height: 30 }}
       >
