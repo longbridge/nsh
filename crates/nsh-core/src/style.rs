@@ -793,6 +793,10 @@ pub struct ViewStyle {
     /// `objectPosition`: where an image sits in its box (image views; the
     /// platforms take it from [`crate::mount::ImageOptions::position`]).
     pub object_position: ObjectPosition,
+    /// `imageRendering`: how an image is scaled (image views; the
+    /// platforms take it from [`crate::mount::ImageOptions::rendering`]).
+    #[doc(hidden)]
+    pub image_rendering: ImageRendering,
     /// `backfaceVisibility: "hidden"`: invisible when turned away.
     pub backface_hidden: bool,
     /// Layered / inset shadows, gradients and filters.
@@ -979,6 +983,27 @@ impl PositionAxis {
             .offset
             .to_points(AbsoluteLength::Points(free), REM_SIZE);
         if self.from_end { free - d } else { d }
+    }
+}
+
+/// `imageRendering`: how an image's pixels are scaled to the size it is
+/// drawn at, as CSS's `image-rendering` (`auto` and `pixelated`; other
+/// values are rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ImageRendering {
+    /// Smoothly (the platform's filtering), the default.
+    #[default]
+    Auto,
+    /// Each pixel becomes a sharp square (nearest neighbor): pixel art,
+    /// sprite sheets and dot-matrix glyphs stay crisp when enlarged.
+    Pixelated,
+}
+
+impl ImageRendering {
+    /// Whether it samples the nearest pixel.
+    pub fn is_pixelated(self) -> bool {
+        self == ImageRendering::Pixelated
     }
 }
 
@@ -1375,6 +1400,7 @@ impl ViewStyle {
         elevation: Points::ZERO,
         transform_origin: TransformOrigin::CENTER,
         object_position: ObjectPosition::CENTER,
+        image_rendering: ImageRendering::Auto,
         backface_hidden: false,
         effects: None,
         blend_mode: BlendMode::Normal,
@@ -2240,6 +2266,7 @@ style_keys! {
     AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
     ObjectFit = "objectFit": View "\"fill\" | \"contain\" | \"cover\" | \"none\" | \"scale-down\"" "CSS's `object-fit`: how an image or a video fits its box. Images cover it by default, videos are contained in it.",
     ObjectPosition = "objectPosition": Image "string" "Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position`: keywords, percentages and lengths (`\"top\"`, `\"left bottom\"`, `\"25% 75%\"`, `\"right 10px bottom 20%\"`). A covering image is cropped around it. Default the center.",
+    ImageRendering = "imageRendering": Image "\"auto\" | \"pixelated\"" "CSS's `image-rendering`: `\"pixelated\"` scales an image's pixels as sharp squares (nearest neighbor), for pixel art and sprite sheets; `\"auto\"` (the default) smooths them.",
     BackfaceVisibility = "backfaceVisibility": View "\"visible\" | \"hidden\"" "`\"hidden\"`: invisible while turned away (3D rotations).",
     Translate = "translate": View "string | number | AnimatedNode | [x: number | string | AnimatedNode, y?: number | string | AnimatedNode]" "CSS's `translate`: x, then y (`\"10px 20px\"`; percentages of the view's size, `\"-50% 0\"`); a number is points. An animated value moves it natively, along x (along both, each its own, in the `[x, y]` form).",
     Rotate = "rotate": View "string | number | AnimatedNode" "CSS's `rotate`: `\"45deg\"`, or about an axis, `\"x 90deg\"`; a number, and an animated value, is degrees about z.",
@@ -3687,6 +3714,11 @@ impl StyleKey {
                 Some("scale-down") => Some(crate::ResizeMode::ScaleDown),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::ImageRendering => PropertyValue::Bool(match keyword(value)? {
+                None | Some("auto") => false,
+                Some("pixelated") => true,
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::ObjectPosition => PropertyValue::ObjectPosition(match keyword(value)? {
                 None => ObjectPosition::CENTER,
                 Some(s) => ObjectPosition::parse(s).ok_or(StyleError::InvalidValue)?,
@@ -4473,6 +4505,13 @@ impl Style {
             (K::ObjectFit, V::ObjectFit(v)) => self.pending.object_fit = *v,
             (K::ObjectPosition, V::ObjectPosition(v)) => self.view.object_position = *v,
             (K::BackfaceVisibility, V::Bool(v)) => self.view.backface_hidden = *v,
+            (K::ImageRendering, V::Bool(v)) => {
+                self.view.image_rendering = if *v {
+                    ImageRendering::Pixelated
+                } else {
+                    ImageRendering::Auto
+                }
+            }
             (K::Transform, V::Transform(steps)) => {
                 self.set_transform(TransformProperty::Transform, steps)?
             }
@@ -6247,6 +6286,29 @@ mod tests {
         ] {
             assert_eq!(
                 s.set("glassEffect", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_rendering_parses() {
+        let mut s = Style::default();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        s.set("imageRendering", StyleValue::Str("pixelated"))
+            .unwrap();
+        assert!(s.view.image_rendering.is_pixelated());
+        s.set("imageRendering", StyleValue::Str("auto")).unwrap();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        s.set("imageRendering", StyleValue::Str("pixelated"))
+            .unwrap();
+        s.set("imageRendering", StyleValue::Null).unwrap();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        // CSS values NSH does not draw are rejected, not reinterpreted.
+        for bad in ["crisp-edges", "smooth", "high-quality", "optimizeSpeed"] {
+            assert_eq!(
+                s.set("imageRendering", StyleValue::Str(bad)),
                 Err(StyleError::InvalidValue),
                 "{bad}"
             );

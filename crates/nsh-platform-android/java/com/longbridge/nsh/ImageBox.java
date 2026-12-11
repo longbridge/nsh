@@ -60,6 +60,17 @@ final class ImageBox extends View implements Node {
      */
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
+    /** {@code imageRendering: "pixelated"}: enlarged pixels stay sharp squares (no bitmap filtering). */
+    private boolean pixelated;
+
+    /** Sets how the image's pixels are scaled. */
+    void setRendering(boolean pixelated) {
+        if (this.pixelated == pixelated) return;
+        this.pixelated = pixelated;
+        paint.setFilterBitmap(!pixelated);
+        if (previousPaint != null) previousPaint.setFilterBitmap(!pixelated);
+        invalidate();
+    }
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;

@@ -743,6 +743,7 @@ mod tests {
             modules,
             [
                 "AlertDialog",
+                "DiffView",
                 "RichEditorApi",
                 "RichExtensionApi",
                 "RichTableApi",

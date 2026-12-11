@@ -3767,6 +3767,17 @@
 			else insert(parent, child);
 		};
 		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const component = (Component, props) => reactive.untracked(() => Component(props));
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
@@ -3878,7 +3889,9 @@
 				merge,
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
-				ref
+				ref,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);

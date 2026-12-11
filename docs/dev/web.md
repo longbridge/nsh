@@ -283,8 +283,11 @@ through wasm-bindgen (`crates/nsh-cli/src/bindgen.rs`) is split the same way, be
 (`web::link`): wasm-bindgen rewrites the module it reads, and its output could not be split, so it runs on the main
 module alone. What wasm-bindgen reads or rewrites stays in the main module, and the CLI checks that its output still
 has what the side modules import from it. A Rust app's runtime, with wasm-bindgen or without, splits off the gates
-of the `nsh/base` parts and of shaders (`web::rust_on_demand`), which the page loads the first time the app makes a
-component of the part by name or shows a shader, not before it starts. It leaves out the gates the app never needs
+of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
+(`web::rust_on_demand_parts`, below), which the page loads the first time the app makes a component of the part by
+name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
+stays in the main module, which has that code anyway, and registers before the start (`prune::made_by_type`; `-v`
+lists apart a part whose gate reaches no component's `make`, which it keeps too). It leaves out the gates the app never needs
 before it is split (`prune::unused_gates`), rather than publishing side modules no page loads: when no code
 reachable from its other exports makes a component by name (`ComponentElement::by_name`, found by the symbol
 `nsh_core::element::__private::BY_NAME_MARKER` names: the stand-in `make` of such an element, kept by a test in
@@ -349,7 +352,15 @@ imports only some of the components a set links whenever it is imported (a set l
 components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
 split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
 (a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
-spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+spans of the function's statements and its lint attributes. A Rust app's root gates its sets made of parts the same
+way (`RustApp::write_rust_web_lib`, written after the app is described, as the TSX runtime's library): `__set` and
+the parts of components it makes by type register before it starts, and a component it makes only by name
+(`ComponentElement::by_name`) loads with its part when first made, like a part of `nsh/base`; the generated library
+tells the runtime which component each such part registers (`ui_set_parts_on_demand`). A set whose only component
+in a part of its own is the root, always made by type, registers whole, and only a runtime with a part to load on
+demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
+counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
+the components it makes by type. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
 main module.
@@ -455,12 +466,12 @@ at all: its member `rust-web` is `nsh-platform-web` **without the feature `brows
 engine without `js`) and `nsh_platform_web::rust_app!(sets, app_root())`, whose `nsh_app_init` also registers the
 root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled in with `include_str!`) and
 `"appearance"` (`Root::appearance`). Its `sets` take `nsh/base`'s core part only
-(`nsh_base::registry_of([parts::core])`, `RustApp::rust_web_sets`), not `nsh_base::registry()`: with no JS, nothing
-makes a component by its registered name, the root makes each component by type (`nsh_base::select()`), which links
-that component where it is used, and the set gives the theme's tokens and the built-in scroll bars. Registering every
+(`nsh_base::registry_of([parts::core])`, `RustApp::write_rust_web_lib`), not `nsh_base::registry()`: with no JS, the root
+makes each component by type (`nsh_base::select()`), which links that component where it is used, or by name for
+what loads on demand (above), and the set gives the theme's tokens and the built-in scroll bars. Registering every
 part would link every component of `nsh/base` into the module, and for the same reason the runtime (feature
-`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts whose gates a
-component made by name ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
+`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts, of
+`nsh/base` and of the app's own sets, whose gates ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
 dev session publishes no bundles (`DevSession::rust_root`). The browser host's exports (`nsh_browser_*`) are
 `cfg(feature = "browser-core")`. The runtime builds to

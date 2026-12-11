@@ -634,6 +634,8 @@ struct Slot {
     mirrored: bool,
     /// A cell of such a list: mirrored back.
     in_mirrored: bool,
+    /// Where a sticky cell is pinned in its scroll view's content coordinates.
+    sticky_shift: (f32, f32),
     scroll_value: Option<nsh_core::animation::NodeId>,
     /// `pullValue` (vertical scroll views), with the distance it was last
     /// fed.
@@ -712,6 +714,7 @@ impl Slot {
             long_press_delay: None,
             mirrored: false,
             in_mirrored: false,
+            sticky_shift: (0.0, 0.0),
             scroll_value: None,
             pull_value: None,
             pull: 0.0,
@@ -1950,14 +1953,14 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                let identity = CATransform3D::new_translation(0.0, 0.0, 0.0);
                 let prev = self.sticky.remove(&id).unwrap_or_default();
                 self.unlink_sticky_anim_nodes(id, &prev);
                 for old in prev {
                     if !cells.iter().any(|c| c.cell == old.cell)
-                        && let Some(s) = self.slot(old.cell)
+                        && let Some(s) = self.views.get_mut(old.cell as usize)
                     {
-                        s.native.view().layer().setTransform(identity);
+                        s.sticky_shift = (0.0, 0.0);
+                        write_dynamic_transform(s, &self.animator);
                     }
                 }
                 self.dirty_sticky_anim.remove(&id);
@@ -3784,7 +3787,8 @@ impl Mounter {
             _ => 2,
         };
         let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
-        s.decor.set_fit(resize_mode, options.position);
+        s.decor
+            .set_fit(resize_mode, options.position, options.rendering);
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
         let same_look = s.image_options.placeholder == options.placeholder
@@ -6762,21 +6766,32 @@ impl Mounter {
 
     /// Moves a list's sticky cells with its scroll offset: each one stays
     /// at the top of the viewport until the next pushes it out.
-    fn pin_sticky(&self, list: NodeId) {
-        let (Some(cells), Some(l)) = (self.sticky.get(&list), self.slot(list)) else {
+    fn pin_sticky(&mut self, list: NodeId) {
+        let (horizontal, at) = {
+            let Some(l) = self.views.get(list as usize) else {
+                return;
+            };
+            let Native::Scroll(scroll) = &l.native else {
+                return;
+            };
+            (l.horizontal, scroll.contentOffset())
+        };
+        let origin = nsh_core::geometry::point(Points(at.x as f32), Points(at.y as f32));
+        let Some(cells) = self.sticky.get(&list) else {
             return;
         };
-        let Native::Scroll(scroll) = &l.native else {
-            return;
-        };
-        let offset = scroll.contentOffset();
-        let offset = if l.horizontal { offset.x } else { offset.y } as f32;
         for c in cells {
-            let Some(s) = self.slot(c.cell) else { continue };
+            let Some(s) = self.views.get_mut(c.cell as usize) else {
+                continue;
+            };
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
-            let pin = sticky_transform(c, offset + extra, l.horizontal);
-            pin_layer(&s.native.view().layer(), pin);
+            let shift = c.shift(origin, horizontal, Points(extra));
+            let shift = (shift.x.0, shift.y.0);
+            if s.sticky_shift != shift {
+                s.sticky_shift = shift;
+                write_dynamic_transform(s, &self.animator);
+            }
         }
     }
 
@@ -7003,8 +7018,8 @@ impl Mounter {
         if !self.dirty_sticky_anim.is_empty() {
             self.anim_scratch_views
                 .extend(self.dirty_sticky_anim.drain());
-            for &id in &self.anim_scratch_views {
-                self.pin_sticky(id);
+            for i in 0..self.anim_scratch_views.len() {
+                self.pin_sticky(self.anim_scratch_views[i]);
             }
             self.anim_scratch_views.clear();
         }
@@ -7254,6 +7269,17 @@ fn dynamic_transform(slot: &Slot, animator: &Animator) -> CATransform3D {
     compute_transform(slot, &overrides)
 }
 
+/// Writes the view's current dynamic transform, sticky shift included,
+/// unless the layer already has it, and keeps `applied` in step.
+fn write_dynamic_transform(slot: &mut Slot, animator: &Animator) {
+    let transform = dynamic_transform(slot, animator);
+    let layer = slot.native.view().layer();
+    if !transform_eq(&layer.transform(), &transform) {
+        layer.setTransform(transform);
+    }
+    slot.applied.transform = Some(transform);
+}
+
 fn compute_transform(
     slot: &Slot,
     overrides: &[Option<f32>; nsh_core::MAX_TRANSFORMS],
@@ -7283,6 +7309,12 @@ fn compute_transform(
             &translation(dx, dy, dz),
         );
     }
+    // A sticky shift is in the parent's coordinates: last in row-vector
+    // order, so a mirrored cell's own `scaleX = -1` does not reverse it.
+    let (sx, sy) = slot.sticky_shift;
+    if sx != 0.0 || sy != 0.0 {
+        m = mat_mul(&m, &translation(sx as CGFloat, sy as CGFloat, 0.0));
+    }
     CATransform3D {
         m11: m[0],
         m12: m[1],
@@ -7300,28 +7332,6 @@ fn compute_transform(
         m42: m[13],
         m43: m[14],
         m44: m[15],
-    }
-}
-
-/// Where sticky cell `c` shows at scroll offset `offset` (along the list's
-/// axis, its animated value added): moved `offset - start` past its place,
-/// clamped to its travel (`end - start`, negative for an end inset).
-fn sticky_transform(c: &StickyCell, offset: f32, horizontal: bool) -> CATransform3D {
-    let travel = c.end.0 - c.start.0;
-    let t = (offset - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
-    let (x, y) = if horizontal { (t, 0.0) } else { (0.0, t) };
-    CATransform3D::new_translation(x, y, 0.0)
-}
-
-/// Gives a sticky cell's `layer` transform `pin` unless it already has it.
-/// Most cells rest at either end of their travel while the list scrolls:
-/// setting the same transform again would still mark the layer changed for
-/// the frame's commit. The layer is read rather than a value kept by the
-/// mounter: restyles and layout write its transform too (`apply_dynamic`),
-/// and the next pin restores it.
-fn pin_layer(layer: &CALayer, pin: CATransform3D) {
-    if !transform_eq(&layer.transform(), &pin) {
-        layer.setTransform(pin);
     }
 }
 
@@ -7783,14 +7793,20 @@ mod tests {
             CountingLayer::new(),
         ];
         for step in 0..=30 {
-            let offset = step as f32 * 10.0;
+            let offset = Points(step as f32 * 10.0);
+            let origin = nsh_core::geometry::point(Points::ZERO, offset);
             for (c, layer) in cells.iter().zip(&layers) {
-                pin_layer(layer, sticky_transform(c, offset, false));
+                let shift = c.shift(origin, false, Points::ZERO);
+                let pin =
+                    CATransform3D::new_translation(shift.x.0 as CGFloat, shift.y.0 as CGFloat, 0.0);
+                if !transform_eq(&layer.transform(), &pin) {
+                    layer.setTransform(pin);
+                }
             }
             // Each header sticks within its section.
             for (c, layer) in cells.iter().zip(&layers) {
                 let travel = c.end.0 - c.start.0;
-                let t = (offset - c.start.0).clamp(0.0, travel);
+                let t = (offset.0 - c.start.0).clamp(0.0, travel);
                 assert_eq!(layer.transform().m42, t as CGFloat);
             }
         }
@@ -7798,6 +7814,36 @@ mod tests {
         // first two, 10 for the last (from 210 on).
         let sets: usize = layers.iter().map(|l| l.sets()).sum();
         assert_eq!(sets, 30);
+    }
+
+    /// A mirrored cell's `scaleX = -1` comes before its sticky shift in
+    /// row-vector order: the shift is in its parent's coordinates and is
+    /// not reversed.
+    #[test]
+    fn a_mirrored_cells_sticky_shift_stays_in_parent_coordinates() {
+        let mut flip = translation(0.0, 0.0, 0.0);
+        flip[0] = -1.0;
+        let base = mat_mul(&translation(3.0, 5.0, 0.0), &flip);
+        let pinned = mat_mul(&base, &translation(12.0, 4.0, 0.0));
+        let t = CATransform3D {
+            m11: pinned[0],
+            m12: pinned[1],
+            m13: pinned[2],
+            m14: pinned[3],
+            m21: pinned[4],
+            m22: pinned[5],
+            m23: pinned[6],
+            m24: pinned[7],
+            m31: pinned[8],
+            m32: pinned[9],
+            m33: pinned[10],
+            m34: pinned[11],
+            m41: pinned[12],
+            m42: pinned[13],
+            m43: pinned[14],
+            m44: pinned[15],
+        };
+        assert_eq!((t.m11, t.m41, t.m42), (-1.0, 9.0, 9.0));
     }
 
     #[test]
@@ -8132,9 +8178,10 @@ mod tests {
     #[allow(clippy::field_reassign_with_default)]
     fn a_sink_answers_accessibility_from_its_editors_text() {
         use dispatch2::MainThreadBound;
-        use nsh_core::geometry::{point, px, size};
         use nsh_core::{
-            AccessibilityValue, InputConfig, MountBatch, ViewProps, geometry::Bounds, prelude::*,
+            AccessibilityValue, InputConfig, MountBatch, ViewProps,
+            geometry::{Bounds, point, px, size},
+            prelude::*,
         };
         use objc2::{msg_send, runtime::AnyObject};
         use objc2_foundation::{NSArray, NSRange, NSString};

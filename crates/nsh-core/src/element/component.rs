@@ -955,7 +955,16 @@ pub(crate) fn missing_spec() -> ComponentSpec {
     unreachable!("a component made by name is made by its registry")
 }
 
-/// A new instance of `C`, its props not set yet.
+/// The name of [`make_instance`], which `nsh-cli` looks for in a web
+/// runtime's symbol table: the instance of it a part of an app's UI set
+/// registers is the one an element of the component made by type takes,
+/// so when the rest of the module reaches it, the app makes the component
+/// by type. A test below fails when the two stop matching.
+pub const MAKE_MARKER: &str = "make_instance";
+
+/// A new instance of `C`, its props not set yet. Only ever taken as a
+/// function pointer, by an element made by type and by
+/// [`Registry::register`] ([`MAKE_MARKER`]).
 pub(crate) fn make_instance<C: Component>() -> Box<dyn AnyInstance> {
     Box::new(super::once::OnceInstance::<C>::new())
 }
@@ -2141,6 +2150,25 @@ mod tests {
     #[component]
     fn ByName() -> impl IntoElement {
         text("by name")
+    }
+
+    #[test]
+    fn make_marker_names_the_make_of_a_component_made_by_type() {
+        let name = std::any::type_name_of_val(&make_instance::<ByName>);
+        let path = name.split('<').next().unwrap_or(name);
+        assert!(
+            path.ends_with(&format!("::{MAKE_MARKER}")),
+            "{name} is not {MAKE_MARKER}: update nsh-cli's made-by-type detection"
+        );
+        // An element made by type takes it; one made by name does not.
+        let mut element = crate::element::ComponentElement::<ByName>::new(());
+        let crate::element::ElKind::Component(c) = &element.node().kind else {
+            panic!("not a component element");
+        };
+        assert!(std::ptr::fn_addr_eq(
+            c.make,
+            make_instance::<ByName> as fn() -> Box<dyn AnyInstance>
+        ));
     }
 
     #[test]

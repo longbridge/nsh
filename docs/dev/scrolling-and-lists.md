@@ -106,7 +106,9 @@
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
   made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
-  are pinned natively on every scroll (`MountItem::StickyCells`: translate by `clamp(offset + value - start, 0, end - start)`, `value` the cell's animated offset or 0);
+  are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
+origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
+`value` the cell's animated offset or 0);
   cells with an animated offset are pinned again on the animation graph's frames too (the desktops' `Animator::sticky_views`,
   iOS's `apply_animations`, Android's output code 15, the web's `sticky-offset` output), so they follow a moving bar
   while the content stands still;

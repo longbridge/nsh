@@ -812,7 +812,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     }
     let mut state = ui.borrow_mut();
     state.error = Some(Rc::new(ErrorOverlay {
-        key: state.key,
+        surface: state.surface.clone(),
         title: title.to_owned(),
         message: clean_message(message).into_owned(),
         prose,
@@ -1253,10 +1253,9 @@ fn copy_rect(size: (f32, f32)) -> (f32, f32, f32, f32) {
 /// A panel over the whole app with an error's title and message; a click
 /// dismisses it, one on its Copy button copies the error.
 struct ErrorOverlay {
-    /// The session it belongs to (read by `pointer`, which goes unused
-    /// until the input module routes pointers to hosted items).
-    #[allow(dead_code)]
-    key: u64,
+    /// The surface it is drawn on: its window owns what Copy puts on the
+    /// clipboard.
+    surface: Weak<crate::surface::Surface>,
     title: String,
     message: String,
     prose: bool,
@@ -1405,7 +1404,11 @@ impl Hosted for ErrorOverlay {
                 let (x, y, w, h) = copy_rect(size);
                 if (x..=x + w).contains(&event.x) && (y..=y + h).contains(&event.y) {
                     let error = format!("{}\n\n{}", self.title, self.message);
-                    if !crate::system::set_clipboard_text(&error) {
+                    let owner = self
+                        .surface
+                        .upgrade()
+                        .map_or_else(Default::default, |surface| surface.hwnd());
+                    if !crate::system::set_clipboard_text(owner, &error) {
                         log::debug!("windows: cannot set the clipboard");
                     }
                     self.copied.set(true);
@@ -1610,7 +1613,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let overlay = ErrorOverlay {
-            key: 0,
+            surface: Weak::new(),
             title: "Build failed".to_owned(),
             message,
             prose: false,
