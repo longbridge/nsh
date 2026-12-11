@@ -79804,3 +79804,205 @@ fn equal_texts_in_a_batch_share_one_request() {
     batched.commit().unwrap();
     assert_eq!(*batched.text_engine.batched.borrow(), [3, 3]);
 }
+
+#[test]
+fn a_long_view_with_an_overlay_goes_with_a_child_released_before_it() {
+    let mut c = core();
+    let mut rows: Vec<(NodeId, NodeId, &str)> = vec![(2, ROOT_ID, "")];
+    rows.extend((0..40).map(|i| (100 + i, 2, "")));
+    views(&mut c, &rows);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 300,
+                tag: Tag::Overlay,
+            },
+            Op::Insert {
+                parent: 120,
+                child: 300,
+                before: None,
+            },
+        ],
+    );
+    views(&mut c, &[(302, 300, "")]);
+    c.commit().unwrap();
+    // A middle row released, then the view holding them all.
+    apply(&mut c, vec![Op::Release { id: 105 }, Op::Release { id: 2 }]);
+    c.commit();
+    assert!(c.key(2).is_err());
+}
+
+/// View 2 holding 40 rows (100..140), with an overlay (300, 310, ...,
+/// each holding a view) in each of `overlay_rows`, committed. Releasing a middle row defers taking
+/// it out of 2's children (more than `DETACH_DEFER_MIN`).
+fn long_view_with_overlays(c: &mut Core<FakeEngine>, overlay_rows: &[NodeId]) {
+    let mut rows: Vec<(NodeId, NodeId, &str)> = vec![(2, ROOT_ID, "")];
+    rows.extend((0..40).map(|i| (100 + i, 2, "")));
+    views(c, &rows);
+    for (i, &row) in overlay_rows.iter().enumerate() {
+        let overlay = 300 + 10 * i as NodeId;
+        apply(
+            c,
+            vec![
+                Op::Create {
+                    id: overlay,
+                    tag: Tag::Overlay,
+                },
+                Op::Insert {
+                    parent: row,
+                    child: overlay,
+                    before: None,
+                },
+            ],
+        );
+        views(c, &[(overlay + 2, overlay, "")]);
+    }
+    c.commit().unwrap();
+}
+
+#[test]
+fn a_long_view_goes_with_an_overlay_in_the_child_released_before_it() {
+    // The released row held an overlay itself, and another row does.
+    let mut c = core();
+    long_view_with_overlays(&mut c, &[105, 120]);
+    apply(&mut c, vec![Op::Release { id: 105 }, Op::Release { id: 2 }]);
+    c.commit();
+    assert!(c.key(2).is_err());
+}
+
+#[test]
+fn a_long_view_goes_with_an_overlay_in_a_child_removed_before_it() {
+    // Removed, not released: its entry names a live node no longer in 2.
+    let mut c = core();
+    long_view_with_overlays(&mut c, &[105, 120]);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 105,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    c.commit();
+    // The removed row, overlay and all, can be placed again.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 105,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!(c.nodes[c.key(105).unwrap() as usize].parent, c.root);
+}
+
+#[test]
+fn a_view_goes_with_an_overlay_below_a_long_view_a_child_was_released_from() {
+    // The stale entry is in a view inside the one released.
+    let mut c = core();
+    let mut rows: Vec<(NodeId, NodeId, &str)> = vec![(2, ROOT_ID, ""), (3, 2, "")];
+    rows.extend((0..40).map(|i| (100 + i, 3, "")));
+    views(&mut c, &rows);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 300,
+                tag: Tag::Overlay,
+            },
+            Op::Insert {
+                parent: 120,
+                child: 300,
+                before: None,
+            },
+        ],
+    );
+    views(&mut c, &[(302, 300, "")]);
+    c.commit().unwrap();
+    apply(&mut c, vec![Op::Release { id: 105 }, Op::Release { id: 2 }]);
+    c.commit();
+    assert!(c.key(2).is_err());
+}
+
+#[test]
+fn a_shared_element_leaves_with_a_long_list_a_child_was_released_from() {
+    // Where it showed is noted with its subtree, which lists the released
+    // row until it is flushed.
+    let mut c = core();
+    shared_scene(&mut c);
+    let rows: Vec<(NodeId, NodeId, &str)> = (0..40).map(|i| (100 + i, 8, "")).collect();
+    views(&mut c, &rows);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Release { id: 105 },
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+        ],
+    );
+    c.commit();
+    // It is placed again with the rows left.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 6,
+            child: 8,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!(c.nodes[c.key(8).unwrap() as usize].children.len(), 39);
+}
+
+/// Group reader 3 (`classes`), holding 40 rows, in hovered group 2; a
+/// middle row released, then 3 taken out of the group: restyled, as it
+/// reads the group's hover no more.
+fn group_reader_leaves_after_a_row_is_released(classes: &str) -> Core<FakeEngine> {
+    use crate::tailwind::state::HOVERED;
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group");
+    let mut rows = vec![(3, 2, classes)];
+    rows.extend((0..40).map(|i| (100 + i, 3, "h-4")));
+    views_in(&mut c, &rows);
+    c.commit().unwrap();
+    c.set_states(2, HOVERED);
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Release { id: 105 },
+            Op::Remove {
+                parent: 2,
+                child: 3,
+            },
+        ],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 3,
+            before: None,
+        }],
+    );
+    c.commit();
+    let key = c.key(3).unwrap();
+    assert_eq!(c.nodes[key as usize].children.len(), 39);
+    c
+}
+
+#[test]
+fn a_group_reader_with_a_long_list_leaves_its_group_after_a_row_is_released() {
+    // Its spacing changes, and with it its children's margins.
+    group_reader_leaves_after_a_row_is_released("flex flex-col group-hover:space-y-2");
+    // What its children inherit changes.
+    group_reader_leaves_after_a_row_is_released("text-black group-hover:text-red-500");
+}
