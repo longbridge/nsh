@@ -2775,7 +2775,12 @@ impl<M: TextEngine> Core<M> {
             {
                 self.ch_styled.push((k, node.id));
             }
-            stack.extend_from_slice(&node.children);
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
         }
     }
 
@@ -3194,6 +3199,9 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            // Its children as they are: not those a deferred detach still
+            // lists (released ones among them).
+            self.flush_detached_node(key);
             if self.nodes[key as usize].positional.has(Positional::QUEUED) {
                 self.nodes[key as usize]
                     .positional
