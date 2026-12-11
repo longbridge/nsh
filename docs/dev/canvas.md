@@ -164,6 +164,21 @@ widths, dimensions, text positions or image destinations, a slot-dependent clip,
 operation other than `source-over`. The index is made only once a drawing outlives a frame, so a scene recorded
 every frame (a dragged card) keeps the full scans rather than paying for an index it cannot reuse.
 
+**Blurred shadows on macOS and iOS** (`nsh-platform-apple` `canvas_shadow.rs`). A solid `source-over` or `lighter`
+fill with a blurred shadow draws its shadow from an image Core Graphics blurred once, cached per thread (128 images,
+8 M pixels; an image drawn in the last 250 ms is not evicted for another), instead of blurring it on the CPU per
+draw. The key is the path in device pixels to 1/64 px from its bounds, the blur, the fill rule, the colors and the
+quarter pixel the shadow starts in (the whole pixel from 24 px of blur); the image lands on whole pixels. Shapes
+that differ only in the length of straight sides share one image: a band of the path crossed only by straight lines
+across it (a rectangle's or rounded rectangle's sides between the corners) casts the same shadow rows all through
+it but near its ends, so a band longer than `2 pad + 1` (`pad = ceil(1.5 blur) + 1` px, three of Core Graphics'
+deviations, which are half its `blur`) by a whole pixel or more is shortened in the key to that length and its
+fraction of a pixel rounded to the quarter (whole pixels from 24 px of blur), and the image is drawn in slices with
+the band's middle row, or column, stretched unfiltered over what was removed: nine slices for a rectangle, from an
+image of its corners. Notes of many lengths thus share an image per phase and color. Android's canvas
+(`CanvasShadows.java`) keys and slices shadows the same way. Strokes, text, images, gradients, other composites,
+paths of more than 256 elements and shadows larger than 1024 px a side once shortened keep Core Graphics' own blur.
+
 Rust components record drawings with `element::Painter` (the same operations; `docs/dev/components.md`), paint with the
 canvas view's paint properties (`Painter::fill_style_from_view` and the like: `Drawing::view_paints` names the
 operations whose value is the view's `fill` / `stroke` / `strokeWidth` / `strokeDasharray`, which the core resolves,

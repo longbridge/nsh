@@ -12,12 +12,28 @@
 //!
 //! A shape is the same when its path, in the context's base space (pixels)
 //! and relative to the pixel its bounds start in, matches to 1/64 of a
-//! pixel, and the bounds start at the same quarter of a pixel: the image
+//! pixel, and its shadow starts at the same quarter of a pixel: the image
 //! is then drawn at whole pixels, at most an eighth of a pixel from where
 //! Core Graphics would blur it. A blur of [`WHOLE_PIXEL_BLUR`] or more
 //! keeps one image per shape, at the nearest whole pixel: half a pixel is
 //! lost in a Gaussian that wide, and a shape moving by fractions of a pixel
 //! (an animation at 3x) would otherwise need four images per axis.
+//!
+//! Shapes that differ only in the length of straight sides share an image
+//! (notes of different lengths, bars of a chart). A row of a shadow only
+//! depends on the shape within three deviations of the blur of it (Core
+//! Graphics' deviation is half its `blur`): where a horizontal band of the
+//! path is crossed by vertical lines alone, every row farther than
+//! `pad = ceil(1.5 blur) + 1` pixels from both of its ends is the same.
+//! Such a band ([`band`]) longer than `2 pad + 1` by a whole pixel or more
+//! is shortened to `2 pad + 1` and the quarter of a pixel (whole pixel for
+//! wide blurs) its length has past whole pixels over that ([`shorten`])
+//! before the path is compared and blurred, and the image is drawn in
+//! slices: the rows before the band's middle row and after it at their
+//! size, the middle row stretched over the rows removed. Columns crossed by
+//! horizontal lines alone shorten the same way, so a rectangle or a rounded
+//! one is drawn as nine slices of an image of its corners. Android's canvas
+//! (`CanvasShadows.java`) keys and slices its shadows the same way.
 //!
 //! When a drawing repeats more shapes than the cache holds, a miss does
 //! not push out an image drawn within [`IN_USE`]: that shape blurs as
@@ -33,8 +49,8 @@ use std::{
 
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreateImage, CGColor, CGContext, CGImage, CGPath, CGPathElement,
-    CGPathElementType,
+    CGBitmapContextCreateImage, CGColor, CGContext, CGImage, CGInterpolationQuality, CGPath,
+    CGPathElement, CGPathElementType,
 };
 
 use crate::canvas_image::bitmap_context;
@@ -46,23 +62,32 @@ const MAX_ELEMENTS: usize = 256;
 /// recently drawn go.
 const MAX_ENTRIES: usize = 128;
 const MAX_PIXELS: usize = 8 << 20;
-/// A shadow image larger than this blurs as before (a backdrop-sized
-/// shadow is drawn once, not repeated).
+/// A shadow image (of the shape with its bands shortened) larger than this
+/// blurs as before (a backdrop-sized shadow is drawn once, not repeated).
 const MAX_SIDE: f64 = 1024.0;
 /// Blurs (in device pixels) from which the image is placed at whole pixels.
 const WHOLE_PIXEL_BLUR: f64 = 24.0;
 /// An image drawn this recently is in use and is not evicted for another.
 const IN_USE: Duration = Duration::from_millis(250);
+/// Path coordinates are compared in these fractions of a pixel.
+const UNIT: f64 = 64.0;
 
 #[derive(PartialEq, Eq)]
 struct Key {
-    /// Element types and coordinates in 1/64 pixels.
+    /// Element types and coordinates in 1/64 pixels, bands shortened.
     path: Vec<i32>,
+    meta: Meta,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Meta {
     even_odd: bool,
-    /// The blur in 1/16 pixels, the quarter pixel the bounds start in and
-    /// the colors (RGBA) of the shadow and of the shape.
+    /// The blur in 1/16 pixels, the quarter pixel the shadow starts in,
+    /// whether the path was shortened across x and across y, and the colors
+    /// (RGBA) of the shadow and of the shape.
     blur: i32,
     quarter: (u8, u8),
+    banded: (bool, bool),
     shadow: u32,
     shape_alpha: u8,
 }
@@ -71,8 +96,11 @@ struct Entry {
     key: Key,
     hash: u64,
     image: CFRetained<CGImage>,
-    /// Where the image starts from the pixel the bounds start in.
-    margin: f64,
+    /// The column and the row (from the image's bottom) stretched over what
+    /// a band lost, on the axes the path was shortened on.
+    cut: [Option<u32>; 2],
+    /// The image's slices, rows (bottom first) of columns, when it has a cut.
+    parts: Vec<CFRetained<CGImage>>,
     pixels: usize,
     used: u64,
     used_at: Instant,
@@ -83,6 +111,15 @@ struct Cache {
     entries: Vec<Entry>,
     pixels: usize,
     clock: u64,
+    scratch: Scratch,
+}
+
+/// Buffers reused by every draw, so a hit allocates nothing.
+#[derive(Default)]
+struct Scratch {
+    elements: Vec<Element>,
+    values: Vec<i32>,
+    key: Vec<i32>,
 }
 
 thread_local! {
@@ -135,81 +172,51 @@ pub fn fill_shadow(
     if !blur.is_finite() || !offset.width.is_finite() || !offset.height.is_finite() {
         return false;
     }
-    // SAFETY: a valid path and transform.
-    let Some(device) = (unsafe { CGPath::new_copy_by_transforming_path(Some(path), &to_pixels) })
-    else {
-        return false;
-    };
-    let bounds = CGPath::path_bounding_box(Some(&device));
-    if !bounds.origin.x.is_finite()
-        || !bounds.origin.y.is_finite()
-        || bounds.size.width.is_nan()
-        || bounds.size.width + 2.0 * margin(blur) > MAX_SIDE
-        || bounds.size.height + 2.0 * margin(blur) > MAX_SIDE
-    {
-        return false;
-    }
-    let steps = if blur >= WHOLE_PIXEL_BLUR { 1.0 } else { 4.0 };
-    let (fx, qx) = phase(bounds.origin.x, steps);
-    let (fy, qy) = phase(bounds.origin.y, steps);
-    let quarter = (qx, qy);
-    // The path from the pixel its bounds start in, moved to the start of
-    // its quarter (as the image holds it).
-    let (sx, sy) = (
-        fx + quarter.0 as f64 / 4.0 - bounds.origin.x,
-        fy + quarter.1 as f64 / 4.0 - bounds.origin.y,
-    );
-    let Some(elements) = quantized(&device, -bounds.origin.x, -bounds.origin.y) else {
-        return false;
-    };
-    let key = Key {
-        path: elements,
-        even_odd,
-        blur: (blur * 16.0).round() as i32,
-        quarter,
-        shadow,
-        shape_alpha,
-    };
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
-        key.path.hash(&mut h);
-        (
-            key.blur,
-            key.quarter,
-            key.shadow,
-            key.shape_alpha,
-            key.even_odd,
-        )
-            .hash(&mut h);
-        h.finish()
-    };
     CACHE.with_borrow_mut(|cache| {
+        let Some(shape) = Shape::new(&mut cache.scratch, path, to_pixels, offset, blur) else {
+            return false;
+        };
+        let meta = Meta {
+            even_odd,
+            blur: shape.blur,
+            quarter: shape.quarter,
+            banded: (shape.bands[0].is_some(), shape.bands[1].is_some()),
+            shadow,
+            shape_alpha,
+        };
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            cache.scratch.key.hash(&mut h);
+            meta.hash(&mut h);
+            h.finish()
+        };
         cache.clock += 1;
         let clock = cache.clock;
         let now = Instant::now();
         let found = cache
             .entries
-            .iter_mut()
-            .find(|e| e.hash == hash && e.key == key);
-        let (image, m) = match found {
-            Some(e) => {
-                e.used = clock;
-                e.used_at = now;
-                (e.image.clone(), e.margin)
-            }
+            .iter()
+            .position(|e| e.hash == hash && e.key.meta == meta && e.key.path == cache.scratch.key);
+        let index = match found {
+            Some(i) => i,
             None => {
-                let m = margin(blur);
+                let m = shape.margin;
                 let size = (
-                    (bounds.size.width + 2.0 * m + 1.0).ceil(),
-                    (bounds.size.height + 2.0 * m + 1.0).ceil(),
+                    (shape.size.0 + 2.0 * m + 1.0).ceil(),
+                    (shape.size.1 + 2.0 * m + 1.0).ceil(),
                 );
                 if !cache.admits(size.0 as usize * size.1 as usize, now) {
                     return false;
                 }
+                let at = (
+                    shape.quarter.0 as f64 / 4.0 + m - shape.origin.0,
+                    shape.quarter.1 as f64 / 4.0 + m - shape.origin.1,
+                );
                 let Some(image) = blurred(
-                    &device,
-                    (sx - fx + m, sy - fy + m),
+                    &cache.scratch.elements,
+                    &shape,
+                    at,
                     size,
                     even_odd,
                     shadow_color,
@@ -218,43 +225,51 @@ pub fn fill_shadow(
                 ) else {
                     return false;
                 };
-                let pixels = CGImage::width(Some(&image)) * CGImage::height(Some(&image));
+                let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+                // The middle row (pixel) of each band, in the image.
+                let cut = [0, 1].map(|axis| {
+                    shape.bands[axis].map(|b| {
+                        let start = b.start as f64 / UNIT + shape.quarter_at(axis) + m;
+                        let middle = start + b.len as f64 / UNIT / 2.0;
+                        middle.floor() as u32
+                    })
+                });
+                let Some(parts) = slices(&image, (w as u32, h as u32), cut) else {
+                    return false;
+                };
+                let pixels = w * h;
                 cache.pixels += pixels;
                 cache.insert(Entry {
-                    key,
+                    key: Key {
+                        path: cache.scratch.key.clone(),
+                        meta,
+                    },
                     hash,
-                    image: image.clone(),
-                    margin: m,
+                    image,
+                    cut,
+                    parts,
                     pixels,
                     used: clock,
                     used_at: now,
-                });
-                (image, m)
+                })
             }
         };
-        let (w, h) = (
-            CGImage::width(Some(&image)) as f64,
-            CGImage::height(Some(&image)) as f64,
-        );
-        CGContext::save_g_state(Some(cx));
-        // Base space: the image's pixels land on the context's.
-        if let Some(inverse) = invert(to_pixels) {
-            CGContext::concat_ctm(Some(cx), inverse);
-        }
-        CGContext::draw_image(
-            Some(cx),
-            CGRect::new(
-                CGPoint::new(fx - m + offset.width, fy - m + offset.height),
-                CGSize::new(w, h),
-            ),
-            Some(&image),
-        );
-        CGContext::restore_g_state(Some(cx));
+        let e = &mut cache.entries[index];
+        e.used = clock;
+        e.used_at = now;
+        let removed = shape.bands.map(|b| b.map_or(0, |b| b.removed));
+        draw(cx, to_pixels, e, shape.at, removed);
         true
     })
 }
 
-/// How far past a shape its shadow image reaches for a blur.
+/// How far past a shape its shadow image reaches for a blur: three
+/// deviations (half the blur each) and two pixels of room.
+///
+/// Core Graphics' shadow reaches less (measured: a rectangle's shadow ends
+/// within a pixel of `blur` past it, and the rows beside a straight side
+/// repeat from about `blur` + 1 pixels past its corners, for blurs from 4
+/// to 48 pixels).
 fn margin(blur: f64) -> f64 {
     (blur * 1.5).ceil() + 2.0
 }
@@ -270,6 +285,279 @@ fn phase(at: f64, steps: f64) -> (f64, u8) {
     } else {
         (floor, (step * 4.0 / steps) as u8)
     }
+}
+
+/// A path element in device pixels.
+#[derive(Clone, Copy)]
+struct Element {
+    kind: CGPathElementType,
+    points: [CGPoint; 3],
+}
+
+impl Element {
+    fn points(&self) -> &[CGPoint] {
+        let n = match self.kind {
+            CGPathElementType::MoveToPoint | CGPathElementType::AddLineToPoint => 1,
+            CGPathElementType::AddQuadCurveToPoint => 2,
+            CGPathElementType::AddCurveToPoint => 3,
+            _ => 0,
+        };
+        &self.points[..n]
+    }
+}
+
+/// A band of a path to shorten, along one axis, in 1/64 pixels from the
+/// path's bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Band {
+    /// Where it starts (the last coordinate before it).
+    start: i32,
+    /// Its length once shortened.
+    len: i32,
+    /// How far the points past it move back.
+    shift: i32,
+    /// The whole pixels the middle row is stretched over (about `shift`).
+    removed: u32,
+}
+
+/// A path's shape, as the cache compares and draws it.
+struct Shape {
+    /// The start of its bounds, in device pixels, and their size with the
+    /// bands shortened.
+    origin: (f64, f64),
+    size: (f64, f64),
+    /// The blur in 1/16 pixels and the image's margin for it.
+    blur: i32,
+    margin: f64,
+    /// The quarter pixel the shadow starts in, and the pixel the image of
+    /// it is drawn from (the shadow's start less the margin).
+    quarter: (u8, u8),
+    at: (f64, f64),
+    /// The bands shortened across x (columns) and across y (rows).
+    bands: [Option<Band>; 2],
+}
+
+impl Shape {
+    /// The shape of `path` (in user space) for a shadow cast `offset`
+    /// device pixels away with a `blur` of device pixels: its elements in
+    /// device pixels go to `scratch.elements` and the key's path to
+    /// `scratch.key`. None for a path too long or too large.
+    fn new(
+        scratch: &mut Scratch,
+        path: &CGPath,
+        to_pixels: CGAffineTransform,
+        offset: CGSize,
+        blur: f64,
+    ) -> Option<Self> {
+        if !walk(path, to_pixels, &mut scratch.elements) {
+            return None;
+        }
+        let elements = &scratch.elements;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in elements.iter().flat_map(|e| e.points()) {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+        if !(lo[0].is_finite() && lo[1].is_finite() && hi[0].is_finite() && hi[1].is_finite()) {
+            return None;
+        }
+        let blur_q = (blur * 16.0).round() as i32;
+        let margin = margin(blur_q as f64 / 16.0);
+        let steps = if blur >= WHOLE_PIXEL_BLUR { 1.0 } else { 4.0 };
+        // A band is shortened to this, so its middle row is farther than
+        // the blur reaches (three deviations, `margin` less its room of
+        // two pixels, and a pixel) from both of its ends.
+        let pad = margin - 1.0;
+        let min_len = ((2.0 * pad + 1.0) * UNIT) as i32;
+        let mut quarter = [0u8; 2];
+        let mut at = [0.0; 2];
+        let mut bands = [None; 2];
+        let mut size = [0.0; 2];
+        let shadow_at = [lo[0] + offset.width, lo[1] + offset.height];
+        for axis in 0..2 {
+            let (pixel, q) = phase(shadow_at[axis], steps);
+            quarter[axis] = q;
+            at[axis] = pixel - margin;
+            bands[axis] = band(elements, lo, axis, min_len, &mut scratch.values)
+                .and_then(|(start, end)| shorten(start, end, min_len, steps as i32));
+            size[axis] = hi[axis] - lo[axis] - bands[axis].map_or(0.0, |b| b.shift as f64 / UNIT);
+            if size[axis] + 2.0 * margin + 1.0 > MAX_SIDE {
+                return None;
+            }
+        }
+        let key = &mut scratch.key;
+        key.clear();
+        for e in elements {
+            key.push(e.kind.0);
+            for p in e.points() {
+                for axis in 0..2 {
+                    key.push(shifted(units(coord(p, axis), lo[axis]), bands[axis]));
+                }
+            }
+        }
+        Some(Self {
+            origin: (lo[0], lo[1]),
+            size: (size[0], size[1]),
+            blur: blur_q,
+            margin,
+            quarter: (quarter[0], quarter[1]),
+            at: (at[0], at[1]),
+            bands,
+        })
+    }
+
+    fn quarter_at(&self, axis: usize) -> f64 {
+        [self.quarter.0, self.quarter.1][axis] as f64 / 4.0
+    }
+
+    /// A device point of the path, its bands shortened.
+    fn canonical(&self, p: CGPoint) -> CGPoint {
+        let origin = [self.origin.0, self.origin.1];
+        let [x, y] = [0, 1].map(|axis| {
+            let v = coord(&p, axis);
+            match self.bands[axis] {
+                Some(b) if units(v, origin[axis]) > b.start => v - b.shift as f64 / UNIT,
+                _ => v,
+            }
+        });
+        CGPoint::new(x, y)
+    }
+}
+
+fn coord(p: &CGPoint, axis: usize) -> f64 {
+    if axis == 0 { p.x } else { p.y }
+}
+
+/// `v` from `origin`, in 1/64 pixels.
+fn units(v: f64, origin: f64) -> i32 {
+    ((v - origin) * UNIT).round() as i32
+}
+
+/// `v` (in 1/64 pixels) moved back past a shortened band.
+fn shifted(v: i32, band: Option<Band>) -> i32 {
+    match band {
+        Some(b) if v > b.start => v - b.shift,
+        _ => v,
+    }
+}
+
+/// The widest gap, at least `min_len` long, between the coordinates (in
+/// 1/64 pixels from `origin`) of `elements`' points along `axis` (0 for x)
+/// that only straight lines across it span, each keeping its other
+/// coordinate: the path's cross-section is the same all through it, and
+/// so is its shadow's but near the gap's ends. Closing lines count, the
+/// implicit ones of open subpaths too (a fill closes them); a curve over
+/// the gap rules it out. Its start and end.
+fn band(
+    elements: &[Element],
+    origin: [f64; 2],
+    axis: usize,
+    min_len: i32,
+    values: &mut Vec<i32>,
+) -> Option<(i32, i32)> {
+    let other = 1 - axis;
+    values.clear();
+    values.extend(
+        elements
+            .iter()
+            .flat_map(|e| e.points())
+            .map(|p| units(coord(p, axis), origin[axis])),
+    );
+    values.sort_unstable();
+    values.dedup();
+    let mut best: Option<(i32, i32)> = None;
+    for pair in values.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if end - start < min_len || best.is_some_and(|(s, e)| e - s >= end - start) {
+            continue;
+        }
+        let mut crossed_straight = true;
+        segments(elements, |line, points| {
+            let along = points.iter().map(|p| units(coord(p, axis), origin[axis]));
+            let (lo, hi) = along.fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+            if lo <= start && hi >= end {
+                let across = |p: &CGPoint| units(coord(p, other), origin[other]);
+                if !line || across(&points[0]) != across(&points[1]) {
+                    crossed_straight = false;
+                }
+            }
+            crossed_straight
+        });
+        if crossed_straight {
+            best = Some((start, end));
+        }
+    }
+    best
+}
+
+/// Calls `visit` with each segment of `elements` (whether it is a straight
+/// line, and its start, control points and end) until it returns false,
+/// closing every subpath.
+fn segments(elements: &[Element], mut visit: impl FnMut(bool, &[CGPoint]) -> bool) {
+    let mut start = CGPoint::ZERO;
+    let mut current = CGPoint::ZERO;
+    let mut open = false;
+    for e in elements {
+        let mut points = [current; 4];
+        match e.kind {
+            CGPathElementType::MoveToPoint => {
+                if open && !visit(true, &[current, start]) {
+                    return;
+                }
+                open = false;
+                start = e.points[0];
+                current = start;
+            }
+            CGPathElementType::CloseSubpath => {
+                if !visit(true, &[current, start]) {
+                    return;
+                }
+                open = false;
+                current = start;
+            }
+            _ => {
+                let p = e.points();
+                points[1..=p.len()].copy_from_slice(p);
+                let line = e.kind == CGPathElementType::AddLineToPoint;
+                if !visit(line, &points[..=p.len()]) {
+                    return;
+                }
+                open = true;
+                current = p[p.len() - 1];
+            }
+        }
+    }
+    if open {
+        visit(true, &[current, start]);
+    }
+}
+
+/// A band from `start` to `end` (1/64 pixels) shortened to `min_len` and
+/// the fraction of a pixel its length has past whole pixels over that,
+/// rounded to a step (of `steps` per pixel, half to even): it loses whole
+/// pixels, and its far end keeps its place within half a step. None when
+/// it is not a whole pixel longer than `min_len`.
+fn shorten(start: i32, end: i32, min_len: i32, steps: i32) -> Option<Band> {
+    let unit = UNIT as i32;
+    let excess = end - start - min_len;
+    let mut removed = excess.div_euclid(unit);
+    // The fraction in steps, rounded half to even (as Java's `rint`).
+    let scaled = (excess - removed * unit) * steps;
+    let (mut kept, rest) = (scaled / unit, scaled % unit);
+    if rest * 2 > unit || (rest * 2 == unit && kept % 2 == 1) {
+        kept += 1;
+    }
+    if kept >= steps {
+        removed += 1;
+        kept = 0;
+    }
+    let kept = kept * unit / steps;
+    (removed >= 1).then_some(Band {
+        start,
+        len: min_len + kept,
+        shift: excess - kept,
+        removed: removed as u32,
+    })
 }
 
 impl Cache {
@@ -295,29 +583,42 @@ impl Cache {
         false
     }
 
-    fn insert(&mut self, entry: Entry) {
+    /// Adds `entry`, evicting the least recently drawn past the limits;
+    /// where it went.
+    fn insert(&mut self, entry: Entry) -> usize {
         self.entries.push(entry);
+        let mut at = self.entries.len() - 1;
         while self.entries.len() > MAX_ENTRIES || self.pixels > MAX_PIXELS {
-            let Some((i, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used) else {
+            let Some((i, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != at)
+                .min_by_key(|(_, e)| e.used)
+            else {
                 break;
             };
             let e = self.entries.swap_remove(i);
             self.pixels -= e.pixels;
+            if at == self.entries.len() {
+                at = i;
+            }
         }
+        at
     }
 }
 
-/// `path`'s elements and coordinates, moved by (`dx`, `dy`), in 1/64 pixels.
-fn quantized(path: &CGPath, dx: f64, dy: f64) -> Option<Vec<i32>> {
-    struct Walk {
-        out: Vec<i32>,
+/// `path`'s elements in device pixels (through `to_pixels`) into `out`;
+/// false past [`MAX_ELEMENTS`].
+fn walk(path: &CGPath, to_pixels: CGAffineTransform, out: &mut Vec<Element>) -> bool {
+    struct Walk<'a> {
+        out: &'a mut Vec<Element>,
         count: usize,
-        dx: f64,
-        dy: f64,
+        m: CGAffineTransform,
     }
     unsafe extern "C-unwind" fn visit(info: *mut c_void, element: NonNull<CGPathElement>) {
         // SAFETY: `info` is the `Walk` passed below, alive through the call.
-        let walk = unsafe { &mut *info.cast::<Walk>() };
+        let walk = unsafe { &mut *info.cast::<Walk<'_>>() };
         walk.count += 1;
         if walk.count > MAX_ELEMENTS {
             return;
@@ -325,35 +626,36 @@ fn quantized(path: &CGPath, dx: f64, dy: f64) -> Option<Vec<i32>> {
         // SAFETY: Core Graphics passes a valid element, its points as many
         // as its type has.
         let element = unsafe { element.as_ref() };
-        let n = match element.r#type {
-            CGPathElementType::MoveToPoint | CGPathElementType::AddLineToPoint => 1,
-            CGPathElementType::AddQuadCurveToPoint => 2,
-            CGPathElementType::AddCurveToPoint => 3,
-            _ => 0,
+        let mut e = Element {
+            kind: element.r#type,
+            points: [CGPoint::ZERO; 3],
         };
-        walk.out.push(element.r#type.0);
-        for i in 0..n {
+        let n = e.points().len();
+        let m = walk.m;
+        for (i, slot) in e.points[..n].iter_mut().enumerate() {
             // SAFETY: within the element's points.
             let p = unsafe { *element.points.as_ptr().add(i) };
-            walk.out.push(((p.x + walk.dx) * 64.0).round() as i32);
-            walk.out.push(((p.y + walk.dy) * 64.0).round() as i32);
+            *slot = CGPoint::new(m.a * p.x + m.c * p.y + m.tx, m.b * p.x + m.d * p.y + m.ty);
         }
+        walk.out.push(e);
     }
+    out.clear();
     let mut walk = Walk {
-        out: Vec::with_capacity(32),
+        out,
         count: 0,
-        dx,
-        dy,
+        m: to_pixels,
     };
     // SAFETY: `visit` reads `walk` only during the call.
     unsafe { CGPath::apply(Some(path), (&raw mut walk).cast(), Some(visit)) };
-    (walk.count <= MAX_ELEMENTS).then_some(walk.out)
+    walk.count <= MAX_ELEMENTS
 }
 
-/// The shadow of filling `path` (base space pixels), its bounds' start
-/// moved to `at`, alone in a `size` pixel image.
+/// The shadow of filling `elements` (device pixels) with `shape`'s bands
+/// shortened, moved by `at`, alone in a `size` pixel image.
+#[allow(clippy::too_many_arguments)]
 fn blurred(
-    path: &CGPath,
+    elements: &[Element],
+    shape: &Shape,
     at: (f64, f64),
     size: (f64, f64),
     even_odd: bool,
@@ -368,15 +670,124 @@ fn blurred(
     let away = size.0 + 4.0 * blur + 16.0;
     CGContext::set_shadow_with_color(c, CGSize::new(away, 0.0), blur, Some(color));
     CGContext::translate_ctm(c, at.0 - away, at.1);
-    let shape = CGColor::new_srgb(0.0, 0.0, 0.0, shape_alpha as CGFloat / 255.0);
-    CGContext::set_fill_color_with_color(c, Some(&shape));
-    CGContext::add_path(c, Some(path));
+    let fill = CGColor::new_srgb(0.0, 0.0, 0.0, shape_alpha as CGFloat / 255.0);
+    CGContext::set_fill_color_with_color(c, Some(&fill));
+    CGContext::begin_path(c);
+    for e in elements {
+        let mut p = [CGPoint::ZERO; 3];
+        for (slot, point) in p.iter_mut().zip(e.points()) {
+            *slot = shape.canonical(*point);
+        }
+        match e.kind {
+            CGPathElementType::MoveToPoint => CGContext::move_to_point(c, p[0].x, p[0].y),
+            CGPathElementType::AddLineToPoint => CGContext::add_line_to_point(c, p[0].x, p[0].y),
+            CGPathElementType::AddQuadCurveToPoint => {
+                CGContext::add_quad_curve_to_point(c, p[0].x, p[0].y, p[1].x, p[1].y)
+            }
+            CGPathElementType::AddCurveToPoint => {
+                CGContext::add_curve_to_point(c, p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y)
+            }
+            _ => CGContext::close_path(c),
+        }
+    }
     if even_odd {
         CGContext::eo_fill_path(c);
     } else {
         CGContext::fill_path(c);
     }
     CGBitmapContextCreateImage(c)
+}
+
+/// The spans an axis of an image `len` pixels long is drawn in, cut at
+/// `cut` with `removed` pixels added there: (start, length) in the image
+/// and (start, length) drawn, for one span or three.
+fn spans(len: u32, cut: Option<u32>, removed: u32) -> ([[u32; 4]; 3], usize) {
+    match cut {
+        Some(c) => (
+            [
+                [0, c, 0, c],
+                [c, 1, c, 1 + removed],
+                [c + 1, len - c - 1, c + 1 + removed, len - c - 1],
+            ],
+            3,
+        ),
+        None => ([[0, len, 0, len], [0; 4], [0; 4]], 1),
+    }
+}
+
+/// `image`'s slices for `cut`s (column, row from the bottom), rows from
+/// the bottom of columns from the left; none when it is not cut.
+fn slices(
+    image: &CGImage,
+    size: (u32, u32),
+    cut: [Option<u32>; 2],
+) -> Option<Vec<CFRetained<CGImage>>> {
+    if cut == [None, None] {
+        return Some(Vec::new());
+    }
+    if cut[0].is_some_and(|c| c + 1 >= size.0) || cut[1].is_some_and(|c| c + 1 >= size.1) {
+        return None;
+    }
+    let (xs, nx) = spans(size.0, cut[0], 0);
+    let (ys, ny) = spans(size.1, cut[1], 0);
+    let mut parts = Vec::with_capacity(nx * ny);
+    for y in &ys[..ny] {
+        for x in &xs[..nx] {
+            // Image rects run down from its top row.
+            let top = size.1 - y[0] - y[1];
+            let rect = CGRect::new(
+                CGPoint::new(x[0] as f64, top as f64),
+                CGSize::new(x[1] as f64, y[1] as f64),
+            );
+            parts.push(CGImage::with_image_in_rect(Some(image), rect)?);
+        }
+    }
+    Some(parts)
+}
+
+/// Draws `e`'s image at `at` (device pixels), its cuts stretched over
+/// `removed` pixels across x and y.
+fn draw(
+    cx: &CGContext,
+    to_pixels: CGAffineTransform,
+    e: &Entry,
+    at: (f64, f64),
+    removed: [u32; 2],
+) {
+    let c = Some(cx);
+    let (w, h) = (
+        CGImage::width(Some(&e.image)) as u32,
+        CGImage::height(Some(&e.image)) as u32,
+    );
+    CGContext::save_g_state(c);
+    // Base space: the image's pixels land on the context's.
+    if let Some(inverse) = invert(to_pixels) {
+        CGContext::concat_ctm(c, inverse);
+    }
+    let rect = |x: u32, y: u32, w: u32, h: u32| {
+        CGRect::new(
+            CGPoint::new(at.0 + x as f64, at.1 + y as f64),
+            CGSize::new(w as f64, h as f64),
+        )
+    };
+    if removed == [0, 0] || e.parts.is_empty() {
+        CGContext::draw_image(c, rect(0, 0, w, h), Some(&e.image));
+    } else {
+        // Every slice lands on whole pixels, the stretched ones copying
+        // their one row or column: no slice blends into another.
+        CGContext::set_interpolation_quality(c, CGInterpolationQuality::None);
+        let (xs, nx) = spans(w, e.cut[0], removed[0]);
+        let (ys, ny) = spans(h, e.cut[1], removed[1]);
+        let mut parts = e.parts.iter();
+        for y in &ys[..ny] {
+            for x in &xs[..nx] {
+                if let Some(part) = parts.next() {
+                    CGContext::draw_image(c, rect(x[2], y[2], x[3], y[3]), Some(part));
+                }
+            }
+        }
+    }
+    CGContext::restore_g_state(c);
 }
 
 /// The linear part of `outer` after `inner`.
@@ -404,4 +815,227 @@ fn invert(m: CGAffineTransform) -> Option<CGAffineTransform> {
         tx: (m.c * m.ty - m.d * m.tx) / det,
         ty: (m.b * m.tx - m.a * m.ty) / det,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_core_graphics::{CGBitmapContextGetData, CGMutablePath};
+
+    use super::*;
+
+    const IDENTITY: CGAffineTransform = CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    fn round_rect(x: f64, y: f64, w: f64, h: f64, r: f64) -> CFRetained<CGPath> {
+        let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        // SAFETY: a null transform.
+        unsafe { CGPath::with_rounded_rect(rect, r, r, std::ptr::null()) }
+    }
+
+    /// A rectangle whose right side bulges out by `bulge` (a curve).
+    fn bulging(h: f64, bulge: f64) -> CFRetained<CGMutablePath> {
+        let p = CGMutablePath::new();
+        let m = std::ptr::null();
+        // SAFETY: a null transform.
+        unsafe {
+            CGMutablePath::move_to_point(Some(&p), m, 0.0, 0.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 40.0, 0.0);
+            CGMutablePath::add_curve_to_point(
+                Some(&p),
+                m,
+                40.0 + bulge,
+                h / 3.0,
+                40.0 + bulge,
+                2.0 * h / 3.0,
+                40.0,
+                h,
+            );
+            CGMutablePath::add_line_to_point(Some(&p), m, 0.0, h);
+        }
+        CGMutablePath::close_subpath(Some(&p));
+        p
+    }
+
+    fn shape(scratch: &mut Scratch, path: &CGPath, blur: f64) -> Option<Shape> {
+        Shape::new(scratch, path, IDENTITY, CGSize::new(0.0, 0.0), blur)
+    }
+
+    #[test]
+    fn shortening_keeps_whole_pixels_and_the_far_ends_quarter() {
+        let min = 21 * 64;
+        // 3.3 px over: 3 px go, 0.3 rounds to a quarter.
+        let b = shorten(10, 10 + min + 3 * 64 + 19, min, 4).unwrap();
+        assert_eq!((b.removed, b.len, b.shift), (3, min + 16, 3 * 64 + 3));
+        // 2.9 px over: rounds up to 3 whole pixels.
+        let b = shorten(0, min + 2 * 64 + 58, min, 4).unwrap();
+        assert_eq!((b.removed, b.len, b.shift), (3, min, 3 * 64 - 6));
+        // An eighth rounds half to even: down from 0, up from 1 quarter.
+        assert_eq!(shorten(0, min + 64 + 8, min, 4).unwrap().len, min);
+        assert_eq!(shorten(0, min + 64 + 24, min, 4).unwrap().len, min + 32);
+        // Whole pixels for wide blurs.
+        let b = shorten(0, min + 5 * 64 + 40, min, 1).unwrap();
+        assert_eq!((b.removed, b.len, b.shift), (6, min, 5 * 64 + 40 - 64));
+        // Less than a pixel over: kept as it is.
+        assert_eq!(shorten(0, min + 30, min, 4), None);
+        assert_eq!(shorten(0, min - 1, min, 4), None);
+    }
+
+    #[test]
+    fn rounded_rectangles_of_other_lengths_share_a_key() {
+        let mut scratch = Scratch::default();
+        let a = shape(&mut scratch, &round_rect(10.0, 20.0, 20.0, 100.0, 6.0), 4.0).unwrap();
+        let key = scratch.key.clone();
+        let b = shape(&mut scratch, &round_rect(10.0, 20.0, 20.0, 357.0, 6.0), 4.0).unwrap();
+        assert_eq!(key, scratch.key);
+        // Columns: 20 - 12 px of straight top and bottom, shorter than
+        // 2 pad + 1 = 2 * 7 + 1; rows: the sides between the corners.
+        assert_eq!(a.bands[0], None);
+        let (ra, rb) = (a.bands[1].unwrap(), b.bands[1].unwrap());
+        assert_eq!(
+            (ra.start, ra.len, ra.shift),
+            (rb.start, rb.len, rb.shift - 257 * 64)
+        );
+        assert_eq!(rb.removed - ra.removed, 257);
+        assert_eq!(a.size, b.size);
+        // A wider one shortens across too, to the same key.
+        let c = shape(
+            &mut scratch,
+            &round_rect(10.0, 20.0, 300.0, 200.0, 6.0),
+            4.0,
+        )
+        .unwrap();
+        let wide = scratch.key.clone();
+        shape(&mut scratch, &round_rect(10.0, 20.0, 120.5, 90.0, 6.0), 4.0).unwrap();
+        assert!(c.bands[0].is_some() && c.bands[1].is_some());
+        assert_eq!(wide.len(), scratch.key.len());
+        assert_ne!(wide, scratch.key, "120.5 keeps its half pixel");
+        shape(&mut scratch, &round_rect(10.0, 20.0, 120.0, 90.0, 6.0), 4.0).unwrap();
+        assert_eq!(wide, scratch.key);
+    }
+
+    #[test]
+    fn curves_and_slanted_lines_over_a_gap_are_no_band() {
+        let mut scratch = Scratch::default();
+        // The curved side spans every row between the rectangle's ends.
+        let s = shape(&mut scratch, &bulging(300.0, 10.0), 4.0).unwrap();
+        assert_eq!(s.bands[1], None);
+        // Its top and bottom still are straight across.
+        let s = shape(&mut scratch, &bulging(300.0, 0.0), 4.0).unwrap();
+        assert!(s.bands[1].is_none(), "control points on the side split it");
+        // A trapezoid: its slanted side crosses every row.
+        let p = CGMutablePath::new();
+        // SAFETY: a null transform.
+        unsafe {
+            let m = std::ptr::null();
+            CGMutablePath::move_to_point(Some(&p), m, 0.0, 0.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 40.0, 0.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 45.0, 300.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 0.0, 300.0);
+        }
+        let s = shape(&mut scratch, &p, 4.0).unwrap();
+        assert_eq!(s.bands[1], None);
+        // Its open subpath closes with a vertical line: a rectangle.
+        let p = CGMutablePath::new();
+        // SAFETY: a null transform.
+        unsafe {
+            let m = std::ptr::null();
+            CGMutablePath::move_to_point(Some(&p), m, 0.0, 0.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 40.0, 0.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 40.0, 300.0);
+            CGMutablePath::add_line_to_point(Some(&p), m, 0.0, 300.0);
+        }
+        let s = shape(&mut scratch, &p, 4.0).unwrap();
+        assert!(s.bands[1].is_some());
+        // An ellipse is all curves.
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 400.0));
+        // SAFETY: a null transform.
+        let ellipse = unsafe { CGPath::with_ellipse_in_rect(rect, std::ptr::null()) };
+        let s = shape(&mut scratch, &ellipse, 4.0).unwrap();
+        assert_eq!(s.bands, [None, None]);
+    }
+
+    const W: usize = 220;
+    const H: usize = 720;
+
+    /// `path`'s fill with a shadow, by Core Graphics or from the cache.
+    fn render(path: &CGPath, blur: f64, offset: CGSize, cached: bool) -> Vec<u8> {
+        let cx = bitmap_context(W, H).unwrap();
+        let c = Some(&*cx);
+        let color = CGColor::new_srgb(0.2, 0.6, 0.9, 1.0);
+        let shadow = CGColor::new_srgb(1.0, 0.4, 0.1, 0.9);
+        CGContext::save_g_state(c);
+        let drawn = cached
+            && fill_shadow(
+                &cx, path, IDENTITY, false, 0xff661ae6, &shadow, 255, blur, offset,
+            );
+        assert_eq!(drawn, cached);
+        if !cached {
+            CGContext::set_shadow_with_color(c, offset, blur, Some(&shadow));
+        }
+        CGContext::set_fill_color_with_color(c, Some(&color));
+        CGContext::add_path(c, Some(path));
+        CGContext::fill_path(c);
+        CGContext::restore_g_state(c);
+        let data = CGBitmapContextGetData(c) as *const u8;
+        // SAFETY: the context's own pixels, `W` × `H` × 4 bytes, read after
+        // drawing while it is alive.
+        unsafe { std::slice::from_raw_parts(data, W * H * 4) }.to_vec()
+    }
+
+    #[test]
+    fn sliced_shadows_match_blurred_ones() {
+        set_enabled(true);
+        for blur in [3.0, 10.0, 30.0] {
+            for (x, y, h) in [
+                (60.0, 50.0, 40.0),
+                (60.3, 50.6, 151.2),
+                (61.7, 52.1, 333.7),
+                (60.5, 60.25, 590.0),
+            ] {
+                for offset in [CGSize::new(0.0, 0.0), CGSize::new(2.5, -3.3)] {
+                    let path = round_rect(x, y, 60.0 + h / 50.0, h, 8.0);
+                    let blurred = render(&path, blur, offset, false);
+                    // Twice: from an empty cache, then from its image.
+                    for _ in 0..2 {
+                        let cached = render(&path, blur, offset, true);
+                        let worst = blurred
+                            .iter()
+                            .zip(&cached)
+                            .map(|(a, b)| a.abs_diff(*b))
+                            .max()
+                            .unwrap();
+                        let off = blurred
+                            .iter()
+                            .zip(&cached)
+                            .filter(|(a, b)| a.abs_diff(**b) > 2)
+                            .count();
+                        assert!(
+                            worst <= 8 && off * 1000 < blurred.len(),
+                            "blur {blur}, h {h}, {offset:?}: worst {worst}, {off} off"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notes_of_other_lengths_draw_one_image() {
+        set_enabled(true);
+        for h in [150.0, 233.0, 401.0, 612.0] {
+            render(
+                &round_rect(60.0, 40.0, 60.0, h, 8.0),
+                10.0,
+                CGSize::new(0.0, 0.0),
+                true,
+            );
+        }
+        CACHE.with_borrow(|c| assert_eq!(c.entries.len(), 1));
+    }
 }
