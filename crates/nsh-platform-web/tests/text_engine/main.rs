@@ -146,6 +146,7 @@ mod canvas_font;
 mod clamp;
 mod edits;
 mod line_box;
+mod padding_glue;
 mod register_font;
 mod style_runs;
 mod trailing_spaces;
