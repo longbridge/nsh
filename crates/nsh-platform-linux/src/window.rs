@@ -676,6 +676,11 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         if std::mem::replace(&mut view.state_mut().frame, frame) != frame {
             view.queue_allocate();
         }
+        // The core may have laid this root out at another size before it
+        // opened (a `<Window>` scene's root, laid out in the app root at the
+        // main surface's size): with no allocation that differs from
+        // `content` (a hidden title bar), `resize` never corrects it (#5541).
+        surface.control(|c| c.set_root_size(id, content, EdgeInsets::default()));
         crate::system::window_environment(surface);
         crate::navigation::resize_modals(surface);
         crate::system::root_resized(view, content.width.0, content.height.0);
