@@ -1487,6 +1487,32 @@ fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
         .then(|| values.iter().map(|v| f64::from(v.0)).collect())
 }
 
+/// A registered native component a view hosts (`app.nativeProps`): its
+/// name and the props the app set last.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: String,
+    /// Its props, by name, as JSON.
+    pub props: JsonValue,
+}
+
+impl From<crate::screen::NativeComponent> for NativeComponent {
+    fn from(native: crate::screen::NativeComponent) -> Self {
+        NativeComponent {
+            name: native.name.to_string(),
+            props: JsonValue::Object(
+                native
+                    .props
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// Where layout placed a view (`app.layout`), in the root's points.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -2733,6 +2759,18 @@ impl App {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
     }
 
+    /// The registered native component the view `selector` names hosts
+    /// (`native()`): its `name` and the `props` the app set last, which a
+    /// headless run keeps in place of the platform's view; `null` when
+    /// none matches. Rejects when the view hosts no native component.
+    /// Headless runs only.
+    pub fn native_props(&self, selector: String) -> Result<Option<NativeComponent>, JsError> {
+        self.with(|app| {
+            app.native_component(&selector)
+                .map(|n| n.map(NativeComponent::from))
+        })
+    }
+
     /// Where layout placed the view `selector` names, in the root's
     /// points: `x`, `y`, `width`, `height`, whether it is `hidden`, and
     /// whether a view around it that clips cuts it (`clipped`); `null`
@@ -2834,6 +2872,21 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The registered native component the view `selector` names emits
+    /// its event `name` with `data`, as its platform view does
+    /// (`onNativeEvent`), and resolves once the app is quiet. Rejects when
+    /// the view hosts no native component or nothing listens to it.
+    /// Headless runs only.
+    pub async fn native_event(
+        this: Instance<Self>,
+        selector: String,
+        name: String,
+        data: Option<JsonValue>,
+    ) -> Result<(), JsError> {
+        let data = data.unwrap_or(JsonValue::Null);
+        step(&this, move |app| app.native_event(&selector, &name, data)).await
     }
 
     /// The work the app's core did since the app opened, every step
