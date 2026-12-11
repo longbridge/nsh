@@ -2107,48 +2107,80 @@ impl Cx {
         let widths = computed(move || {
             projection.with(|rows| rows.last().map(|r| r.widths.clone()).unwrap_or_default())
         });
+        // Rows in fixed blocks, each its own grid on the same tracks: a
+        // change in the row being written lays out its block only, and the
+        // settled blocks answer from the layout cache. One grid of every
+        // row re-ran grid placement over all of them on each update.
+        let chunks = computed(move || {
+            projection.with(|rows| {
+                rows.chunks(GRID_CHUNK)
+                    .enumerate()
+                    .map(|(index, rows)| GridChunk {
+                        index,
+                        rows: rows.to_vec(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
         let key = row.with_untracked(|r| r.index.to_string());
         let cx = self.clone();
         cx.line.set(TABLE_SIZE * TABLE_LINE);
-        let rows = each(
-            projection,
-            |r| r.index,
-            move |item, _| {
-                let r = item.with_untracked(|r| r.index);
-                let line = i16::try_from(r + 1).unwrap_or(i16::MAX);
-                let mut cells = Vec::with_capacity(columns + 1);
-                cells.push(cx.grid_row_background(r, line));
-                for c in 0..columns {
-                    let cx = cx.clone();
-                    let text_key = format!("{key}.{r}.{c}");
-                    let alignment = align.get(c).copied().unwrap_or_default();
-                    let cell = cx.grid_cell(r, line, c, 1);
-                    cells.push(
-                        cell.child(dynamic(move || {
-                            item.with(|record| {
-                                cx.grid_content(
-                                    record
-                                        .cells
-                                        .get(c)
-                                        .map_or(&[], |cell| cell.content.as_slice()),
-                                    &text_key,
-                                    false,
-                                    alignment,
-                                )
-                            })
-                        }))
-                        .into_element(),
-                    );
-                }
-                cells
+        let blocks = each(
+            chunks,
+            |c| c.index,
+            move |chunk, _| {
+                let cx = cx.clone();
+                let key = key.clone();
+                let align = align.clone();
+                let rows = each(
+                    move || chunk.with(|c| c.rows.clone()),
+                    |r| r.index,
+                    move |item, _| {
+                        let r = item.with_untracked(|r| r.index);
+                        let line = i16::try_from(r % GRID_CHUNK + 1).unwrap_or(i16::MAX);
+                        let mut cells = Vec::with_capacity(columns + 1);
+                        cells.push(cx.grid_row_background(r, line));
+                        for c in 0..columns {
+                            let cx = cx.clone();
+                            let text_key = format!("{key}.{r}.{c}");
+                            let alignment = align.get(c).copied().unwrap_or_default();
+                            let cell = cx.grid_cell(r, line, c, 1);
+                            cells.push(
+                                cell.child(dynamic(move || {
+                                    item.with(|record| {
+                                        cx.grid_content(
+                                            record
+                                                .cells
+                                                .get(c)
+                                                .map_or(&[], |cell| cell.content.as_slice()),
+                                            &text_key,
+                                            false,
+                                            alignment,
+                                        )
+                                    })
+                                }))
+                                .into_element(),
+                            );
+                        }
+                        cells
+                    },
+                );
+                view()
+                    .grid()
+                    .grid_template_columns(move || {
+                        floors.with(|f| widths.with(|w| grid_tracks(f, w)))
+                    })
+                    .child(rows)
             },
         );
-        self.grid_frame(
-            move || floors.with(|f| widths.with(|w| grid_tracks(f, w))),
-            move || Length::from(rems(floors.with(|f| f.iter().sum()))),
-            None,
-            vec![rows],
-        )
+        let frame = view()
+            .flex_col()
+            .w_full()
+            .min_w(move || Length::from(rems(floors.with(|f| f.iter().sum()))))
+            .border_t_1()
+            .border_l_1()
+            .border_color(move || theme().border);
+        self.table_frame(self.part(frame, Part::TableGrid).child(blocks), None)
     }
 
     /// Keep the column and the items of a list mounted while its last item
@@ -2291,6 +2323,11 @@ impl Cx {
             .border_l_1()
             .border_color(move || theme().border);
         let grid = self.part(frame, Part::TableGrid).children(grid);
+        self.table_frame(grid, actions)
+    }
+
+    /// The table around a grid: text size, the actions, the scroll view.
+    fn table_frame(&self, grid: View, actions: Option<View>) -> AnyElement {
         let table = view()
             .flex_col()
             .text_size(px(TABLE_SIZE))
@@ -3235,6 +3272,15 @@ struct GridRow {
     // Estimated content widths through this row ([`column_width`]), the
     // columns' shares of the spare width.
     widths: Rc<[f32]>,
+}
+
+/// Rows per grid block of a streaming table.
+const GRID_CHUNK: usize = 32;
+
+#[derive(Clone, PartialEq)]
+struct GridChunk {
+    index: usize,
+    rows: Vec<GridRow>,
 }
 
 #[derive(Default)]
