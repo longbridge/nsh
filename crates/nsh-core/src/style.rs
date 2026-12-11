@@ -3572,9 +3572,15 @@ impl StyleKey {
                 };
                 PropertyValue::Flex(of(grow), of(shrink), basis)
             }
-            K::FlexGrow | K::FlexShrink | K::ZIndex => {
-                PropertyValue::Number(of(number(value, 0.0)?))
+            K::FlexGrow | K::FlexShrink => {
+                // Negative factors are no CSS, as in the `flex` shorthand.
+                let factor = number(value, 0.0)?;
+                if factor.is_nan() || factor < 0.0 {
+                    return Err(StyleError::InvalidValue);
+                }
+                PropertyValue::Number(of(factor))
             }
+            K::ZIndex => PropertyValue::Number(of(number(value, 0.0)?)),
             K::Opacity => PropertyValue::Number(of(number(value, 1.0)?.clamp(0.0, 1.0))),
             K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
             K::JustifyContent | K::AlignContent => {
@@ -5470,6 +5476,25 @@ mod tests {
         // Negative factors (React Native's `flex: -1`) are no CSS.
         for v in [n(-1.0), t("-1"), t("1 -1"), t("1 2 3 4"), t("nope")] {
             assert_eq!(flex(v), Err(StyleError::InvalidValue), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn flex_factors_are_not_negative() {
+        // As the `flex` shorthand's: a negative factor is no CSS, and the
+        // style keeps what it had.
+        for key in ["flexGrow", "flexShrink"] {
+            let mut s = Style::default();
+            s.set(key, StyleValue::Number(2.0)).unwrap();
+            for v in [-1.0, f32::NAN] {
+                assert_eq!(
+                    s.set(key, StyleValue::Number(v)),
+                    Err(StyleError::InvalidValue),
+                    "{key} {v}"
+                );
+            }
+            assert_eq!(s.layout.flex_grow + s.layout.flex_shrink, 2.0, "{key}");
+            s.set(key, StyleValue::Number(0.0)).unwrap();
         }
     }
 
