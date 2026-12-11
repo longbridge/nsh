@@ -350,7 +350,8 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     // The value as the user last left it: what toggles start from and what
     // closing confirms. The app's value reaches the props a turn after its
     // `onChange` handler set it; until then this is ahead of it, and a
-    // value the app sets is taken as it comes.
+    // value the app sets is taken as it comes (see `report` for the app
+    // that keeps its own).
     let latest = stored(value.get_untracked());
     effect(move || {
         let now = current.get();
@@ -393,6 +394,10 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             cx.emit(ComboboxEvent::OpenChange(next, reason));
         });
     });
+    // The reports the app has not answered yet, and the component's owner,
+    // which the answer waits under.
+    let unanswered = stored(0u32);
+    let owner = Owner::current();
     let report = move |next: Vec<SharedString>| {
         if latest.with(|l| *l == next) {
             return;
@@ -400,6 +405,23 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         latest.replace(next.clone());
         value.set(next.clone());
         cx.emit(ComboboxEvent::Change(next));
+        // An app that keeps its value (a limit on the choices) leaves
+        // `current` as it was, so nothing else takes `latest` back to it:
+        // the next toggle would start from a value nobody holds, and
+        // closing would confirm it. Once the app has answered every report,
+        // `latest` is the value the app holds.
+        unanswered.with(|n| *n += 1);
+        owner.run(|| {
+            after_answer(move || {
+                let left = unanswered.with(|n| {
+                    *n = n.saturating_sub(1);
+                    *n
+                });
+                if left == 0 {
+                    latest.replace(current.get_untracked());
+                }
+            });
+        });
     };
     // Item `item`'s value, if it can be chosen.
     let choosable = move |item: usize| {
