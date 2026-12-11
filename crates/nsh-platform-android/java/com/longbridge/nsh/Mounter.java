@@ -398,6 +398,17 @@ final class Mounter {
         images.redirects = (handle, base, location) ->
                 handle == 0 ? null : Native.mediaRedirect(handle, base, location);
         images.inline = (handle, uri) -> handle == 0 ? null : Native.imageBytes(handle, uri);
+        images.pixels = new Images.Pixels() {
+            @Override
+            public boolean size(long handle, String uri, int[] size) {
+                return handle != 0 && Native.pixelSize(handle, uri, size);
+            }
+
+            @Override
+            public boolean fill(long handle, String uri, android.graphics.Bitmap bitmap, int sample) {
+                return handle != 0 && Native.pixels(handle, uri, bitmap, sample);
+            }
+        };
         images.disk = new Images.DiskCache() {
             @Override
             public Object lookup(long handle, String url) {
@@ -556,9 +567,9 @@ final class Mounter {
                     float x = b.getFloat();
                     int yFlags = b.getInt();
                     float y = b.getFloat();
-                    int transientFlags = b.getInt();
+                    int pixelFlags = b.getInt();
                     boolean pixelated = b.getInt() != 0;
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
+                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (pixelFlags & 1) != 0, (pixelFlags & 2) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -2785,7 +2796,7 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder) {
+    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean pixelSource, boolean pixelPlaceholder) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
@@ -2797,22 +2808,28 @@ final class Mounter {
                 && (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && blurPx == image.blurPx
-                && transientSource == image.transientSource
-                && transientPlaceholder == image.transientPlaceholder;
+                && pixelSource == image.pixelSource
+                && pixelPlaceholder == image.pixelPlaceholder;
         if (same) {
             image.invalidate();
             return;
         }
+        // A pixel buffer replacing a shown one is the next frame of a stream (a renderer, a camera): the shown frame
+        // stays until the next one is copied, which replaces it at once (`imageDone`). Clearing it and fading the
+        // next one in would show nothing at a frame rate faster than the fade.
+        boolean nextFrame = uri != null && pixelSource && image.pixelSource && image.imageShown;
         cancelImage(image);
-        image.setImage(null, 0);
-        image.imageShown = false;
+        if (!nextFrame) {
+            image.setImage(null, 0);
+            image.imageShown = false;
+        }
         image.imageSettled = false;
         image.placeholderSettled = false;
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
-        image.transientSource = transientSource;
-        image.transientPlaceholder = transientPlaceholder;
+        image.pixelSource = pixelSource;
+        image.pixelPlaceholder = pixelPlaceholder;
         loadImage(image);
     }
 
@@ -2858,7 +2875,7 @@ final class Mounter {
             image.coverWidth = coverWidth;
             image.coverHeight = coverHeight;
             Images.Image cached = images.request(
-                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, !image.transientSource, image.callback);
+                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, image.pixelSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
@@ -2879,7 +2896,7 @@ final class Mounter {
             image.placeholderCoverWidth = coverWidth;
             image.placeholderCoverHeight = coverHeight;
             Images.Image cached = images.request(image.placeholderUri, maxPx, coverWidth, coverHeight, 0,
-                    !image.transientPlaceholder, image.placeholderCallback);
+                    image.pixelPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
@@ -2890,11 +2907,12 @@ final class Mounter {
 
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) {
-            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx, image.callback);
+            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx,
+                    image.pixelSource, image.callback);
         }
         if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCoverWidth,
-                    image.placeholderCoverHeight, 0, image.placeholderCallback);
+                    image.placeholderCoverHeight, 0, image.pixelPlaceholder, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
@@ -2908,8 +2926,10 @@ final class Mounter {
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
-            // React Native fades in images on Android (300 ms by default).
-            image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
+            // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
+            // which keeps the one shown until it arrives (`image`), replaces it without one.
+            int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
+            image.setImage(result, fadeMs);
             image.imageShown = true;
             image.placeholderSettled = true;
             loaded(image, result);
