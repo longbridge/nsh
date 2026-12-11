@@ -987,8 +987,8 @@ struct CarouselContext(Ctl);
 /// The props of [`Carousel`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct CarouselProps {
-    /// The slide shown in tree order, from 0 (`gpui-component`'s selected index; held to
-    /// the slides there are). The app owns it: a swipe, a control or a key
+    /// The zero-based position of the slide in view-tree order, clamped to
+    /// the available slides in either track direction. The app owns it: a swipe, a control or a key
     /// reports the next one with `onChange`, and the carousel scrolls to
     /// the `index` the app passes back, animated. A swipe shows the slide
     /// it rests on until the app has answered its `onChange`: an app that
@@ -1150,7 +1150,7 @@ pub struct CarouselItemProps {
 /// One slide, a child of the [`CarouselContent`]: a group for screen
 /// readers. Its `class` and `style` size it along the axis (`w-full`,
 /// `basis-1/3`) and style it; where it is laid out is a snap point of the
-/// content, and its place in the tree is its index in either layout direction. In
+/// content. Its position in view-tree order is its index in either track direction. In
 /// a carousel that loops it is drawn in the period nearest the viewport's
 /// center (a translation of its own, which the app's `transform` must not
 /// set).
