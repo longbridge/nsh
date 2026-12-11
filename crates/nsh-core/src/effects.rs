@@ -1076,9 +1076,10 @@ pub enum WindowsBackdropMaterial {
 /// yet to define backdrop refraction (w3c/svgwg#1142) -- so this follows
 /// React Native's `expo-glass-effect` instead.
 ///
-/// Drawn on iOS 26 and later. Earlier iOS, and every other platform, draw
-/// the view's `backdropFilter` as before, so give a glass view a blur to
-/// fall back to.
+/// Drawn on iOS 26 and macOS 26 and later, and on Android 13 and later as
+/// a glass material of NSH's own (a runtime shader over the blurred
+/// backdrop). Earlier systems, and every other platform, draw the view's
+/// `backdropFilter` as before, so give a glass view a blur to fall back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlassEffect {
     /// No glass: `backdropFilter` alone decides what is drawn behind.

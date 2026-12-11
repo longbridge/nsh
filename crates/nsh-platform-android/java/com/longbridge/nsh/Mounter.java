@@ -1462,7 +1462,7 @@ final class Mounter {
             decor.outlineColor = fx.outlineColor;
             decor.outlineStyle = fx.outlineStyle;
             decor.outlineOffset = fx.outlineOffset;
-            decor.setBackdrop(v, fx.backdrop.blur);
+            decor.setBackdrop(v, fx, density);
             decor.applyPivot(v);
         }
         Effects previous = effects.get(id);

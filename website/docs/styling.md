@@ -270,8 +270,8 @@ Text elements do not draw gradients on iOS.
 |---|---|---|
 | `filter` | CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()` (without a color, in the text color, as in CSS); several separated by spaces | `.brightness(n)`, `.contrast(n)`, `.grayscale(n)`, `.hue_rotate(angle)`, `.invert(n)`, `.saturate(n)`, `.sepia(n)`, `.blur(px(..))` |
 | `backdropFilter` | Filters of what is behind the view: `"blur(10px)"` (frosted glass) | `.backdrop_blur(px(10.0))`, `.backdrop_saturate(n)`, ... |
-| `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
-| `glassTintColor` | On iOS 26 and macOS 26, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
+| `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later, and a matching glass material on Android 13 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
+| `glassTintColor` | On iOS 26, macOS 26 and Android 13, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
 | `mixBlendMode` | How the view blends with what is behind it: `"multiply"`, `"screen"`, `"overlay"`, ... | `.mix_blend_mode(BlendMode::Multiply)` |
 
 ```tsx tabs
@@ -318,9 +318,10 @@ These choices map to Apple's [system blur materials](https://developer.apple.com
 view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 ```
 
-`glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. `"regular"` uses the standard material;
-`"clear"` takes less color from the background. Pair it with `backdropFilter` for the blur shown on earlier iOS
-versions and other platforms. The glass follows the view's size and rounded corners.
+`glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. Android 13 and later
+draw a glass material of their own with the same look: a frosted body, a refracting edge and a thin rim. `"regular"`
+uses the standard material; `"clear"` takes less color from the background. Pair it with `backdropFilter` for the
+blur shown on earlier systems and other platforms. The glass follows the view's size and rounded corners.
 
 Glass belongs to no particular container: any view can have it, the window's sidebar as well as the panel of a
 `Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
@@ -331,7 +332,7 @@ the glass and hides it.
 
 Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
 presses on iOS 26 and macOS 27 and later: it swells and its highlight follows the finger or pointer. Interactive glass clips its content
-to the glass shape even with `overflow: "visible"`. Elsewhere it is the plain material. In Rust, pass
+to the glass shape even with `overflow: "visible"`. Elsewhere, Android included, it is the plain material. In Rust, pass
 `GlassEffect::Regular.interactive()`.
 
 ```tsx tabs
@@ -357,7 +358,7 @@ view()
 </Sheet>
 ```
 
-`glassTintColor` tints that glass on iOS 26 and macOS 26: `null` (or removing the key) restores the system's default.
+`glassTintColor` tints that glass on iOS 26, macOS 26 and Android 13: `null` (or removing the key) restores the system's default.
 An explicit transparent color is a tint, not a reset. It draws nothing without `glassEffect`, and the blur fallback
 on earlier systems is unchanged. Rust accepts static colors directly or a `Signal<Option<AdaptiveColor>>`:
 
@@ -579,8 +580,8 @@ These keys and classes carry what native platforms do beyond CSS:
 | `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>` |
 | `tintColor` | `tint-*` | Recolors an `<Image>`'s opaque pixels (template images, icons) |
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
-| `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, the `backdropFilter` elsewhere |
-| `glassTintColor` | | The tint of that glass on iOS 26 and macOS 26; `null` restores the native default |
+| `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, a matching material on Android 13, the `backdropFilter` elsewhere |
+| `glassTintColor` | | The tint of that glass on iOS 26, macOS 26 and Android 13; `null` restores the native default |
 | `writingDirection` | | A text's base direction, `"auto"` (the default: from its content, as the platforms' text views do), `"ltr"` or `"rtl"`; `direction` sets the layout's |
 | `textAlignVertical` | | Where text shorter than its `<Text>` box sits: `"top"` (the default), `"center"` or `"bottom"` |
 | `textAlign: "auto"` | | The text's natural side, by its direction (the default) |

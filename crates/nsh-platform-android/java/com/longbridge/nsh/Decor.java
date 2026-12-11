@@ -554,10 +554,30 @@ final class Decor extends Drawable {
 
     /** `backdrop-filter: blur()` (API 31+), drawn under the background. */
     Backdrop backdrop;
+    /** `glassEffect` (API 33+): the backdrop drawn through the glass material, or null. */
+    Glass glass;
+
+    /**
+     * What `view` draws behind it from `fx`: on API 33 and later the glass
+     * material, which blurs by its own deviation in place of
+     * `backdropFilter`'s blur (as on iOS); else `backdropFilter`'s blur.
+     */
+    void setBackdrop(android.view.View view, Effects fx, float density) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return;
+        boolean glassy = fx.glass != 0 && android.os.Build.VERSION.SDK_INT >= 33;
+        if (glassy) {
+            if (glass == null) glass = new Glass(view);
+            glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, density);
+        } else if (glass != null) {
+            glass.release();
+            glass = null;
+            invalidateSelf();
+        }
+        setBlur(view, glassy ? Glass.blurRadius(fx.glass, density) : fx.backdrop.blur);
+    }
 
     /** Blurs what is behind `view` by `px` (0: no longer). */
-    void setBackdrop(android.view.View view, float px) {
-        if (android.os.Build.VERSION.SDK_INT < 31) return;
+    private void setBlur(android.view.View view, float px) {
         if (px <= 0) {
             if (backdrop != null) {
                 backdrop.release();
@@ -570,7 +590,7 @@ final class Decor extends Drawable {
         backdrop.setBlur(px);
     }
 
-    /** Whether this draws a blurred backdrop and nothing else. */
+    /** Whether this draws a blurred backdrop (plain or through glass) and nothing else. */
     boolean onlyBackdrop() {
         if (backdrop == null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
         if (outlineWidth > 0 && Color.alpha(outlineColor) > 0) return false;
@@ -618,7 +638,8 @@ final class Decor extends Drawable {
             canvas.save();
             if (rounded()) canvas.clipPath(shape(b, 0, path()));
             else canvas.clipRect(b);
-            backdrop.draw(canvas);
+            if (glass != null) glass.draw(canvas, backdrop.node, b, fit(b));
+            else backdrop.draw(canvas);
             canvas.restore();
         }
         if (Color.alpha(fill) > 0) {

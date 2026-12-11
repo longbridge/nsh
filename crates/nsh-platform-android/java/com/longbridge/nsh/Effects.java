@@ -18,8 +18,8 @@ import java.nio.ByteBuffer;
 
 /**
  * The effects of a view style beyond `Decor`'s shapes (`encode.rs`
- * `effects`): filters, blend modes, the pointer, transitions and keyframe
- * animations.
+ * `effects`): filters, blend modes, the pointer, transitions, keyframe
+ * animations and the glass material.
  */
 final class Effects {
     /** Box shadows (px): dx, dy, blur, spread, inset (1) per layer. */
@@ -49,6 +49,11 @@ final class Effects {
     final float[] animationEasing = new float[4];
     /** -1 repeats forever. */
     int iterations;
+    /** `glassEffect`: 0 none, 1 regular, 2 clear (`Glass`). */
+    int glass;
+    /** `glassTintColor`, when {@code hasGlassTint}. */
+    boolean hasGlassTint;
+    int glassTint;
 
     /** Color filters (one composed matrix), blur and a drop shadow. */
     static final class Filters {
@@ -152,6 +157,9 @@ final class Effects {
         e.animationDelay = b.getFloat();
         for (int i = 0; i < 4; i++) e.animationEasing[i] = b.getFloat();
         e.iterations = b.getInt();
+        e.glass = b.getInt();
+        e.hasGlassTint = b.getInt() != 0;
+        e.glassTint = b.getInt();
         return e;
     }
 
