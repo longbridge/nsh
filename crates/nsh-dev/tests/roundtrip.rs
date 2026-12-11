@@ -59,6 +59,13 @@ fn bundles_errors_and_logs_round_trip() {
             url_schemes: vec!["claim-test".into()],
             window: Some("{\"title\":\"Roundtrip\"}".into()),
             application: Some("{\"quitMode\":\"explicit\"}".into()),
+            extensions: vec![nsh_dev::protocol::DevExtension::new(
+                "com.example.roundtrip.tools",
+                "1.0.0",
+                2,
+                "1.4",
+                "export default () => {};",
+            )],
         },
         None,
         vec!["app/native".into()],
@@ -85,8 +92,13 @@ fn bundles_errors_and_logs_round_trip() {
             window,
             application,
             limits,
+            extensions,
         } => {
             assert_ne!(session, 0, "the server names its run");
+            assert_eq!(extensions.len(), 1);
+            assert_eq!(extensions[0].id, "com.example.roundtrip.tools");
+            assert_eq!(extensions[0].api, "1.4");
+            assert_eq!(extensions[0].source, "export default () => {};");
             assert_eq!(url_schemes, ["claim-test"]);
             assert_eq!(window.as_deref(), Some("{\"title\":\"Roundtrip\"}"));
             assert_eq!(application.as_deref(), Some("{\"quitMode\":\"explicit\"}"));

@@ -57,6 +57,13 @@ pub(crate) struct DevSession {
     /// The token `nsh test --attach` drives the session's hosts with, kept
     /// where that command finds it while the session runs.
     _attach: Option<crate::dev_port::AttachFile>,
+    /// The extension packages run on top of the app (`nsh run
+    /// --extension`), by entry, and the API the app offers them.
+    extensions: Vec<PathBuf>,
+    extension_api: Option<nsh_package::ApiVersion>,
+    /// The extensions the hosts run: one that changes reloads the app, as
+    /// a module cannot be unloaded and its `activate` ran.
+    published_extensions: std::cell::RefCell<Vec<nsh_dev::protocol::DevExtension>>,
 }
 
 /// Where a dev server listens.
@@ -125,6 +132,18 @@ impl DevSession {
         // Browsers too, when there is a web runtime to serve (`nsh run
         // --target web` builds it in a checkout).
         let rust_root = crate::rust_app::is_root(&entry);
+        let extensions = crate::extension::dev_entries();
+        let extension_api = if extensions.is_empty() {
+            None
+        } else {
+            let config = crate::package::read_config(&entry)?;
+            match crate::updater::extension_api(&config)? {
+                Some(api) => Some(api),
+                None => anyhow::bail!(
+                    "--extension: the app declares no extension API (nsh.json \"extensions\": {{ \"api\" }})"
+                ),
+            }
+        };
         if let Ok(Some(runtime)) = crate::runtime::web(crate::runtime::WebKind::Dev, false) {
             let (page, files) =
                 crate::web::with_page_host(crate::web::dev_host(&runtime, rust_root)?, &entry)?;
@@ -145,6 +164,9 @@ impl DevSession {
             build_failed: Cell::new(false),
             rust_root,
             _attach: attach,
+            extensions,
+            extension_api,
+            published_extensions: Default::default(),
         };
         session.rebuild();
         // A Rust app's hosts that connect (the terminal's) run the root
@@ -373,6 +395,11 @@ impl DevSession {
             return;
         }
         self.server.building();
+        let Some((extensions, extension_files)) = self.build_extensions() else {
+            return;
+        };
+        // Another extension build: the app starts again with it.
+        let extensions_changed = *self.published_extensions.borrow() != extensions;
         let id = || {
             self.app_id
                 .clone()
@@ -382,10 +409,17 @@ impl DevSession {
             match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
-                    self.watch_files
-                        .replace(built.watch_files.iter().cloned().collect());
+                    self.watch_files.replace(
+                        built
+                            .watch_files
+                            .iter()
+                            .chain(&extension_files)
+                            .cloned()
+                            .collect(),
+                    );
                     self.serve_assets(&built);
                     let capabilities = built.capabilities_json();
+                    self.published_extensions.replace(extensions.clone());
                     let summary =
                         self.summary(built.code.len(), built.bytecode.len(), built.elapsed);
                     self.server.publish(
@@ -398,6 +432,7 @@ impl DevSession {
                             id: id(),
                             window: crate::package::window_json(&self.entry),
                             application: crate::package::application_json(&self.entry),
+                            extensions,
                         },
                         None,
                         built.ui_sets,
@@ -414,15 +449,23 @@ impl DevSession {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
-                self.watch_files
-                    .replace(built.watch_files.iter().cloned().collect());
+                self.watch_files.replace(
+                    built
+                        .watch_files
+                        .iter()
+                        .chain(&extension_files)
+                        .cloned()
+                        .collect(),
+                );
                 self.serve_assets(&built);
                 // Other capabilities: the app starts again under them.
                 let patch = self
                     .hot
                     .borrow()
                     .as_ref()
-                    .filter(|previous| previous.capabilities == hot.capabilities)
+                    .filter(|previous| {
+                        previous.capabilities == hot.capabilities && !extensions_changed
+                    })
                     .map(|previous| hot.patch(previous));
                 let patch = match patch {
                     Some(nsh_bundler::HotPatch::Update { code, source_map }) => {
@@ -446,6 +489,7 @@ impl DevSession {
                         id: id(),
                         window: crate::package::window_json(&self.entry),
                         application: crate::package::application_json(&self.entry),
+                        extensions: extensions.clone(),
                     },
                     patch,
                     built.ui_sets,
@@ -454,6 +498,7 @@ impl DevSession {
                 // Hosts may run its update even when its bytecode did not
                 // compile: the next update is computed from it.
                 *self.hot.borrow_mut() = Some(hot);
+                self.published_extensions.replace(extensions);
                 match published {
                     Ok(()) => {
                         let summary = self.summary(code, bytecode, start.elapsed());
@@ -464,6 +509,35 @@ impl DevSession {
             }
             Err(err) => self.failed(err),
         }
+    }
+
+    /// Builds the session's extensions for the API the app offers and
+    /// serves their files: what the hosts run, and the files their builds
+    /// read. `None` when one failed (reported to the hosts).
+    fn build_extensions(&self) -> Option<(Vec<nsh_dev::protocol::DevExtension>, Vec<PathBuf>)> {
+        let mut extensions = Vec::new();
+        let mut files = Vec::new();
+        for entry in &self.extensions {
+            let api = self
+                .extension_api
+                .expect("an app with extensions offers an API");
+            match crate::extension::compile_dev(entry, api) {
+                Ok(built) => {
+                    self.server.serve_files(built.assets);
+                    files.extend(built.watch_files);
+                    extensions.push(built.extension);
+                }
+                Err(err) => {
+                    self.build_failed.set(true);
+                    let plain = err.plain.clone();
+                    ui::report(&err.into_error(entry));
+                    self.server.publish_error(plain);
+                    return None;
+                }
+            }
+        }
+        extensions.sort_by(|a, b| a.id.cmp(&b.id));
+        Some((extensions, files))
     }
 
     /// Tells a Rust app's Linux development host whether the app may make

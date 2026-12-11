@@ -101,6 +101,9 @@ pub struct AppInfo {
     pub application: Option<String>,
     /// Checked URL schemes claimed by the app, as in its packaged bundle.
     pub url_schemes: Vec<String>,
+    /// The extension packages it runs on top of the app
+    /// (`nsh run --extension`).
+    pub extensions: Vec<crate::protocol::DevExtension>,
 }
 
 struct Bundle {
@@ -113,6 +116,7 @@ struct Bundle {
     url_schemes: Vec<String>,
     window: Option<String>,
     application: Option<String>,
+    extensions: Vec<crate::protocol::DevExtension>,
     /// The UI sets it imports.
     ui_sets: Arc<[String]>,
 }
@@ -562,6 +566,7 @@ impl DevServer {
             url_schemes: app.url_schemes,
             window: app.window,
             application: app.application,
+            extensions: app.extensions,
             ui_sets,
         });
         self.set(Event::Bundle(bundle.clone()));
@@ -1473,6 +1478,7 @@ async fn send_event(
                     window: bundle.window.clone(),
                     application: bundle.application.clone(),
                     limits,
+                    extensions: bundle.extensions.clone(),
                 },
             )
             .await?;

@@ -33,6 +33,96 @@ pub struct App {
     pub build: u64,
 }
 
+/// The version of the extension API a host app offers, or an extension was
+/// built for: `MAJOR.MINOR` (`"1.4"` in JSON). A minor adds to the API, a
+/// major changes or removes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub struct ApiVersion {
+    /// Changes or removals.
+    pub major: u32,
+    /// Additions.
+    pub minor: u32,
+}
+
+impl ApiVersion {
+    /// `major.minor`.
+    pub fn new(major: u32, minor: u32) -> ApiVersion {
+        ApiVersion { major, minor }
+    }
+
+    /// Whether a host offering this API runs an extension built for
+    /// `built_for`: the same major, and at least its minor.
+    pub fn accepts(&self, built_for: ApiVersion) -> bool {
+        self.major == built_for.major && self.minor >= built_for.minor
+    }
+}
+
+impl std::fmt::Display for ApiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+impl std::str::FromStr for ApiVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<ApiVersion, String> {
+        let number = |part: &str| {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse::<u32>().ok())
+                .flatten()
+        };
+        match s.split_once('.') {
+            Some((major, minor)) => match (number(major), number(minor)) {
+                (Some(major), Some(minor)) => Ok(ApiVersion { major, minor }),
+                _ => Err(format!("API version `{s}` is not MAJOR.MINOR (e.g. 1.4)")),
+            },
+            None => Err(format!("API version `{s}` is not MAJOR.MINOR (e.g. 1.4)")),
+        }
+    }
+}
+
+impl Serialize for ApiVersion {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ApiVersion, D::Error> {
+        let text = String::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// What makes a package an extension: an add-on that runs in its host
+/// app's engine, beside the app's own code, rather than the app itself.
+/// The package's `app` is then the extension (its id, version, build). A
+/// header with it names `extension` in `critical`, so runtimes that do not
+/// know extensions refuse the package instead of running it as an app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Extension {
+    /// The id of the app it runs in.
+    pub host: String,
+    /// The host API it was built for.
+    pub api: ApiVersion,
+}
+
+impl Extension {
+    /// An extension of app `host`, built for its API `api`.
+    pub fn new(host: impl Into<String>, api: ApiVersion) -> Extension {
+        Extension {
+            host: host.into(),
+            api,
+        }
+    }
+}
+
+/// The header field an extension is in (and its name in `critical`).
+const EXTENSION: &str = "extension";
+
 /// What a file in a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +200,9 @@ pub struct Header {
     /// The release key's certificate.
     certificate: Certificate,
     files: Vec<FileEntry>,
+    /// Set for an extension package (see [`Extension`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension: Option<Extension>,
     /// Fields a runtime must understand to run the package: a runtime that
     /// does not know one of them refuses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,6 +231,9 @@ pub struct Contents {
     /// one, [`crate::RUNTIME_VERSION`]). Older runtimes refuse the package;
     /// it must not be newer than this runtime.
     pub min_runtime: Option<String>,
+    /// Set to build an extension package rather than an app's: `app` is
+    /// then the extension.
+    pub extension: Option<Extension>,
 }
 
 fn check_path(path: &str) -> Result<(), Error> {
@@ -323,7 +419,12 @@ fn assemble(
         created_at,
         certificate: certificate.clone(),
         files,
-        critical: Vec::new(),
+        extension: contents.extension.clone(),
+        critical: contents
+            .extension
+            .iter()
+            .map(|_| EXTENSION.to_owned())
+            .collect(),
         unknown: BTreeMap::new(),
     };
     let header = serde_json::to_vec(&header).expect("serializable");
@@ -365,6 +466,10 @@ pub struct VerifiedPackage {
     pub key_id: String,
     /// When it was signed (Unix seconds).
     pub created_at: u64,
+    /// Set when it is an extension, not an app: `app` is then the
+    /// extension. Where an app's package is expected, one with this set
+    /// must be refused (and the other way around).
+    pub extension: Option<Extension>,
     /// What this runtime left unused, as a newer signer wrote it: top-level
     /// header fields it does not know, files of kinds (or with fields) it
     /// does not know. Unknown `app` fields are ignored without a mention.
@@ -510,6 +615,11 @@ impl Header {
     pub fn min_runtime(&self) -> &str {
         &self.min_runtime
     }
+
+    /// Set for an extension package.
+    pub fn extension(&self) -> Option<&Extension> {
+        self.extension.as_ref()
+    }
 }
 
 /// Verifies `bytes` against `roots`, refusing revoked release keys.
@@ -562,6 +672,7 @@ pub(crate) fn open(
         sha256: hex(&Sha256::digest(bytes)),
         key_id,
         created_at: header.created_at,
+        extension: header.extension.clone(),
         ignored: header
             .unknown
             .keys()
@@ -617,6 +728,7 @@ mod tests {
             source_map: None,
             assets: Vec::new(),
             min_runtime: None,
+            extension: None,
         }
     }
 
@@ -1107,5 +1219,61 @@ mod tests {
             header["critical"] = serde_json::json!(["minRuntime"]);
         });
         assert!(store.verify(&bytes, "v").is_ok());
+    }
+
+    #[test]
+    fn api_versions_read_and_accept() {
+        let v = |s: &str| s.parse::<ApiVersion>().unwrap();
+        assert_eq!(v("1.4"), ApiVersion::new(1, 4));
+        assert_eq!(v("10.0").to_string(), "10.0");
+        for bad in ["", "1", "1.", ".4", "1.4.0", "a.b", "-1.2", "1.+2", " 1.2"] {
+            assert!(bad.parse::<ApiVersion>().is_err(), "{bad:?}");
+        }
+        assert!(v("1.4").accepts(v("1.4")));
+        assert!(v("1.4").accepts(v("1.0")));
+        assert!(!v("1.4").accepts(v("1.5")));
+        assert!(!v("2.4").accepts(v("1.0")));
+        assert!(!v("1.4").accepts(v("2.0")));
+        assert_eq!(serde_json::to_value(v("1.4")).unwrap(), "1.4");
+        assert!(serde_json::from_value::<ApiVersion>(serde_json::json!(1.4)).is_err());
+    }
+
+    /// An extension's header carries it as a critical field, so runtimes
+    /// that do not know extensions refuse it rather than run it as an app.
+    #[test]
+    fn extensions_are_critical() {
+        let (key, cert, store) = signer();
+        let extension = Contents {
+            extension: Some(Extension::new("com.example.app", ApiVersion::new(1, 2))),
+            ..contents("com.example.app.tools")
+        };
+        let bytes = build(&extension, &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert_eq!(json["critical"], serde_json::json!(["extension"]));
+        assert_eq!(
+            json["extension"],
+            serde_json::json!({ "host": "com.example.app", "api": "1.2" })
+        );
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(
+            verified.extension,
+            Some(Extension::new("com.example.app", ApiVersion::new(1, 2)))
+        );
+        assert_eq!(
+            verify_signature(&bytes).unwrap().extension().unwrap().host,
+            "com.example.app"
+        );
+        // An app's package has neither.
+        let app = build(&contents("com.example.app"), &key, &cert).unwrap();
+        assert!(header_json(&app).get("critical").is_none());
+        assert!(store.verify(&app, "v").unwrap().extension.is_none());
+        // Signing again keeps it.
+        let again = resign(&bytes, &key, &cert).unwrap();
+        assert!(store.verify(&again, "v").unwrap().extension.is_some());
+        // An API that is not a version is malformed.
+        let bad = newer(&extension, &key, &cert, |header, _| {
+            header["extension"]["api"] = "one".into();
+        });
+        assert!(matches!(store.verify(&bad, "v"), Err(Error::Format(_))));
     }
 }

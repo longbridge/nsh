@@ -403,6 +403,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             app_id,
             url_schemes,
             limits,
+            extensions,
             window,
             application,
         } => {
@@ -433,7 +434,8 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // attributes with the first commit.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -1050,6 +1052,31 @@ fn hide_error(ui: &RefCell<DevUi>) {
     if let Some(error) = ui.borrow_mut().error.take() {
         error.removeFromSuperview();
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }
 
 #[cfg(test)]

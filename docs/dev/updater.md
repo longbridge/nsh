@@ -90,6 +90,13 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   HTTPS or loopback, and redirects between plain-HTTP URLs on the same origin (`updater_redirect_allowed` in
   `nsh-engine`). URLs with user info are refused
   when selecting a runtime feed. Packaged `github`, `url`, and `channels` retain their existing rules.
+- **Extensions update by the packages' rules** (`extensions.md`). `checkForExtension(id, { url })` takes a feed only
+  under `"extensions": { "source": "runtime" }` (`Config::extension_feed`); `Config::check_extension` wants the
+  manifest's `id` to be the extension's and its package newer than the installed build
+  (`UpdaterHost::installed_extensions`, the launcher's list). `downloadExtension` writes
+  `updates/extensions/<id>/next.nshpkg` through the same part, retry and verify path as `downloadPackage`, verifying
+  with `UpdaterHost::verify_extension` (the extension roots, the host and its API). The id is one path segment
+  (`nsh_core::js::extension_of_chunk`), so it cannot name another directory.
 - **A plugin cannot replace its host.** `Installation::current` needs the executable beside an `app.json` of the id and
   a `nsh-updater.json` with the same bytes the module read. A plugin's own configuration does not identify the host's
   installation. The host's packaged settings still decide which sources are allowed and which key verifies them.

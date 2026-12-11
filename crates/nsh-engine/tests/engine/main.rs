@@ -20,6 +20,7 @@ mod component_bench;
 mod components;
 mod counter;
 mod errors;
+mod extensions;
 mod external_wake;
 mod fetch;
 mod first_poll;

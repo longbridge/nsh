@@ -123,6 +123,10 @@ pub enum DevEvent {
         /// [`ServerMessage::Bundle`]): `nsh_core::js::Limits::development`
         /// reads them; `None` is none.
         limits: Option<String>,
+        /// The extension packages to run on top of the app
+        /// (`nsh run --extension`): the engine's installed extensions in
+        /// this run, each module named `ext/<id>.js`.
+        extensions: Vec<crate::protocol::DevExtension>,
     },
 }
 
@@ -443,6 +447,7 @@ fn session(
         window: Option<String>,
         application: Option<String>,
         limits: Option<String>,
+        extensions: Vec<crate::protocol::DevExtension>,
         bytes: Option<Vec<u8>>,
     }
     let mut pending: Option<Pending> = None;
@@ -544,6 +549,7 @@ fn session(
                     window,
                     application,
                     limits,
+                    extensions,
                 }) => {
                     pending = Some(Pending {
                         version,
@@ -556,6 +562,7 @@ fn session(
                         window,
                         application,
                         limits,
+                        extensions,
                         bytes: None,
                     })
                 }
@@ -575,6 +582,7 @@ fn session(
                         window: None,
                         application: None,
                         limits: None,
+                        extensions: Vec::new(),
                         bytes: None,
                     })
                 }
@@ -620,6 +628,7 @@ fn session(
                         window: p.window,
                         application: p.application,
                         limits: p.limits,
+                        extensions: p.extensions,
                     },
                 };
                 // The first build runs as it comes; later ones wait for
