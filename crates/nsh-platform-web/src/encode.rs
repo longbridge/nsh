@@ -1651,8 +1651,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 if i > 0 {
                     out.s.push(',');
                 }
-                let end = if c.end.is_finite() { c.end.0 } else { 1e9 };
-                let _ = write!(out.s, "[{},{},{}]", c.cell, c.start.0, end);
+                if c.pinned {
+                    let _ = write!(out.s, "[{},0,0,1]", c.cell);
+                } else {
+                    let end = if c.end.is_finite() { c.end.0 } else { 1e9 };
+                    let _ = write!(out.s, "[{},{},{}]", c.cell, c.start.0, end);
+                }
             }
             out.s.push(']');
             out.end();

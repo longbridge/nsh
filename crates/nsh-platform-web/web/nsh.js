@@ -3451,6 +3451,7 @@ class Player {
       // its place among them in the DOM.
       const kids = [];
       for (const child of host.children) {
+        if (child._pinned) continue;
         const f = (child._list ? child.firstElementChild : child)?._frame;
         if (!f || (child._id === undefined && !child._list)) continue;
         const at = kids.length;
@@ -4923,6 +4924,12 @@ class Player {
 
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
+    for (const el of this.views?.values() ?? []) {
+      if (!el._horizontal) continue;
+      for (const cell of el._tracks?.values() ?? []) {
+        if (cell._track?._pinned) this.placeTrack(cell);
+      }
+    }
   }
 
   // The app's appearance (`setColorScheme`): 0 the system's, 1 light, 2 dark.
@@ -6286,12 +6293,13 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     const tracks = (el._tracks ??= new Map());
-    const ranges = new Map(cells.map(([cellId, start, end]) => [cellId, [start, end]]));
+    const ranges = new Map(cells.map(([cellId, start, end, pinned]) => [cellId, [start, end, !!pinned]]));
     el.classList.toggle("nsh-sticky", ranges.size > 0);
     // Cells no longer sticky go back to their frames: a recycled cell
     // shows another item now. Removed ones take their tracks along.
     for (const [cellId, cell] of tracks) {
-      if (ranges.has(cellId) && this.view(cellId) === cell) continue;
+      const range = ranges.get(cellId);
+      if (range && this.view(cellId) === cell && !!cell._track?._pinned === range[2]) continue;
       tracks.delete(cellId);
       this.unstick(cell);
     }
@@ -6306,17 +6314,37 @@ class Player {
         const track = document.createElement("div");
         track.className = "nsh-track";
         track._list = el;
-        // Where the list's cells are: in it, or in its content layer; the
-        // cells of a list in the scroll view's viewport are in that list,
-        // which keeps their z-index to itself.
-        const own = el._layer ?? el;
-        const host = cell.parentNode ?? own;
-        track._page = host !== own;
-        if (track._page) host.classList.add("nsh-sticky");
-        host.insertBefore(track, cell.parentNode === host ? cell : null);
-        track.append(cell);
+        if (range[2]) {
+          // A built-in bar pins to the viewport in both axes: outside the
+          // pull/zoom layer, with a zero-size sticky anchor whose box adds
+          // no scrollable breadth of its own.
+          track._pinned = true;
+          track.style.zIndex = "6";
+          const anchor = document.createElement("div");
+          anchor.style.position = "sticky";
+          anchor.style.left = "0";
+          anchor.style.top = "0";
+          anchor.style.width = "0px";
+          anchor.style.height = "0px";
+          anchor.style.marginRight = "auto";
+          track.append(anchor);
+          anchor.append(cell);
+          track._anchor = anchor;
+          const before = el._borderOver && el._border?.parentNode === el ? el._border : null;
+          el.insertBefore(track, before);
+        } else {
+          // Where the list's cells are: in it, or in its content layer; the
+          // cells of a list in the scroll view's viewport are in that list,
+          // which keeps their z-index to itself.
+          const own = el._layer ?? el;
+          const host = cell.parentNode ?? own;
+          track._page = host !== own;
+          if (track._page) host.classList.add("nsh-sticky");
+          host.insertBefore(track, cell.parentNode === host ? cell : null);
+          track.append(cell);
+        }
         cell._track = track;
-        this.readingChanged(host);
+        this.readingChanged(track.parentNode);
         tracks.set(cellId, cell);
       }
       cell._range = range;
@@ -6332,8 +6360,23 @@ class Player {
     const track = cell._track;
     cell._track = null;
     cell._range = null;
-    if (cell.parentNode === track) track.replaceWith(cell);
-    else track.remove();
+    if (track._pinned) {
+      if (cell.parentNode === track._anchor) {
+        const layer = track._list?._layer;
+        if (layer) {
+          track.remove();
+          layer.append(cell);
+        } else {
+          track.replaceWith(cell);
+        }
+      } else {
+        track.remove();
+      }
+    } else if (cell.parentNode === track) {
+      track.replaceWith(cell);
+    } else {
+      track.remove();
+    }
     this.placeFrame(cell);
     this.readingChanged(cell.parentNode);
   }
@@ -6360,6 +6403,26 @@ class Player {
     const list = cell._track._list;
     const horizontal = !!list._horizontal;
     const [at, size] = horizontal ? [f[0], f[2]] : [f[1], f[3]];
+    if (cell._track._pinned) {
+      const track = cell._track;
+      const t = track.style;
+      const content = list._content?.[horizontal ? 0 : 1] ?? 0;
+      const rtl = horizontal && (list.dir === "rtl" || this.root?.dir === "rtl");
+      const view = list._frame?.[2] ?? list.clientWidth ?? 0;
+      const minX = rtl ? Math.min(0, view - content) : -4096;
+      t.left = horizontal ? `${minX}px` : "0px";
+      t.top = horizontal ? "0px" : "-4096px";
+      t.width = horizontal ? `${rtl ? view - minX + 4096 : content + 4096}px` : "0px";
+      t.height = horizontal ? "0px" : `${content + 4096}px`;
+      const s = cell.style;
+      s.left = `${f[0]}px`;
+      s.top = `${f[1]}px`;
+      s.right = "auto";
+      s.bottom = "auto";
+      s.width = `${f[2]}px`;
+      s.height = `${f[3]}px`;
+      return;
+    }
     // The last one's range ends past the content: it travels to its end
     // (not at all before the list's content size arrives). A page list's
     // ranges end within it, and are in the scroll view's content, where
@@ -6606,7 +6669,10 @@ class Player {
     const layer = document.createElement("div");
     layer.className = "nsh-layer";
     // Its views, and the tracks its sticky cells sit in.
-    for (const child of [...el.children]) if (child._id !== undefined || child._list) layer.append(child);
+    for (const child of [...el.children]) {
+      if (child._pinned) continue;
+      if (child._id !== undefined || child._list) layer.append(child);
+    }
     el.insertBefore(layer, el._spacer.nextSibling);
     el._layer = layer;
     el._zoom = 1;
