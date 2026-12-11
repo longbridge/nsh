@@ -42,7 +42,29 @@ const SLIDES: u32 = 5;
 const WIDTH: f32 = 300.0;
 
 #[derive(Clone, PartialEq, Props)]
+struct SlideRowProps {
+    reversed: Prop<bool>,
+    children: Prop<Children>,
+}
+
+#[component]
+fn SlideRow(props: SlideRowProps) -> impl IntoElement {
+    view()
+        .flex_none()
+        .w(px(WIDTH * SLIDES as f32))
+        .style_with(move |style| {
+            if props.reversed.get() {
+                style.flex_row_reverse()
+            } else {
+                style.flex_row()
+            }
+        })
+        .child(props.children)
+}
+
+#[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
+    reversed_row: bool,
     /// The app passes `index` (else the carousel keeps its own).
     controlled: bool,
     /// The app keeps its `index` whatever the user asks.
@@ -72,6 +94,9 @@ struct HarnessProps {
 /// counts the changes and keeps its index.
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
+    let mirrored = signal(false);
+    let reversed = signal(false);
+    let target = element_ref();
     let index = signal(props.start);
     let changes = signal(0u32);
     let events = signal(Vec::<&'static str>::new());
@@ -82,6 +107,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let vertical = props.vertical;
     let (refusing, field) = (props.refusing, props.field);
     let carousel = carousel()
+        .element_ref(&target)
+        .style_with(move |style| {
+            if mirrored.get() {
+                style.direction(LayoutDirection::Rtl)
+            } else {
+                style
+            }
+        })
         .default_index(props.start)
         .looping(props.looping)
         .when(vertical, |c| c.axis(Axis::Vertical))
@@ -119,26 +152,32 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 .collect::<Vec<_>>(),
         );
     let content = carousel_content()
+        .test_id("track")
         .when(vertical, |c| c.w(px(100.0)).h(px(WIDTH)))
         .when(!vertical, |c| c.w(px(WIDTH)).h(px(100.0)))
-        .style_with(move |s| if padded.get() { s.pl(px(20.0)) } else { s })
-        .child(each(
-            move || slides.get(),
-            |n| *n,
-            move |n, _| {
-                let n = n.get_untracked();
-                let item = carousel_item().accessibility_label(format!("{n} of {SLIDES}"));
-                let item = if vertical {
-                    item.w(px(100.0)).h(px(length))
-                } else {
-                    item.w(px(length)).h(px(100.0))
-                };
-                item.child(text(format!("Slide {n}")))
-                    .when(field && n == 1, |i| {
-                        i.child(view().on_press(|| {}).child(text("Open")))
-                    })
-            },
-        ));
+        .style_with(move |s| if padded.get() { s.pl(px(20.0)) } else { s });
+    let items = each(
+        move || slides.get(),
+        |n| *n,
+        move |n, _| {
+            let n = n.get_untracked();
+            let item = carousel_item().accessibility_label(format!("{n} of {SLIDES}"));
+            let item = if vertical {
+                item.w(px(100.0)).h(px(length))
+            } else {
+                item.w(px(length)).h(px(100.0))
+            };
+            item.child(text(format!("Slide {n}")))
+                .when(field && n == 1, |i| {
+                    i.child(view().on_press(|| {}).child(text("Open")))
+                })
+        },
+    );
+    let content = if props.reversed_row {
+        content.child(slide_row().reversed(move || reversed.get()).child(items))
+    } else {
+        content.child(items)
+    };
     view()
         .child(view().on_press(|| {}).child(text("Before")))
         .child(
@@ -182,6 +221,21 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("index:{}", index.get())))
         .child(text(move || format!("changes:{}", changes.get())))
         .child(text(move || format!("events:{}", events.get().join(","))))
+        .child(
+            view()
+                .on_press(move || mirrored.set(true))
+                .child(text("Mirror")),
+        )
+        .child(
+            view()
+                .on_press(move || reversed.set(true))
+                .child(text("Reverse")),
+        )
+        .child(
+            view()
+                .on_press(move || target.focus())
+                .child(text("Focus carousel")),
+        )
 }
 
 /// The items of each step's batches.
@@ -348,6 +402,85 @@ fn looping() -> HarnessProps {
         looping: true,
         ..HarnessProps::default()
     }
+}
+
+#[test]
+fn a_reversed_track_keeps_slide_identity_and_directs_the_arrow_keys() {
+    for controlled in [false, true] {
+        for reverse in ["Mirror", "Reverse"] {
+            let mut app = start(
+                HarnessProps {
+                    controlled,
+                    reversed_row: reverse == "Reverse",
+                    ..HarnessProps::default()
+                },
+                true,
+            );
+            let centered = |app: &App, index: u32| {
+                let bounds =
+                    |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+                assert_eq!(
+                    bounds(&format!("label:{} of {SLIDES}", index + 1))
+                        .center()
+                        .x,
+                    bounds("id:track").center().x,
+                    "{reverse}, controlled={controlled}, index={index}"
+                );
+                assert!(
+                    app.screen()
+                        .selected(&format!("role:button[Go to {}]", index + 1))
+                        .unwrap()
+                );
+            };
+            app.run_for(Duration::from_millis(50)).unwrap();
+            app.press_button("Go to 4");
+            app.wait_for("text:index:3").unwrap();
+            centered(&app, 3);
+            app.press(&format!("text:{reverse}")).unwrap();
+            app.run_for(Duration::from_millis(50)).unwrap();
+            centered(&app, 3);
+            let slide_x = |index| {
+                app.screen()
+                    .layout(&format!("label:{index} of {SLIDES}"))
+                    .unwrap()
+                    .unwrap()
+                    .bounds
+                    .left()
+            };
+            assert!(
+                slide_x(1) > slide_x(5),
+                "{reverse} must reverse the physical slide order"
+            );
+            app.wait_for("text:changes:1").unwrap();
+            app.press("text:Focus carousel").unwrap();
+            for (key, index) in [("right", 2), ("left", 3)] {
+                app.press_key(key).unwrap();
+                app.wait_for(&format!("text:index:{index}")).unwrap();
+                centered(&app, index);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_looping_rtl_track_crosses_each_seam_then_recenters() {
+    let mut app = start_in(
+        HarnessProps {
+            start: 4,
+            ..looping()
+        },
+        false,
+        true,
+    );
+    let forward = app.press_button("Next");
+    app.wait_for("text:index:0").unwrap();
+    assert_eq!(scrolls(&forward), [(1200.0, true)]);
+    assert_eq!(scrolls(&app.after_wrap()), [(2700.0, false)]);
+    let backward = app.press_button("Previous");
+    app.wait_for("text:index:4").unwrap();
+    assert_eq!(scrolls(&backward), [(3000.0, true)]);
+    assert_eq!(scrolls(&app.after_wrap()), [(1500.0, false)]);
+    app.wait_for("text:changes:2").unwrap();
 }
 
 #[test]

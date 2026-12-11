@@ -79,6 +79,15 @@ good, whatever the version number says. Between releases, and before the first c
    the entry as the checks report the break: `[<module>] <path>`, `<file>: <Name>`, `<file>: <Name>.<member>` or
    `tailwind <class>`), and the release notes say why. It is the only list of removals there will ever be.
 
+### Carousel slide indices on reversed tracks
+
+From v0.4.0 through v0.9.0, `Carousel.index` and `onChange` counted physical stops.
+Changing the track direction could select a different slide at the same index. Arrow keys
+also used the surface direction when the track was reversed locally. A single index could
+therefore identify different slides within one interaction. Both now count slides in
+view-tree order in either direction. Apps that supplied `rtl ? count - 1 - index : index`
+to compensate should pass `index` directly and use the index from `onChange` directly.
+
 ## How it is enforced
 
 What is frozen lives in a repository of its own, [`longbridge/nsh-compat`](https://github.com/longbridge/nsh-compat),
