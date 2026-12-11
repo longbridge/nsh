@@ -2987,12 +2987,15 @@ impl Screen {
             // Header items are in the bar the platform draws over a
             // screen's content (a large title's header included), wherever
             // they are among its children: they are on top.
+            // A list's sticky cells draw over its other cells.
             let placed = |c: &NodeId| self.kind(*c) == Some(ViewKind::HeaderItem);
+            let pinned = |c: &NodeId| !placed(c) && self.is_sticky(*c);
             let order = children
                 .iter()
                 .rev()
                 .filter(|c| placed(c))
-                .chain(children.iter().rev().filter(|c| !placed(c)));
+                .chain(children.iter().rev().filter(|c| pinned(c)))
+                .chain(children.iter().rev().filter(|c| !placed(c) && !pinned(c)));
             for &child in order {
                 // A span has its text's bounds here, not its characters':
                 // the pointer reaches the text, or the last span would
@@ -3307,6 +3310,17 @@ impl Screen {
             }),
             0,
         )
+    }
+
+    /// Whether `id` is a sticky cell of the scroll view it is in: the
+    /// platforms draw those over the other cells.
+    fn is_sticky(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(&id)
+            .and_then(|v| v.parent)
+            .and_then(|p| self.nodes.get(&p))
+            .and_then(|p| p.scroll.as_ref())
+            .is_some_and(|s| s.sticky.iter().any(|c| c.cell == id))
     }
 
     /// The sticky shifts `id` gets from the scroll views around it.

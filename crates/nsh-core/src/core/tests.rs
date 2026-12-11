@@ -29784,6 +29784,27 @@ fn reveal_keeps_still_within_content_insets() {
     assert_eq!(scrolls_of_scroll_view(&mut c), vec![800.0]);
 }
 
+/// A zoomed scroll view scrolls over its zoomed content: `reveal` of a view
+/// near the content's end goes as far as the platform scrolls, not as far
+/// as the content would at scale 1.
+#[test]
+fn reveal_scrolls_a_zoomed_view_over_its_zoomed_content() {
+    let mut c = scroll_around_view(900.0, 60.0);
+    c.set_zoom(2, 2.0);
+    c.apply(Op::Command {
+        id: 6,
+        command: Command::Reveal(crate::RevealOptions {
+            vertical: crate::ScrollAlignment::Start,
+            animated: false,
+            ..Default::default()
+        }),
+    })
+    .unwrap();
+    // The view starts at 1840 zoomed; the content ends at 2000, 1700 above
+    // the viewport's 300.
+    assert_eq!(scrolls_of_scroll_view(&mut c), vec![1700.0]);
+}
+
 /// `desktop={{ windowDrag }}` reaches the platform in the view's props, and
 /// clearing it sends them again.
 #[test]
