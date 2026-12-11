@@ -2618,15 +2618,6 @@ pub struct ContextMenuProps {
 /// set true: below the trigger).
 #[component]
 pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> impl IntoElement {
-    // Without a trigger nothing opens the menu and nothing is shown: the
-    // content it is about passed as children (the menu's items) is a
-    // common slip that type checks.
-    if props.trigger.with_untracked(Option::is_none) {
-        log::warn!(
-            target: "js",
-            "`ContextMenu` has no `trigger`: nothing is shown; the content the menu is about goes in `trigger`, its children are the menu's items"
-        );
-    }
     let open = OpenState::new(props.open, Prop::from(false));
     let items = props.items;
     // The system's menu: iOS and Android with items. Elsewhere there is
@@ -2666,6 +2657,21 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // asking for its row's menu) rather than by the trigger: below the
     // trigger with the first enabled item focused, as from the keyboard.
     let shown = stored(false);
+    // Without a trigger nothing opens the menu and nothing is shown: the
+    // content it is about passed as children (the menu's items) is a
+    // common slip that type checks. A slot is `Some` only once what fills
+    // it has nodes, and a trigger made by a closure (`dynamic`, a slot
+    // passed on with `place`) gets them after this view is made, in the
+    // same update: so the check waits for the update's views. `shown` is
+    // the menu's own, gone if the menu was taken down meanwhile.
+    nsh_core::element::after_render(move || {
+        if shown.try_with(|_| ()).is_some() && props.trigger.with_untracked(Option::is_none) {
+            log::warn!(
+                target: "js",
+                "`ContextMenu` has no `trigger`: nothing is shown; the content the menu is about goes in `trigger`, its children are the menu's items"
+            );
+        }
+    });
     effect(move || {
         let now = open.get();
         let before = shown.replace(now);
