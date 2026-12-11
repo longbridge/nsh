@@ -104,6 +104,8 @@ fn paint(
     colors: &DrawingColors,
     base: CGAffineTransform,
 ) {
+    // Shadow images a drawing stopped using go, shadows drawn here or not.
+    nsh_platform_apple::canvas_shadow::sweep();
     let mut replay = Replay {
         c: cx,
         base,

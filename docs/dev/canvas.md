@@ -181,7 +181,9 @@ and the image is stretched back with the band's middle row, or column, repeated 
 nine slices for a rectangle, from an image of its corners. Drawing the slices each frame costs about twice one image
 (Core Graphics scales the stretched slice), so each length is put together once into an image of its own (512 images,
 8 M pixels, evicted as the blurred ones), and drawn as one image while it stays; past those limits the slices are
-drawn. Notes of many lengths thus blur once per phase and color, and draw as one image each frame. Android's canvas
+drawn. Images of either kind not drawn for a second go: canvas replays sweep every thread's cache at most every
+250 ms, with shadows or without, so a glow turned off gives its memory back; memory pressure and the app going out of
+sight (`trim_on_memory_pressure`, `trim_background_caches`) empty them. Notes of many lengths thus blur once per phase and color, and draw as one image each frame. Android's canvas
 (`CanvasShadows.java`) keys and slices shadows the same way, without counting the start's rounding. Strokes, text, images, gradients, other composites,
 paths of more than 256 elements and shadows larger than 1024 px a side once shortened keep Core Graphics' own blur.
 

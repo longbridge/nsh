@@ -39,15 +39,24 @@
 //! one is drawn as nine slices of an image of its corners. Android's canvas
 //! (`CanvasShadows.java`) keys and slices its shadows the same way.
 //!
+//! A banded shape's image is put together once at each length drawn
+//! ([`Exact`]): one image a frame costs half what its slices do. Images
+//! not drawn for [`IDLE`] go, swept as canvases draw ([`sweep`]) with
+//! shadows or without, and [`trim`] empties every thread's cache under
+//! memory pressure and in the background.
+//!
 //! When a drawing repeats more shapes than the cache holds, a miss does
 //! not push out an image drawn within [`IN_USE`]: that shape blurs as
 //! before, so the images kept keep hitting instead of every shape paying
 //! for the blur and for an image that is gone before it is drawn again.
 
 use std::{
-    cell::RefCell,
     ffi::c_void,
     ptr::NonNull,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -77,6 +86,11 @@ const MAX_SIDE: f64 = 1024.0;
 const WHOLE_PIXEL_BLUR: f64 = 24.0;
 /// An image drawn this recently is in use and is not evicted for another.
 const IN_USE: Duration = Duration::from_millis(250);
+/// An image not drawn for this long goes: a canvas that stopped drawing
+/// shadows (its glow turned off, its view gone) gives their memory back.
+const IDLE: Duration = Duration::from_secs(1);
+/// How often [`sweep`] looks for idle images.
+const SWEEP_EVERY: Duration = Duration::from_millis(250);
 /// Path coordinates are compared in these fractions of a pixel.
 const UNIT: f64 = 64.0;
 
@@ -149,8 +163,85 @@ struct Scratch {
     key: Vec<i32>,
 }
 
+/// Every thread's cache, for [`sweep`] and [`trim`] to reach the caches
+/// of threads that stopped drawing shadows (Core Animation's drawing
+/// threads among them).
+static CACHES: Mutex<Vec<Weak<Mutex<Cache>>>> = Mutex::new(Vec::new());
+
+/// The thread's cache, registered in [`CACHES`]. It is the thread's own:
+/// other threads only lock it to sweep or trim it.
+fn registered() -> Arc<Mutex<Cache>> {
+    let cache = Arc::<Mutex<Cache>>::default();
+    let mut caches = lock(&CACHES);
+    caches.retain(|c| c.strong_count() > 0);
+    caches.push(Arc::downgrade(&cache));
+    cache
+}
+
+/// `mutex` locked. A panic while it was held (in Core Graphics) leaves the
+/// data usable: a cache is cleared by [`with_cache`].
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        mutex.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
+/// Runs `f` with this thread's cache, emptied if a draw panicked into it.
+fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+    CACHE.with(|cache| {
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                cache.clear_poison();
+                let mut guard = poisoned.into_inner();
+                *guard = Cache::default();
+                guard
+            }
+        };
+        f(&mut guard)
+    })
+}
+
+/// Drops the images of every thread's cache not drawn for [`IDLE`], at most
+/// every [`SWEEP_EVERY`]: canvases call it as they draw, shadows or not, so
+/// images a drawing stopped using go about a second later. Cheap when it
+/// is not yet time (a clock read and an atomic load).
+pub fn sweep() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    let now = Instant::now();
+    let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
+    let last = SWEPT.load(Ordering::Relaxed);
+    if ms < last + SWEEP_EVERY.as_millis() as u64
+        || SWEPT
+            .compare_exchange(last, ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    for cache in live_caches() {
+        // A cache in use is its thread's to sweep next time.
+        if let Ok(mut cache) = cache.try_lock() {
+            cache.expire(now);
+        }
+    }
+}
+
+/// Empties every thread's cache: under memory pressure, or with the app's
+/// views out of sight.
+pub fn trim() {
+    for cache in live_caches() {
+        *lock(&cache) = Cache::default();
+    }
+}
+
+fn live_caches() -> Vec<Arc<Mutex<Cache>>> {
+    lock(&CACHES).iter().filter_map(Weak::upgrade).collect()
+}
+
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::default();
+    static CACHE: Arc<Mutex<Cache>> = registered();
     static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Whether bands are shortened and shortened images put together at
     /// their lengths: both but in benchmarks.
@@ -162,14 +253,14 @@ thread_local! {
 #[cfg(test)]
 fn set_strategy(bands: bool, exact: bool) {
     STRATEGY.set((bands, exact));
-    CACHE.with_borrow_mut(|c| *c = Cache::default());
+    with_cache(|c| *c = Cache::default());
 }
 
 /// Turns the cache on or off on this thread (off: every shadow blurs as
 /// Core Graphics does), for comparisons; clears it either way.
 pub fn set_enabled(enabled: bool) {
     ENABLED.set(enabled);
-    CACHE.with_borrow_mut(|c| *c = Cache::default());
+    with_cache(|c| *c = Cache::default());
 }
 
 /// The shadow a fill of `path` (in the context's current user space)
@@ -213,7 +304,8 @@ pub fn fill_shadow(
     if !blur.is_finite() || !offset.width.is_finite() || !offset.height.is_finite() {
         return false;
     }
-    CACHE.with_borrow_mut(|cache| {
+    sweep();
+    with_cache(|cache| {
         let Some(shape) = Shape::new(&mut cache.scratch, path, to_pixels, offset, blur) else {
             return false;
         };
@@ -790,6 +882,29 @@ fn shorten(start: i32, end: i32, min_len: i32, error: i32, steps: i32) -> Option
     })
 }
 
+impl Cache {
+    /// Drops the images not drawn since [`IDLE`] before `now`.
+    fn expire(&mut self, now: Instant) {
+        let idle = |at: Instant| now.saturating_duration_since(at) >= IDLE;
+        let pixels = &mut self.pixels;
+        self.entries.retain(|e| {
+            let keep = !idle(e.used_at);
+            if !keep {
+                *pixels -= e.pixels;
+            }
+            keep
+        });
+        let pixels = &mut self.exact_pixels;
+        self.exact.retain(|x| {
+            let keep = !idle(x.used_at);
+            if !keep {
+                *pixels -= x.pixels;
+            }
+            keep
+        });
+    }
+}
+
 /// What the eviction policy reads of a cached image.
 trait Aged {
     fn pixels(&self) -> usize;
@@ -1305,7 +1420,7 @@ mod tests {
                     })
                     .collect();
                 times.sort_by(f64::total_cmp);
-                let (count, pixels) = CACHE.with_borrow(|c| (c.exact.len(), c.exact_pixels));
+                let (count, pixels) = with_cache(|c| (c.exact.len(), c.exact_pixels));
                 eprintln!(
                     "n {n:3} {label:34} {:8.0} us (p10 {:.0}, p90 {:.0}; {count} exact, {pixels} px)",
                     times[frames / 2],
@@ -1366,15 +1481,151 @@ mod tests {
             });
             set_enabled(true);
             set_strategy(false, false);
-            run("(a) exact shapes (main)", 120, &cached);
+            run("(a) exact shapes (main)", 600, &cached);
             set_strategy(true, false);
             run("(b) bands, 3 slices", 120, &cached);
             set_strategy(true, true);
-            run("(d) bands, exact-length images", 120, &cached);
+            run("(d) bands, exact-length images", 600, &cached);
+            set_strategy(false, false);
+            run("(a) exact shapes, again", 600, &cached);
+            set_strategy(true, true);
+            run("(d) exact-length images, again", 600, &cached);
+            // The glow turned off: frames without shadows sweep the images.
+            let off = Instant::now();
+            let mut f = 0;
+            while with_cache(|c| c.pixels + c.exact_pixels) > 0 && off.elapsed() < 3 * IDLE {
+                frame(f, &|_, _, _, _, _| {});
+                sweep();
+                f += 1;
+            }
+            eprintln!(
+                "n {n:3} images gone {:.2} s after the glow",
+                off.elapsed().as_secs_f64()
+            );
             set_enabled(false);
             run("Core Graphics blur", 20, &cached);
             set_enabled(true);
         }
+    }
+
+    #[test]
+    fn idle_images_go() {
+        let _counting = lock(&COUNTING);
+        set_enabled(true);
+        let note = round_rect(60.0, 50.0, 60.0, 300.0, 8.0);
+        render(&note, 10.0, CGSize::new(0.0, 0.0), true);
+        let count = || with_cache(|c| (c.entries.len(), c.exact.len(), c.pixels, c.exact_pixels));
+        assert_eq!(count().0, 1);
+        assert_eq!(count().1, 1);
+        // Drawn within IDLE: kept.
+        with_cache(|c| c.expire(Instant::now()));
+        assert_eq!(count().1, 1);
+        with_cache(|c| c.expire(Instant::now() + IDLE));
+        assert_eq!(count(), (0, 0, 0, 0));
+        // Another thread's cache, as this one's, is reached by trim.
+        render(&note, 10.0, CGSize::new(0.0, 0.0), true);
+        let (drawn, drawn_rx) = std::sync::mpsc::channel();
+        let (trimmed, trimmed_rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            render(
+                &round_rect(60.0, 50.0, 60.0, 200.0, 8.0),
+                10.0,
+                CGSize::new(0.0, 0.0),
+                true,
+            );
+            drawn.send(with_cache(|c| c.entries.len())).unwrap();
+            trimmed_rx.recv().unwrap();
+            with_cache(|c| c.entries.len())
+        });
+        assert_eq!(drawn_rx.recv().unwrap(), 1);
+        trim();
+        trimmed.send(()).unwrap();
+        assert_eq!(other.join().unwrap(), 0);
+        assert_eq!(count(), (0, 0, 0, 0));
+    }
+
+    /// What a cached shadow costs apart from copying its pixels: notes drawn
+    /// into a context clipped to one pixel, µs a note.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn hit_cost() {
+        let cx = bitmap_context(5120, 3000).unwrap();
+        let c = Some(&*cx);
+        CGContext::translate_ctm(c, 0.0, 3000.0);
+        CGContext::scale_ctm(c, 2.0, -2.0);
+        let base = CGContext::ctm(c);
+        CGContext::clip_to_rect(c, CGRect::new(CGPoint::ZERO, CGSize::new(0.5, 0.5)));
+        let color = CGColor::new_srgb(0.3, 0.6, 1.0, 1.0);
+        let paths: Vec<_> = (0..40)
+            .map(|i| {
+                round_rect(
+                    1.0 + 49.0 * (i % 52) as f64,
+                    100.3,
+                    22.5,
+                    30.0 + (i * 37 % 171) as f64,
+                    4.0,
+                )
+            })
+            .collect();
+        for (label, bands, exact) in [
+            ("exact shapes", false, false),
+            ("bands, exact lengths", true, true),
+            ("bands, slices", true, false),
+        ] {
+            set_strategy(bands, exact);
+            let run = |rounds: usize| {
+                let start = Instant::now();
+                for _ in 0..rounds {
+                    for p in &paths {
+                        fill_shadow(
+                            &cx,
+                            p,
+                            base,
+                            false,
+                            0x4f9dffff,
+                            &color,
+                            255,
+                            32.0,
+                            CGSize::new(0.0, 0.0),
+                        );
+                    }
+                }
+                start.elapsed().as_secs_f64() * 1e6 / (rounds * paths.len()) as f64
+            };
+            run(3);
+            eprintln!("{label:24} {:.2} us a note", run(2000));
+        }
+        // A note entering: a length not drawn before (the blur, or the
+        // image put together from the slices).
+        let entering = |f: &dyn Fn(&CGPath)| {
+            let start = Instant::now();
+            for i in 0..100 {
+                f(&round_rect(
+                    1.0,
+                    100.0,
+                    22.5,
+                    30.0 + i as f64 * 0.5 + 0.25,
+                    4.0,
+                ));
+            }
+            start.elapsed().as_secs_f64() * 1e6 / 100.0
+        };
+        set_strategy(true, true);
+        let ours = entering(&|p| {
+            fill_shadow(
+                &cx,
+                p,
+                base,
+                false,
+                0x4f9dffff,
+                &color,
+                255,
+                32.0,
+                CGSize::new(0.0, 0.0),
+            );
+        });
+        eprintln!("a note entering {ours:.0} us");
+        set_strategy(true, true);
     }
 
     /// What keying a shape costs (`Shape::new`: its walk, bands and key).
@@ -1674,8 +1925,13 @@ mod tests {
         }
     }
 
+    /// Held by tests that count cached images, which [`trim`] in another
+    /// test would empty.
+    static COUNTING: Mutex<()> = Mutex::new(());
+
     #[test]
     fn notes_of_other_lengths_draw_one_image() {
+        let _counting = lock(&COUNTING);
         set_enabled(true);
         for h in [150.0, 233.0, 401.0, 612.0] {
             render(
@@ -1685,6 +1941,6 @@ mod tests {
                 true,
             );
         }
-        CACHE.with_borrow(|c| assert_eq!(c.entries.len(), 1));
+        with_cache(|c| assert_eq!(c.entries.len(), 1));
     }
 }
