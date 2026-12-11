@@ -1120,3 +1120,20 @@ fn bench_first_web_global() {
 
 #[path = "standard/mod.rs"]
 mod standard;
+
+#[test]
+fn url_search_params_pairs_must_be_objects() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        for (const init of [["ab"], [1], [["a", "b"], "cd"], [["a", "b", "c"]]]) {
+            try { new URLSearchParams(init); log.push("no throw"); } catch (e) { log.push(e instanceof TypeError); }
+        }
+        log.push(new URLSearchParams([["a", "b"], new Set(["c", "d"])]).toString());
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(out, r#"[true,true,true,true,"a=b&c=d"]"#);
+}
