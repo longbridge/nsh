@@ -516,8 +516,9 @@ pub(crate) struct ComponentEl {
     pub(crate) on_event: Vec<Listener<dyn Any>>,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
-    /// what registers it (a web runtime's side module).
-    pub(crate) by_name: Option<std::any::TypeId>,
+    /// what registers it (a web runtime's side module). Its type
+    /// (`component_type_id`).
+    pub(crate) by_name: Option<fn() -> std::any::TypeId>,
 }
 
 impl Clone for ComponentEl {
@@ -3417,7 +3418,7 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
-            by_name: Some(std::any::TypeId::of::<C>()),
+            by_name: Some(super::component::component_type_id::<C>),
         });
         Self {
             node,

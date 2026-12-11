@@ -56,7 +56,8 @@ const MAIN: Owner = 1 << 127;
 /// `__nsh_f<i>`), as wasm-bindgen removes the linker's
 /// (`__indirect_function_table`).
 pub(crate) const TABLE: &str = "__nsh_table";
-/// Lazy gates past this many are kept in the main module.
+/// Lazy gates past this many are kept in the main module: the smallest
+/// ([`fit_lazy`]).
 const MAX_LAZY: usize = 127;
 /// The fewest bytes of code and data a module of what several gates share
 /// has: less goes to the main module (a request of its own, with a copy of
@@ -98,21 +99,26 @@ pub(crate) fn split(
             );
         }
     }
-    let mut kept_main: Vec<&str> = Vec::new();
-    let mut lazy: Vec<&str> = Vec::new();
-    for gate in lazy_gates {
-        if lazy.len() < MAX_LAZY {
-            lazy.push(gate);
-        } else {
-            roots.push(export(gate)?);
-            kept_main.push(gate);
-        }
-    }
-    let gates: Vec<u32> = lazy.iter().map(|g| export(g)).collect::<Result<_, _>>()?;
     let body_relocs = module.body_relocs()?;
     if bindgen {
         roots.extend(module.bindgen_callers(&body_relocs)?);
     }
+    let candidates: Vec<u32> = lazy_gates
+        .iter()
+        .map(|g| export(g))
+        .collect::<Result<_, _>>()?;
+    let fits = fit_lazy(&module, &roots, &candidates)?;
+    let mut kept_main: Vec<&str> = Vec::new();
+    let mut lazy: Vec<&str> = Vec::new();
+    for ((gate, func), fits) in lazy_gates.iter().zip(&candidates).zip(fits) {
+        if fits {
+            lazy.push(gate);
+        } else {
+            roots.push(*func);
+            kept_main.push(gate);
+        }
+    }
+    let gates: Vec<u32> = lazy.iter().map(|g| export(g)).collect::<Result<_, _>>()?;
 
     // Who reaches what: the main module first, then each gate. What a set
     // of several gates shares that is too small to be worth a request of
@@ -1188,6 +1194,34 @@ impl Plan {
     }
 }
 
+/// Which of `gates` (functions of `module`) stay lazy: all of them up to
+/// [`MAX_LAZY`]; past it, the [`MAX_LAZY`] with the most code beyond what
+/// `roots` (the main module's) reach, so the gates the main module takes
+/// in are the smallest, never a large part only because of where its gate
+/// is in the order.
+fn fit_lazy(module: &Module<'_>, roots: &[u32], gates: &[u32]) -> anyhow::Result<Vec<bool>> {
+    if gates.len() <= MAX_LAZY {
+        return Ok(vec![true; gates.len()]);
+    }
+    let main = module.mark_from(roots.to_vec(), Vec::new())?;
+    let mut sizes = Vec::with_capacity(gates.len());
+    for &gate in gates {
+        let live = module.mark_from(vec![gate], Vec::new())?;
+        let size: usize = (module.imported_funcs as usize..module.func_count())
+            .filter(|&func| live.funcs[func] && !main.funcs[func])
+            .map(|func| module.bodies[func - module.imported_funcs as usize].len())
+            .sum();
+        sizes.push(size);
+    }
+    let mut order: Vec<usize> = (0..gates.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+    let mut fits = vec![false; gates.len()];
+    for &k in &order[..MAX_LAZY] {
+        fits[k] = true;
+    }
+    Ok(fits)
+}
+
 /// Who has each function and each byte: the main module what `main`
 /// reaches, the set of gates of `marks` that reach it otherwise.
 fn owners(
@@ -1222,6 +1256,117 @@ fn owners(
 
 #[cfg(test)]
 mod tests {
+    /// A runtime as wasm-ld writes it with `--emit-relocs`, assembled by
+    /// hand: function `k` is gate `g<k>`, which calls itself, then runs
+    /// `sizes[k]` `nop`s.
+    fn gates_module(sizes: &[usize]) -> Vec<u8> {
+        use super::{put_uleb, put_uleb5};
+        fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+            out.push(id);
+            put_uleb(out, contents.len() as u64);
+            out.extend_from_slice(contents);
+        }
+        fn name(out: &mut Vec<u8>, name: &str) {
+            put_uleb(out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+        }
+        let count = sizes.len() as u64;
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+        let mut funcs = Vec::new();
+        put_uleb(&mut funcs, count);
+        funcs.extend(std::iter::repeat_n(0, sizes.len()));
+        section(&mut wasm, 3, &funcs);
+        section(&mut wasm, 4, &[1, 0x70, 0, 1]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        let mut exports = Vec::new();
+        put_uleb(&mut exports, count + 1);
+        for k in 0..sizes.len() {
+            name(&mut exports, &format!("g{k}"));
+            exports.push(0);
+            put_uleb(&mut exports, k as u64);
+        }
+        name(&mut exports, "memory");
+        exports.extend_from_slice(&[2, 0]);
+        section(&mut wasm, 7, &exports);
+        let mut code = Vec::new();
+        let mut calls = Vec::new();
+        put_uleb(&mut code, count);
+        for (k, &size) in sizes.iter().enumerate() {
+            let mut body = vec![0, 0x10, 0, 0, 0, 0, 0];
+            put_uleb5(&mut body[2..], k as u32);
+            body.extend(std::iter::repeat_n(0x01, size));
+            body.push(0x0b);
+            put_uleb(&mut code, body.len() as u64);
+            calls.push(code.len() + 2);
+            code.extend_from_slice(&body);
+        }
+        section(&mut wasm, 10, &code);
+
+        let mut linking = Vec::new();
+        name(&mut linking, "linking");
+        linking.push(2);
+        let mut symbols = Vec::new();
+        put_uleb(&mut symbols, count);
+        for k in 0..sizes.len() {
+            symbols.extend_from_slice(&[0, 0]);
+            put_uleb(&mut symbols, k as u64);
+            name(&mut symbols, &format!("g{k}"));
+        }
+        linking.push(8);
+        put_uleb(&mut linking, symbols.len() as u64);
+        linking.extend_from_slice(&symbols);
+        section(&mut wasm, 0, &linking);
+        let mut reloc = Vec::new();
+        name(&mut reloc, "reloc.CODE");
+        reloc.push(5);
+        put_uleb(&mut reloc, count);
+        for (k, at) in calls.into_iter().enumerate() {
+            reloc.push(0);
+            put_uleb(&mut reloc, at as u64);
+            put_uleb(&mut reloc, k as u64);
+        }
+        section(&mut wasm, 0, &reloc);
+        wasm
+    }
+
+    #[test]
+    fn past_max_lazy_the_smallest_gates_join_the_main_module() {
+        // One gate more than fits, the smallest in the middle, the largest
+        // last: the last is not linked in because of where it is.
+        let mut sizes: Vec<usize> = (0..=super::MAX_LAZY).map(|k| 100 + k).collect();
+        sizes[5] = 1;
+        let wasm = gates_module(&sizes);
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+        let module = super::Module::parse(&wasm).unwrap();
+        let gates: Vec<u32> = (0..sizes.len() as u32).collect();
+        let fits = super::fit_lazy(&module, &[], &gates).unwrap();
+        assert_eq!(fits.iter().filter(|f| !**f).count(), 1);
+        assert!(!fits[5]);
+        // Up to the limit, every gate stays lazy.
+        assert!(
+            super::fit_lazy(&module, &[], &gates[1..])
+                .unwrap()
+                .iter()
+                .all(|f| *f)
+        );
+
+        let names: Vec<String> = (0..sizes.len()).map(|k| format!("g{k}")).collect();
+        let lazy: Vec<&str> = names.iter().map(String::as_str).collect();
+        let split = super::split(&wasm, &["memory"], &lazy, false).unwrap();
+        assert_eq!(split.sides.len(), super::MAX_LAZY);
+        assert!(
+            split
+                .sides
+                .iter()
+                .all(|side| side.gate.as_deref() != Some("g5"))
+        );
+        let main = super::super::exports(&split.main).unwrap();
+        let exported = |gate: &str| main.iter().any(|name| name == gate);
+        assert!(exported("g5"));
+        assert!(!exported(&format!("g{}", super::MAX_LAZY)));
+    }
+
     /// The main module of a stock TSX page never lays out the surface in terminal cells.
     #[test]
     #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
