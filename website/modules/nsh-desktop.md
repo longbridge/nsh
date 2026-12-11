@@ -638,9 +638,10 @@ With [`singleInstance`](#single-instance) a second launch also reports `secondIn
 ### Local files
 
 `openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
-manager (Finder, File Explorer, the desktop's file manager), and `pickSavePath(options)` shows the system's save dialog
-and resolves with the absolute path the user chose, or `null` when they cancelled. They are imported from `nsh/desktop`;
-Rust code awaits `open_path`, `reveal_path` and `pick_save_path` of `nsh_core::prelude`, which they call.
+manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
+on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
+chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
+`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
 
 ```tsx
 import { openPath, pickSavePath, revealPath } from "nsh/desktop";
@@ -660,8 +661,11 @@ if (path) {
 or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
 not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
 no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
-the file manager does, so grant `fs.read` only to folders the app means to open from. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android
-and the web.
+the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
+so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
+count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
+itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
+web.
 
 | Option of `pickSavePath` | Description |
 | --- | --- |
