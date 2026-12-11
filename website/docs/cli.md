@@ -78,7 +78,7 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>]
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]...
 ```
 
 ```sh
@@ -106,6 +106,7 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--display <N>` | The main display | The display the window opens on, centered: `1` is the primary display (the one with the menu bar), `2` the next, and so on; a number with no display opens it on the main one (`--target macos`, TSX entries). |
 | `--background` | | The app never becomes the active app, as `nsh test` runs its apps: its window shows, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
 | `--sign <IDENTITY>` | Signed ad hoc | The code signing identity the macOS host is signed with, as `nsh package --sign` takes it, such as `"Apple Development: …"`. The host's signature then stays the same from one build to the next, so the app keeps access to its keychain items when its Rust code is rebuilt ([macOS](./macos.md#signing-the-development-host)) (`--target macos`). |
+| `--extension <ENTRY>` | | An [extension package](./extensions.md)'s entry or directory to run on top of the app, as an installed one runs. It is built and served with the app; a change to it reloads the app. Repeatable. The app declares the API it offers (`nsh.json` `"extensions"`). TSX entries. |
 
 With `--target android`, the device `--device` or `ANDROID_SERIAL` names is used, else the first one `adb devices` lists (`nsh` names it when several are connected); the dev server's port is forwarded to it with `adb reverse`. See [Getting started](./getting-started.md#run-it) and [Dev server and debugging](./dev-server-and-debugging.md).
 
@@ -386,7 +387,8 @@ nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--
 
 Writes `latest.json` (and `latest.json.sig` with `--key`) for the archives `nsh package` made on each platform and,
 with `--package`, a signed package of the app's code (`nsh publish`'s), which it checks against the app's id and
-`updater.packages.roots` first: see [OTA Updates](/docs/ota-updates). A release may have only a package.
+`updater.packages.roots` first: see [OTA Updates](/docs/ota-updates). A release may have only a package. An
+[extension package](./extensions.md#update-it) is described the same way, in the extension's directory.
 `--notes <TAG>=<FILE>` adds the notes in another language (a BCP 47 tag), written beside the manifest as
 `notes.<TAG>.md`; it needs an untagged `--notes` too.
 `--previous <ARCHIVE>` takes the previous release's archive of a platform and writes a patch from it beside the
@@ -416,9 +418,13 @@ Certifies a release key with a root key for some app ids and a time window; pack
 ```sh
 nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--app-version <V>] [--build <N>]
             [--source-map package|file|none] [--strip-debug] [--min-runtime <VERSION>]
+            [--extension [--host <APP_ID>] [--api <MAJOR.MINOR>] [--app <DIR>]]
 ```
 
 Builds the app in release mode and signs it into a package. Metadata comes from `nsh.json`, overridden by the flags.
+
+With `--extension`, it builds an [extension package](./extensions.md) of a host app instead: the entry's default
+export is the `activate` the host app calls with its API.
 
 Given a package (`ENTRY` is a `.nshpkg` file), it signs that package again with this key, as a platform does that signs
 the packages of its apps with one key of its own. The package's files and header stay as they are; its certificate,
@@ -436,6 +442,10 @@ may name the package read, and only `--key`, `--cert` and `-o` apply.
 | `--source-map <WHERE>` | Where the source map goes: `package` (default), `file` (`<package>.map` next to the package) or `none` ([Signed packages](./signed-packages.md#errors-from-published-packages)). |
 | `--strip-debug` | Leave the line and column tables out of the bytecode: smaller, but error stacks have no positions. |
 | `--min-runtime <VERSION>` | The lowest runtime that runs the package, e.g. `0.2.0`; older runtimes refuse it. Default: this CLI's version ([Signed packages](./signed-packages.md#which-runtimes-run-a-package)). |
+| `--extension` | Build an extension package ([Extension packages](./extensions.md#publish)). |
+| `--host <APP_ID>` | With `--extension`: the host app's id. Default: `--app`'s. |
+| `--api <MAJOR.MINOR>` | With `--extension`: the host API it is built for. Default: what `--app` offers. |
+| `--app <DIR>` | With `--extension`: the host app's directory. Its Rust crates' modules stay imports of the extension. |
 
 ### nsh publish android
 
@@ -532,7 +542,7 @@ listing) is made in Partner Center; later ones go through this command.
 nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 ```
 
-Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes.
+Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes. For an extension package, it prints the host app and the API it is built for.
 
 ### nsh symbolicate
 

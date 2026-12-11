@@ -2778,9 +2778,23 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             return PopupDrawn::Failed;
         }
     };
-    match draw_popup(surface, &gfx, &target, hwnd, view, (scale, size), inset) {
-        Ok(()) => match chain.present(None) {
-            Ok(()) => PopupDrawn::Shown,
+    match draw_popup(
+        surface,
+        &gfx,
+        &target,
+        hwnd,
+        view,
+        (scale, size),
+        inset,
+        true,
+    ) {
+        Ok(backdrops) => match chain.present(None) {
+            Ok(()) => {
+                // The system's blur under its `windows={{ backdrop }}`
+                // views, as a see-through window's ([`crate::backdrop`]).
+                base.backdrops_placed(&backdrops);
+                PopupDrawn::Shown
+            }
             Err(err) => {
                 log::warn!("present failed: {err}");
                 *swap = None;
@@ -2801,7 +2815,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
 }
 
 /// Draws `view` and its subtree into `target`, cleared to transparent, with
-/// its frame's top left at `inset` (points).
+/// its frame's top left at `inset` (points). With `backdrops` (the popup's
+/// own window, not a snapshot), returns where its `windows={{ backdrop }}`
+/// views went, for the system's blur under them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_popup(
     surface: &Rc<Surface>,
     gfx: &Gfx,
@@ -2810,7 +2827,8 @@ pub(crate) fn draw_popup(
     view: &NshView,
     (scale, size): (f32, (u32, u32)),
     inset: (f32, f32),
-) -> windows::core::Result<()> {
+    backdrops: bool,
+) -> windows::core::Result<Vec<Placement>> {
     let _frame = crate::decor::begin_frame();
     let (session, _) =
         DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
@@ -2823,15 +2841,19 @@ pub(crate) fn draw_popup(
                 size.0 as f32 / scale,
                 size.1 as f32 / scale,
             ));
+            if backdrops && crate::backdrop::supported() {
+                cx.backdrops = Some(Vec::new());
+            }
             draw_view(
                 &mut cx,
                 view,
                 Mat4::new(),
                 Mat4::new().translate(inset.0, inset.1),
             );
+            cx.backdrops.take().unwrap_or_default()
         });
     let ended = session.finish();
-    drawn.and(ended)
+    drawn.and_then(|b| ended.map(|()| b))
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the
