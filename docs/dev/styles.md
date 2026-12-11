@@ -186,7 +186,8 @@
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
-  Tab, a group's arrows and a shortcut show it, a press or a tap does not, a move the app makes (`focus()`, a calendar
+  Tab and a group's arrows show it, a press or a tap does not, a shortcut (a key held with Command, Control or Alt,
+  `Modifiers::holds_shortcut`) is not reported and leaves the last input as it was, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
   shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part

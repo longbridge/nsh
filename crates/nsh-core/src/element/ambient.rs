@@ -2333,7 +2333,10 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
 }
 
 /// What the user last gave the surface input with (TS: `inputModality()`):
-/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone
+/// nor a shortcut (held with Command, Control or Alt, as a browser's
+/// `:focus-visible` ignores them: Cmd+C after selecting with the mouse
+/// leaves `Pointer`),
 /// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
 /// down, `None` before either. It is the input `focus-visible:` follows.
 /// Reading it in a binding subscribes it, and it changes only when the
