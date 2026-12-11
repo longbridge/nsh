@@ -434,41 +434,49 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     });
                     view()
                         .absolute()
-                        .direction(LayoutDirection::Ltr)
+                        .app_class(Some("rtl:flex-row-reverse".into()))
                         .style_with(move |s| side().anchor(s, at(i)))
                         .map(|s| glide(item, s))
                         .child(
-                            view().style_with(move |s| side().window(s, at(i))).child(
-                                view()
-                                    .flex_none()
-                                    .on_layout(move |b: &Bounds<Points>| {
-                                        let h = b.size.height.0;
-                                        // Layout snaps a label's edges to
-                                        // pixels where the inset puts it,
-                                        // so a fractional text height lays
-                                        // out a pixel taller or shorter as
-                                        // the inset it feeds moves it:
-                                        // followed exactly, the two would
-                                        // chase each other without end.
-                                        let known = heights.with_untracked(|all| {
-                                            all.iter().any(|&(at, was)| {
-                                                at == i && (was - h).abs() <= LABEL_SNAP
-                                            })
-                                        });
-                                        if !known {
-                                            heights.update(|all| {
-                                                all.retain(|(at, _)| *at != i);
-                                                all.push((i, h));
+                            view()
+                                .app_class(move || {
+                                    placement
+                                        .get()
+                                        .along_x()
+                                        .then(|| "rtl:flex-row-reverse".into())
+                                })
+                                .style_with(move |s| side().window(s, at(i)))
+                                .child(
+                                    view()
+                                        .flex_none()
+                                        .on_layout(move |b: &Bounds<Points>| {
+                                            let h = b.size.height.0;
+                                            // Layout snaps a label's edges to
+                                            // pixels where the inset puts it,
+                                            // so a fractional text height lays
+                                            // out a pixel taller or shorter as
+                                            // the inset it feeds moves it:
+                                            // followed exactly, the two would
+                                            // chase each other without end.
+                                            let known = heights.with_untracked(|all| {
+                                                all.iter().any(|&(at, was)| {
+                                                    at == i && (was - h).abs() <= LABEL_SNAP
+                                                })
                                             });
-                                        }
-                                    })
-                                    .style_with(move |s| side().label(s))
-                                    .child(
-                                        text(content)
-                                            .app_class(label_class)
-                                            .inline_style(move || label_style.get().0),
-                                    ),
-                            ),
+                                            if !known {
+                                                heights.update(|all| {
+                                                    all.retain(|(at, _)| *at != i);
+                                                    all.push((i, h));
+                                                });
+                                            }
+                                        })
+                                        .style_with(move |s| side().label(s))
+                                        .child(
+                                            text(content)
+                                                .app_class(label_class)
+                                                .inline_style(move || label_style.get().0),
+                                        ),
+                                ),
                         )
                 },
             )
