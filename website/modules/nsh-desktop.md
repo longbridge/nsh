@@ -1174,8 +1174,20 @@ interface TrayModule {
 | `titlePlacement` | Which side of the icon the title shows on: `"right"` (the default) or `"left"`. macOS only; Linux's panels always draw the title right of the icon. |
 | `menu` | Its menu, made of the same items as `Menu`'s. A secondary click opens it, and so does a primary one when there is no `onClick`. |
 | `onClick` | Called when the icon is clicked with the primary button (on Windows, Enter or Space on the icon too), with `{ bounds }`: where the icon is ([below](#a-window-at-the-icon)). |
+| `onWheel` | Called when the pointer scrolls over the icon, with `{ delta }`: the notches, positive up and negative down. Windows watches the pointer while the icon is shown (the notification area forwards clicks but not `WM_MOUSEWHEEL`); macOS and Linux report nothing yet. Leave it out and nothing is watched. |
 
 Call `set` again to change it; inside an `effect` it follows the signals it reads.
+
+An app that has one value to raise and lower takes the wheel over its icon, the way the system's own volume icon does:
+
+```tsx
+Tray.set({
+  icon,
+  tooltip: `Volume ${volume()}%`,
+  onClick: () => Window.get("main")?.focus(),
+  onWheel: ({ delta }) => setVolume(clamp(volume() + Math.sign(delta) * 2, 0, 100)),
+});
+```
 
 ```tsx
 import { Tray, Window } from "nsh/desktop";

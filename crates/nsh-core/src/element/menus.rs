@@ -53,6 +53,8 @@ pub(crate) struct ViewMenus {
     pub(crate) tray: Vec<(u32, MenuHandler)>,
     /// The tray click's id and handler.
     pub(crate) tray_click: Option<(u32, TrayClickHandler)>,
+    /// The tray wheel's id and handler.
+    pub(crate) tray_wheel: Option<(u32, TrayWheelHandler)>,
     /// Counts the trays set, as `app_generation`.
     pub(crate) tray_generation: u64,
     /// The global shortcuts registered.
@@ -71,6 +73,7 @@ pub(crate) struct AppMenu {
 
 /// The tray click's handler, given the icon's frame on the screen.
 pub(crate) type TrayClickHandler = Rc<dyn Fn(Option<Bounds<Points>>)>;
+pub(crate) type TrayWheelHandler = Rc<dyn Fn(f64)>;
 
 /// A global shortcut a view registered.
 pub(crate) struct Global {
@@ -104,6 +107,14 @@ impl ViewMenus {
                     .find(|g| g.id == id)
                     .map(|g| g.on_press.clone())
             })
+    }
+
+    /// The tray wheel's handler, when `id` is its.
+    pub(crate) fn tray_wheel(&self, id: u32) -> Option<TrayWheelHandler> {
+        self.tray_wheel
+            .as_ref()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, h)| h.clone())
     }
 
     /// The tray click's handler, when `id` is its.

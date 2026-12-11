@@ -106,6 +106,7 @@ impl Drop for Item {
         if self.added.get() {
             notify(NIM_DELETE, &self.data());
         }
+        crate::wheel::detach();
         self.icon.release();
     }
 }
@@ -118,6 +119,7 @@ thread_local! {
 pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     let Some(tray) = tray else {
         ITEM.with(|item| item.borrow_mut().take());
+        crate::wheel::detach();
         crate::chrome::tray_removed(surface);
         return;
     };
@@ -159,6 +161,13 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
             item.show();
         }
     });
+    // The notification area forwards clicks, never scrolls: while the app
+    // asks for them, the pointer is watched for the icon's frame.
+    if tray.wheel != 0 {
+        crate::wheel::attach(hwnd, tray.wheel);
+    } else {
+        crate::wheel::detach();
+    }
 }
 
 /// Starts loading `source` for the icon; the app's icon at once for none.
@@ -258,6 +267,9 @@ impl Item {
             notify(message, &data)
         });
         self.added.set(added);
+        if added {
+            crate::wheel::refresh(self.hwnd);
+        }
     }
 }
 
@@ -320,7 +332,22 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
 
 /// The icon's frame in screen points, where the taskbar (or its overflow)
 /// shows it.
-fn icon_bounds(hwnd: HWND) -> Option<Bounds<Points>> {
+/// The icon's frame in screen pixels, as the shell says where it is: what
+/// the wheel hook compares its pointer against, with no DPI conversion
+/// between the two.
+pub(crate) fn icon_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: UID,
+        ..Default::default()
+    };
+    // SAFETY: a complete structure of its own size.
+    let rect = unsafe { Shell_NotifyIconGetRect(&id) }.ok()?;
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+pub(crate) fn icon_bounds(hwnd: HWND) -> Option<Bounds<Points>> {
     let id = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
         hWnd: hwnd,

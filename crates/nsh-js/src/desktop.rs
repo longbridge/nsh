@@ -74,8 +74,11 @@ pub(crate) struct Menus {
     /// The id of the tray's click among them (0: none), whose function gets
     /// the click's event.
     tray_click: Cell<u32>,
+    /// The tray's `onWheel` id (`0`: none).
+    tray_wheel: Cell<u32>,
     /// The previous tray's click id, among its retired functions.
     tray_retired_click: Cell<u32>,
+    tray_retired_wheel: Cell<u32>,
     /// The global shortcuts registered.
     globals: RefCell<Vec<Global>>,
     /// The root's `onMenu` handler is set.
@@ -93,7 +96,9 @@ impl Default for Menus {
             tray: RefCell::default(),
             tray_retired: RefCell::default(),
             tray_click: Cell::new(0),
+            tray_wheel: Cell::new(0),
             tray_retired_click: Cell::new(0),
+            tray_retired_wheel: Cell::new(0),
             globals: RefCell::default(),
             closed: Cell::new(UNDEFINED),
             listening: Cell::new(false),
@@ -488,10 +493,11 @@ fn keep_app(cx: *mut JsContext, functions: Vec<(u32, JsValue)>) {
 /// Keeps one replaced tray alive for clicks already queued: an app that
 /// sets its tray in an `effect` replaces it while a click on its menu is on
 /// its way to the engine (#4667).
-fn keep_tray(cx: *mut JsContext, functions: Vec<(u32, JsValue)>, click: u32) {
+fn keep_tray(cx: *mut JsContext, functions: Vec<(u32, JsValue)>, click: u32, wheel: u32) {
     let m = menus(cx);
     keep_retiring(cx, &m.tray, &m.tray_retired, functions);
     m.tray_retired_click.set(m.tray_click.replace(click));
+    m.tray_retired_wheel.set(m.tray_wheel.replace(wheel));
 }
 
 fn send(cx: *mut JsContext, command: DesktopCommand) -> Result<(), JsValue> {
@@ -698,7 +704,14 @@ unsafe extern "C" fn on_menu(
     // The tray's click gets `{ bounds }`: the icon's frame, `null` where
     // the platform does not report one.
     let clicked = id == m.tray_click.get() || id == m.tray_retired_click.get();
-    let mut event = (id != 0 && clicked).then(|| tray_click_event(cx, e));
+    let wheeled = id == m.tray_wheel.get() || id == m.tray_retired_wheel.get();
+    let mut event = if id != 0 && wheeled {
+        Some(tray_wheel_event(cx, e))
+    } else if id != 0 && clicked {
+        Some(tray_click_event(cx, e))
+    } else {
+        None
+    };
     let (argc, argv) = match &mut event {
         Some(event) => (1, event as *mut JsValue),
         None => (0, ptr::null_mut()),
@@ -733,6 +746,24 @@ fn tray_click_event(cx: *mut JsContext, e: JsValue) -> JsValue {
     unsafe {
         let o = qjs::JS_NewObject(cx);
         qjs::JS_SetPropertyStr(cx, o, c"bounds".as_ptr(), bounds);
+        o
+    }
+}
+
+/// The tray wheel's event (owned): `{ delta }`, the notches the platform
+/// reported, positive up.
+fn tray_wheel_event(cx: *mut JsContext, e: JsValue) -> JsValue {
+    let delta = get(cx, e, c"delta");
+    let delta = if nullish(delta) {
+        free(cx, delta);
+        qjs::JS_NewFloat64(0.0)
+    } else {
+        delta
+    };
+    // SAFETY: a new object taking the owned value.
+    unsafe {
+        let o = qjs::JS_NewObject(cx);
+        qjs::JS_SetPropertyStr(cx, o, c"delta".as_ptr(), delta);
         o
     }
 }
@@ -1034,7 +1065,7 @@ unsafe extern "C" fn set_tray(
     }
     let options = arg(argc, argv, 0);
     if nullish(options) {
-        keep_tray(cx, Vec::new(), 0);
+        keep_tray(cx, Vec::new(), 0, 0);
         return send(cx, DesktopCommand::SetTray(None))
             .err()
             .unwrap_or(UNDEFINED);
@@ -1079,6 +1110,16 @@ unsafe extern "C" fn set_tray(
             Err(e) => return e,
         }
     };
+    let on_wheel = get(cx, options, c"onWheel");
+    // SAFETY: an inline check.
+    let wheel = if unsafe { qjs::JS_IsFunction(cx, on_wheel) } {
+        let id = next_id(cx);
+        functions.push((id, on_wheel));
+        id
+    } else {
+        free(cx, on_wheel);
+        0
+    };
     let on_click = get(cx, options, c"onClick");
     // SAFETY: an inline check.
     let click = if unsafe { qjs::JS_IsFunction(cx, on_click) } {
@@ -1089,7 +1130,7 @@ unsafe extern "C" fn set_tray(
         free(cx, on_click);
         0
     };
-    keep_tray(cx, functions, click);
+    keep_tray(cx, functions, click, wheel);
     let mut tray = Tray::default();
     tray.icon = icon;
     tray.tooltip = string(cx, options, c"tooltip").unwrap_or_default();
@@ -1097,6 +1138,7 @@ unsafe extern "C" fn set_tray(
     tray.title_placement = title_placement;
     tray.menu = MenuItem::with_inline_expanded(&items).into();
     tray.click = click;
+    tray.wheel = wheel;
     listen(cx)
         .and_then(|()| send(cx, DesktopCommand::SetTray(Some(tray))))
         .err()
@@ -1730,6 +1772,14 @@ export interface MenuModule {
   popup(items: readonly (MenuItem | null | undefined | false)[], at?: Point): Promise<void>;
 }
 
+/** A scroll over the tray's icon. */
+export interface TrayWheelEvent {
+  /** The notches scrolled: positive away from the user (up), negative
+   * towards them. One notch of a mouse's wheel is 1; a high-resolution
+   * wheel may report a fraction. */
+  delta: number;
+}
+
 /** A click on the tray's icon. */
 export interface TrayClickEvent {
   /** The icon's frame on the screen, in points, in the coordinates of
@@ -1773,6 +1823,12 @@ export interface TrayOptions {
   /** Called when the icon is clicked with the primary button (on Windows,
    * Enter or Space on the icon too), with where the icon is. */
   onClick?: (event: TrayClickEvent) => void;
+  /** Called when the pointer scrolls over the icon, with the notches: the
+   * usual place for an app that has a value to raise or lower (a volume).
+   * The notification area does not send scrolls to the icon itself, so on
+   * Windows the pointer is watched while the icon is shown; without this
+   * callback nothing is watched. */
+  onWheel?: (event: TrayWheelEvent) => void;
 }
 
 /** The app's icon in the system tray: the notification area on Windows, the
@@ -1956,6 +2012,7 @@ mod tests {
                 cx,
                 vec![(1, function()), (2, function()), (3, function())],
                 3,
+                0,
             );
             // The effect sets the tray again while item 2's click and the
             // icon's are queued against the first one.
@@ -1963,6 +2020,7 @@ mod tests {
                 cx,
                 vec![(4, function()), (5, function()), (6, function())],
                 6,
+                0,
             );
             on(2);
             assert_eq!(calls(), 1, "the queued item's function runs");
@@ -1974,13 +2032,13 @@ mod tests {
             on(6);
             assert_eq!(with_event(), 2);
             // Two replacements later, the first tray's functions are gone.
-            keep_tray(cx, vec![(7, function())], 0);
+            keep_tray(cx, vec![(7, function())], 0, 0);
             on(2);
             assert_eq!(calls(), 4, "a freed function cannot run");
             on(5);
             assert_eq!(calls(), 5, "the previous tray's still run");
             // Removing the tray keeps the previous one for its queued clicks.
-            keep_tray(cx, Vec::new(), 0);
+            keep_tray(cx, Vec::new(), 0, 0);
             on(7);
             assert_eq!(calls(), 6);
             on(5);

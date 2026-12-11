@@ -1123,6 +1123,7 @@ interface TrayModule {
 | `titlePlacement` | 文字显示在图标的哪一边：`"right"`（默认）或 `"left"`。仅 macOS 支持；Linux 的面板总是把文字放在图标右边。 |
 | `menu` | 图标的菜单，菜单项与 `Menu` 的相同。右键打开；没有 `onClick` 时左键也打开。 |
 | `onClick` | 左键点击图标时调用（在 Windows 上，图标获得焦点时按 Enter 或空格也会调用），参数是 `{ bounds }`：图标在哪里（见[下文](#在图标旁打开窗口)）。 |
+| `onWheel` | 指针在图标上滚动时调用，参数是 `{ delta }`：滚动的格数，向上为正、向下为负。Windows 会在图标显示期间监听指针（通知区域只转发点击，不转发 `WM_MOUSEWHEEL`）；macOS 与 Linux 暂不上报。不传则不监听。 |
 
 再次调用 `set` 即可修改；放在 `effect` 里时会跟随它读取的 signal 更新。
 

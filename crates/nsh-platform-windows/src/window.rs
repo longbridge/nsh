@@ -1661,6 +1661,14 @@ fn handle(
             crate::tray::message(surface, hwnd, wparam, lparam);
             return Some(LRESULT(0));
         }
+        crate::wheel::WM_NSH_WHEEL => {
+            crate::wheel::message(surface, wparam);
+            return Some(LRESULT(0));
+        }
+        crate::wheel::WM_NSH_WHEEL_REFRESH => {
+            crate::wheel::refresh(hwnd);
+            return Some(LRESULT(0));
+        }
         WM_HOTKEY => {
             crate::global_shortcut::pressed(hwnd, wparam);
             return Some(LRESULT(0));

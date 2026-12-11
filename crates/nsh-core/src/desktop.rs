@@ -1605,6 +1605,17 @@ pub struct Tray {
     /// (as [`WindowState::bounds`]), left out where the platform does not
     /// know it; 0: the click opens the menu.
     pub click: u32,
+    /// Reported as [`crate::EventKind::Menu`] when the pointer scrolls over
+    /// the icon, with `delta`: the wheel's notches, positive up and negative
+    /// down (one notch is 120 raw units on Windows); 0: not reported.
+    ///
+    /// The notification areas that forward clicks to the icon do not forward
+    /// scroll messages (Windows: `Shell_NotifyIcon` sends `NIN_SELECT` and
+    /// `WM_CONTEXTMENU`, never `WM_MOUSEWHEEL`), so a platform watches the
+    /// pointer while the icon is shown. Where that would take a system-wide
+    /// hook the platform cannot install for one icon, it reports nothing and
+    /// the app's `onWheel` never runs.
+    pub wheel: u32,
 }
 
 pub(crate) fn title_bar_height(height: Option<Points>) -> Option<Points> {

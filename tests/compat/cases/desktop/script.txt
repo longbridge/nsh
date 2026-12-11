@@ -103,6 +103,19 @@ expect Tray clicks: 1180 0 32 24
 tray click
 expect Tray clicks: 1180 0 32 24, null
 covers [nsh/desktop] Tray
+# tray-wheel
+tap id:case-tray-wheel
+expect Tray wheels: none  clicks: 0
+# A wheel notch over the icon, positive up, where the platform reports one
+# (Windows watches the pointer while the icon asks for it); no frame,
+# unlike the click.
+tray wheel 1
+expect Tray wheels: 1  clicks: 0
+tray wheel -2
+expect Tray wheels: 1, -2  clicks: 0
+# The click still works beside the wheel, with its frame.
+tray click 1180 0 32 24
+expect Tray wheels: 1, -2  clicks: 1
 # home-dir-access
 tap id:case-home-dir-access
 expect Home: Error ERR_ACCESS_DENIED homeDir ""

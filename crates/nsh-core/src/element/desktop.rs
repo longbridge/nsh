@@ -1823,6 +1823,15 @@ pub struct TrayClickEvent {
     pub bounds: Option<Bounds<Points>>,
 }
 
+/// A scroll over the tray's icon ([`Tray::on_wheel`]; TS: `TrayWheelEvent`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct TrayWheelEvent {
+    /// The notches scrolled: positive away from the user (up), negative
+    /// towards them; one notch of a mouse's wheel is 1.
+    pub delta: f64,
+}
+
 /// The app's icon in the system tray, for [`set_tray`] (TS:
 /// `TrayOptions`): the notification area on Windows, the menu bar's right
 /// side on macOS, a StatusNotifierItem on Linux.
@@ -1835,9 +1844,11 @@ pub struct Tray {
     title_placement: TrayTitlePlacement,
     menu: Vec<MenuItem>,
     on_click: Option<TrayClick>,
+    on_wheel: Option<TrayWheel>,
 }
 
 type TrayClick = Rc<dyn Fn(&TrayClickEvent)>;
+type TrayWheel = Rc<dyn Fn(&TrayWheelEvent)>;
 
 /// A tray icon to give to [`set_tray`]: the app's icon, its name as the
 /// tooltip, no menu.
@@ -1898,6 +1909,15 @@ impl Tray {
         self.on_click = Some(Rc::new(f));
         self
     }
+
+    /// Runs when the pointer scrolls over the icon, with its notches
+    /// ([`TrayWheelEvent`]). Windows watches the pointer while the icon is
+    /// shown, as the notification area sends the icon no scroll messages;
+    /// leave it out and nothing is watched.
+    pub fn on_wheel(mut self, f: impl Fn(&TrayWheelEvent) + 'static) -> Self {
+        self.on_wheel = Some(Rc::new(f));
+        self
+    }
 }
 
 impl fmt::Debug for Tray {
@@ -1908,6 +1928,7 @@ impl fmt::Debug for Tray {
             .field("title_placement", &self.title_placement)
             .field("menu", &self.menu)
             .field("on_click", &self.on_click.is_some())
+            .field("on_wheel", &self.on_wheel.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1947,6 +1968,12 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
     let owner = Owner::current();
     let mut handlers = Vec::new();
     let items = decode(tray.menu, super::os() == Os::MacOs, &owner, &mut handlers);
+    let wheel = tray.on_wheel.map(|f| {
+        let id = menus.borrow_mut().next_id();
+        let handler: super::menus::TrayWheelHandler =
+            Rc::new(move |delta| owner.run(|| f(&TrayWheelEvent { delta })));
+        (id, handler)
+    });
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
         let handler: super::menus::TrayClickHandler =
@@ -1960,6 +1987,7 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         title_placement: tray.title_placement,
         menu: items.into(),
         click: click.as_ref().map_or(0, |(id, _)| *id),
+        wheel: wheel.as_ref().map_or(0, |(id, _)| *id),
     };
     let generation = {
         let mut m = menus.borrow_mut();
@@ -1967,6 +1995,7 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         let old = (
             std::mem::replace(&mut m.tray, handlers),
             std::mem::replace(&mut m.tray_click, click),
+            std::mem::replace(&mut m.tray_wheel, wheel),
         );
         let generation = m.tray_generation;
         drop(m);
@@ -1978,7 +2007,11 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         if let Some(menus) = weak.upgrade() {
             let mut m = menus.borrow_mut();
             if m.tray_generation == generation {
-                let old = (std::mem::take(&mut m.tray), m.tray_click.take());
+                let old = (
+                    std::mem::take(&mut m.tray),
+                    m.tray_click.take(),
+                    m.tray_wheel.take(),
+                );
                 drop(m);
                 drop(old);
             }

@@ -9504,6 +9504,22 @@ impl<M: TextEngine> Core<M> {
                     self.apply_actions();
                     return true;
                 }
+                let wheel = menus.borrow().tray_wheel(item);
+                if let Some(wheel) = wheel {
+                    let delta = match payload {
+                        EventPayload::Map(entries) => entries.iter().find_map(|(k, v)| match v {
+                            crate::PayloadValue::Number(n) if *k == "delta" => Some(*n),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let result = caught(|| wheel(delta.unwrap_or(0.0)));
+                    self.apply_actions();
+                    if let Err(message) = result {
+                        log::error!(target: "js", "the tray's wheel failed: {message}");
+                    }
+                    return true;
+                }
                 let click = menus.borrow().tray_click(item);
                 if let Some(click) = click {
                     let bounds = match payload {

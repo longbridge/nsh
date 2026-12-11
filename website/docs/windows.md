@@ -254,6 +254,10 @@ Different, or not supported:
   fields. A right click opens the edit menu (Undo, Cut, Copy, Paste, Delete, Select All), as on selectable text (Copy,
   Select All).
 - **Accessibility** (UI Automation): alert dialogs and toasts are not exposed.
+- **The tray icon's wheel** (`Tray.set`'s `onWheel`): the notification area forwards a click to the icon but
+  not `WM_MOUSEWHEEL`, so while an icon with `onWheel` is shown the platform watches the pointer with a
+  low-level mouse hook and reports a wheel inside the icon's frame. Nothing is installed without `onWheel`,
+  and the hook passes every other event on without looking at it.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also

@@ -76,6 +76,7 @@ mod text_input;
 mod transition;
 mod tray;
 mod view;
+mod wheel;
 mod window;
 mod window_close;
 mod window_state;

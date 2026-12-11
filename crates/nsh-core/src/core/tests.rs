@@ -40071,7 +40071,8 @@ mod rust_menus {
                 ])
                 .title_placement(crate::desktop::TrayTitlePlacement::Left)
                 .menu([MenuItem::new("Pause").on_select(move || log.set("pause".into()))])
-                .on_click(move |e| log.set(format!("click {}", e.bounds.is_some()))),
+                .on_click(move |e| log.set(format!("click {}", e.bounds.is_some())))
+                .on_wheel(move |e| log.set(format!("wheel {}", e.delta))),
         );
         let taken = crate::element::desktop::register_global_shortcut("ctrl+alt+p", move || {
             log.update(|l| l.push_str(" pressed"))
@@ -40114,6 +40115,7 @@ mod rust_menus {
             crate::desktop::TrayTitlePlacement::Left
         );
         assert!(tray.click >= 1 << 31);
+        assert!(tray.wheel >= 1 << 31);
         let Item::Action(pause) = &tray.menu[0] else {
             panic!("an action: {:?}", tray.menu);
         };
@@ -40170,6 +40172,15 @@ mod rust_menus {
         ));
         let batch = c.commit().unwrap();
         assert!(texts_of(&batch).contains(&"click true".to_owned()));
+
+        // The wheel reports its notches, and is not mistaken for a click
+        // (whose `{ bounds }` it does not carry).
+        assert!(menu_event(
+            &mut c,
+            vec![("id", n(tray.wheel)), ("delta", PayloadValue::Number(-2.0))]
+        ));
+        let batch = c.commit().unwrap();
+        assert!(texts_of(&batch).contains(&"wheel -2".to_owned()));
     }
 }
 
