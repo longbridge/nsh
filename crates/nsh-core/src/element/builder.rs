@@ -2077,8 +2077,10 @@ pub trait Interactive: Element {
     /// enabled listening ancestors within the native window; named
     /// shortcuts keep their priority.
     ///
-    /// A focused native input reports none, to itself or around it: it
-    /// keeps the keys that edit it, as its input method composes from them.
+    /// A focused native input reports only the keys it does not use (a
+    /// function key, or Tab on a single-line input), to itself and around
+    /// it, so a capture rule around it can take them: it keeps the keys
+    /// that edit it, as its input method composes from them.
     /// A component that types into a hidden input binds the keys it reacts
     /// to while that input has the focus ([`on_key_with`](crate::element::on_key_with)
     /// with `for_focus`), as `nsh-base`'s `Terminal` does, and an input's
@@ -2099,8 +2101,8 @@ pub trait Interactive: Element {
     /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
     /// loses the focus, or the app opens a menu or an alert while a key is
     /// held, treat the keys held as released (a hold's timer ends there
-    /// too). A focused native input reports none, as with
-    /// [`Self::on_key_down`].
+    /// too). A focused native input reports only the keys it lets
+    /// through, as with [`Self::on_key_down`].
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,

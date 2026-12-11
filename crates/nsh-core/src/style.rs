@@ -88,6 +88,14 @@ pub enum TextAlign {
 /// replaced inline box. The font it is measured against is the text's
 /// around the attachment; the line grows to hold the attachment wherever
 /// it reaches past that font (`TextAttachment::extent`).
+///
+/// On a nested `<Text>` (a span) only the values that move a baseline
+/// apply: [`Self::Sub`], [`Self::Super`], [`Self::Length`] and
+/// [`Self::Percent`] raise or
+/// lower the span's characters from its parent's baseline
+/// ([`crate::text::ResolvedTextStyle::baseline_shift`]), as CSS shifts an
+/// inline box. A span takes the others as the baseline, as CSS aligns an
+/// inline box by the line's strut it does not have here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VerticalAlign {
     /// `baseline`: its bottom on the baseline.
@@ -99,6 +107,20 @@ pub enum VerticalAlign {
     TextBottom,
     /// `middle`: its middle half the font's x height above the baseline.
     Middle,
+    /// `sub`: its baseline lowered to a subscript's, a fifth of the
+    /// parent's font size and a point below the parent's baseline (rounded
+    /// down to whole points, as browsers lower it).
+    Sub,
+    /// `super`: its baseline raised to a superscript's, a third of the
+    /// parent's font size and a point above the parent's baseline (rounded
+    /// down to whole points, as browsers raise it).
+    Super,
+    /// A length (`verticalAlign: 4`, `"0.25rem"`): its baseline that far
+    /// above the parent's (negative: below).
+    Length(Points),
+    /// A percentage (`"-20%"`): its baseline raised by that fraction of
+    /// the line height of what it is set on, as CSS's (`0.5` is 50%).
+    Percent(Percentage),
 }
 
 impl VerticalAlign {
@@ -109,7 +131,27 @@ impl VerticalAlign {
             "text-top" => Self::TextTop,
             "text-bottom" => Self::TextBottom,
             "middle" => Self::Middle,
+            "sub" => Self::Sub,
+            "super" => Self::Super,
             _ => return None,
+        })
+    }
+
+    /// How far it raises the baseline of what it is set on above its
+    /// parent's (negative: lowers it): `parent_font_size` is the font size
+    /// around it (what [`Self::Sub`] and [`Self::Super`] are measured in),
+    /// `line_height` its own line height (what a percentage is of).
+    /// `None` for the values that place by the font's edges instead
+    /// (`text-top`, `text-bottom`, `middle`); zero for `baseline`.
+    pub fn baseline_shift(self, parent_font_size: Points, line_height: Points) -> Option<Points> {
+        Some(match self {
+            Self::Baseline => Points::ZERO,
+            Self::TextTop | Self::TextBottom | Self::Middle => return None,
+            // Blink's and WebKit's offsets, in whole points.
+            Self::Super => Points((parent_font_size.0 / 3.0).floor() + 1.0),
+            Self::Sub => Points(-((parent_font_size.0 / 5.0).floor() + 1.0)),
+            Self::Length(l) => l,
+            Self::Percent(p) => p.of(line_height),
         })
     }
 }
@@ -751,6 +793,10 @@ pub struct ViewStyle {
     /// `objectPosition`: where an image sits in its box (image views; the
     /// platforms take it from [`crate::mount::ImageOptions::position`]).
     pub object_position: ObjectPosition,
+    /// `imageRendering`: how an image is scaled (image views; the
+    /// platforms take it from [`crate::mount::ImageOptions::rendering`]).
+    #[doc(hidden)]
+    pub image_rendering: ImageRendering,
     /// `backfaceVisibility: "hidden"`: invisible when turned away.
     pub backface_hidden: bool,
     /// Layered / inset shadows, gradients and filters.
@@ -937,6 +983,27 @@ impl PositionAxis {
             .offset
             .to_points(AbsoluteLength::Points(free), REM_SIZE);
         if self.from_end { free - d } else { d }
+    }
+}
+
+/// `imageRendering`: how an image's pixels are scaled to the size it is
+/// drawn at, as CSS's `image-rendering` (`auto` and `pixelated`; other
+/// values are rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ImageRendering {
+    /// Smoothly (the platform's filtering), the default.
+    #[default]
+    Auto,
+    /// Each pixel becomes a sharp square (nearest neighbor): pixel art,
+    /// sprite sheets and dot-matrix glyphs stay crisp when enlarged.
+    Pixelated,
+}
+
+impl ImageRendering {
+    /// Whether it samples the nearest pixel.
+    pub fn is_pixelated(self) -> bool {
+        self == ImageRendering::Pixelated
     }
 }
 
@@ -1333,6 +1400,7 @@ impl ViewStyle {
         elevation: Points::ZERO,
         transform_origin: TransformOrigin::CENTER,
         object_position: ObjectPosition::CENTER,
+        image_rendering: ImageRendering::Auto,
         backface_hidden: false,
         effects: None,
         blend_mode: BlendMode::Normal,
@@ -2198,6 +2266,7 @@ style_keys! {
     AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
     ObjectFit = "objectFit": View "\"fill\" | \"contain\" | \"cover\" | \"none\" | \"scale-down\"" "CSS's `object-fit`: how an image or a video fits its box. Images cover it by default, videos are contained in it.",
     ObjectPosition = "objectPosition": Image "string" "Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position`: keywords, percentages and lengths (`\"top\"`, `\"left bottom\"`, `\"25% 75%\"`, `\"right 10px bottom 20%\"`). A covering image is cropped around it. Default the center.",
+    ImageRendering = "imageRendering": Image "\"auto\" | \"pixelated\"" "CSS's `image-rendering`: `\"pixelated\"` scales an image's pixels as sharp squares (nearest neighbor), for pixel art and sprite sheets; `\"auto\"` (the default) smooths them.",
     BackfaceVisibility = "backfaceVisibility": View "\"visible\" | \"hidden\"" "`\"hidden\"`: invisible while turned away (3D rotations).",
     Translate = "translate": View "string | number | AnimatedNode | [x: number | string | AnimatedNode, y?: number | string | AnimatedNode]" "CSS's `translate`: x, then y (`\"10px 20px\"`; percentages of the view's size, `\"-50% 0\"`); a number is points. An animated value moves it natively, along x (along both, each its own, in the `[x, y]` form).",
     Rotate = "rotate": View "string | number | AnimatedNode" "CSS's `rotate`: `\"45deg\"`, or about an axis, `\"x 90deg\"`; a number, and an animated value, is degrees about z.",
@@ -2234,7 +2303,7 @@ style_keys! {
     TextOverflow = "textOverflow": Text "\"ellipsis\" | \"clip\" | \"ellipsis-start\" | \"ellipsis-middle\"" "CSS's `text-overflow`: how a clamped `<Text>` is cut, with an ellipsis at its end (the default), clipped, or with the ellipsis at its start or in its middle.",
     UserSelect = "userSelect": View "\"auto\" | \"none\" | \"text\"" "CSS's `user-select`: whether a `<Text>` can be selected (`\"text\"`) or not (`\"none\"`); a view's reaches the texts in it; `\"auto\"` leaves it to the view around it, else to the platform.",
     PointerEvents = "pointerEvents": View "\"auto\" | \"none\" | \"box-none\" | \"box-only\"" "CSS's `pointer-events`: `\"none\"` takes no touches, for the view and the views in it unless one says `\"auto\"`; `\"box-none\"` takes none on the view itself, only on the views in it; `\"box-only\"` takes them on the view itself, never on the views in it.",
-    VerticalAlign = "verticalAlign": View "\"baseline\" | \"text-top\" | \"text-bottom\" | \"middle\"" "Where a view or image inside a `<Text>` sits in its line (CSS `vertical-align`, `align-*`): on the baseline (the default; a view with text in it by the baseline of its first line of text, as an `inline-flex` box, else by its bottom edge, as an image), its top or bottom at the top or bottom of the text's font, or its middle half the font's x height above the baseline. The line grows to hold it.",
+    VerticalAlign = "verticalAlign": View "\"baseline\" | \"text-top\" | \"text-bottom\" | \"middle\" | \"sub\" | \"super\" | number | `${number}px` | `${number}rem` | `${number}%`" "Where a view or image inside a `<Text>` sits in its line (CSS `vertical-align`, `align-*`): on the baseline (the default; a view with text in it by the baseline of its first line of text, as an `inline-flex` box, else by its bottom edge, as an image), its top or bottom at the top or bottom of the text's font, or its middle half the font's x height above the baseline. `\"sub\"`, `\"super\"` and a length (points; a percentage is of the line height) move the baseline it stands on down or up from the text's: on a nested `<Text>` they shift its characters (`<sup>`, `<sub>`), which take no other value. The line grows to hold it.",
 }
 
 /// A style property value as read from JS.
@@ -3554,9 +3623,17 @@ impl StyleKey {
             | K::BorderRightWidth
             | K::BorderBottomWidth
             | K::BorderLeftWidth => PropertyValue::Points(px(number(value, 0.0)?.max(0.0))),
-            K::VerticalAlign => PropertyValue::VerticalAlign(match keyword(value)? {
-                None => VerticalAlign::Baseline,
-                Some(k) => VerticalAlign::parse(k).ok_or(StyleError::InvalidValue)?,
+            K::VerticalAlign => PropertyValue::VerticalAlign(match value {
+                StyleValue::Null => VerticalAlign::Baseline,
+                StyleValue::Number(n) if n.is_finite() => VerticalAlign::Length(px(n)),
+                StyleValue::Number(_) => return Err(StyleError::InvalidValue),
+                StyleValue::Str(s) => match VerticalAlign::parse(s) {
+                    Some(align) => align,
+                    None => match css::length_or_percent(s).ok_or(StyleError::InvalidValue)? {
+                        DefiniteLength::Absolute(a) => VerticalAlign::Length(a.to_points(REM_SIZE)),
+                        DefiniteLength::Fraction(f) => VerticalAlign::Percent(f),
+                    },
+                },
             }),
             K::Direction => PropertyValue::OptBool(match keyword(value)? {
                 None | Some("inherit") => None,
@@ -3635,6 +3712,11 @@ impl StyleKey {
                 Some("cover") => Some(crate::ResizeMode::Cover),
                 Some("none") => Some(crate::ResizeMode::Center),
                 Some("scale-down") => Some(crate::ResizeMode::ScaleDown),
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
+            K::ImageRendering => PropertyValue::Bool(match keyword(value)? {
+                None | Some("auto") => false,
+                Some("pixelated") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
             K::ObjectPosition => PropertyValue::ObjectPosition(match keyword(value)? {
@@ -4423,6 +4505,13 @@ impl Style {
             (K::ObjectFit, V::ObjectFit(v)) => self.pending.object_fit = *v,
             (K::ObjectPosition, V::ObjectPosition(v)) => self.view.object_position = *v,
             (K::BackfaceVisibility, V::Bool(v)) => self.view.backface_hidden = *v,
+            (K::ImageRendering, V::Bool(v)) => {
+                self.view.image_rendering = if *v {
+                    ImageRendering::Pixelated
+                } else {
+                    ImageRendering::Auto
+                }
+            }
             (K::Transform, V::Transform(steps)) => {
                 self.set_transform(TransformProperty::Transform, steps)?
             }
@@ -4650,6 +4739,48 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_align_takes_baseline_shifts() {
+        use super::{StyleKey, StyleValue, VerticalAlign};
+        use crate::geometry::{percentage, px};
+        let parse = |v: StyleValue<'_>| match StyleKey::VerticalAlign.parse_value(v) {
+            Ok(super::PropertyValue::VerticalAlign(a)) => Some(a),
+            _ => None,
+        };
+        assert_eq!(parse(StyleValue::Str("super")), Some(VerticalAlign::Super));
+        assert_eq!(parse(StyleValue::Str("sub")), Some(VerticalAlign::Sub));
+        assert_eq!(
+            parse(StyleValue::Number(-3.0)),
+            Some(VerticalAlign::Length(px(-3.0)))
+        );
+        assert_eq!(
+            parse(StyleValue::Str("0.25rem")),
+            Some(VerticalAlign::Length(px(4.0)))
+        );
+        assert_eq!(
+            parse(StyleValue::Str("-20%")),
+            Some(VerticalAlign::Percent(percentage(-0.2)))
+        );
+        // `top` and `bottom` (the line box's) and other words are refused.
+        assert_eq!(parse(StyleValue::Str("top")), None);
+        assert_eq!(parse(StyleValue::Str("up")), None);
+        assert_eq!(parse(StyleValue::Number(f32::NAN)), None);
+
+        // Super and sub are of the parent's font size, in whole points; a
+        // percentage of the line height; the font's edges shift nothing.
+        let (font, line) = (px(16.0), px(20.0));
+        let shift = |a: VerticalAlign| a.baseline_shift(font, line);
+        assert_eq!(shift(VerticalAlign::Super), Some(px(6.0)));
+        assert_eq!(shift(VerticalAlign::Sub), Some(px(-4.0)));
+        assert_eq!(
+            shift(VerticalAlign::Percent(percentage(0.5))),
+            Some(px(10.0))
+        );
+        assert_eq!(shift(VerticalAlign::Length(px(-2.0))), Some(px(-2.0)));
+        assert_eq!(shift(VerticalAlign::Baseline), Some(px(0.0)));
+        assert_eq!(shift(VerticalAlign::Middle), None);
+    }
+
     #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};
@@ -6155,6 +6286,29 @@ mod tests {
         ] {
             assert_eq!(
                 s.set("glassEffect", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_rendering_parses() {
+        let mut s = Style::default();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        s.set("imageRendering", StyleValue::Str("pixelated"))
+            .unwrap();
+        assert!(s.view.image_rendering.is_pixelated());
+        s.set("imageRendering", StyleValue::Str("auto")).unwrap();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        s.set("imageRendering", StyleValue::Str("pixelated"))
+            .unwrap();
+        s.set("imageRendering", StyleValue::Null).unwrap();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        // CSS values NSH does not draw are rejected, not reinterpreted.
+        for bad in ["crisp-edges", "smooth", "high-quality", "optimizeSpeed"] {
+            assert_eq!(
+                s.set("imageRendering", StyleValue::Str(bad)),
                 Err(StyleError::InvalidValue),
                 "{bad}"
             );

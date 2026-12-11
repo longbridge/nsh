@@ -141,6 +141,8 @@ mod scroll_indicator_layout;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
 #[cfg(target_os = "macos")]
+mod scrollbar_pinning;
+#[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
 mod selection_keys;
@@ -299,6 +301,8 @@ fn main() {
                 input_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
                 scroll_thumb_press::run();
+            } else if std::env::var_os("NSH_SCROLLBAR_PINNING_CHECK_ONLY").is_some() {
+                scrollbar_pinning::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
@@ -473,6 +477,7 @@ fn main() {
                 input_restyle::run();
                 input_press::run();
                 scroll_thumb_press::run();
+                scrollbar_pinning::run();
                 removed_focus::run();
                 blur_focus::run();
                 focus_selection::run();

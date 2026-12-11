@@ -833,7 +833,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
-            let written = set_clipboard_text(text);
+            let written = set_clipboard_text(surface.hwnd(), text);
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -853,7 +853,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             );
         }
         Command::SetClipboardItem(item) => {
-            let written = set_clipboard_item(&item.text, item.html.as_deref());
+            let written = set_clipboard_item(surface.hwnd(), &item.text, item.html.as_deref());
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -861,7 +861,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
             Some(("image/png", bytes)) => {
-                if !set_clipboard_bytes(png_format(), &bytes) {
+                if !set_clipboard_bytes(surface.hwnd(), png_format(), &bytes) {
                     log::debug!("windows: cannot set the clipboard");
                 }
             }
@@ -2309,8 +2309,8 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 // The clipboard
 
 /// Puts `text` (Unicode text) and, when given, `html` (`HTML Format`) on
-/// the clipboard together.
-pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
+/// the clipboard together, owned by `owner`.
+pub(crate) fn set_clipboard_item(owner: HWND, text: &str, html: Option<&str>) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
     let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
@@ -2324,44 +2324,18 @@ pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
         .iter()
         .map(|(kind, bytes)| (*kind, bytes.as_slice()))
         .collect();
-    set_clipboard_formats(&formats)
+    set_clipboard_formats(owner, &formats)
 }
 
-/// Puts `text` on the clipboard (Unicode text).
-pub(crate) fn set_clipboard_text(text: &str) -> bool {
-    use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL},
-        System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::CF_UNICODETEXT,
-        },
-    };
-    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the clipboard is opened and closed here; the global memory
-    // holds `units` and is owned by the clipboard once `SetClipboardData`
-    // succeeds (freed here otherwise).
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let mut ok = false;
-        if EmptyClipboard().is_ok()
-            && let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)
-        {
-            let ptr = GlobalLock(memory) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-                let _ = GlobalUnlock(memory);
-                ok = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).is_ok();
-            }
-            if !ok {
-                let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-            }
-        }
-        let _ = CloseClipboard();
-        ok
-    }
+/// Puts `text` on the clipboard (Unicode text), owned by `owner`.
+pub(crate) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
+    let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    set_clipboard_formats(owner, &[(unicode, &bytes)])
 }
 
 /// The clipboard's text, if it has some.
@@ -2453,13 +2427,15 @@ pub(crate) fn clipboard_html() -> Option<String> {
 }
 
 /// Puts `bytes` on the clipboard as `format`, replacing what it holds.
-fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
-    set_clipboard_formats(&[(format, bytes)])
+fn set_clipboard_bytes(owner: HWND, format: u32, bytes: &[u8]) -> bool {
+    set_clipboard_formats(owner, &[(format, bytes)])
 }
 
 /// Puts each of `formats`' bytes on the clipboard as its format, together,
-/// replacing what it holds: the same content in several formats.
-fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
+/// replacing what it holds: the same content in several formats. `owner`
+/// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
+/// that opened the clipboard, and with none `SetClipboardData` fails.
+fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
@@ -2467,10 +2443,11 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
     };
-    // SAFETY: as in `set_clipboard_text`: each format's memory is the
-    // clipboard's once `SetClipboardData` succeeds, freed here otherwise.
+    // SAFETY: the clipboard is opened and closed here; each format's memory
+    // is the clipboard's once `SetClipboardData` succeeds, freed here
+    // otherwise.
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
         let mut ok = EmptyClipboard().is_ok();
@@ -2782,6 +2759,65 @@ mod tests {
     #[test]
     fn os_version_is_windows_10_or_later() {
         assert!(os_version().0 >= 10);
+    }
+
+    /// The window that owns the clipboard after `write` puts a text on it,
+    /// then the clipboard's text, put back as it was.
+    fn owner_after(write: impl FnOnce(HWND) -> bool) -> (HWND, HWND, Option<String>) {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+        let before = clipboard_text();
+        // SAFETY: creates, and below destroys, a hidden window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("owner window")
+        };
+        assert!(write(hwnd), "the clipboard is written");
+        // SAFETY: a plain query.
+        let owner = unsafe { windows::Win32::System::DataExchange::GetClipboardOwner() }
+            .unwrap_or_default();
+        let text = clipboard_text();
+        // SAFETY: `hwnd` is this test's own window.
+        unsafe { DestroyWindow(hwnd) }.expect("destroy the owner window");
+        if let Some(before) = before {
+            set_clipboard_text(HWND::default(), &before);
+        }
+        (hwnd, owner, text)
+    }
+
+    /// The three writes share the one system clipboard, so one test makes
+    /// them in turn.
+    #[test]
+    fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
+        let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
+        assert_eq!(owner, hwnd, "text");
+        assert_eq!(text.as_deref(), Some("owned text"));
+
+        let (hwnd, owner, text) =
+            owner_after(|hwnd| set_clipboard_item(hwnd, "owned item", Some("<b>owned item</b>")));
+        assert_eq!(owner, hwnd, "text with HTML");
+        assert_eq!(text.as_deref(), Some("owned item"));
+
+        let (hwnd, owner, _) =
+            owner_after(|hwnd| set_clipboard_bytes(hwnd, png_format(), b"\x89PNG"));
+        assert_eq!(owner, hwnd, "image");
     }
 
     /// Text 8 points per character, 20 points per line.

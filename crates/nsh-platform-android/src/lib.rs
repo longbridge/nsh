@@ -37,6 +37,7 @@ pub mod notifications;
 mod package;
 pub mod permissions;
 pub mod picker;
+mod pixels;
 mod presenting;
 pub mod proxy;
 pub mod receiver;

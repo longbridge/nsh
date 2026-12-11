@@ -862,7 +862,8 @@ side holds them, outside the app's clock). While a test holds the clock (`Scene:
 surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
 the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
-set otherwise), reach the
+set otherwise), and its text size (`TestEnvironment::font_scale`, 1 unless the test gives one, none
+with `--attach`, so a desktop's text size setting does not change a test's layout), reach the
 host in the test's setup (`TestEnvironment`, `DevServer::set_test_environment`) and its engine pins them
 (`EngineConfig::pinned`, `EnvironmentPins`: applied to every environment the platform reports), and a color scheme
 it gives (light too) is a `TestStep::SetColorScheme` once the app rendered; its clipboard is the

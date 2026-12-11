@@ -117,7 +117,8 @@ text("Run ")
 ```
 
 Horizontal padding on a span takes room in its line at the span's two ends, and its background covers it, as a CSS
-inline box's does; vertical padding grows its background above and below the text, leaving the line's height as it
+inline box's does; the padding wraps with the span's text, so a line never starts or ends with a padded span's padding
+alone. Vertical padding grows its background above and below the text, leaving the line's height as it
 is, and borders leave a span as it is. A relative `fontSize` keeps the span in
 proportion to its paragraph wherever it is used:
 
@@ -191,6 +192,20 @@ line grows to hold the element wherever it reaches past the font, also with a fi
 line up with the text's bottom, as Android's `ImageSpan` draws it, takes `"text-bottom"`. The classes are
 `align-baseline`, `align-text-top`, `align-text-bottom` and `align-middle`; in Rust `.align_text_bottom()` and the
 others of the same names.
+
+`"super"` and `"sub"` raise or lower the baseline itself, as CSS's `vertical-align` does for `<sup>` and `<sub>`: on
+a nested `<Text>` they move its characters (a third or a fifth of the surrounding font size, and a point), and a
+length moves them that far (`verticalAlign: 4`, `"0.25rem"`, a negative one lowers them; a percentage is of the
+span's line height). The line grows to hold the moved characters. The classes are `align-super`, `align-sub` and
+`align-[4px]`; in Rust `.align_super()` and `.align_sub()`. On an inline view or image they
+raise or lower the baseline it stands on. They are drawn on macOS, iOS, Android and the web; Linux, Windows and GPUI
+lay shifted characters on the baseline for now, and move inline views.
+
+```tsx
+<Text style={{ fontSize: 16 }}>
+  E = mc<Text style={{ fontSize: "0.75em", verticalAlign: "super" }}>2</Text>, H<Text style={{ fontSize: "0.75em", verticalAlign: "sub" }}>2</Text>O
+</Text>
+```
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
