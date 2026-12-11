@@ -52,6 +52,13 @@ it. `cargo xtask dist` builds both with web views when `pkg-config` finds `webki
 (`--no-default-features`, with a warning), so a distribution made without WebKitGTK's development files still
 works and its runner only needs GTK.
 
+WebKitGTK runs its web and D-Bus proxy processes in a bubblewrap sandbox and ends the whole app (`g_error`, "Failed
+to fully launch dbus-proxy") when bubblewrap cannot set one up, which happens where unprivileged user namespaces are
+restricted (Ubuntu 24.04's AppArmor, `kernel.apparmor_restrict_unprivileged_userns`). Before opening WebKitGTK,
+`native/webkit.rs` runs `bwrap` once as WebKit would (not under `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`, nor in
+Flatpak, Snap or Docker, where WebKit does not use it); when that fails, web views are unavailable and the error log
+carries bubblewrap's reason, as when WebKitGTK is not installed.
+
 ## Architecture
 
 - **One widget per node.** Each node is an `NshView` (`view.rs`, a `gtk::Widget` subclass). The core lays everything
