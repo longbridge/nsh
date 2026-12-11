@@ -74,8 +74,6 @@ use objc2_core_graphics::{
     CGInterpolationQuality, CGPath, CGPathElement, CGPathElementType,
 };
 
-use crate::canvas_image::bitmap_context;
-
 /// Shapes with more path elements blur as before: comparing them would cost
 /// about what the blur does.
 const MAX_ELEMENTS: usize = 256;
@@ -1340,6 +1338,7 @@ mod tests {
     use objc2_core_graphics::{CGBitmapContextCreateImage, CGMutablePath};
 
     use super::*;
+    use crate::canvas_image::bitmap_context;
 
     const IDENTITY: CGAffineTransform = CGAffineTransform {
         a: 1.0,
