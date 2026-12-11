@@ -79602,7 +79602,7 @@ fn new_texts_prepared_in_one_batch() {
             });
             ops.push(Op::CreateText {
                 id: chars,
-                text: "x".repeat(1 + i as usize).into(),
+                text: "x".repeat(1 + i as usize),
             });
             ops.push(Op::Insert {
                 parent: text,
@@ -79686,7 +79686,7 @@ fn new_texts_prepared_in_one_batch() {
         });
         ops.push(Op::CreateText {
             id: chars,
-            text: "y".repeat(1 + i as usize).into(),
+            text: "y".repeat(1 + i as usize),
         });
         ops.push(Op::Insert {
             parent: text,
