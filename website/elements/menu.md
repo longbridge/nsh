@@ -515,6 +515,7 @@ import { MenuButton } from "nsh/base";
   title={email()}
   items={[
     { id: "settings", label: "Settings", icon: "gearshape" },
+    { id: "model", label: "Model", subtitle: model(), icon: "cpu" },
     { id: "read", label: "Mark all as read", disabled: !unread() },
     { id: "", label: "Language", items: languages.map((l) => ({ id: l.id, label: l.label, checked: l.id === lang() })) },
     { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
@@ -537,7 +538,10 @@ order, an appearance) and the app checks one: iOS shows it as a single-selection
 desktops as check marks; without it, checks are independent. The choice is that menu's own actions: a section or
 submenu inside it sets its own. A menu whose items are all one choice puts them in an untitled `inline` section with
 `singleSelection` (`{ id: "", label: "", inline: true, singleSelection: true, items }`). The children, `class` and
-`style` are the trigger, drawn by the app on every platform.
+`style` are the trigger, drawn by the app on every platform. An action's `subtitle` is a second line under its label
+in the system's secondary text (a setting's current value, what a command acts on); it shows on Apple platforms only:
+iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a submenu's or a
+section's `subtitle` is not shown.
 
 - **iOS and Mac Catalyst**: the trigger is covered by a transparent `UIButton` whose `UIMenu` is its primary action:
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
@@ -569,8 +573,8 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
 `accessibilityHint` follows reactive values; setting it to `undefined` removes the hint. On iOS and Android, the
 hint reaches the native button that screen readers activate.
 
-`MenuButtonItem` is `{ id, label, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`
-(Rust: `MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.icon(..)`,
+`MenuButtonItem` is `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`
+(Rust: `MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.subtitle(..)`, `.icon(..)`,
 `.svg(..)`, `.checked(..)`, `.disabled(..)`, `.destructive(..)`, `.single_selection(..)`). Its one event is `onSelect({ id })` (Rust:
 `.on_select(|id: &SharedString| ..)`), after the menu closed.
 
