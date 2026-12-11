@@ -1318,6 +1318,7 @@ fn paints_one_shape(view: &NshView, state: &ViewState) -> bool {
         && state.image.is_none()
         && state.canvas.is_none()
         && state.shader.is_none()
+        && state.gpu.is_none()
         && state.input.is_none()
         && state.scroll.is_none()
         && state.natives.is_empty()
@@ -1472,6 +1473,7 @@ pub(super) fn draw_content_inner(
             crate::decor::draw_background(cx, &state);
         }
         crate::shader::draw(cx, &state);
+        crate::gpu_view::draw(cx, &state);
     }
     let clip = state.clips();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -1902,8 +1904,10 @@ pub(crate) fn is_transient_recoverable(err: &windows::core::Error) -> bool {
 
 /// Draws what changed in `surface`, then presents it.
 pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
-    // Shader views that came into sight render for the frames after it.
+    // Shader and GPU views that came into sight render for the frames
+    // after it.
     crate::shader::reveal();
+    crate::gpu_view::reveal();
     let gfx = match gfx::get() {
         Ok(gfx) => gfx,
         Err(err) => {
