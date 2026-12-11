@@ -10024,8 +10024,27 @@ fn base_plot_sankey_moves_to_new_flows() {
             )
         })
     };
-    let (_engine, rx) = start(BASE_PLOT_SANKEY_UPDATE);
-    let mut all = until(&rx, |b| shows(b, "late"));
+    // On a manual clock: the first layouts are drawn before the app's 50 ms
+    // timer switches the flows, however slow the machine is.
+    let mut config = app_config(BASE_PLOT_SANKEY_UPDATE, Environment::default(), None, None);
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let advance = |ms: u64| {
+        let (done, moved) = crossbeam_channel::bounded(1);
+        engine
+            .control()
+            .advance_clock(Duration::from_millis(ms), move || {
+                let _ = done.send(());
+            });
+        moved.recv_timeout(Duration::from_secs(10)).unwrap();
+    };
+    advance(20);
+    let mut all = until(&rx, |_| false);
+    assert!(!all.iter().any(|b| shows(b, "late")), "not switched yet");
+    advance(40);
+    all.extend(until(&rx, |b| shows(b, "late")));
+    advance(300);
     all.extend(until(&rx, |_| false));
     assert!(all.iter().any(updates), "the flows move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();

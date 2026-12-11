@@ -91,6 +91,11 @@ const DELTA_BLOCK_MAX: usize = 64;
 /// before a split.
 const DELTA_BLOCK_FILL: usize = 48;
 
+/// Largest estimate whose rows' deltas are shifted in place. A delta is the
+/// `f64` difference of two `f32`s, exact for sizes of this order; past it a
+/// small row's size could lose bits that shifting back does not restore.
+const SHIFTED_ESTIMATE_MAX: f32 = 1_048_576.0;
+
 /// One sorted chunk of overridden row deltas (`row_size(r) - estimated`).
 #[derive(Debug, Clone)]
 struct DeltaBlock {
@@ -122,6 +127,11 @@ impl SparseRowDeltas {
 
     fn total_delta(&self) -> f64 {
         self.block_prefix.last().copied().unwrap_or(0.0)
+    }
+
+    /// How many rows are overridden.
+    fn len(&self) -> usize {
+        self.blocks.iter().map(|b| b.entries.len()).sum()
     }
 
     /// Sum of deltas for all overridden rows `< row`.
@@ -279,6 +289,22 @@ impl SparseRowDeltas {
             acc += self.blocks[b].sum;
             self.block_prefix[b + 1] = acc;
         }
+    }
+
+    /// Adds `by` to the delta of every overridden row, in place. A row it
+    /// brings to `0.0` is no longer overridden.
+    fn shift(&mut self, by: f64) {
+        self.blocks.retain_mut(|block| {
+            let mut sum = 0.0;
+            block.entries.retain_mut(|(_, delta)| {
+                *delta += by;
+                sum += *delta;
+                *delta != 0.0
+            });
+            block.sum = sum;
+            !block.entries.is_empty()
+        });
+        self.recompute_block_prefix(0);
     }
 
     /// Largest row `r` in `0..row_count` with `prefix(r) <= y`, or `0` when
@@ -1760,6 +1786,26 @@ impl ListState {
         self.dirty = true;
     }
 
+    /// Moves the offsets from the estimate `from` to [`Self::estimated`].
+    ///
+    /// Rows not measured follow [`Self::row_stride_base`]. A measured row of
+    /// a list of one column keeps its size, so its delta changes by as much
+    /// as the estimate did. A row measured at `from` itself has no delta to
+    /// change, and a partly measured row of several columns is as long as
+    /// the estimate at least: those lists are rebuilt.
+    fn estimate_changed(&mut self, from: f32) {
+        let to = self.estimated;
+        if self.columns == 1
+            && from.max(to) <= SHIFTED_ESTIMATE_MAX
+            && self.sizes.row_deltas.len() == self.sizes.items.len()
+        {
+            self.sizes.row_deltas.shift(from as f64 - to as f64);
+            self.dirty = true;
+        } else {
+            self.rebuild_offsets();
+        }
+    }
+
     fn rebuild_offsets(&mut self) {
         if self.sizes.items.is_empty() || self.count == 0 {
             self.sizes.row_deltas.clear();
@@ -2007,8 +2053,8 @@ impl ListState {
             // Rows not measured above the viewport change length: what is
             // visible stays where it is.
             let anchor = self.visible_anchor().filter(|_| !self.inverted);
-            self.estimated = estimated;
-            self.rebuild_offsets();
+            let from = std::mem::replace(&mut self.estimated, estimated);
+            self.estimate_changed(from);
             if let Some((index, from_top)) = anchor {
                 self.keep_in_place(index, from_top);
             }
@@ -5382,6 +5428,149 @@ mod tests {
     }
 
     #[test]
+    fn offsets_match_brute_force_through_random_estimates_and_measurements() {
+        // A small LCG: the sequence is fixed, so a failure reproduces.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u32| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n as u64) as u32
+        };
+        const ESTIMATES: [f32; 5] = [12.5, 27.5, 40.0, 64.25, 101.0];
+        // Rows measured at most estimates, at none (every change shifts the
+        // deltas), and at one (a change to it drops deltas, one from it
+        // rebuilds them).
+        const SIZES: [[f32; 5]; 3] = [
+            [0.0, 12.5, 27.5, 64.25, 120.0],
+            [0.0, 8.0, 33.0, 55.75, 120.0],
+            [0.0, -4.0, 33.0, 101.0, 120.0],
+        ];
+        for columns in [1u32, 2, 3, 5] {
+            for sizes in SIZES {
+                let mut l = list(0, 40.0, 400.0);
+                l.set_columns(columns);
+                l.set_count(400);
+                let mut raw = vec![f32::NAN; 400];
+                let mut gap = 0.0f32;
+                for step in 0..3_000 {
+                    match next(10) {
+                        0 => l.set_estimated(ESTIMATES[next(5) as usize]),
+                        1 => {
+                            let i = next(l.count);
+                            l.measured(i, f32::NAN);
+                            raw[i as usize] = f32::NAN;
+                        }
+                        2 if step % 50 == 0 => {
+                            let at = next(l.count + 1);
+                            let removed = next(8).min(l.count - at);
+                            let inserted = next(8);
+                            l.splice(at, removed, inserted);
+                            raw.splice(
+                                at as usize..(at + removed) as usize,
+                                std::iter::repeat_n(f32::NAN, inserted as usize),
+                            );
+                        }
+                        2 if step % 50 == 1 => {
+                            // Grows and shrinks, through partly filled last rows.
+                            let count = 300 + next(200);
+                            l.set_count(count);
+                            raw.resize(count as usize, f32::NAN);
+                        }
+                        2 if step % 50 == 2 => {
+                            gap = [0.0f32, 2.25, 6.5][next(3) as usize];
+                            l.set_content(ListContentStyle {
+                                row_gap: px(gap),
+                                ..ListContentStyle::default()
+                            });
+                        }
+                        _ => {
+                            let i = next(l.count);
+                            let size = sizes[next(5) as usize];
+                            l.measured(i, size);
+                            raw[i as usize] = size;
+                        }
+                    }
+                    if step % 97 != 0 && step != 2_999 {
+                        continue;
+                    }
+                    let tag = format!("{columns} columns, sizes {sizes:?}, step {step}");
+                    let expected = brute_force_prefixes(&raw, l.estimated, columns, gap);
+                    let total = expected.last().unwrap();
+                    assert!((l.rows_total() - total).abs() < 1e-6, "{tag}: total");
+                    for (r, &exp) in expected.iter().enumerate() {
+                        let got = l.row_prefix(r as u32);
+                        assert!(
+                            (got - exp).abs() < 1e-6,
+                            "{tag}: prefix({r}) {got} != {exp}"
+                        );
+                        for y in [exp - 0.125, exp, exp + 0.5] {
+                            assert_eq!(
+                                l.find_row(y),
+                                brute_force_find(&expected, y),
+                                "{tag}: find({y})"
+                            );
+                        }
+                    }
+                    // The index holds what a rebuild would, without taking
+                    // the rebuilt one: it would hide what later steps leave.
+                    let kept = l.sizes.row_deltas.clone();
+                    l.rebuild_offsets();
+                    let rebuilt = std::mem::replace(&mut l.sizes.row_deltas, kept);
+                    let entries = |d: &SparseRowDeltas| -> Vec<(u32, f64)> {
+                        d.blocks.iter().flat_map(|b| b.entries.clone()).collect()
+                    };
+                    assert_eq!(entries(&l.sizes.row_deltas), entries(&rebuilt), "{tag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_estimate_change_shifts_measured_rows_in_place() {
+        let mut l = list(1_000, 40.0, 400.0);
+        // In reverse, so blocks split: a rebuild would fill them differently.
+        for i in (0..600).rev() {
+            l.measured(i, if i % 2 == 0 { 30.0 } else { 52.0 });
+        }
+        let block_lens = |l: &ListState| -> Vec<usize> {
+            let blocks = &l.sizes.row_deltas.blocks;
+            blocks.iter().map(|b| b.entries.len()).collect()
+        };
+        let before = block_lens(&l);
+        assert!(before.iter().any(|&n| n != DELTA_BLOCK_FILL));
+        l.dirty = false;
+        l.set_estimated(25.0);
+        assert!(l.dirty);
+        assert_eq!(block_lens(&l), before);
+        let measured = 300.0 * 30.0 + 300.0 * 52.0;
+        assert_eq!(l.row_prefix(600), measured);
+        assert_eq!(l.row_prefix(1_000), measured + 400.0 * 25.0);
+        assert_eq!(l.find_row(measured + 30.0), 601);
+        // A rebuild is told apart from a shift by its blocks.
+        l.rebuild_offsets();
+        assert_ne!(block_lens(&l), before);
+    }
+
+    #[test]
+    fn rows_measured_at_the_estimate_do_not_follow_the_next_one() {
+        let mut l = list(200, 40.0, 400.0);
+        for i in 0..100 {
+            l.measured(i, 40.0);
+        }
+        // A list measured at its estimate stores nothing.
+        assert_eq!(l.sizes.row_deltas.heap_bytes(), 0);
+        l.set_estimated(25.0);
+        assert_eq!(l.row_prefix(200), 100.0 * 40.0 + 100.0 * 25.0);
+        // Back at their size, the rows' deltas are dropped, and come back.
+        l.set_estimated(40.0);
+        assert!(l.sizes.row_deltas.blocks.is_empty());
+        assert_eq!(l.row_prefix(200), 200.0 * 40.0);
+        l.set_estimated(64.0);
+        assert_eq!(l.row_prefix(200), 100.0 * 40.0 + 100.0 * 64.0);
+    }
+
+    #[test]
     fn sparse_sizes_handles_one_million_rows_with_tiny_footprint() {
         const N: u32 = 1_000_000;
         let mut l = list(N, 50.0, 800.0);
@@ -5482,6 +5671,96 @@ mod perf {
                     "list offsets {rows} rows {columns} columns: min / median {} / {} ns per rebuild",
                     samples[0].as_nanos(),
                     samples[3].as_nanos(),
+                );
+            }
+        }
+    }
+
+    /// `cargo test -p nsh-core --release bench_list_set_estimated -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_list_set_estimated() {
+        use std::{hint::black_box, time::Duration};
+
+        // `some at it`: rows measured at the estimate, which have no delta.
+        for (case, shift) in [("none at it", 0.125f32), ("some at it", 0.0)] {
+            for rows in [1024u32, 65_536] {
+                for columns in [1u32, 3] {
+                    let mut l = ListState::new();
+                    l.set_estimated(25.5);
+                    l.set_columns(columns);
+                    l.viewport = 800.0;
+                    l.set_count(rows * columns);
+                    for i in 0..l.count {
+                        if i % 11 != 0 {
+                            l.sizes.items.insert(i, (i % 113) as f32 * 0.25 + shift);
+                        }
+                    }
+                    l.rebuild_offsets();
+                    l.offset = l.content_len() / 2.0;
+                    let estimates = [25.5f32, 26.5];
+                    let iterations = (2_000_000 / rows).clamp(16, 100_000);
+                    let mut samples = [Duration::ZERO; 7];
+                    let mut n = 0usize;
+                    for sample in &mut samples {
+                        let start = Instant::now();
+                        for _ in 0..iterations {
+                            n += 1;
+                            black_box(&mut l).set_estimated(estimates[n % 2]);
+                        }
+                        *sample = start.elapsed() / iterations;
+                    }
+                    samples.sort_unstable();
+                    eprintln!(
+                        "list set_estimated {rows} rows {columns} columns, {case}: \
+                         min / median {} / {} ns",
+                        samples[0].as_nanos(),
+                        samples[3].as_nanos(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `cargo test -p nsh-core --release bench_list_offset_queries -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_list_offset_queries() {
+        use std::hint::black_box;
+
+        for (case, fixed) in [("measured", false), ("measured at the estimate", true)] {
+            for columns in [1u32, 3] {
+                let mut l = ListState::new();
+                l.set_estimated(25.5);
+                l.set_columns(columns);
+                l.set_count(65_536 * columns);
+                for i in 0..l.count {
+                    if i % 11 != 0 {
+                        let size = if fixed { 25.5 } else { (i % 113) as f32 * 0.25 };
+                        l.sizes.items.insert(i, size);
+                    }
+                }
+                l.rebuild_offsets();
+                let rows = l.row_count();
+                let total = l.rows_total();
+                let mut samples = [0u128; 9];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    let mut acc = 0.0f64;
+                    for q in 0..1_000_000u32 {
+                        let row = q.wrapping_mul(2_654_435_761) % rows;
+                        acc += black_box(&l).row_prefix(row);
+                        acc += black_box(&l).find_row(acc % total) as f64;
+                    }
+                    black_box(acc);
+                    *sample = start.elapsed().as_nanos();
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "list offset queries 65536 rows {columns} columns, {case}: \
+                     min / median {:.1} / {:.1} ns per prefix + find",
+                    samples[0] as f64 / 1_000_000.0,
+                    samples[4] as f64 / 1_000_000.0,
                 );
             }
         }

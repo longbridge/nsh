@@ -512,6 +512,29 @@ covers [props] NavPage.headerStyle
 covers [props] NavPage.headerClass
 covers [events] NavPage.onBackPress
 covers [events] NavPage.onDismiss
+# base-nav-transition
+tap id:case-base-nav-transition
+# The headless runtime runs no motion: the events are reported as a
+# platform does, the page's transition reaching the core.
+expect List page
+expect Heard: none
+tap text:Open detail
+expect Detail page
+listens id:detail onTransitionStart
+listens id:detail onTransitionEnd
+listens id:detail onGestureCancel
+event text:"Detail page" onTransitionStart closing=false
+expect Heard: start false
+event text:"Detail page" onTransitionEnd closing=false
+expect Heard: end false
+# A back gesture starts, and the user lets it go: the page stays.
+event text:"Detail page" onTransitionStart closing=true
+expect Heard: start true
+event text:"Detail page" onGestureCancel closing=true
+expect Heard: cancel true
+covers [events] onTransitionStart
+covers [events] onTransitionEnd
+covers [events] onGestureCancel
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)

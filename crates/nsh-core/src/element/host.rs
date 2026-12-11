@@ -1321,6 +1321,36 @@ impl NavPage {
             events::unit,
         )
     }
+
+    /// The screen started to come in or go (TS: `onTransitionStart`); the
+    /// listener gets `closing`: true when it goes (popped, or a back
+    /// gesture began).
+    pub fn on_transition_start<M>(self, listener: impl IntoListener<bool, M>) -> Self {
+        self.listen(
+            EventKind::TransitionStart,
+            listener.into_listener(),
+            events::transition_closing,
+        )
+    }
+
+    /// The screen's motion ended (TS: `onTransitionEnd`), with `closing`.
+    pub fn on_transition_end<M>(self, listener: impl IntoListener<bool, M>) -> Self {
+        self.listen(
+            EventKind::TransitionEnd,
+            listener.into_listener(),
+            events::transition_closing,
+        )
+    }
+
+    /// The user let a back gesture go without popping the screen, which
+    /// stays (TS: `onGestureCancel`), with `closing` (true).
+    pub fn on_gesture_cancel<M>(self, listener: impl IntoListener<bool, M>) -> Self {
+        self.listen(
+            EventKind::GestureCancel,
+            listener.into_listener(),
+            events::transition_closing,
+        )
+    }
 }
 
 impl Overlay {
