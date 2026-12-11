@@ -20,6 +20,12 @@
 //! panel. A process started from a terminal may never be the active app
 //! (activation is cooperative), so the key window is checked only when it
 //! is; the focus the panel holds shows in `dismiss_keyboard()` either way.
+//!
+//! The main window can take the keyboard back while that field still edits
+//! in the panel (another window, the app's own focus). Focusing the field
+//! again gives the panel the keyboard, and the caret goes to the end of its
+//! text: the field editor it keeps made `focus()` return without the panel
+//! the key window, and typing stayed with the main window.
 
 use std::{
     sync::{
@@ -38,7 +44,7 @@ use nsh_platform_macos::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
         NSEventType, NSResponder, NSTextField, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSSize, NSString},
 };
 
 /// The window's content, 420 × 320 points.
@@ -97,6 +103,8 @@ static FIND_OPEN: AtomicBool = AtomicBool::new(false);
 static FIND_TEXT: Mutex<String> = Mutex::new(String::new());
 /// The page calls `dismiss_keyboard()` next.
 static DISMISS: AtomicBool = AtomicBool::new(false);
+/// The page focuses the focused popover's field again next.
+static REFOCUS: AtomicBool = AtomicBool::new(false);
 /// The blurs the focused popover's field reported.
 static FIND_BLURS: AtomicUsize = AtomicUsize::new(0);
 
@@ -112,6 +120,9 @@ fn Focused() -> impl IntoElement {
         }
         if DISMISS.swap(false, Ordering::SeqCst) {
             dismiss_keyboard();
+        }
+        if REFOCUS.swap(false, Ordering::SeqCst) {
+            find.focus();
         }
     });
     view().size_full().p(px(20.0)).justify_end().child(
@@ -391,6 +402,40 @@ fn check_focused(round: u32, main: &NSWindow, failures: &mut Vec<String>) {
             "{case}: typing `g` made `{}` (the field holds `{}`), not `Findg`",
             FIND_TEXT.lock().unwrap(),
             field.stringValue()
+        ));
+    }
+    // Another window takes the keyboard, as the app's own focus does: the
+    // field still edits in the panel, which is not the key window.
+    main.makeKeyWindow();
+    pump(100);
+    // The caret goes first, so a `focus()` that runs shows where it leaves
+    // it: at the end of the field's text.
+    if let Some(editing) = field.currentEditor() {
+        editing.setSelectedRange(NSRange::new(0, 0));
+    }
+    FIND_TEXT.lock().unwrap().clear();
+    REFOCUS.store(true, Ordering::SeqCst);
+    if !within(|| {
+        field
+            .currentEditor()
+            .is_some_and(|e| e.selectedRange() == NSRange::new(e.string().length(), 0))
+    }) {
+        failures.push(format!(
+            "{case}: `focus()` left the caret at the start of the field's text"
+        ));
+    }
+    // The panel the field edits in has the keyboard again, when the app has it.
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    if app.isActive() && !panel.isKeyWindow() {
+        failures.push(format!(
+            "{case}: `focus()` left the panel without the keyboard"
+        ));
+    }
+    type_g(&panel);
+    if !within(|| FIND_TEXT.lock().unwrap().as_str() == "Findgg") {
+        failures.push(format!(
+            "{case}: typing `g` after `focus()` made `{}`, not `Findgg`",
+            FIND_TEXT.lock().unwrap()
         ));
     }
     // `dismiss_keyboard()` ends the editing the window's focus holds.

@@ -348,9 +348,20 @@ impl Editor {
         let Some(window) = responder.window() else {
             return;
         };
-        if self.focused() {
+        // An editor can hold the focus in a popup's panel that is not key
+        // yet (it was focused as the popup opened): the focus goes through
+        // again so the panel takes the keyboard, and typing lands here.
+        if self.focused() && window.isKeyWindow() {
             return;
         }
+        // The field editor already editing here keeps its editing: focusing
+        // the field again would end it and begin it again, a blur for a
+        // focus that never left.
+        let responder = self
+            .editing()
+            .filter(|editing| editing.window().as_deref() == Some(&*window))
+            .map(Retained::into_super)
+            .unwrap_or(responder);
         crate::popup::make_first_responder(&window, Some(&responder));
         if !keep_selection
             && let Editor::Line { field, .. } = self
