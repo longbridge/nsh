@@ -773,6 +773,10 @@ fn over_link(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
 /// (it may bring another app's cursor) and a press's end set it always.
 fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool) {
     if let Some(pointer) = surface.input.pointer.borrow().as_ref() {
+        let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+        else {
+            return;
+        };
         // A pressed style can close the hand before the pointer moves. An
         // explicit cursor on a child still wins over the pressed ancestor.
         let pressed_hand = pointer
@@ -780,11 +784,9 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             .iter()
             .any(|view| view.state().style().cursor == Cursor::Grabbing)
             && cursor_at(&pointer.target) == Cursor::Grabbing;
-        if (pressed_hand
+        if pressed_hand
             || (surface.input.js_block.get()
-                && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing)))
-            && let Some(cursor) =
-                cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+                && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
         {
             ns_cursor(cursor).set();
             surface.input.cursor.set(Some(cursor));
