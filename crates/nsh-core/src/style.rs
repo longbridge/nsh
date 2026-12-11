@@ -2963,6 +2963,16 @@ impl Len {
         }
     }
 
+    /// A size: CSS takes none below zero, and the layout cannot take one
+    /// that is not a number or is endless (a negative maximum or width
+    /// shrank the box to nothing instead of leaving it unbounded).
+    fn size(self) -> Result<Len, StyleError> {
+        match self {
+            Len::Px(v) | Len::Pct(v) if !v.is_finite() || v < 0.0 => Err(StyleError::InvalidValue),
+            len => Ok(len),
+        }
+    }
+
     fn dim(self) -> Dimension {
         match self {
             Len::Px(v) => Dimension::length(v),
@@ -2994,7 +3004,7 @@ fn dimension(value: StyleValue<'_>) -> Result<Dimension, StyleError> {
         StyleValue::Str("min-content") => Dimension::min_content(),
         StyleValue::Str("max-content") => Dimension::max_content(),
         StyleValue::Str("fit-content") => Dimension::fit_content(),
-        value => Len::parse(value)?.dim(),
+        value => Len::parse(value)?.size()?.dim(),
     })
 }
 
@@ -3068,7 +3078,7 @@ fn current_bits(key: StyleKey) -> Option<u16> {
 fn min_len(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
     match v {
         StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
+        v => Ok(Len::parse(v)?.size()?.lpa()),
     }
 }
 
@@ -3592,9 +3602,8 @@ impl StyleKey {
                 v => align_items(v)?,
             }),
             K::MinWidth | K::MinHeight => PropertyValue::Lpa(min_len(value)?),
-            K::MaxWidth | K::MaxHeight | K::Top | K::Right | K::Bottom | K::Left => {
-                PropertyValue::Lpa(Len::parse(value)?.lpa())
-            }
+            K::MaxWidth | K::MaxHeight => PropertyValue::Lpa(Len::parse(value)?.size()?.lpa()),
+            K::Top | K::Right | K::Bottom | K::Left => PropertyValue::Lpa(Len::parse(value)?.lpa()),
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
                 v => match opt_number(v)? {
@@ -5232,6 +5241,41 @@ mod tests {
         resolve_normal_alignment(&mut layout);
         assert_eq!(layout.align_content, AlignContent::FLEX_START);
         assert_eq!(s.layout.min_size.width, LengthPercentageAuto::length(0.0));
+    }
+
+    /// A negative or endless size is no CSS: the box took it as 0 (a
+    /// negative `maxWidth`, `width`) or grew without end (`minWidth`
+    /// of infinity) rather than ignore the declaration.
+    #[test]
+    fn sizes_below_zero_or_not_finite_are_rejected() {
+        let mut s = Style::default();
+        let keys = [
+            "width",
+            "height",
+            "minWidth",
+            "minHeight",
+            "maxWidth",
+            "maxHeight",
+            "flexBasis",
+        ];
+        for key in keys {
+            for v in [
+                StyleValue::Number(-10.0),
+                StyleValue::Number(f32::NAN),
+                StyleValue::Number(f32::INFINITY),
+                StyleValue::Str("-10%"),
+                StyleValue::Str("NaN%"),
+                StyleValue::Str("inf%"),
+            ] {
+                assert_eq!(s.set(key, v), Err(StyleError::InvalidValue), "{key} {v:?}");
+            }
+            // Zero, however it is written, is no size below zero.
+            s.set(key, StyleValue::Number(-0.0)).unwrap();
+            s.set(key, StyleValue::Str("0%")).unwrap();
+        }
+        // Insets and margins reach outside the box.
+        s.set("top", StyleValue::Number(-10.0)).unwrap();
+        s.set("marginLeft", StyleValue::Number(-10.0)).unwrap();
     }
 
     #[test]
