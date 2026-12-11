@@ -913,6 +913,25 @@ pub(super) async fn blocking<T: Send + 'static>(
 /// in `root`; else `relative` as it is.
 #[cfg(not(target_arch = "wasm32"))]
 fn through_links(root: &Path, relative: &Path, follow: bool) -> PathBuf {
+    through_links_at(root, relative, follow, 0)
+}
+
+/// The most dangling links one path is followed through, as the kernel
+/// bounds a chain of links (`ELOOP`).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_LINK_HOPS: usize = 40;
+
+/// [`through_links`] after `hops` dangling links.
+#[cfg(not(target_arch = "wasm32"))]
+fn through_links_at(root: &Path, relative: &Path, follow: bool, hops: usize) -> PathBuf {
+    if follow
+        && hops < MAX_LINK_HOPS
+        && let Some(target) = dangling_target(root, relative)
+    {
+        // A write creates what the link points at: the link is followed
+        // although canonicalizing cannot (it has no target yet).
+        return through_links_at(root, &target, true, hops + 1);
+    }
     let (dirs, last) = match relative.file_name() {
         Some(name) if !follow => (relative.parent().unwrap_or(Path::new("")), Some(name)),
         _ => (relative, None),
@@ -931,6 +950,22 @@ fn through_links(root: &Path, relative: &Path, follow: bool) -> PathBuf {
     } else {
         rest
     }
+}
+
+/// Where `relative` in `root` leads when its last component is a symlink
+/// whose target does not exist yet, as a path in `root`; `None` when it is
+/// no such link or its target is outside `root`.
+#[cfg(not(target_arch = "wasm32"))]
+fn dangling_target(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let name = relative.file_name()?;
+    let parent = resolved(&root.join(relative.parent().unwrap_or(Path::new("")))).ok()?;
+    inside(&parent, root)?;
+    let link = parent.join(name);
+    if !std::fs::symlink_metadata(&link).ok()?.is_symlink() || std::fs::metadata(&link).is_ok() {
+        return None;
+    }
+    let target = lexical(&parent.join(std::fs::read_link(&link).ok()?));
+    inside(&target, root)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
