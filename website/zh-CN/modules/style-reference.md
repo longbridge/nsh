@@ -311,7 +311,7 @@ view().p_4().rounded(px(12.0)).bg(white()).shadow([
 | `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()` | `"hidden"` 将子元素裁剪到视图边界（含圆角）。 |
 | `clipPath` | `string` | `.clip_path(ClipInset::new()…)`、`.clip_path_none()` | 即 CSS 的 `clip-path: inset(<top> <right> <bottom> <left> round <radius>)`：视图和它的子元素只在这个圆角矩形内绘制，矩形外的按压会落到后面的视图上。边距写一到四个长度或百分比（左右相对视图宽度，上下相对高度），`round` 后写一到四个圆角长度。`"none"`（默认）绘制整个视图。过渡可以为它播放动画（`transitionProperty: "clip-path"`、`.transition_clip_path()`），在两个 inset 之间变化；变成 `"none"` 或从 `"none"` 变过来时立即生效，与 CSS 一致。终端按矩形裁剪，圆角是直角。 |
 | `backfaceVisibility` | `"visible" \| "hidden"` | `.backface_hidden()`、`.backface_visible()` | `"hidden"`：3D 旋转转到背面时不可见。 |
-| `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle"` | `.align_baseline()`、`.align_text_top()`、`.align_text_bottom()`、`.align_middle()` | `<Text>` 中的视图或图片在所在行中的位置，与 CSS 的 `vertical-align` 一致：底边落在基线上（默认）、顶边或底边对齐文本字体的顶部或底部，或中心位于基线上方半个 x 高度处。所在行会撑高以容纳它。 |
+| `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle" \| "sub" \| "super" \| number \| string` | `.align_baseline()`、`.align_text_top()`、`.align_text_bottom()`、`.align_middle()`、`.align_sub()`、`.align_super()` | `<Text>` 中的视图或图片在所在行中的位置，与 CSS 的 `vertical-align` 一致：底边落在基线上（默认）、顶边或底边对齐文本字体的顶部或底部，或中心位于基线上方半个 x 高度处。`"sub"`、`"super"` 和长度（点数、`"0.25rem"`；百分比相对于行高）把基线向下或向上移动：用在嵌套的 `<Text>` 上时移动其中的字符（`<sub>`、`<sup>`）。所在行会撑高以容纳它。 |
 
 ### 变换
 
@@ -522,6 +522,7 @@ text("Title").text_shadow([TextShadow {
 |---|---|---|---|
 | `tintColor` | `ColorValue` | 图片的 `.tint_color(c)` | 为模板图片重新着色（所有不透明像素都变成这个颜色），用于单色图标。 |
 | `objectFit` | `"fill" \| "contain" \| "cover" \| "none" \| "scale-down"` | `.object_fit(ResizeMode::Contain)` | CSS 的 `object-fit`：图片或视频如何适配其盒子。`"cover"` 填满并裁剪，`"contain"` 完整放入其中，`"fill"` 拉伸，`"none"` 保持原始尺寸，`"scale-down"` 取 `"none"` 和 `"contain"` 中较小的一个。图片默认覆盖盒子，视频默认完整放入其中。 |
+| `imageRendering` | `"auto" \| "pixelated"` | 图片的 `.image_rendering(ImageRendering::Pixelated)` | CSS 的 `image-rendering`：`"pixelated"` 把图片像素缩放为清晰的方块（最近邻），用于像素画和精灵图；`"auto"`（默认）进行平滑。其他值会被拒绝。 |
 | `objectPosition` | `string` | 图片的 `.object_position(p)`、`.object_top()` 等 | `objectFit` 确定尺寸后图片在盒子中的位置，同 CSS 的 `object-position`：关键字、百分比与长度（`"top"`、`"left bottom"`、`"25% 75%"`、`"right 10px bottom 20%"`）。覆盖盒子的图片围绕它裁剪。默认居中。 |
 
 `objectFit` 同样适用于 `<Video>`；见 [image](../elements/image.md) 和 [video](../elements/video.md)。

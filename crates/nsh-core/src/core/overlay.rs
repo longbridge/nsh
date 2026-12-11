@@ -1106,8 +1106,10 @@ impl<M: TextEngine> Core<M> {
         }
         let mut stack = std::mem::take(&mut self.overlay_scratch);
         stack.clear();
+        // Only its own children: a deferred detach leaves released ones
+        // listed ([`Core::own_child`]).
         for &c in &self.nodes[key as usize].children {
-            if self.nodes[c as usize].subtree_overlays > 0 {
+            if self.own_child(key, c) && self.nodes[c as usize].subtree_overlays > 0 {
                 stack.push(c);
             }
         }
@@ -1117,7 +1119,7 @@ impl<M: TextEngine> Core<M> {
                 self.overlay_state.queued.push(k);
             } else if through_views || node.layout.is_none() {
                 for &c in &node.children {
-                    if self.nodes[c as usize].subtree_overlays > 0 {
+                    if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                         stack.push(c);
                     }
                 }
@@ -1238,6 +1240,7 @@ impl<M: TextEngine> Core<M> {
             }
             if is_hint {
                 self.dirty_overlay_hints();
+                self.set_hint_name(key, in_view);
             }
         }
     }
@@ -2007,6 +2010,7 @@ impl<M: TextEngine> Core<M> {
     /// Sets the `tooltip` of node `key`: a hint overlay the core makes
     /// inside it, showing the element JS made.
     pub(super) fn set_tooltip(&mut self, key: Key, content: TooltipContent) {
+        self.set_tooltip_name(key, content != TooltipContent::None);
         let id = self.nodes[key as usize].id;
         let mut made = self.overlay_state.tooltips.get(&id).copied();
         // The element was the hint overlay itself: anything else starts
@@ -2054,6 +2058,28 @@ impl<M: TextEngine> Core<M> {
             }
         };
         self.overlay_state.tooltips.insert(id, made);
+    }
+
+    /// The element element `id` shows as its `tooltip` (the hint overlay
+    /// itself for `nsh-base`'s `Tooltip`), while it has one: its `tooltip`
+    /// prop's, or else a hint overlay among its children (Rust's
+    /// `.tooltip(..)`).
+    pub(super) fn tooltip_content(&self, id: NodeId) -> Option<Key> {
+        if let Some(tooltip) = self.overlay_state.tooltips.get(&id) {
+            return self.key(tooltip.content?).ok();
+        }
+        let key = self.key(id).ok()?;
+        self.nodes[key as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| {
+                self.nodes[c as usize].is_overlay()
+                    && self.overlay(c).is_some_and(|s| {
+                        // An anchored hint is another element's.
+                        s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
+                    })
+            })
     }
 
     /// A hint overlay inside element `id`, above it, for its `tooltip`.

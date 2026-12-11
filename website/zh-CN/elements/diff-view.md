@@ -48,7 +48,7 @@ fn review() -> impl IntoElement {
 }
 ```
 
-视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
+应用没有给它高度时，视图和它的行（加上 `contentInset`）一样高，最高到它的 `max-h-*`（`class="max-h-96"`），超过后滚动，就像多行 `Input` 随内容增高。否则它填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
 <a id="two-texts-or-a-patch"></a>
 
@@ -267,6 +267,14 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   <Button onPress={() => diff.nextHunk()}><Text>Next</Text></Button>
 </View>
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
+```
+
+### 不挂载视图直接统计
+
+`DiffView.stats(oldText, newText, options?)`（Rust 为 `DiffView::stats(old_text, new_text, options)`）返回的 `DiffStats`，与显示这两段文本的视图所报告的一致，无需挂载视图，适合折叠行或变更文件列表里的“+12 −3”。`options.ignoreWhitespace` 与同名属性的含义相同。它在调用线程上同步计算差异。
+
+```tsx
+const { added, deleted } = DiffView.stats(before, after, { ignoreWhitespace: true });
 ```
 
 <a id="an-overview-ruler"></a>

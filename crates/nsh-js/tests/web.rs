@@ -364,6 +364,13 @@ fn urls_and_their_params_stay_in_sync() {
         log.push([...p].map(([k, v]) => k + v).join(), p.keys().toArray().join(), Object.prototype.toString.call(p.entries()));
         log.push(new URLSearchParams([["k", "v"]]).toString(), new URLSearchParams("?a=1+2&b=%20").get("a"), URL.canParse("x"), URL.parse("x"), URL.parse("https://e.com/") instanceof URL);
         log.push(JSON.stringify({ u: new URL("https://e.com/p") }), String(new URL("https://e.com")));
+        const q = new URL("https://x/??a=1");
+        log.push(q.searchParams.get("?a"));
+        q.search = "??b=2";
+        log.push(q.searchParams.get("?b"));
+        q.href = "https://x/??c=3";
+        log.push(q.searchParams.get("?c"));
+        log.push(new URLSearchParams("??d=4").get("?d"));
         globalThis.out = log;
         "#,
     );
@@ -373,7 +380,7 @@ fn urls_and_their_params_stay_in_sync() {
             r##"["https://user:pw@example.com:8080/b?x=1&y=2#h","https://example.com:8080","user","example.com:8080","/b","?x=1&y=2","#h","##,
             r##""?x=1&y=2&z=a+b%26c","é","https://user:pw@example.com:8080/b?q=%C3%A9#h","https://user:pw@example.com:8080/b#h","","##,
             r##""http://user:pw@example.org/b#h",true,"a=1&a=0&b=2",3,"1,0",true,false,"ax,b2","a,b","[object Iterator]","##,
-            r#""k=v","1 2",false,null,true,"{\"u\":\"https://e.com/p\"}","https://e.com/"]"#
+            r#""k=v","1 2",false,null,true,"{\"u\":\"https://e.com/p\"}","https://e.com/","1","2","3","4"]"#
         )
     );
 }
@@ -1022,6 +1029,8 @@ fn bodies_extract_and_consume_as_in_fetch() {
         log.push(bl.type, await bl.text());
         const form = await new Response("x=1&y=%202", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData();
         log.push(form.get("y"));
+        const qform = await new Response("?e=5", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData();
+        log.push(qform.get("?e"));
         const h = new Headers([["Set-Cookie", "a=1"], ["set-cookie", "b=2"], ["B", "2"], ["a", " 1 "]]);
         h.append("b", "3");
         log.push([...h].map(([k, v]) => `${k}=${v}`).join("|"), h.getSetCookie().join(","));
@@ -1036,7 +1045,7 @@ fn bodies_extract_and_consume_as_in_fetch() {
         concat!(
             r#"[true,true,"1\r\n2","f.txt","x",true,true,"application/x-www-form-urlencoded;charset=UTF-8","q=a+b","POST",true,"#,
             r#"1,"{\"k\":[1]}",true,201,"z","default","application/json",202,"{\"a\":1}",307,"https://e.com/next","error",0,true,true,"#,
-            r#""text/plain","hi"," 2","a=1|b=2, 3|set-cookie=a=1|set-cookie=b=2","a=1,b=2",true,2]"#
+            r#""text/plain","hi"," 2","5","a=1|b=2, 3|set-cookie=a=1|set-cookie=b=2","a=1,b=2",true,2]"#
         )
     );
 }

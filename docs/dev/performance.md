@@ -4,6 +4,30 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Shared typesetting (`nsh-core` `core/mod.rs`, `text.rs`; `nsh-platform-macos` `text.rs`): equal texts in a commit
+share one typesetting state, and a layout's new texts reach CoreText in one `prepare_batch` call. No timing is recorded for
+the batch yet; the counts below are what the tests hold.
+
+- `core::tests::equal_texts_in_a_commit_share_one_typesetting`: a list of 1,000 rows that all say the same prepares one
+  text, not one per row.
+- `core::tests::equal_texts_in_a_batch_share_one_request`: 24 texts of 3 distinct labels in one commit make one batch
+  request, of 3 texts.
+
+Encoded image disk cache (`nsh-core` `image/cache.rs`, 2026-12-10, Apple Silicon, macOS, optimized,
+against `c5b3ab267`). Fresh hits validate, read and check the LRU touch window from the same open
+file, parsing the header once and skipping a second path `stat`. Two-slice vectored writes pass a
+single encoded metadata frame and the encoded body directly to the temporary file. The format and
+eviction policy stay compatible with existing caches.
+
+Medians of nine alternating runs using the cache implementation with local test files and no network
+requests or image decoding:
+
+| Workload | Metric | Before | After |
+|---|---|---:|---:|
+| 10,240 warm hits across 128 images of 46,000 B | Elapsed | 246.09 ms | 124.53 ms |
+| 120 replacements of a 1 MiB image | Elapsed | 26.71 ms | 24.27 ms |
+| Storing one 24 MiB image | Peak process RSS | 50.00 MiB | 25.98 MiB |
+
 Editor direct `rows_height` and incremental `widest_row` (`nsh-base` `editor/{view,display}.rs`, 2026-12-10, Linux
 x86_64, AMD Ryzen 9 7950X, release, against `79cdf201c`):
 
@@ -107,6 +131,22 @@ list (10,000 and 1,000,000 rows), Rust (`nsh-macos-app` without JS) and packaged
 commit 983 µs, first frame 4,254 µs). `python3 examples/bench/jank/jank.py --runs 3` stays within budget (startup
 432 ms median `[410, 432, 468]`; animation 120 Hz, 0.42 ms p95, 8.33 ms p50/p95 gap; scroll 120 Hz, 1.56 ms p95,
 8.33/8.34 ms p50/p95 gap).
+
+Static subtree templates (`nsh-bundler` `jsx.rs`, `nsh-js` `dom.rs`, `nsh-core` `ops.rs` and `Core::apply`,
+2026-12-09, Apple M3, macOS 27.2, debug `nsh test --trace`, median of 5 runs, against `340f32387`): a static view or
+text subtree is one `template` per module and one `Op::CreateTemplate` per instance, its styles and props decoded once.
+Mount items and nodes are unchanged; the work moves out of JS, and the core clones the decoded styles it used to
+receive freshly decoded.
+
+| App | Ops | Mount items / nodes | JS eval | First commit | First frame |
+|---|---:|---:|---:|---:|---:|
+| `examples/bench/StaticTs.tsx` (200 static cards) | 4,804 → 404 | 4,605 / 1,202 (same) | 12.0 → 4.8 ms | 26.5 → 27.8 ms | 39.5 → 33.7 ms |
+| `examples/counter/App.tsx` | 56 → 50 | 50 / 15 (same) | 3.56 → 3.60 ms | 672 → 688 µs | 5.14 → 5.20 ms |
+| `examples/bench/GridTs.tsx` | 2,415 → 2,413 | 2,218 / 405 (same) | noise | noise | noise |
+| `examples/bench/RowsTs.tsx` | 1,040 (same) | 912 / 217 (same) | 5.16 → 5.17 ms | 13.3 → 13.0 ms | 19.8 → 19.7 ms |
+
+GridTs and RowsTs have almost no static subtrees (their rows are dynamic); on this machine their timings varied by
+50% between runs either way.
 
 Batched Web DOM text measurement (`nsh-platform-web` `src/{ffi.rs,text.rs}`, `web/nsh.js`, 2026-12-09, Linux x86_64,
 AMD Ryzen 9 7950X, `--profile web`, against `9e5cf94dc`):
@@ -1658,6 +1698,19 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   355ms before).
   The native context records into a Rust list (`nsh-js` `canvas.rs`): the same 17 500 calls take ~1.0–1.1ms
   (~1.7ms in the former JS runtime, measured A/B), and 12 of them plus decoding one commit 21–22ms (61ms).
+- Rows a component takes from JS (`Rows`, `data: T[]`), read once per data set (a stream replaces the whole array on
+  each update): `cargo test --release -p nsh-js --lib bench_rows_decode -- --ignored --nocapture`, best of 10–30 reads,
+  median of five alternating runs (Apple M6 Mac mini, 2026-12-10). The host reads every row in one pass and turns each
+  field name into text once per data set, not once per row; before, each row listed its names as strings and read
+  each field by name again.
+
+  | Rows | `{t, open, close, volume}` before → after | with a string field before → after |
+  |---|---|---|
+  | 1 000 | 149 → 49µs | 203 → 66µs |
+  | 10 000 | 1.51 → 0.49ms | 2.01 → 0.66ms |
+  | 50 000 | — | 10.3 → 3.3ms |
+  | 100 000 | 14.8 → 4.9ms | — |
+
 - Retained SVG paths (`examples/bench/CanvasPaths.tsx`): QuickJS keeps the source of `Path2D(svg)` and parses it on
   first use, sharing the cached geometry across recordings, so a path that is never drawn is never parsed. Apple M6
   (macOS, arm64), dev profile, 2026-12-07, against `4d1f776` (main) and the earlier version of this change that parsed
@@ -2597,6 +2650,76 @@ canvas recorded twice per update, four times with `motion.update`.
 (the press that swaps the rows, the commits and the layout events after it) of the same plot over 10,000 rows with
 a y axis, 100 updates, Mac mini (Apple Silicon): median 1.105 → 0.713 ms, 6 → 3 drawings per update; with
 `motion.update` 1.081 → 0.617 ms, 6.03 → 3 drawings. Mount items per update: 60.6 → 60.6, 76.9 → 76.1.
+
+Lines and areas with more rows than the plot has device pixel columns draw only as finely as the screen shows them;
+the hover and the dots keep every row, and sparser series draw as before. The same benchmark (10,000 rows on a 300 pt
+plot at 1x) then takes 0.606 → 0.231 ms per update, 0.569 → 0.234 ms with `motion.update`. `cargo test --release -p
+nsh-base --test base bench_plot_dense -- --ignored --nocapture` times the update turn of a 256 pt plot on a 2x screen
+with a smooth line and a smooth band, and counts the operations of the drawings it mounts. Mac mini (Apple Silicon),
+medians of seven alternating runs:
+
+| Rows | Update turn | Drawing operations per update |
+| --- | --- | --- |
+| 200 | 0.023 → 0.021 ms | 820 → 820 |
+| 1,000 | 0.093 → 0.078 ms | 4,020 → 4,020 |
+| 10,000 | 0.911 → 0.337 ms | 40,020 → 9,813 |
+| 100,000 | 9.808 → 1.975 ms | 400,020 → 10,860 |
+
+## Canvas drawings from the painter to the platform
+
+A canvas's drawing goes from the painter to the mount batch without being copied on the way: `Op::Draw` carries the
+painter's shared drawing, the core keeps that one, and a new recording is compared with what the canvas shows once
+(and not at all when it is the same drawing), so an unchanged one sends nothing and changes nothing. The only copy
+left is the one the platform gets when the drawing paints with its view's style (`Drawing::painted`), built in one
+pass; the recorded drawing stays as it is for the next change of style. `canvas_draw_tests.rs`
+(`crates/nsh-core/src/core/`) holds that for the painter's and the app's drawings.
+
+`cargo test --release -p nsh-core --lib bench_canvas_redraw -- --ignored --nocapture` times an update of a canvas
+drawing a line painted with its view's color (the press, the element's attributes, `Op::Draw` and the commit), Mac
+mini (Apple Silicon), median of five alternating runs, 1-minute load ~10 (others building):
+
+| Drawing | Before | After |
+| --- | --- | --- |
+| 10,000 ops, another line | 0.087 ms | 0.043 ms |
+| 100,000 ops, another line | 0.917 ms | 0.448 ms |
+| 10,000 ops, the same line again | 0.035 ms | 0.035 ms |
+| 100,000 ops, the same line again | 0.351 ms | 0.359 ms |
+
+One canvas mount item per changed update and none per unchanged one, before and after. The plot update above
+(`bench_plot_update`, same runs): 0.794 → 0.746 ms, with `motion.update` 0.792 → 0.754 ms; 3 drawings and 60.6 /
+76.1 mount items per update both.
+
+## Canvas shadows: falling notes (macOS, Android)
+
+`examples/bench/falling-notes` draws a piano roll's notes on a Canvas every display frame (`roundRect` + `fill`, notes
+of different lengths), with a glow on every note (`shadowBlur = 16`, `shadowColor` = the note's color) or without,
+about 40 notes in view (simple) or 160 (dense): the scene of a third-party comparison with Flutter (December 2026)
+that found Canvas shadows costly. `bench.test.tsx` plays the four modes for 10 s each while `--fps` logs;
+`android_bench.py` reads `gfxinfo`, `/proc/<pid>/stat` and `meminfo` per mode on Android.
+
+macOS (MacBook, Apple M3, 120 Hz, macOS 27.2, `nsh test examples/bench/falling-notes --target macos --release --fps
+-v` with the CLI built at the dev profile, which builds the host at that profile too: the `nsh-*` crates
+unoptimized), 1280 × 800 window, medians of the per-second readings, main at `2fe9976dd`, 1-minute load ~10. The
+host's profile changes the absolute numbers, so compare runs of one profile only:
+
+| Mode | fps | process CPU | memory | main-thread drawing (drain p50) |
+| --- | --- | --- | --- | --- |
+| glow, simple | 119 | 26% | 229 MB | 0.98 ms |
+| glow, dense | 66 | 78% | 256 MB | 13.5 ms |
+| flat, dense | 119 | 31% | 218 MB | 1.12 ms |
+| flat, simple | 119 | 22% | 222 MB | 0.70 ms |
+
+Glow, dense misses half the frames: the shadow cache (`nsh-platform-apple/src/canvas_shadow.rs`) keys each shape's
+exact path, the 160 notes differ in length, and the 128 entries thrash. With every note one length the same run holds
+119 fps at about 45% CPU.
+
+Android (emulator `sdk_gphone64_arm64`, Android 14, 2560 × 1600, host GPU; packaged release): every mode runs at
+34–41 fps with the RenderThread at ~100% of a core, so the emulator measures HWUI's GL forwarding more than the
+canvas; it still shows what the glow leaves behind. After the glow modes, `dumpsys gfxinfo` lists 167.6 MB of
+scratch render targets (3,390 entries) in Skia's GPU cache, against a 196.6 MB budget: `Paint.setShadowLayer` makes
+HWUI blur each shadowed shape in an offscreen render target of its own, a moving shape makes new ones every frame,
+and the cache stays at its budget, churning, even after the glow is turned off. This is the memory (480–550 MB) and
+the dropped frames the comparison reported on devices.
 
 ## Cross-platform baseline sampler (`bench.py`)
 

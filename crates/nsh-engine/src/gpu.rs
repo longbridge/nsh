@@ -22,10 +22,19 @@
 //! encodes; a view with no destination free (the GPU is behind) waits for
 //! the next tick. The renderer's events come back with
 //! [`GpuViews::take_events`].
+//!
+//! On Android the frames are presented to an `ANativeWindow` of a
+//! `TextureView` the backend gives each view ([`GpuViews::show_on_window`]),
+//! never read back: a view renders only while it has one, the render thread
+//! presenting straight into the window's buffers, which HWUI composes under
+//! the view's children. Android replaces the window as it likes (the app
+//! goes to the background and comes back): the backend passes the new one,
+//! and the render thread lets go of the old one's surface before it lets go
+//! of the window, then renders into the new one at once.
 
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -52,6 +61,12 @@ use crate::{
 struct Device {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Android: the instance and adapter the device came from, which make
+    /// and configure the surfaces of the views' windows.
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    adapter: wgpu::Adapter,
 }
 
 /// Opens the device views render with: a high-performance adapter, the
@@ -98,7 +113,14 @@ fn open_device() -> Option<Device> {
                     log::warn!("GPU views: {e}");
                 }));
                 log::debug!("GPU views: {:?}", adapter.get_info());
-                return Some(Device { device, queue });
+                return Some(Device {
+                    device,
+                    queue,
+                    #[cfg(target_os = "android")]
+                    instance,
+                    #[cfg(target_os = "android")]
+                    adapter,
+                });
             }
             Err(e) => {
                 let backend = adapter.get_info().backend;
@@ -118,11 +140,41 @@ struct Shared {
     due: AtomicBool,
     /// Out of sight ([`GpuViews::set_hidden`]): rendered once it shows.
     hidden: AtomicBool,
+    /// Android: its frames have a window to go to
+    /// ([`GpuViews::show_on_window`]); set by the render thread once it made
+    /// a surface on it, cleared when it let go of it. Without one it renders
+    /// nothing.
+    #[cfg(target_os = "android")]
+    windowed: AtomicBool,
 }
 
 impl Shared {
     fn frames(&self) -> MutexGuard<'_, SharedFrames> {
         self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The frames, for the main thread: `None` while the render thread holds
+    /// them (picking a destination, which on Android may wait for the
+    /// window's next free buffer, or submitting), so the main thread never
+    /// waits for it.
+    fn try_frames(&self) -> Option<MutexGuard<'_, SharedFrames>> {
+        match self.frames.try_lock() {
+            Ok(frames) => Some(frames),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Whether its frames can go anywhere: on Android, to a window.
+    #[cfg(target_os = "android")]
+    fn shows(&self) -> bool {
+        self.windowed.load(Ordering::Acquire)
+    }
+
+    /// Whether its frames can go anywhere: read back or to surfaces, always.
+    #[cfg(not(target_os = "android"))]
+    fn shows(&self) -> bool {
+        true
     }
 }
 
@@ -152,9 +204,25 @@ enum Command {
     Size(NodeId, (u32, u32), f32),
     #[cfg(any(target_vendor = "apple", windows))]
     Surfaces(NodeId, bool),
+    #[cfg(target_os = "android")]
+    Window(NodeId, Option<Window>),
     Remove(NodeId),
     Frame,
 }
+
+/// Android: a view's `ANativeWindow` and what keeps it alive
+/// ([`GpuViews::show_on_window`]). The render thread keeps it beside the
+/// surface it made on it, and drops it only after that surface.
+#[cfg(target_os = "android")]
+struct Window {
+    window: std::ptr::NonNull<std::ffi::c_void>,
+    _keep: Box<dyn std::any::Any + Send>,
+}
+
+// SAFETY: an `ANativeWindow` is reference counted and may be used and
+// released on any thread; what keeps it alive is `Send`.
+#[cfg(target_os = "android")]
+unsafe impl Send for Window {}
 
 /// What the render thread gives back.
 #[derive(Default)]
@@ -187,9 +255,12 @@ struct View {
 
 impl View {
     fn needs_render(&self) -> bool {
-        self.shared.due.load(Ordering::Acquire)
-            && !self.shared.hidden.load(Ordering::Acquire)
-            && has_area(self.pixels)
+        self.due() && !self.shared.hidden.load(Ordering::Acquire)
+    }
+
+    /// A frame is due and it could show one, in sight or not.
+    fn due(&self) -> bool {
+        self.shared.due.load(Ordering::Acquire) && has_area(self.pixels) && self.shared.shows()
     }
 }
 
@@ -331,6 +402,38 @@ impl GpuViews {
         self.send(Command::Surfaces(id, on));
     }
 
+    /// Android: presents view `id`'s frames to `window` (an `ANativeWindow`,
+    /// such as a `TextureView`'s `Surface`'s), with no read-back; `None` lets
+    /// go of the one before. A view renders only while it has a window: the
+    /// render thread makes a surface on the new one and renders a frame into
+    /// it at once, so a window Android replaced (the app came back from the
+    /// background) shows the view again without waiting for a change. The
+    /// second element keeps the window alive: it is dropped, on the render
+    /// thread, only after the surface made on the window. Ignored for a view
+    /// that is no GPU view.
+    ///
+    /// # Safety
+    ///
+    /// The window must stay valid while the value given with it lives.
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        id: NodeId,
+        window: Option<(
+            std::ptr::NonNull<std::ffi::c_void>,
+            Box<dyn std::any::Any + Send>,
+        )>,
+    ) {
+        if !self.views.contains_key(&id) {
+            return;
+        }
+        let window = window.map(|(window, keep)| Window {
+            window,
+            _keep: keep,
+        });
+        self.send(Command::Window(id, window));
+    }
+
     /// View `id` is deleted: its renderer goes.
     pub fn remove(&mut self, id: NodeId) {
         if self.views.remove(&id).is_some() {
@@ -357,13 +460,23 @@ impl GpuViews {
     /// one on its way back, or a displayed frame being cleared.
     pub fn wants_frame(&self) -> bool {
         self.views.values().any(|v| {
-            v.needs_render() || {
-                let frames = v.shared.frames();
-                frames.presentation == Presentation::ClearPending
-                    || frames.target.pending()
-                    || (!has_area(v.pixels) && frames.presentation == Presentation::Frame)
-            }
+            v.needs_render()
+                || v.shared.try_frames().is_none_or(|frames| {
+                    frames.presentation == Presentation::ClearPending
+                        || frames.target.pending()
+                        || (!has_area(v.pixels) && frames.presentation == Presentation::Frame)
+                })
         })
+    }
+
+    /// Whether a view out of sight ([`Self::set_hidden`]) has a frame due,
+    /// which it renders once it shows again. A backend that hears of no view
+    /// coming back into sight keeps asking on its frame clock while this
+    /// holds (and its window shows), as it asks for shader views.
+    pub fn due_out_of_sight(&self) -> bool {
+        self.views
+            .values()
+            .any(|v| v.due() && v.shared.hidden.load(Ordering::Acquire))
     }
 
     /// Asks the render thread for the frames due, and collects the frames
@@ -377,7 +490,10 @@ impl GpuViews {
             let _ = device.device.poll(wgpu::PollType::Poll);
             for (&id, view) in &self.views {
                 let changed = {
-                    let mut frames = view.shared.frames();
+                    // Held by the render thread: collected on a later tick.
+                    let Some(mut frames) = view.shared.try_frames() else {
+                        continue;
+                    };
                     if has_area(view.pixels) && frames.target.collect() {
                         frames.presentation = Presentation::Frame;
                         true
@@ -477,6 +593,22 @@ struct RenderView {
     scale: f32,
     /// Something changed since its last frame.
     dirty: bool,
+    /// Android: the window its frames are presented to, kept alive while
+    /// the surface made on it lives ([`Drop`]).
+    #[cfg(target_os = "android")]
+    window: Option<Window>,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for RenderView {
+    /// The surface made on its window goes before the window: `shared`
+    /// may outlive this view (the main thread's side holds it too).
+    fn drop(&mut self) {
+        if let Some(window) = self.window.take() {
+            self.shared.frames().target.drop_window();
+            drop(window);
+        }
+    }
 }
 
 impl RenderView {
@@ -595,6 +727,8 @@ fn apply(
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
+                #[cfg(target_os = "android")]
+                window: None,
             });
             view.renderer = renderer;
             view.prepared = false;
@@ -653,12 +787,55 @@ fn apply(
                 view.update_due();
             }
         }
+        #[cfg(target_os = "android")]
+        Command::Window(id, window) => {
+            // Not a view (any more), or no device: the window is let go of.
+            if let Some(view) = views.get_mut(&id) {
+                return show_on_window(view, device, window);
+            }
+        }
         Command::Remove(id) => {
             views.remove(&id);
         }
         Command::Frame => return true,
     }
     false
+}
+
+/// Android: presents `view`'s frames to `window` from now on (`None`: to
+/// none). The surface made on the window before goes first, then that
+/// window. `true` when it has a window: a frame is rendered into it at once,
+/// so a window Android replaced shows the view again without a tick asking.
+#[cfg(target_os = "android")]
+fn show_on_window(view: &mut RenderView, device: Option<&Device>, window: Option<Window>) -> bool {
+    let on = {
+        let mut frames = view.shared.frames();
+        frames.target.drop_window();
+        view.window = None;
+        match (window, device) {
+            (Some(window), Some(device)) => {
+                // SAFETY: `window` keeps the window alive; it is kept in the
+                // view until the surface made on it is dropped (above, in
+                // `render`, and when the view goes).
+                if unsafe {
+                    frames
+                        .target
+                        .show_on_window(&device.instance, window.window)
+                } {
+                    view.window = Some(window);
+                    true
+                } else {
+                    log::warn!("GPU views: no surface on the view's window; it draws nothing");
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+    view.shared.windowed.store(on, Ordering::Release);
+    view.dirty = true;
+    view.update_due();
+    on
 }
 
 /// Renders `view`'s frame if one is due and a destination is free, or
@@ -693,6 +870,24 @@ fn render(
         return false;
     }
     let (width, height) = view.pixels;
+    // Android: only into its window, configured for this size; a window the
+    // device cannot present to (any more) is let go of, and the view waits
+    // for the next one.
+    #[cfg(target_os = "android")]
+    {
+        let mut shared = view.shared.frames();
+        if shared.target.on_window() {
+            shared
+                .target
+                .configure_window(&device.adapter, &device.device, width, height);
+        }
+        if !shared.target.on_window() {
+            drop(shared);
+            view.window = None;
+            view.shared.windowed.store(false, Ordering::Release);
+            return false;
+        }
+    }
     // A destination, the lock let go while the renderer encodes: the main
     // thread only collects frames done and shows them meanwhile.
     let (destination, target, target_format) = {
@@ -932,6 +1127,53 @@ mod tests {
         assert!(wait_for_frame(&mut views), "the platform must be notified");
         assert!(views.with_surface(1, |_| ()).is_none());
         assert!(!views.wants_frame(), "the clear was delivered");
+    }
+
+    /// A view out of sight with a frame due asks no frame of its own, but
+    /// says it waits for sight, so a backend that hears of no view coming
+    /// back keeps asking; one in sight wants its frame. No render thread
+    /// runs: the views' state alone decides.
+    #[test]
+    fn a_view_out_of_sight_waits_for_sight() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let view = View {
+            pixels: (2, 2),
+            scale: 1.0,
+            ..View::default()
+        };
+        view.shared.due.store(true, Ordering::Release);
+        #[cfg(target_os = "android")]
+        view.shared.windowed.store(true, Ordering::Release);
+        views.views.insert(1, view);
+        assert!(views.wants_frame() && !views.due_out_of_sight());
+        views.set_hidden(1, true);
+        assert!(!views.wants_frame(), "out of sight: no frame");
+        assert!(views.due_out_of_sight(), "it renders once it shows");
+        views.set_hidden(1, false);
+        assert!(views.wants_frame() && !views.due_out_of_sight());
+        // Nothing due: it waits for nothing.
+        views.views[&1].shared.due.store(false, Ordering::Release);
+        views.set_hidden(1, true);
+        assert!(!views.wants_frame() && !views.due_out_of_sight());
+    }
+
+    /// The main thread never waits for the render thread: while that holds a
+    /// view's frames (on Android, waiting for the window's next buffer), the
+    /// view still wants frames, without its frames being read.
+    #[test]
+    fn the_main_thread_does_not_wait_for_frames_held_by_the_render_thread() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let view = View {
+            pixels: (2, 2),
+            scale: 1.0,
+            ..View::default()
+        };
+        let shared = view.shared.clone();
+        views.views.insert(1, view);
+        let held = shared.frames();
+        assert!(views.wants_frame(), "a frame may be on its way");
+        drop(held);
+        assert!(!views.wants_frame(), "nothing due once let go");
     }
 
     #[test]

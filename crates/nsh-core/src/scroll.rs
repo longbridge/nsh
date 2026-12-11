@@ -1008,19 +1008,11 @@ impl ScrollState {
         &'a self,
         value: impl Fn(crate::animation::NodeId) -> f32 + 'a,
     ) -> impl Iterator<Item = (NodeId, Point<Points>)> + 'a {
-        let offset = Points(self.offset() - self.lead());
+        let origin = self.origin();
+        let horizontal = self.horizontal;
         self.sticky.iter().map(move |c| {
             let extra = c.offset.map_or(0.0, &value);
-            let t = sticky_shift(Points(offset.0 + extra), c.start, c.end);
-            let zero = Points(0.0);
-            (
-                c.cell,
-                if self.horizontal {
-                    point(t, zero)
-                } else {
-                    point(zero, t)
-                },
-            )
+            (c.cell, c.shift(origin, horizontal, Points(extra)))
         })
     }
 }
@@ -1615,7 +1607,7 @@ pub fn config(
     mirrored: bool,
 ) {
     let changed = host.scroll_mut(|s, _| {
-        s.horizontal = horizontal;
+        let axis = std::mem::replace(&mut s.horizontal, horizontal) != horizontal;
         // The view shows its indicator only when it asks to, on either
         // axis: a mouse without a horizontal wheel still moves a
         // horizontal view with Shift + wheel, with the vertical wheel
@@ -1626,7 +1618,7 @@ pub fn config(
             s.live.alpha = 0.0;
         }
         let mirrored = mirrored && horizontal;
-        std::mem::replace(&mut s.mirrored, mirrored) != mirrored
+        axis || std::mem::replace(&mut s.mirrored, mirrored) != mirrored
     });
     if changed == Some(true) {
         host.relayout();
@@ -1814,7 +1806,13 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let from = host.scroll(|s, _| s.pos());
         moved_to(host, target);
+        if from.is_some_and(|from| from != target) {
+            emit(host, EventKind::ScrollEnd);
+        }
     }
     report(host);
 }
@@ -2669,12 +2667,14 @@ mod tests {
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: None,
+                ..Default::default()
             },
             crate::StickyCell {
                 cell: 2,
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: Some(7),
+                ..Default::default()
             },
         ];
         // Below a 56 pt header: the second sticks 56 further in.
@@ -2683,6 +2683,36 @@ mod tests {
             .map(|(c, p)| (c, p.y.0))
             .collect();
         assert_eq!(shifts, [(1, 50.0), (2, 106.0)]);
+    }
+
+    #[test]
+    fn pinned_sticky_cells_anchor_the_viewport_in_two_axes() {
+        let mut s = scroll_state((320.0, 2000.0), false);
+        s.x = Points(12.0);
+        s.y = Points(150.0);
+        s.behavior.content_inset = crate::EdgeInsets {
+            left: Points(5.0),
+            top: Points(10.0),
+            ..Default::default()
+        };
+        s.sticky = vec![
+            crate::StickyCell {
+                cell: 1,
+                pinned: true,
+                ..Default::default()
+            },
+            crate::StickyCell {
+                cell: 2,
+                start: Points(100.0),
+                end: Points(300.0),
+                ..Default::default()
+            },
+        ];
+        let shifts: Vec<_> = s.sticky_shifts_with(|_| 0.0).collect();
+        // The bar counters both the offset and the leading content inset;
+        // an ordinary sticky cell still moves only along the scroll axis.
+        assert_eq!(shifts[0], (1, pt(7.0, 140.0)));
+        assert_eq!(shifts[1], (2, pt(0.0, 40.0)));
     }
 
     #[test]
@@ -3279,6 +3309,7 @@ mod tests {
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
+        settles: std::cell::Cell<u32>,
     }
 
     impl TestHost {
@@ -3294,6 +3325,7 @@ mod tests {
                 reports: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
+                settles: std::cell::Cell::new(0),
             }
         }
 
@@ -3329,6 +3361,9 @@ mod tests {
         fn key_scrolled(&self, key_move: KeyMove) {
             self.key_moves.borrow_mut().push(key_move);
         }
+        fn settled(&self) {
+            self.settles.set(self.settles.get() + 1);
+        }
         fn moved(&self, _: Point<Points>) {}
         fn pulled(&self, _: Points) {}
         fn relayout(&self) {}
@@ -3348,6 +3383,24 @@ mod tests {
             self.wakes.borrow_mut().push(ms);
             true
         }
+    }
+
+    #[test]
+    fn an_instant_scroll_to_ends_and_settles_when_the_offset_changed() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        let to = |y: f32| Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(y),
+            animated: false,
+        };
+        command(&host, &to(100.0));
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        // The same offset again changes nothing and ends nothing.
+        command(&host, &to(100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
     }
 
     #[test]

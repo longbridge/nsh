@@ -108,6 +108,9 @@ pub(crate) struct Dom {
     /// open or not (reset by `mount`): one that starts closed is still the
     /// app's window, not a plain root.
     declared_windows: Cell<u32>,
+    /// The node data of a template's instance being made, by template
+    /// index (empty between instances; kept for its capacity).
+    template_nodes: Cell<Vec<*mut NodeData>>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +120,7 @@ struct Classes {
     each_handle: qjs::JSClassID,
     shown: qjs::JSClassID,
     context: qjs::JSClassID,
+    template: qjs::JSClassID,
 }
 
 struct NodeData {
@@ -345,6 +349,12 @@ impl Dom {
                     Some(each_call),
                 ),
                 shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None),
+                template: class(
+                    c"Template",
+                    Some(template_finalize),
+                    Some(template_mark),
+                    None,
+                ),
                 context: class(
                     c"Context",
                     Some(context_finalize),
@@ -395,6 +405,7 @@ impl Dom {
             lazy_rows: Cell::new(false),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
+            template_nodes: Cell::new(Vec::new()),
         }
     }
 
@@ -1690,6 +1701,19 @@ fn collect_ids(cx: *mut JsContext, node: JsValue, ids: &mut Vec<NodeId>) {
 
 // --- Elements, text, props -----------------------------------------------------
 
+/// The tag of host element `name`; an unknown one is a view (with a
+/// warning).
+fn tag_named(cx: *mut JsContext, name: &str) -> Tag {
+    Tag::from_name(name).unwrap_or_else(|| {
+        dom(cx)
+            .shared
+            .warnings
+            .borrow_mut()
+            .warn(format!("unknown element <{name}>, rendering it as <view>"));
+        Tag::View
+    })
+}
+
 /// `element(tag)`: a new host element.
 unsafe extern "C" fn element(
     cx: *mut JsContext,
@@ -1697,17 +1721,9 @@ unsafe extern "C" fn element(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let Some(name) = to_string(cx, arg(argc, argv, 0)) else {
+    let Some(tag) = with_str(cx, arg(argc, argv, 0), |name| tag_named(cx, name)) else {
         return qjs::JS_EXCEPTION;
     };
-    let tag = Tag::from_name(&name).unwrap_or_else(|| {
-        dom(cx)
-            .shared
-            .warnings
-            .borrow_mut()
-            .warn(format!("unknown element <{name}>, rendering it as <view>"));
-        Tag::View
-    });
     let id = match next_id(cx) {
         Ok(id) => id,
         Err(e) => return e,
@@ -1754,8 +1770,430 @@ unsafe extern "C" fn append(
     result.err().unwrap_or(UNDEFINED)
 }
 
+// --- Static templates ---------------------------------------------------------
+
+/// A static subtree of `nsh:rt`'s `template` (the opaque of its object):
+/// what the JSX compiler packed of host elements whose props and children
+/// are all literals, `[tag, props, ...children]` (`props` an object or
+/// `null`; a child a nested array, or a string: raw text), decoded on its
+/// first instance.
+struct TemplateData {
+    /// The compiler's description (owned).
+    desc: JsValue,
+    /// What it decoded to (`None`: no instance yet).
+    packed: Option<Packed>,
+}
+
+/// How a template's instances are made.
+enum Packed {
+    /// One [`Op::CreateTemplate`] of these nodes, decoded once.
+    Ops(Rc<nsh_core::Template>),
+    /// Node by node, as `element`, `prop`, `text` and `append` make
+    /// them: the description holds what only they do (a prop
+    /// [`packs`] leaves out, an animated style, an element other than a
+    /// view or a text, text outside a text).
+    Nodes,
+}
+
+unsafe extern "C" fn template_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
+    // SAFETY: the opaque of a template object is its boxed data.
+    let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) } as *mut TemplateData;
+    if p.is_null() {
+        return;
+    }
+    let data = unsafe { Box::from_raw(p) };
+    // SAFETY: the description the template owned.
+    unsafe { qjs::JS_FreeValueRT(rt, data.desc) };
+}
+
+unsafe extern "C" fn template_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_MarkFunc) {
+    // SAFETY: as in the finalizer; marking reads only.
+    let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) } as *const TemplateData;
+    if !p.is_null() {
+        unsafe { qjs::JS_MarkValue(rt, (*p).desc, mark) };
+    }
+}
+
+/// `template(desc)`: a static subtree the compiler packed (module-level:
+/// one per subtree in the bundle), made with `clone`.
+unsafe extern "C" fn template(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let desc = arg(argc, argv, 0);
+    // SAFETY: an inline check of a borrowed value.
+    if !unsafe { qjs::JS_IsArray(desc) } {
+        return throw_type(cx, "nsh: a template is an array");
+    }
+    // SAFETY: a registered class owning its boxed data, which holds a dup
+    // of the description.
+    unsafe {
+        let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.template as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
+        let data = TemplateData {
+            desc: qjs::JS_DupValue(cx, desc),
+            packed: None,
+        };
+        qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(data)) as *mut c_void);
+        obj
+    }
+}
+
+/// `clone(template)`: a new detached instance of a template, its root
+/// node.
+unsafe extern "C" fn clone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let t = arg(argc, argv, 0);
+    // SAFETY: reads the opaque pointer only for objects of the template
+    // class. `t` is the caller's, alive through this call: decoding may run
+    // JS but cannot free its data.
+    let p = unsafe { qjs::JS_GetOpaque(t, dom(cx).classes.template) } as *mut TemplateData;
+    if p.is_null() {
+        return throw_type(cx, "nsh: not a template");
+    }
+    let desc = unsafe { (*p).desc };
+    if unsafe { (*p).packed.is_none() } {
+        let packed = match pack(cx, desc) {
+            Ok(packed) => packed,
+            Err(e) => return e,
+        };
+        unsafe { (*p).packed = Some(packed) };
+    }
+    // SAFETY: as above.
+    let packed = match unsafe { &(*p).packed } {
+        Some(Packed::Ops(template)) => Some(template.clone()),
+        _ => None,
+    };
+    match packed {
+        Some(template) => instantiate(cx, template),
+        None => build(cx, desc, 0),
+    }
+    .unwrap_or_else(|e| e)
+}
+
+/// Decodes a template's description (borrowed) once for all its
+/// instances.
+fn pack(cx: *mut JsContext, desc: JsValue) -> Result<Packed, JsValue> {
+    let mut template = nsh_core::Template::new();
+    let mut budget = MAX_ARRAY_ITEMS;
+    Ok(
+        if pack_node(cx, desc, None, &mut template, &mut budget, 0)? {
+            Packed::Ops(Rc::new(template))
+        } else {
+            Packed::Nodes
+        },
+    )
+}
+
+/// A property of `desc` (borrowed), owned; `Err` when reading threw.
+fn item(cx: *mut JsContext, desc: JsValue, i: u32) -> Result<JsValue, JsValue> {
+    // SAFETY: a property read of a live value.
+    let v = unsafe { qjs::JS_GetPropertyUint32(cx, desc, i) };
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(v) } {
+        Err(v)
+    } else {
+        Ok(v)
+    }
+}
+
+/// Adds node `desc` (borrowed) of a description under `parent` (its index
+/// and tag); `false` when it holds what only node by node makes.
+fn pack_node(
+    cx: *mut JsContext,
+    desc: JsValue,
+    parent: Option<(u32, Tag)>,
+    template: &mut nsh_core::Template,
+    budget: &mut u32,
+    depth: u32,
+) -> Result<bool, JsValue> {
+    if depth > MAX_DEPTH {
+        return Ok(false);
+    }
+    // SAFETY: inline checks of a borrowed value.
+    if unsafe { qjs::JS_IsString(desc) } {
+        // Raw text shows in a text only; elsewhere `append` reports it.
+        let Some((parent, Tag::Text)) = parent else {
+            return Ok(false);
+        };
+        let text = to_string(cx, desc).ok_or(qjs::JS_EXCEPTION)?;
+        template.push_text(parent, text);
+        return Ok(true);
+    }
+    if !unsafe { qjs::JS_IsArray(desc) } {
+        return Ok(false);
+    }
+    let len = take_len(cx, desc, budget).ok_or(qjs::JS_EXCEPTION)?;
+    let name = item(cx, desc, 0)?;
+    let tag = with_str(cx, name, Tag::from_name);
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, name) };
+    let tag = match tag.ok_or(qjs::JS_EXCEPTION)? {
+        Some(tag @ (Tag::View | Tag::Text)) => tag,
+        _ => return Ok(false),
+    };
+    let props = item(cx, desc, 1)?;
+    let packed = pack_props(cx, props, tag);
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, props) };
+    let Some(props) = packed? else {
+        return Ok(false);
+    };
+    let index = template.push_element(parent.map(|(p, _)| p), tag, props);
+    for i in 2..len {
+        let child = item(cx, desc, i)?;
+        let packed = pack_node(cx, child, Some((index, tag)), template, budget, depth + 1);
+        // SAFETY: the value read.
+        unsafe { qjs::JS_FreeValue(cx, child) };
+        if !packed? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `set_prop` sets prop `name` of a `tag` element by its decoded
+/// op alone, which a template can then send for every instance: not the
+/// props its branches handle otherwise (refs, handlers, platform props,
+/// part styles and classes, values kept with the view...).
+fn packs(name: &str, tag: Tag) -> bool {
+    !(matches!(
+        name,
+        "children"
+            | "ref"
+            | "component"
+            | "componentSlot"
+            | "ios"
+            | "android"
+            | "macos"
+            | "windows"
+            | "desktop"
+            | "web"
+            | "contentStyle"
+            | "contentClass"
+            | "tooltip"
+            | "selectionMenu"
+            | "headerLeftItems"
+            | "headerRightItems"
+            | "panActivation"
+            | "pan"
+            | "pinch"
+            | "rotation"
+            | "scrollValue"
+            | "pullValue"
+            | "stickyHeaderOffset"
+            | "uniforms"
+    ) || name.starts_with('$')
+        || (name.len() > 2 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase())
+        || nsh_core::js::host::style_patch_prop(name).is_some()
+        || nsh_core::js::host::part_class_prop(name, Some(tag)).is_some()
+        || crate::touch::touch_prop(name).is_some())
+}
+
+/// The props of a `tag` element of a description (`props`, borrowed),
+/// decoded as `set_prop` decodes them; `None` when one is not
+/// [`packs`]'s or its style is animated.
+fn pack_props(
+    cx: *mut JsContext,
+    props: JsValue,
+    tag: Tag,
+) -> Result<Option<Vec<nsh_core::TemplateProp>>, JsValue> {
+    use nsh_core::TemplateProp;
+    let mut out = Vec::new();
+    // SAFETY: inline tag checks.
+    if unsafe { qjs::JS_IsNull(props) || qjs::JS_IsUndefined(props) } {
+        return Ok(Some(out));
+    }
+    if !unsafe { qjs::JS_IsObject(props) } {
+        return Ok(None);
+    }
+    let keys = OwnKeys::of(cx, props)?;
+    // SAFETY: a context reference for the decoders, which read the values.
+    let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
+    for atom in keys.atoms() {
+        let packed = with_atom_str(cx, atom, |name| -> Result<bool, JsValue> {
+            if !packs(name, tag) {
+                return Ok(false);
+            }
+            // SAFETY: a property read of a live object.
+            let value = unsafe { qjs::JS_GetProperty(cx, props, atom) };
+            if unsafe { qjs::JS_IsException(value) } {
+                return Err(value);
+            }
+            // SAFETY: takes the value read.
+            let v = unsafe { Value::from_raw(js_cx.clone(), value) };
+            // Decoding may run JS (getters): no borrow is held meanwhile.
+            let mut warnings = crate::protocol::Warnings::deferred();
+            // `Ok(None)`: the prop sends nothing; `Err(())`: not packed.
+            let decoded = if name == "style" {
+                crate::protocol::decode_style_prop(&v, &mut warnings).map(
+                    |(style, patch, animated)| {
+                        if animated.is_empty() {
+                            Ok(Some(TemplateProp::Style(style, patch)))
+                        } else {
+                            Err(())
+                        }
+                    },
+                )
+            } else {
+                crate::protocol::decode_prop(DETACHED, Some(tag), name, v, &mut warnings).map(
+                    |op| match op {
+                        Some(Op::SetProp { prop, .. }) => Ok(Some(TemplateProp::Prop(prop))),
+                        Some(_) => Err(()),
+                        None => Ok(None),
+                    },
+                )
+            };
+            dom(cx).shared.warnings.borrow_mut().merge(warnings);
+            match decoded {
+                Ok(Ok(prop)) => {
+                    out.extend(prop);
+                    Ok(true)
+                }
+                Ok(Err(())) => Ok(false),
+                Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
+                Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
+            }
+        })
+        .unwrap_or(Err(qjs::JS_EXCEPTION))?;
+        if !packed {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A new instance of `template`: one op for the core, and the nodes'
+/// objects linked as `append` links them (owned root).
+fn instantiate(cx: *mut JsContext, template: Rc<nsh_core::Template>) -> Result<JsValue, JsValue> {
+    let d = dom(cx);
+    // Ids are handed out two apart, so the instance's are `id + 2 * i`.
+    let id = next_id(cx)?;
+    for _ in 1..template.len() {
+        next_id(cx)?;
+    }
+    d.push(
+        cx,
+        Op::CreateTemplate {
+            id,
+            template: template.clone(),
+        },
+    )?;
+    let mut nodes = d.template_nodes.take();
+    let mut root = UNDEFINED;
+    for (i, (parent, tag)) in template.nodes().enumerate() {
+        let obj = new_node(cx, id + 2 * i as NodeId, tag.is_none(), tag);
+        let p = node_ptr(cx, obj);
+        match parent {
+            // SAFETY: live, distinct node data (the parent came first, the
+            // node is new and detached); the parent takes the new object's
+            // reference, as `insert_before` takes a dup.
+            Some(parent) => unsafe { link_before(nodes[parent as usize], p, None) },
+            None => root = obj,
+        }
+        nodes.push(p);
+    }
+    nodes.clear();
+    d.template_nodes.set(nodes);
+    Ok(root)
+}
+
+/// A new instance of description `desc` (borrowed) made node by node, as
+/// compiled code without templates makes it: the element and its props,
+/// its children, then their appends (owned root).
+fn build(cx: *mut JsContext, desc: JsValue, depth: u32) -> Result<JsValue, JsValue> {
+    if depth > MAX_DEPTH {
+        return Err(throw_type(cx, "nsh: a template nests too deep"));
+    }
+    // SAFETY: inline checks of a borrowed value.
+    if unsafe { qjs::JS_IsString(desc) } {
+        let text = to_string(cx, desc).ok_or(qjs::JS_EXCEPTION)?;
+        return text_node(cx, text);
+    }
+    if !unsafe { qjs::JS_IsArray(desc) } {
+        return Err(throw_type(
+            cx,
+            "nsh: a template's node is an array or a string",
+        ));
+    }
+    let len = checked_len(cx, desc).ok_or(qjs::JS_EXCEPTION)?;
+    let name = item(cx, desc, 0)?;
+    let tag = with_str(cx, name, |name| tag_named(cx, name));
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, name) };
+    let node = create_element(cx, tag.ok_or(qjs::JS_EXCEPTION)?)?;
+    let filled = fill(cx, node, desc, len, depth);
+    if let Err(e) = filled {
+        // SAFETY: the node made here.
+        unsafe { qjs::JS_FreeValue(cx, node) };
+        return Err(e);
+    }
+    Ok(node)
+}
+
+/// Sets the props of `node` and appends its children, from description
+/// `desc` of `len` items (all borrowed).
+fn fill(
+    cx: *mut JsContext,
+    node: JsValue,
+    desc: JsValue,
+    len: u32,
+    depth: u32,
+) -> Result<(), JsValue> {
+    let props = item(cx, desc, 1)?;
+    let set = (|| {
+        let keys = OwnKeys::of(cx, props)?;
+        for atom in keys.atoms() {
+            // SAFETY: a property read of a live object.
+            let value = unsafe { qjs::JS_GetProperty(cx, props, atom) };
+            if unsafe { qjs::JS_IsException(value) } {
+                return Err(value);
+            }
+            let r = with_atom_str(cx, atom, |name| set_prop(cx, node, name, value, UNDEFINED))
+                .unwrap_or(Err(qjs::JS_EXCEPTION));
+            // SAFETY: the value read.
+            unsafe { qjs::JS_FreeValue(cx, value) };
+            r?;
+        }
+        Ok(())
+    })();
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, props) };
+    set?;
+    let mut children = Vec::with_capacity(len.saturating_sub(2) as usize);
+    let made = (|| {
+        for i in 2..len {
+            let child = item(cx, desc, i)?;
+            let made = build(cx, child, depth + 1);
+            // SAFETY: the value read.
+            unsafe { qjs::JS_FreeValue(cx, child) };
+            children.push(made?);
+        }
+        Ok(())
+    })();
+    let mut result = made;
+    for child in children {
+        if result.is_ok() {
+            result = insert_before(cx, node, child, None);
+        }
+        // SAFETY: the child made here (its parent holds a dup).
+        unsafe { qjs::JS_FreeValue(cx, child) };
+    }
+    result
+}
+
 /// Sets prop `name` of node `node` to `value` (all borrowed): an event
 /// handler, the platform props, the ref, or a host prop the core decodes.
+/// A prop of a branch here other than the decoded op's is one templates
+/// leave to this path ([`packs`]).
 fn set_prop(
     cx: *mut JsContext,
     node: JsValue,
@@ -2059,7 +2497,7 @@ pub(crate) fn is_ancestor_of(cx: *mut JsContext, node: NodeId, of: NodeId) -> bo
 
 /// The own enumerable string keys of an object (none for other values),
 /// as QuickJS lists them; the table goes with this.
-struct OwnKeys {
+pub(crate) struct OwnKeys {
     cx: *mut JsContext,
     tab: *mut qjs::JSPropertyEnum,
     len: u32,
@@ -2068,7 +2506,7 @@ struct OwnKeys {
 impl OwnKeys {
     /// `Err` (an exception pending) when listing threw (a Proxy's
     /// `ownKeys`, or the descriptor reads the enumerable filter makes).
-    fn of(cx: *mut JsContext, obj: JsValue) -> Result<OwnKeys, JsValue> {
+    pub(crate) fn of(cx: *mut JsContext, obj: JsValue) -> Result<OwnKeys, JsValue> {
         let mut keys = OwnKeys {
             cx,
             tab: ptr::null_mut(),
@@ -2095,8 +2533,13 @@ impl OwnKeys {
         Ok(keys)
     }
 
+    /// How many keys there are.
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
     /// The keys' atoms (the table's), in the order listed.
-    fn atoms(&self) -> impl Iterator<Item = qjs::JSAtom> + '_ {
+    pub(crate) fn atoms(&self) -> impl Iterator<Item = qjs::JSAtom> + '_ {
         // SAFETY: the table has `len` entries.
         (0..self.len as usize).map(|i| unsafe { (*self.tab.add(i)).atom })
     }
@@ -5784,6 +6227,8 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ),
     ("font", Export::Function(font, 2), Ts::Internal),
     ("metaUrl", Export::Function(meta_url, 1), Ts::Internal),
+    ("template", Export::Function(template, 1), Ts::Internal),
+    ("clone", Export::Function(clone, 1), Ts::Internal),
     ("ref", Export::Function(ref_, 3), Ts::Internal),
     (
         "target",
@@ -5923,6 +6368,11 @@ mod tests {
     fn ops(host: &Host, all: bool) -> Vec<String> {
         let mut out = Vec::new();
         host.take_ops(&mut out);
+        format_ops(out, all)
+    }
+
+    /// `ops` of the ops `out`.
+    fn format_ops(out: Vec<Op>, all: bool) -> Vec<String> {
         out.into_iter()
             .filter(|op| {
                 all || !matches!(
@@ -7379,6 +7829,158 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&host), ["backdrop true", "backdrop false"]);
+    }
+
+    /// The ops of `ops` with each `CreateTemplate` expanded into the ops
+    /// it stands for, as `ops` formats them, sorted: the per-op path sends
+    /// the same ones in another order (inserts as it goes).
+    fn expanded(host: &Host) -> Vec<String> {
+        let mut out = Vec::new();
+        host.take_ops(&mut out);
+        expand(out)
+    }
+
+    fn expand(out: Vec<Op>) -> Vec<String> {
+        let mut flat = Vec::new();
+        for op in out {
+            match op {
+                Op::CreateTemplate { id, template } => {
+                    assert!(template.for_each_op(id, |op| flat.push(op)));
+                }
+                op => flat.push(op),
+            }
+        }
+        let mut lines = format_ops(flat, false);
+        lines.sort();
+        lines
+    }
+
+    /// A packed template's instance is one op whose nodes are the ones
+    /// `element`, `prop`, `text` and `append` make, ids included, and
+    /// its nodes go with it when JS lets go of it.
+    #[test]
+    fn template_instances_are_what_their_ops_make() {
+        const DESC: &str = r#"["view", { testID: "card", class: "flex-1", style: { padding: 8, flexDirection: "row" } },
+            ["text", { numberOfLines: 2 }, "Hi ", "there"], ["view", null]]"#;
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"
+            import {{ mount }} from "nsh";
+            import {{ template, clone, element, append }} from "nsh:rt";
+            const t = template({DESC});
+            mount(() => {{
+                const a = clone(t), b = clone(t);
+                const root = element("view");
+                append(root, a);
+                append(root, b);
+                return root;
+            }});
+            "#
+        ))
+        .unwrap();
+        let mut sent = Vec::new();
+        host.take_ops(&mut sent);
+        let templates: Vec<_> = sent
+            .iter()
+            .filter_map(|op| match op {
+                Op::CreateTemplate { id, template } => Some((*id, template.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(templates, [(2, 5), (12, 5)], "{sent:?}");
+        let by_template = expand(sent);
+
+        let by_ops = Host::new().unwrap();
+        by_ops
+            .eval_source(
+                r#"
+            import { mount } from "nsh";
+            import { element, prop, text, append } from "nsh:rt";
+            const make = () => {
+                const v = element("view");
+                prop(v, "testID", "card");
+                prop(v, "class", "flex-1");
+                prop(v, "style", { padding: 8, flexDirection: "row" });
+                const t = element("text");
+                prop(t, "numberOfLines", 2);
+                const a = text("Hi "), b = text("there");
+                append(t, a);
+                append(t, b);
+                const w = element("view");
+                append(v, t);
+                append(v, w);
+                return v;
+            };
+            mount(() => {
+                const a = make(), b = make();
+                const root = element("view");
+                append(root, a);
+                append(root, b);
+                return root;
+            });
+            "#,
+            )
+            .unwrap();
+        assert_eq!(by_template, expanded(&by_ops));
+
+        // Unmounted and collected: every node of both instances goes.
+        let gone = Host::new().unwrap();
+        gone.eval_source(&format!(
+            r#"
+            import {{ template, clone }} from "nsh:rt";
+            const t = template({DESC});
+            clone(t);
+            "#
+        ))
+        .unwrap();
+        gone.collect_garbage();
+        let mut released: Vec<String> = ops(&gone, true)
+            .into_iter()
+            .filter(|op| op.starts_with("release"))
+            .collect();
+        released.sort();
+        assert_eq!(
+            released,
+            [
+                "release 10",
+                "release 2",
+                "release 4",
+                "release 6",
+                "release 8"
+            ]
+        );
+    }
+
+    /// A template holding what only setting props one by one does (a
+    /// handler here) makes its instances node by node, as compiled code
+    /// without templates does: the same ops in the same order.
+    #[test]
+    fn templates_with_handlers_make_their_nodes_one_by_one() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { template, clone } from "nsh:rt";
+            globalThis.pressed = 0;
+            const t = template(["view", { testID: "a", onPress: () => globalThis.pressed++ }, ["text", null, "x"]]);
+            mount(() => clone(t));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ops(&host, false),
+            [
+                "create 2 View",
+                "SetProp { id: 2, prop: TestId(Some(\"a\")) }",
+                "listen 2 Press true",
+                "create 4 Text",
+                "text 6 \"x\"",
+                "insert 6 into 4",
+                "insert 4 into 2",
+                "insert 2 into 1",
+            ]
+        );
+        host.dispatch_event(2, EventKind::Press, &EventPayload::None);
     }
 
     #[test]

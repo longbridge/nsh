@@ -1092,10 +1092,11 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar. A shown window's
-/// frame is redrawn when it changes: DWM keeps the caption it painted
-/// until the frame changes, while its text and buttons already follow.
-pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
+/// Darkens (or not) a top-level window's title bar, and says whether that
+/// changed it. A shown window's frame is redrawn when it changes: DWM
+/// keeps the caption it painted until the frame changes, while its text
+/// and buttons already follow.
+pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
     let value: i32 = dark.into();
     let mut current: i32 = 0;
     // SAFETY: BOOL-sized attribute values; plain calls on a live window.
@@ -1114,7 +1115,8 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         )
         .is_ok();
-        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+        let changed = set && (!known || (current != 0) != dark);
+        if changed && known && IsWindowVisible(hwnd).as_bool() {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1125,6 +1127,7 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        changed
     }
 }
 
@@ -1447,9 +1450,12 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    // The shaders' device opened, or the GPU views' render thread has
+    // events or frames ([`crate::gpu_view::ready`]).
     if msg == WM_NSH_SHADER_READY {
         if wparam.0 == 0 {
             surface.shader_ready();
+            crate::gpu_view::ready(surface);
         } else {
             // A sent message can interrupt a call holding a view's state.
             // A one-shot thread timer returns to the ordinary message loop
@@ -1458,6 +1464,7 @@ fn handle(
             crate::input::after_ms(0, move || {
                 if let Some(surface) = weak.upgrade() {
                     surface.shader_ready();
+                    crate::gpu_view::ready(&surface);
                 }
             });
         }

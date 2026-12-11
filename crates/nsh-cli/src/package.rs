@@ -273,6 +273,9 @@ pub(crate) struct AppConfig {
     pub(crate) web: WebConfig,
     /// Where the app finds its updates (`update.rs`).
     pub(crate) updater: Option<crate::updater::UpdaterConfig>,
+    /// The extension API the app offers its extension packages, and the
+    /// roots it trusts for them (`updater.rs`).
+    pub(crate) extensions: Option<crate::updater::ExtensionsConfig>,
     /// Terminal layout options.
     #[serde(default)]
     pub(crate) tui: TuiConfig,
@@ -557,6 +560,19 @@ pub(crate) struct WatchConfig {
 }
 
 impl AppConfig {
+    /// The first key that gives the app Rust code of its own (`"rust"`,
+    /// `"root"`): what an extension, which runs in its host's binary,
+    /// cannot have. (Its nshm's Rust modules are refused as imports the
+    /// host does not serve.)
+    pub(crate) fn native_code_key(&self) -> Option<&'static str> {
+        [
+            ("rust", self._rust.is_some()),
+            ("root", self._root.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(key, set)| set.then_some(key))
+    }
+
     /// Whether the app may show notifications: it declares no capabilities
     /// (it gets them all) or grants `notifications`.
     pub(crate) fn notifications(&self) -> bool {
@@ -1325,7 +1341,7 @@ pub(crate) fn bundle_languages(
 /// does not know (`unknown key `updater.channel``) and values of a form it
 /// does not know (`build: invalid type: string "7", expected u32`), a newer
 /// NSH's or typos. Only text that is no JSON object is an error.
-fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if !value.is_object() {
         bail!("expected an object");
@@ -1461,6 +1477,9 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_lowercase();
+        // A name without ASCII letters or digits would leave an empty,
+        // invalid last segment.
+        let slug = if slug.is_empty() { "app" } else { &slug };
         format!("com.example.{slug}")
     });
     (name, id)
@@ -1726,7 +1745,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     };
     // The terminal host does not update itself.
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
-        crate::updater::add_config(config, &id, options.out, &mut built)?;
+        crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
     }
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
@@ -5691,6 +5710,15 @@ mod tests {
             release_name_and_id(entry, &config(Some("com.acme.orders"))).unwrap(),
             ("Orders".to_owned(), "com.acme.orders".to_owned())
         );
+    }
+
+    #[test]
+    fn a_name_without_ascii_letters_still_makes_an_id() {
+        let config = AppConfig::default();
+        for dir in ["apps/应用/App.tsx", "apps/---/App.tsx"] {
+            let id = name_and_id(Path::new(dir), &config).1;
+            assert_eq!(id, "com.example.app", "{dir}");
+        }
     }
 
     #[test]

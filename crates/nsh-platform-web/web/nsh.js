@@ -433,6 +433,7 @@ img.nsh-fill { pointer-events: none; }
 .nsh-scroll.nsh-zoom.nsh-zoom { touch-action: none; }
 .nsh-snap-x { scroll-snap-type: x mandatory; }
 .nsh-snap-y { scroll-snap-type: y mandatory; }
+.nsh-scroll-animating { scroll-snap-type: none; }
 .nsh-snap { position: absolute; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; scroll-snap-align: start; }
 .nsh-snap-stop { scroll-snap-stop: always; }
 .nsh-offscreen { position: fixed; left: -9999px; top: 0; opacity: 0; }
@@ -685,6 +686,32 @@ function webNetwork(nav = typeof navigator === "undefined" ? undefined : navigat
   return { kind, expensive: kind === "cellular", constrained: connection?.saveData === true };
 }
 
+/**
+ * The user's accent color as the browser shows it, the CSS `AccentColor`
+ * system color in light and in dark (`accentColor()`): `null` where the
+ * browser has no such color. A browser may give a color of its own instead
+ * of the user's, to keep the setting private; the page sees the same.
+ */
+function webAccent(
+  doc = typeof document === "undefined" ? undefined : document,
+  supports = globalThis.CSS?.supports?.bind(globalThis.CSS),
+  computed = globalThis.getComputedStyle,
+) {
+  if (!doc?.documentElement || !supports?.("color", "AccentColor")) return null;
+  const probe = doc.createElement("span");
+  probe.style.display = "none";
+  probe.style.color = "AccentColor";
+  doc.documentElement.append(probe);
+  const shade = scheme => {
+    probe.style.colorScheme = scheme;
+    const rgb = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(computed(probe).color);
+    return rgb && `#${rgb.slice(1, 4).map(c => Number(c).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+  };
+  const accent = { light: shade("light"), dark: shade("dark") };
+  probe.remove();
+  return accent.light && accent.dark ? accent : null;
+}
+
 /** The browser's time zone (`Asia/Shanghai`), Intl's default; "" when unknown. */
 function timeZoneName() {
   return new Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
@@ -755,6 +782,16 @@ function setFieldSelection(field, start, end) {
  * layout types no ASCII there, the US layout's character of the same key
  * (shortcuts work on any layout, as menus' do).
  */
+/** Whether a focused `Input` field lets key `e` go on to its ancestors'
+ * raw key listeners and capture rules: a function key (F1 to F24), or Tab
+ * without Control, Option or Command on a single-line field. Never while an
+ * input method composes. */
+function fieldPassesKey(field, e) {
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) return true;
+  return e.key === "Tab" && field.tagName === "INPUT" && !e.ctrlKey && !e.altKey && !e.metaKey;
+}
+
 function keyCode(e) {
   // Some IME and webview key events carry no `key`; fall back to `code`.
   const k = typeof e.key === "string" ? e.key : "";
@@ -2717,7 +2754,8 @@ class Player {
    * first: a side module, or an export of a module published whole.
    */
   async loadData(name) {
-    // A part of nsh/base a Rust app made a component of by name, the
+    // A part of nsh/base or of the app's own UI sets (`ui_set:<set>__<part>`)
+    // a Rust app made a component of by name, the
     // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
@@ -2725,7 +2763,7 @@ class Player {
     // nothing, and the next one asks again; the fonts that waited are
     // refused, unless a font asked for the decoder again meanwhile (they
     // then wait for that load).
-    const lazy = /^(part|feature):(.+)$/.exec(name);
+    const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
       const after = () => this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));
@@ -3098,6 +3136,8 @@ class Player {
       regional: regional(locale),
       rtl: dir === "rtl" || dir === "ltr" ? dir === "rtl" : rightToLeft(locale),
       reduceMotion: this.reducedMotion.matches,
+      // Pages hear of no change of it; it is read again with the rest.
+      accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,
       pixelRatio: devicePixelRatio || 1,
       safeArea: this.safeArea(),
@@ -3393,13 +3433,119 @@ class Player {
     if (host && (host._kind === "scroll" || host._screenOrder || host.classList.contains("nsh-layer"))) (this.readingHosts ??= new Set()).add(host);
   }
 
+  /** The browser's selection, and the copy of it, follow the DOM, so the
+   * content of the scroll views in selectable view `area` is put there in
+   * the order it is on screen (as `orderReading` reads it): a list's
+   * recycled cells are not in their rows' order otherwise, and a drag
+   * over them selected rows out of order. Done as a selection is about to
+   * start (the press `press` in the area, `pointerDown`; select all), not
+   * as the content changes: a scroll costs nothing. Only the children out
+   * of place move (`placeChild`, which keeps a focused field, and a frame
+   * and running animations where the browser has `moveBefore`), and never
+   * the one pressed: Firefox starts the selection at the content's start
+   * when the cell under the press moved before its `mousedown`. Left as
+   * it is: content the selection reaches into (a move of the cell one of
+   * its ends is in would cut it), unless that selection is `replaced` by
+   * the one starting, a caret there too when the press extends from it
+   * (Shift); and content with children that overlap, which paint in the
+   * DOM's order (a list's cells never do). */
+  orderSelecting(area, replaced = false, press = null) {
+    const selection = getSelection();
+    const held = !replaced && selection?.rangeCount && (press?.shiftKey || !selection.isCollapsed) ? selection.getRangeAt(0) : null;
+    const hosts = [...area.querySelectorAll(".nsh-scroll, .nsh-layer, .nsh-screen-order")];
+    if (area.matches(".nsh-scroll, .nsh-screen-order")) hosts.push(area);
+    for (const host of hosts) {
+      if (held?.intersectsNode(host)) continue;
+      const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
+      const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
+      // Each child's start and end along the axis, then across it, and
+      // its place among them in the DOM.
+      const kids = [];
+      for (const child of host.children) {
+        if (child._pinned) continue;
+        const f = (child._list ? child.firstElementChild : child)?._frame;
+        if (!f || (child._id === undefined && !child._list)) continue;
+        const at = kids.length;
+        kids.push(horizontal ? [f[0], f[0] + f[2], f[1], f[1] + f[3], child, at] : [f[1], f[1] + f[3], f[0], f[0] + f[2], child, at]);
+      }
+      if (kids.length < 2) continue;
+      const after = kids[kids.length - 1][4].nextSibling;
+      kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+      if (kids.every((k, i) => k[5] === i)) continue;
+      // Sorted along the axis, a child overlaps only those that start
+      // before it ends.
+      const overlap = kids.some((k, i) => {
+        for (let j = i + 1; j < kids.length && kids[j][0] < k[1]; j++) {
+          if (kids[j][2] < k[3] && k[2] < kids[j][3]) return true;
+        }
+        return false;
+      });
+      if (overlap) continue;
+      // The most children already in order among themselves stay (the
+      // longest increasing run of their places): a scroll moves the cells
+      // it recycled, whichever way it went, not the cells around them.
+      const stays = new Set();
+      const before = [];
+      const longest = (from, to, fits) => {
+        const ends = [];
+        for (let i = from; i < to; i++) {
+          if (!fits(kids[i][5])) continue;
+          let lo = 0, hi = ends.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (kids[ends[mid]][5] < kids[i][5]) lo = mid + 1;
+            else hi = mid;
+          }
+          before[i] = lo ? ends[lo - 1] : -1;
+          ends[lo] = i;
+        }
+        for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = before[i]) stays.add(i);
+      };
+      // The child pressed stays, with the longest runs in order before
+      // it and after it.
+      const pressed = press ? kids.findIndex((k) => k[4].contains(press.target)) : -1;
+      if (pressed < 0) longest(0, kids.length, () => true);
+      else {
+        // Without `moveBefore`, `placeChild` moves the children around
+        // the one the focus is in, the pressed one among them perhaps.
+        const active = typeof host.moveBefore === "function" ? null : document.activeElement;
+        if (active && kids.some((k, i) => i !== pressed && k[4].contains(active))) continue;
+        const at = kids[pressed][5];
+        longest(0, pressed, (place) => place < at);
+        stays.add(pressed);
+        longest(pressed + 1, kids.length, (place) => place > at);
+      }
+      for (let i = kids.length - 1; i >= 0; i--) {
+        if (!stays.has(i)) this.placeChild(host, kids[i][4], i + 1 < kids.length ? kids[i + 1][4] : after);
+      }
+    }
+  }
+
+  /** Whether the primary mouse press `e` in a selectable view makes the
+   * browser start a selection in place of the one there is: not with
+   * Shift (it extends that one), nor on that selection (the browser keeps
+   * it for the press) or on a scroll view's own scroll bar, nor where a
+   * press selects nothing (`areaSelects`). */
+  replacesSelection(e) {
+    if (e.pointerType !== "mouse" || e.shiftKey || !this.areaSelects(e.target)) return false;
+    const target = e.target;
+    if (target.classList?.contains("nsh-scroll") && (e.offsetX >= target.clientWidth || e.offsetY >= target.clientHeight)) return false;
+    const selection = getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return true;
+    const caret = document.caretPositionFromPoint?.(e.clientX, e.clientY);
+    const range = caret ? null : document.caretRangeFromPoint?.(e.clientX, e.clientY);
+    const [node, offset] = caret ? [caret.offsetNode, caret.offset] : [range?.startContainer, range?.startOffset];
+    return !node || !selection.getRangeAt(0).isPointInRange(node, offset);
+  }
+
   /** Tab and screen readers go through a scroll view's content in the
    * order it is on screen, along the scroll axis, then across it, as on
    * the other platforms. A list's recycled cells stay where they were
    * made in the DOM, which is also the order they paint in, so the DOM is
    * not in their rows' order: `reading-order` gives the rows' order
    * without moving them (a move would blur a focused field, restart
-   * animations and reload frames inside them). */
+   * animations and reload frames inside them). In a selectable view they
+   * are moved all the same as a selection starts (`orderSelecting`). */
   orderReading() {
     for (const host of this.readingHosts) {
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
@@ -4384,6 +4530,8 @@ class Player {
     // A list in its parent's viewport: its cells are read in screen order.
     if (el._screenOrder !== props.screenOrder) {
       el._screenOrder = props.screenOrder;
+      // Found by its class as a selection starts (`orderSelecting`).
+      el.classList.toggle("nsh-screen-order", !!props.screenOrder);
       this.readingChanged(el);
     }
     if (props.testID) el.dataset.testid = props.testID;
@@ -4787,6 +4935,12 @@ class Player {
 
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
+    for (const el of this.views?.values() ?? []) {
+      if (!el._horizontal) continue;
+      for (const cell of el._tracks?.values() ?? []) {
+        if (cell._track?._pinned) this.placeTrack(cell);
+      }
+    }
   }
 
   // The app's appearance (`setColorScheme`): 0 the system's, 1 light, 2 dark.
@@ -4807,21 +4961,23 @@ class Player {
   /**
    * `src`, `objectFit`, `placeholder` (shown until the image loads,
    * then faded out over `fadeDuration`), `blurRadius` (a CSS blur) and
-   * `objectPosition` (CSS's, empty for the center).
+   * `objectPosition` (CSS's, empty for the center) and `imageRendering:
+   * "pixelated"` (`pixelated`, sharp squares when enlarged).
    * Any URL the browser loads works: `asset:/` and http(s); `data:` URIs and
    * `blob:` URLs arrive as bytes (`image_bytes`) and show from browser URLs
    * (`inlineUrl`).
    */
-  op_img([, id, uri, mode, placeholder, blur, fade, position, color]) {
+  op_img([, id, uri, mode, placeholder, blur, fade, position, color, pixelated]) {
     const el = this.view(id);
     if (!el?._img) return;
     const img = el._img;
     el._fit = mode;
     el._position = position || "";
+    el._pixelated = !!pixelated;
     // The image's and the placeholder's classes (`nsh-hidden` is their state).
     el._imgClass = `nsh-fill nsh-fit-${mode}${blur > 0 ? ` ${cssClass(`filter:blur(${blur}px);`)}` : ""}${
       position ? ` ${cssClass(`object-position:${position};`)}` : ""
-    }`;
+    }${pixelated ? ` ${cssClass("image-rendering:pixelated;")}` : ""}`;
     img.className = el._imgClass + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
     el._fade = fade;
     const ph = placeholder ? this.asset(placeholder) : "";
@@ -4852,7 +5008,7 @@ class Player {
         colored.then(() => {
           if (el._srcKey !== key || !el._img) return;
           el._srcKey = null;
-          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color]);
+          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color, pixelated]);
         });
         if (el._src) return;
         src = "";
@@ -4947,8 +5103,9 @@ class Player {
       const size =
         fit === "fill" ? "100% 100%" : fit === "scale-down" ? "contain" : fit === "none" ? "auto" : fit || "cover";
       const mask = `url(${JSON.stringify(el._src)}) ${el._position || "center"} / ${size} no-repeat`;
-      // Over the view's own background.
-      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};`, 3));
+      // Over the view's own background. `image-rendering` applies to the mask too (CSS Images 3).
+      const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
+      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
     } else {
       el._img.classList.toggle("nsh-hidden", !!el._failed);
       swapClass(el, "_tintClass", null);
@@ -6147,12 +6304,13 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     const tracks = (el._tracks ??= new Map());
-    const ranges = new Map(cells.map(([cellId, start, end]) => [cellId, [start, end]]));
+    const ranges = new Map(cells.map(([cellId, start, end, pinned]) => [cellId, [start, end, !!pinned]]));
     el.classList.toggle("nsh-sticky", ranges.size > 0);
     // Cells no longer sticky go back to their frames: a recycled cell
     // shows another item now. Removed ones take their tracks along.
     for (const [cellId, cell] of tracks) {
-      if (ranges.has(cellId) && this.view(cellId) === cell) continue;
+      const range = ranges.get(cellId);
+      if (range && this.view(cellId) === cell && !!cell._track?._pinned === range[2]) continue;
       tracks.delete(cellId);
       this.unstick(cell);
     }
@@ -6167,17 +6325,37 @@ class Player {
         const track = document.createElement("div");
         track.className = "nsh-track";
         track._list = el;
-        // Where the list's cells are: in it, or in its content layer; the
-        // cells of a list in the scroll view's viewport are in that list,
-        // which keeps their z-index to itself.
-        const own = el._layer ?? el;
-        const host = cell.parentNode ?? own;
-        track._page = host !== own;
-        if (track._page) host.classList.add("nsh-sticky");
-        host.insertBefore(track, cell.parentNode === host ? cell : null);
-        track.append(cell);
+        if (range[2]) {
+          // A built-in bar pins to the viewport in both axes: outside the
+          // pull/zoom layer, with a zero-size sticky anchor whose box adds
+          // no scrollable breadth of its own.
+          track._pinned = true;
+          track.style.zIndex = "6";
+          const anchor = document.createElement("div");
+          anchor.style.position = "sticky";
+          anchor.style.left = "0";
+          anchor.style.top = "0";
+          anchor.style.width = "0px";
+          anchor.style.height = "0px";
+          anchor.style.marginRight = "auto";
+          track.append(anchor);
+          anchor.append(cell);
+          track._anchor = anchor;
+          const before = el._borderOver && el._border?.parentNode === el ? el._border : null;
+          el.insertBefore(track, before);
+        } else {
+          // Where the list's cells are: in it, or in its content layer; the
+          // cells of a list in the scroll view's viewport are in that list,
+          // which keeps their z-index to itself.
+          const own = el._layer ?? el;
+          const host = cell.parentNode ?? own;
+          track._page = host !== own;
+          if (track._page) host.classList.add("nsh-sticky");
+          host.insertBefore(track, cell.parentNode === host ? cell : null);
+          track.append(cell);
+        }
         cell._track = track;
-        this.readingChanged(host);
+        this.readingChanged(track.parentNode);
         tracks.set(cellId, cell);
       }
       cell._range = range;
@@ -6193,8 +6371,23 @@ class Player {
     const track = cell._track;
     cell._track = null;
     cell._range = null;
-    if (cell.parentNode === track) track.replaceWith(cell);
-    else track.remove();
+    if (track._pinned) {
+      if (cell.parentNode === track._anchor) {
+        const layer = track._list?._layer;
+        if (layer) {
+          track.remove();
+          layer.append(cell);
+        } else {
+          track.replaceWith(cell);
+        }
+      } else {
+        track.remove();
+      }
+    } else if (cell.parentNode === track) {
+      track.replaceWith(cell);
+    } else {
+      track.remove();
+    }
     this.placeFrame(cell);
     this.readingChanged(cell.parentNode);
   }
@@ -6221,6 +6414,26 @@ class Player {
     const list = cell._track._list;
     const horizontal = !!list._horizontal;
     const [at, size] = horizontal ? [f[0], f[2]] : [f[1], f[3]];
+    if (cell._track._pinned) {
+      const track = cell._track;
+      const t = track.style;
+      const content = list._content?.[horizontal ? 0 : 1] ?? 0;
+      const rtl = horizontal && (list.dir === "rtl" || this.root?.dir === "rtl");
+      const view = list._frame?.[2] ?? list.clientWidth ?? 0;
+      const minX = rtl ? Math.min(0, view - content) : -4096;
+      t.left = horizontal ? `${minX}px` : "0px";
+      t.top = horizontal ? "0px" : "-4096px";
+      t.width = horizontal ? `${rtl ? view - minX + 4096 : content + 4096}px` : "0px";
+      t.height = horizontal ? "0px" : `${content + 4096}px`;
+      const s = cell.style;
+      s.left = `${f[0]}px`;
+      s.top = `${f[1]}px`;
+      s.right = "auto";
+      s.bottom = "auto";
+      s.width = `${f[2]}px`;
+      s.height = `${f[3]}px`;
+      return;
+    }
     // The last one's range ends past the content: it travels to its end
     // (not at all before the list's content size arrives). A page list's
     // ranges end within it, and are in the scroll view's content, where
@@ -6467,7 +6680,10 @@ class Player {
     const layer = document.createElement("div");
     layer.className = "nsh-layer";
     // Its views, and the tracks its sticky cells sit in.
-    for (const child of [...el.children]) if (child._id !== undefined || child._list) layer.append(child);
+    for (const child of [...el.children]) {
+      if (child._pinned) continue;
+      if (child._id !== undefined || child._list) layer.append(child);
+    }
     el.insertBefore(layer, el._spacer.nextSibling);
     el._layer = layer;
     el._zoom = 1;
@@ -7700,23 +7916,47 @@ class Player {
     return { duration: SLIDE_MS, fade: false };
   }
 
+  /** The browser's back showed its own motion (`hasUAVisualTransition`):
+   * the top screen of the stack that goes back leaves without one of the
+   * player's, when it leaves before the app's answer is late. */
+  browserMoved() {
+    const stack = this.backStack(this.topModal());
+    const screens = stack ? this.screensOf(stack) : [];
+    const top = screens[screens.length - 1];
+    if (top) top._browserMoved = performance.now();
+  }
+
   /** Animates a stack's top screen changing from `old` to `top`:
    * pushed (`pushing`) or popped. Calls `done` when the motion ends. */
   moveScreens(old, top, pushing, done) {
+    // The page that comes or goes hears its transition start and end.
+    const page = pushing ? top : old;
+    const tell = (name) => {
+      if (page?._events?.has(name)) this.event(page._id, name, { closing: !pushing });
+    };
+    tell("onTransitionStart");
+    const ended = () => {
+      tell("onTransitionEnd");
+      done?.();
+    };
     // Through the page's `transitionShader`: the page below is its lower
     // side, the page above its upper one.
     const upper = pushing ? top : old;
     const stack = (top ?? old)?.parentNode;
     this.endNavShader(stack);
-    if (upper?._navShader && stack) {
+    // Gone back by the browser with its own motion (`browserMoved`): a
+    // second one would slide the page below in again.
+    const moved = !pushing && old?._browserMoved != null && performance.now() - old._browserMoved < POP_ANSWER_MS;
+    if (old) old._browserMoved = null;
+    if (upper?._navShader && stack && !moved) {
       if (!pushing) old.style.pointerEvents = "none";
-      if (this.shaderNav(stack, upper, upper._navShader, !pushing, done)) return;
+      if (this.shaderNav(stack, upper, upper._navShader, !pushing, ended)) return;
     }
-    const motion = this.screenMotion(pushing ? top : old);
+    const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
       // At once: the screen that leaves shows no more.
       if (!pushing && old) old.style.visibility = "hidden";
-      done?.();
+      ended();
       return;
     }
     const options = { duration: motion.duration, easing: EASE_OUT_CUBIC };
@@ -7734,13 +7974,12 @@ class Player {
       old.style.pointerEvents = "none";
       if (!motion.fade && top) top.animate(shift(parallax, 0), options);
     }
-    if (!done) return;
     // Web Animations finish as the page renders, which stops with its
     // frames (a hidden tab): a timer ends the change on time without them.
     let finish = () => {
       finish = null;
       clearTimeout(timer);
-      done();
+      ended();
     };
     const timer = setTimeout(() => finish?.(), motion.duration + LATE_MS);
     a.onfinish = () => finish?.();
@@ -8541,6 +8780,9 @@ class Player {
       // The core answers a back press in the call that reports it: a
       // `Command::Back` with nothing to go back (`defaultBack`) comes while
       // it is asked.
+      // The browser has shown the way back itself (iOS Safari's edge
+      // swipe): the page it uncovered stays as it is, not slid in again.
+      if (e.hasUAVisualTransition) this.browserMoved();
       this.backAsked = true;
       try {
         while (at + popped < have && this.back()) popped++;
@@ -9341,7 +9583,10 @@ class Player {
         // All the texts of the selectable view `el` is or is in, as Ctrl+A
         // does there: `selectionchange` then reports them.
         const area = el && this.areaOf(el);
-        if (area) getSelection()?.selectAllChildren(area);
+        if (area) {
+          this.orderSelecting(area, true);
+          getSelection()?.selectAllChildren(area);
+        }
         break;
       }
       case "setSelection":
@@ -11391,13 +11636,17 @@ class Player {
    * its own keys. With nothing focused (the page's body, or the root),
    * the window's root hears the keys, as `document.body` does: the newest
    * modal's root while one is presented. A system dialog keeps its keys. */
-  keyFocusView() {
+  keyFocusView(e) {
     const focus = document.activeElement;
     if (!focus || focus === document.body || focus === this.root) {
       if (this.dialogs?.length) return null;
       return this.topModal() ?? this.root;
     }
     if (!this.root.contains(focus)) return null;
+    // An `Input`'s field lets the keys it does not use go on to its
+    // ancestors: a function key, or Tab on a single-line field
+    // (`nsh_core::keyboard::input_passes_key`).
+    if (focus.classList?.contains("nsh-field") && e && fieldPassesKey(focus, e)) return this.viewOf(focus);
     if (focus.isContentEditable || focus.closest?.(".nsh-field, [contenteditable], iframe, video")) return null;
     return this.viewOf(focus);
   }
@@ -11488,7 +11737,7 @@ class Player {
     // before the browser's defaults, as the native backends do. The core
     // answers from its own logical tree (an overlay's ancestors included).
     // Native fields, pages and videos keep their own keys.
-    const keyView = this.keyFocusView();
+    const keyView = this.keyFocusView(e);
     if (keyView && this.keyInterest(keyView) && this.rawKey(keyView, true, e, keyCode(e))) {
       e.preventDefault();
       e.stopPropagation();
@@ -11521,10 +11770,11 @@ class Player {
       return;
     }
     if (editing) {
-      // Escape leaves the field.
+      // Escape leaves the field; in the newest modal it goes back there
+      // instead, as native dialogs close on the first Escape.
       if (e.key === "Escape" && plain && focus.classList.contains("nsh-field")) {
         e.preventDefault();
-        focus.blur();
+        if (!(this.topModal()?.contains(focus) && this.defaultBack())) focus.blur();
       }
       return;
     }
@@ -11667,7 +11917,7 @@ class Player {
     // the focus now.
     let captured = false;
     if (this.wasm && !e.isComposing && e.keyCode !== 229 && this.takesKeys()) {
-      const keyView = this.keyFocusView();
+      const keyView = this.keyFocusView(e);
       if (keyView && this.keyInterest(keyView)) captured = this.rawKey(keyView, false, e, keyCode(e));
     }
     if (captured) {
@@ -11961,8 +12211,11 @@ class Player {
     if (!text) return false;
     if (e.key === "a" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       e.preventDefault();
-      // In a selectable view: all of its texts.
-      sel.selectAllChildren(this.areaOf(text) ?? text);
+      // In a selectable view: all of its texts, its lists' cells in
+      // their rows' order.
+      const area = this.areaOf(text);
+      if (area) this.orderSelecting(area, true);
+      sel.selectAllChildren(area ?? text);
       return true;
     }
     if (e.key === "Escape") {
@@ -12327,6 +12580,7 @@ class Player {
     if (!a) {
       a = el._smooth = { fromX: 0, fromY: 0, x: 0, y: 0, start: 0, frame: 0, step: null, watch: 0 };
       a.step = (now) => this.stepScroll(el, a, now);
+      el.classList.add("nsh-scroll-animating");
       this.drive(el, 1);
     }
     a.fromX = el.scrollLeft;
@@ -12348,7 +12602,7 @@ class Player {
 
   /** One frame of `el`'s scroll animation (`animateScroll`). */
   stepScroll(el, a, now) {
-    const t = Math.min((now - a.start) / SCROLL_MS, 1);
+    const t = Math.max(0, Math.min((now - a.start) / SCROLL_MS, 1));
     const k = 1 - (1 - t) ** 3;
     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
     el.scrollTop = a.fromY + (a.y - a.fromY) * k;
@@ -12369,6 +12623,7 @@ class Player {
     cancelAnimationFrame(a.frame);
     clearTimeout(a.watch);
     el._smooth = null;
+    el.classList.remove("nsh-scroll-animating");
     this.drive(el, -1);
     if (reached) this.ownEnd(el);
   }
@@ -12799,6 +13054,12 @@ class Player {
     // does not also take the press and open it here.
     if (heldModifier(e) && e.target?.closest?.(LINK_SELECTOR)) return;
     if (e.pointerType === "mouse" && this.desktopUI && this.grabBar(e)) return;
+    // A press in a selectable view may start or extend a selection: its
+    // lists' cells are in their rows' order in the DOM first. Not a
+    // touch's, which scrolls far more often than it selects (by a long
+    // press): the cells would be put in order as every scroll starts.
+    const pressed = e.pointerType === "touch" ? null : this.areaOf(e.target);
+    if (pressed) this.orderSelecting(pressed, this.replacesSelection(e), e);
     // A drag selects in selectable text and fields instead of panning a
     // zoomable view.
     const selects = this.editable(e.target);

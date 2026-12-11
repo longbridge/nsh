@@ -8,9 +8,27 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
+
+test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
+  const appended = [];
+  const doc = {
+    documentElement: { append: node => appended.push(node) },
+    createElement: () => {
+      const node = { style: {}, remove: () => appended.splice(appended.indexOf(node), 1) };
+      return node;
+    },
+  };
+  const shades = { light: "rgb(0, 95, 184)", dark: "rgb(96, 205, 255)" };
+  const computed = node => ({ color: node.style.color === "AccentColor" ? shades[node.style.colorScheme] : "" });
+  assert.deepEqual(webAccent(doc, () => true, computed), { light: "#005FB8", dark: "#60CDFF" });
+  // The probe is gone again.
+  assert.equal(appended.length, 0);
+  assert.equal(webAccent(doc, () => false, computed), null);
+  assert.equal(webAccent(undefined, () => true, computed), null);
+});
 
 test("the network is the browser's link, none while it is offline", () => {
   const network = (onLine, connection) => webNetwork({ onLine, connection });
@@ -1903,6 +1921,27 @@ test("a WOFF decoder that does not load is answered, and the first frame shows w
   assert.equal(loaded, 1);
   assert.ok(!classes.has("nsh-hidden"));
   clearTimeout(player.fontTimer);
+});
+
+test("a part of a Rust app's own UI set made by name loads its side module, then the gate is announced", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  const loads = [];
+  player.loadSide = async (name) => loads.push(name);
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  await player.loadData("ui_set:app_ui__Editor");
+  assert.deepEqual(loads, [gate]);
+  assert.deepEqual(after, [gate]);
+  // A runtime published whole (development) runs the gate it exports.
+  const { player: whole } = fakePlayer();
+  let ran = 0;
+  whole.wasm[gate] = () => ran++;
+  const announced = [];
+  whole.call = (f) => f({ nsh_after_gate: (p, l) => announced.push(whole.str(p, l)) });
+  await whole.loadData("ui_set:app_ui__Editor");
+  assert.equal(ran, 1);
+  assert.deepEqual(announced, [gate]);
 });
 
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
@@ -4099,6 +4138,38 @@ test("going back with animation \"none\" and no shader that runs leaves at once"
   assert.ok(sent.some(([name]) => name === "onDismiss"), "dismissed at once");
 });
 
+test("a page the browser went back from with its own motion leaves at once", (t) => {
+  const { player, sent, stack, calls } = stackPlayer(true);
+  const clock = { now: 1000 };
+  t.mock.method(performance, "now", () => clock.now);
+  const still = () => assert.fail("no slide of the player's");
+  const below = Object.assign(screenOf(stack, 2, "default"), { animate: still });
+  const top = Object.assign(screenOf(stack, 4, "default", { layer: shaderLayer(2), ms: 350 }), { animate: still });
+  Object.assign(player, { topModal: () => null, backStack: () => stack });
+  // iOS Safari's edge swipe (`hasUAVisualTransition`) has already shown the page below.
+  player.browserMoved();
+  player.goBack(top);
+  assert.equal(calls.length, 0, "nor its shader");
+  assert.equal(top.style.visibility, "hidden");
+  assert.equal(below.style.transform, "");
+  assert.ok(sent.some(([name]) => name === "onDismiss"), "dismissed at once");
+});
+
+test("a page the browser went back from slides when the app pops it too late", (t) => {
+  const { player, stack } = stackPlayer(false);
+  const clock = { now: 1000 };
+  t.mock.method(performance, "now", () => clock.now);
+  const slid = [];
+  const screen = (id) => Object.assign(screenOf(stack, id, "default"), { animate: () => (slid.push(id), {}) });
+  screen(2);
+  const top = screen(4);
+  Object.assign(player, { topModal: () => null, backStack: () => stack });
+  player.browserMoved();
+  clock.now += 5000;
+  player.goBack(top);
+  assert.deepEqual(slid, [4, 2], "its slide, and the page below's");
+});
+
 test("pages and dialogs take their own motion when the user asks for less motion", () => {
   const { player } = shaderPlayer();
   player.reducedMotion = { matches: true };
@@ -5690,6 +5761,34 @@ test("the main window's title titles the page once the turn's entries exist, und
   }
 });
 
+test("the browser's back that showed its own motion marks the page before it goes", () => {
+  const saved = { history: globalThis.history, location: globalThis.location };
+  globalThis.location = { href: "https://a.test/inbox?message=a" };
+  globalThis.history = { state: null, pushState() {}, replaceState() {}, go() {} };
+  try {
+    const order = [];
+    const player = Object.create(Player.prototype);
+    Object.assign(player, {
+      history: true, historyIndex: 1, historyDepths: [0, 1], historyUrls: ["https://a.test/inbox", "https://a.test/inbox?message=a"], ignoredPops: 0, historySession: "s", pageUrl: null,
+      shownUrl: "https://a.test/inbox?message=a",
+      backDepth: () => player.historyDepth, syncHistorySoon() {}, event() {},
+      browserMoved: () => order.push("marked"),
+      back: () => (order.push("back"), true),
+    });
+    // The back button: the player's own slide.
+    player.historyDepth = 1;
+    player.popState({ state: { nsh: 0, nshSession: "s", nshIndex: 0 } });
+    assert.deepEqual(order.splice(0), ["back"]);
+    // iOS Safari's edge swipe has slid the page itself.
+    player.historyIndex = 1;
+    player.historyDepth = 1;
+    player.popState({ state: { nsh: 0, nshSession: "s", nshIndex: 0 }, hasUAVisualTransition: true });
+    assert.deepEqual(order.splice(0), ["marked", "back"]);
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});
+
 test("the browser's back gives the core the entry's address with no open, and a kept page keeps its own", () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location };
@@ -7094,6 +7193,9 @@ test("a selectable view's selection carries the box around it", (t) => {
         }
         return false;
       },
+      // No scroll view in it: a press finds no cells to put in order.
+      querySelectorAll: () => [],
+      matches,
       _matches: matches,
     };
     return node;

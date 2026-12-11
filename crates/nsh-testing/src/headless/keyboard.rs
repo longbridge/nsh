@@ -21,7 +21,8 @@
 //! its context menu (the web, Linux), the focused input takes the keys that
 //! edit it (on the desktops, the web and in a terminal Escape too: it is
 //! reported and leaves the field, as their fields do, so a dialog around it
-//! closes on the next Escape), and Escape goes back.
+//! closes on the next Escape; on macOS, Linux and the web a field in the
+//! newest dialog hands it to the dialog), and Escape goes back.
 
 use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
@@ -245,13 +246,20 @@ impl Headless {
         // Its `KeyDown` and `KeyUp` are both reported to whatever view is
         // focused when the source reports them; the simulator moves the
         // focus between them as a Tab or a dialog can.
+        // A focused input lets on only the keys it does not use (a
+        // function key, Tab on a single-line input): those reach the rules
+        // around it, as on the desktops and the web.
         let mut raw = false;
-        let captured = if self.screen.focused().is_none()
-            && self.delivers_raw_input()
-            && let Some(view) = self.screen.key_focus()
-            && self.screen.accepts_key_focus(view)
-        {
-            if self.screen.hosts_native(view) {
+        let field = input.filter(|&field| {
+            self.delivers_raw_input() && self.screen.input_passes_key(field, &stroke)
+        });
+        let captured = if let Some(view) = field.or_else(|| {
+            self.screen
+                .key_focus()
+                .filter(|_| self.screen.focused().is_none() && self.delivers_raw_input())
+                .filter(|&view| self.screen.accepts_key_focus(view))
+        }) {
+            if field.is_none() && self.screen.hosts_native(view) {
                 return Ok(false);
             }
             let mut event = view_key_event(&stroke);
@@ -377,7 +385,9 @@ impl Headless {
                         }
                         keymap::Key::Enter if plain => self.return_key(input),
                         keymap::Key::Backspace if plain => self.backspace(input),
-                        keymap::Key::Escape if plain && !m.shift => self.escape_field(input),
+                        keymap::Key::Escape if plain && !m.shift => {
+                            go_back = self.escape_field(input);
+                        }
                         keymap::Key::Char(c) if plain => {
                             let c = if m.shift { shifted(c) } else { c };
                             self.key(input, c);
@@ -402,12 +412,16 @@ impl Headless {
         // the view focused now (a default may have moved it) with the
         // capture rule mounted now. A native input or native content owns
         // the release it receives.
-        if raw
-            && self.screen.focused().is_none()
-            && let Some(view) = self.screen.key_focus()
-            && self.screen.accepts_key_focus(view)
-            && !self.screen.hosts_native(view)
-        {
+        let release = match self.screen.focused() {
+            Some(field) => self
+                .screen
+                .input_passes_key(field, &stroke)
+                .then_some(field),
+            None => self.screen.key_focus().filter(|&view| {
+                self.screen.accepts_key_focus(view) && !self.screen.hosts_native(view)
+            }),
+        };
+        if raw && let Some(view) = release {
             let mut up = view_key_event(&stroke);
             up.timestamp = self.event_time(self.clock.now());
             up.default_prevented = self.screen.captures_key(view, &stroke);
@@ -730,13 +744,15 @@ impl Headless {
         }
     }
 
-    /// Escape in input `id`. On the desktops, the web and in a terminal it
-    /// is reported (`onKeyPress`) and leaves the field (`onBlur`), as
-    /// their fields do: it never goes back from what is being typed, so a
-    /// dialog around the field closes on the next Escape. A composition
-    /// keeps it for the input method, and the phones' fields do nothing
-    /// with it.
-    fn escape_field(&mut self, id: NodeId) {
+    /// Escape in input `id`: whether it goes back. On the desktops, the web
+    /// and in a terminal it is reported (`onKeyPress`) and leaves the field
+    /// (`onBlur`), as their fields do: it never goes back from what is being
+    /// typed, so a dialog around the field closes on the next Escape. On
+    /// macOS, Linux and the web a field in the newest dialog hands it to
+    /// the dialog instead, as native dialogs close on the first Escape: it
+    /// goes back there and the field keeps the focus. A composition keeps
+    /// it for the input method, and the phones' fields do nothing with it.
+    fn escape_field(&mut self, id: NodeId) -> bool {
         let leaves = self.environment.desktop() || self.environment.os == Os::Web;
         if !leaves
             || self
@@ -744,10 +760,20 @@ impl Headless {
                 .input(id)
                 .is_none_or(|i| i.composition.is_some())
         {
-            return;
+            return false;
         }
         self.key_press(id, "Escape");
+        if matches!(self.environment.os, Os::MacOs | Os::Linux | Os::Web)
+            && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+            && self
+                .screen
+                .newest_modal()
+                .is_some_and(|modal| self.screen.within(id, modal))
+        {
+            return true;
+        }
         self.move_focus(None);
+        false
     }
 
     /// Backspace in input `id`: its last character goes.

@@ -17,6 +17,7 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | `window()` | `windowSize()` (`nsh`) | The surface's width and height, in points. |
 | `horizontal_size_class()`, `vertical_size_class()` | `horizontalSizeClass()`, `verticalSizeClass()` (`nsh`) | Whether the window has little room (`compact`) or plenty (`regular`) along each axis ([Size classes](#size-classes)). |
 | `dark()` | `colorScheme()` (`nsh`) | Dark or light: the system's, or the app's own (`set_color_scheme`, `setColorScheme`). |
+| `accent_color()` | `accentColor()` (`nsh`) | The accent color the user chose in the system's settings, or none ([`accentColor`](../modules/nsh.md#accentcolor)). |
 | `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default). |
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
 | `cx.insets()` | `safeAreaInsets()` (`nsh`) | The insets where the calling component renders (a page, a dialog). |

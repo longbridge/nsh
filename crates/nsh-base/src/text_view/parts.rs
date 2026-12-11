@@ -149,9 +149,9 @@ parts! {
     /// Text in styles the document gives it (`<span style="color: …">`,
     /// `<font color>`; in the document's color when it gives one).
     text_style => TextStyle,
-    /// Superscript (smaller).
+    /// Superscript (smaller, raised: `verticalAlign: "super"`).
     superscript => Superscript,
-    /// Subscript (smaller).
+    /// Subscript (smaller, lowered: `verticalAlign: "sub"`).
     subscript => Subscript,
     /// Smaller text (`<small>`).
     small => Small,

@@ -87,8 +87,8 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
-    element::{Renderer, Style},
-    geometry::{Axis, Bounds, Point, Points, Size},
+    element::{Renderer, Style, watch_measure},
+    geometry::{Axis, Bounds, Edges, Point, Points, Size},
     prelude::*,
 };
 
@@ -576,9 +576,30 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 /// (`SplitView`), so the slots it places in the panels are its own.
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
+    let me = element_ref();
+    // Where it is in its root view, in the batch that moves it (also when
+    // a container around it moved it without changing its frame).
+    watch_measure(
+        move || me.node(),
+        move |m: &Measurement, root: Size<Points>| {
+            // A terminal sizes the area by its content (a row or two), not
+            // its parent: the drawers keep the window's edges there, or the
+            // sheet would sit above the area's top, off the screen.
+            if crate::terminal::is_terminal() {
+                return;
+            }
+            a.insets.set(Edges {
+                top: m.page.y,
+                right: root.width - (m.page.x + m.frame.size.width),
+                bottom: root.height - (m.page.y + m.frame.size.height),
+                left: m.page.x,
+            });
+        },
+    );
     // Its size is its parent's: what it holds never makes it bigger (no
     // minimum from its content), and what does not fit is clipped.
     view()
+        .element_ref(&me)
         .relative()
         .flex_row()
         .overflow_hidden()
@@ -683,6 +704,11 @@ pub(crate) struct AreaCx {
     pub(crate) presented: Signal<Option<DockPlacement>>,
     /// The area's size.
     size: Signal<Size<Points>>,
+    /// How far the area's edges are from those of its root view (the
+    /// window's content, a modal, the surface): what the compact
+    /// presentation's drawers and backdrops, laid out against the root
+    /// view, keep inside the area by. Zero until it is laid out.
+    pub(crate) insets: Signal<Edges<Points>>,
     dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
@@ -748,6 +774,7 @@ impl AreaCx {
             current: signal(None),
             presented: signal(None),
             size,
+            insets: signal(Edges::default()),
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),

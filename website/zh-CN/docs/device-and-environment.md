@@ -17,6 +17,7 @@ demo: guide-device
 | `window()` | `windowSize()`（`nsh`） | surface 的宽和高，单位为点。 |
 | `horizontal_size_class()`、`vertical_size_class()` | `horizontalSizeClass()`、`verticalSizeClass()`（`nsh`） | 窗口在每个方向上的空间是紧凑（`compact`）还是充裕（`regular`）（[尺寸类别](#尺寸类别)）。 |
 | `dark()` | `colorScheme()`（`nsh`） | 深色或浅色：系统的外观，或应用自己设置的外观（`set_color_scheme`、`setColorScheme`）。 |
+| `accent_color()` | `accentColor()`（`nsh`） | 用户在系统设置中选择的强调色，没有时为空（[`accentColor`](../modules/nsh.md#accentcolor)）。 |
 | `font_scale()` | `fontScale()`（`nsh`） | 用户偏好的文字大小相对于默认值的比例（1 为默认）。 |
 | `safe_area()` | `safeArea()`（`nsh`） | surface 中未被系统 UI 遮挡的 inset：上、右、下、左。 |
 | `cx.insets()` | `safeAreaInsets()`（`nsh`） | 调用组件渲染位置（页面、对话框）的 inset。 |

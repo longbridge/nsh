@@ -65,8 +65,7 @@ use nsh_core::{
     geometry::point,
     scroll::{
         ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
-        reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
-        wheel_glide::Glide,
+        reveal_focus_delta, snap_duration, thumb_place, thumb_scroll, wheel_glide::Glide,
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
@@ -140,6 +139,8 @@ const WHEEL_SNAP: f32 = 0.6;
 const INDICATOR_MARGIN: f32 = 2.0;
 /// The indicator's thickness.
 const INDICATOR_THICK: f32 = 6.0;
+/// Space between the indicator and the edge it runs along.
+const INDICATOR_EDGE: f32 = 2.0;
 /// How close to its edge (points) a mouse press grabs the indicator,
 /// which is thinner than a pointer is precise...
 const THUMB_GRAB: f32 = 12.0;
@@ -2123,7 +2124,6 @@ fn overlay_layer(
 /// The indicator's frame in a `w` × `h` scroll view and how far it can
 /// travel along its track, or `None` when the content fits.
 fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
-    const EDGE: f32 = 2.0;
     // Zoomed content pans both ways, without a bar (as on the web).
     if s.behavior.zooms() {
         return None;
@@ -2166,13 +2166,13 @@ fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
         let x = if s.mirrored { w - start - len } else { start };
         rect(
             x,
-            h - bar.bottom - INDICATOR_THICK - EDGE,
+            h - bar.bottom - INDICATOR_THICK - INDICATOR_EDGE,
             len,
             INDICATOR_THICK,
         )
     } else {
         rect(
-            w - bar.right - INDICATOR_THICK - EDGE,
+            w - bar.right - INDICATOR_THICK - INDICATOR_EDGE,
             start,
             INDICATOR_THICK,
             len,
@@ -2365,7 +2365,7 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, offset, horizontal, layered) = {
+    let (cells, origin, horizontal, layered) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
@@ -2376,13 +2376,10 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         // AppKit walk the window's views at the next commit, several ms a
         // frame on a long page. Their frames follow with the bounds.
         let layered = s.live.commit_armed;
-        let lead = if s.horizontal {
-            s.behavior.content_inset.left.0
-        } else {
-            s.behavior.content_inset.top.0
-        };
+        let inset = s.behavior.content_inset;
+        let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
-        (Rc::clone(&s.sticky), main(s) - lead, s.horizontal, layered)
+        (Rc::clone(&s.sticky), origin, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
@@ -2390,8 +2387,8 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     let mut shifted = Vec::new();
     for c in cells.iter() {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
-        let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
-        let shift = if horizontal { (t, 0.0) } else { (0.0, t) };
+        let shift2 = c.shift(origin, horizontal, Points(extra));
+        let shift = (shift2.x.0, shift2.y.0);
         with_cell(surface, view, c.cell, |cell| {
             let changed = {
                 let mut cs = cell.state_mut();
@@ -2500,7 +2497,7 @@ pub(crate) fn front_sticky(view: &NshView) {
 
 /// `ScrollConfig`.
 pub(crate) fn config(
-    _surface: &Rc<Surface>,
+    surface: &Rc<Surface>,
     view: &NshView,
     horizontal: bool,
     indicator: bool,
@@ -2531,7 +2528,8 @@ pub(crate) fn config(
             child.place();
         }
     }
-    apply_offset(_surface, view);
+    apply_offset(surface, view);
+    pin_sticky(surface, view);
     update_overlays(view);
 }
 
@@ -2745,6 +2743,7 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
     }
     if inset {
         apply_offset(surface, view);
+        pin_sticky(surface, view);
     }
     if inset || refresh {
         update_overlays(view);
@@ -2844,7 +2843,13 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let moved = current(view) != target;
         moved_to(surface, view, target);
+        if moved {
+            emit(surface, view, EventKind::ScrollEnd);
+        }
     }
     report(surface, view);
 }
@@ -3044,7 +3049,8 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
 }
 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
-/// indicator, faded out or not: on the desktop it is a scroll bar.
+/// indicator: on the desktop it is a scroll bar, faded out or not with
+/// legacy scrollers, only while it shows with overlay ones.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     let state = view.state();
     let Some(s) = &state.scroll else {
@@ -3053,19 +3059,28 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     if !s.indicator || !s.behavior.enabled {
         return false;
     }
+    // An overlay scroller that is not showing takes no clicks (AppKit's
+    // pass to the content under them): nothing is drawn there, and in a
+    // short strip the band covers its controls. Legacy scrollers are always
+    // there, and the indicator shows while the pointer is over the view
+    // ([`hovered`]).
+    if s.live.alpha <= 0.0 && overlay_scrollers(view) {
+        return false;
+    }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let Some((frame, _)) = thumb(s, w, h) else {
         return false;
     };
     // The edge the indicator runs along, moved in by its inset.
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
-    let (along, across, start, len, edge) = if s.horizontal {
+    let (along, across, start, len, edge, size) = if s.horizontal {
         (
             x,
             y,
             frame.origin.x as f32,
             frame.size.width as f32,
             h - bar.bottom,
+            h,
         )
     } else {
         (
@@ -3074,10 +3089,19 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             frame.origin.y as f32,
             frame.size.height as f32,
             w - bar.right,
+            w,
         )
     };
-    (edge - THUMB_GRAB..=edge).contains(&across)
+    (edge - grab_band(size)..=edge).contains(&across)
         && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along)
+}
+
+/// How close to its edge (points) a press grabs the indicator of a view
+/// `size` points across it: [`THUMB_GRAB`], but no more than a third of a
+/// short strip (a row of chips keeps most of its height for them), and
+/// never less than the drawn indicator and the gap under it.
+fn grab_band(size: f32) -> f32 {
+    THUMB_GRAB.min((size / 3.0).max(INDICATOR_THICK + INDICATOR_EDGE))
 }
 
 /// Whether the system shows scrollers only while scrolling (the overlay
@@ -3776,6 +3800,18 @@ mod tests {
             rest_at(Offset::new(0.0, -50.0), short),
             Some(Offset::new(0.0, 0.0))
         );
+    }
+
+    /// A press grabs the indicator within 12 pt of its edge, but a short
+    /// strip (a 24 pt row of chips, #5209) keeps all but the drawn
+    /// indicator and its gap for its controls.
+    #[test]
+    fn a_short_strip_keeps_its_controls_out_of_the_grab_band() {
+        assert_eq!(grab_band(200.0), THUMB_GRAB);
+        assert_eq!(grab_band(36.0), THUMB_GRAB);
+        assert_eq!(grab_band(30.0), 10.0);
+        assert_eq!(grab_band(24.0), INDICATOR_THICK + INDICATOR_EDGE);
+        assert_eq!(grab_band(12.0), INDICATOR_THICK + INDICATOR_EDGE);
     }
 
     /// A scroll view of `content` points in a 300 x 200 viewport.
