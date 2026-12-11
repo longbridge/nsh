@@ -204,9 +204,11 @@ fn drive(stage: usize) {
 /// and the content's appearance at launch, under `"system"` and in light.
 fn standalone() {
     later(0);
-    let mut options = platform::AppOptions::default();
-    options.title = "App appearance check".into();
-    options.appearance = Appearance::Dark;
+    let options = platform::AppOptions {
+        title: "App appearance check".into(),
+        appearance: Appearance::Dark,
+        ..Default::default()
+    };
     // As a packaged app with `"appearance": "dark"` has it: the runner opens
     // in it (`AppOptions::appearance`, from the bundle's Info.plist) and
     // the app sets it (`Root::appearance`, generated from `nsh.json`).
@@ -239,9 +241,11 @@ fn embedded() {
     // SAFETY: an immutable AppKit constant.
     let light = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua });
     window.setAppearance(light.as_deref());
-    let mut options = platform::AppOptions::default();
-    options.size = (400, 300);
-    options.appearance = Appearance::Dark;
+    let options = platform::AppOptions {
+        size: (400, 300),
+        appearance: Appearance::Dark,
+        ..Default::default()
+    };
     let view = platform::AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
     window.orderFrontRegardless();
