@@ -593,6 +593,133 @@ fn apply<M: TextEngine>(core: &mut Core<M>, ops: Vec<Op>) {
     }
 }
 
+/// A template's instance is the subtree the ops it stands for make: the
+/// same nodes, styles, props and text, so the same mount items, whether
+/// JS sent one `CreateTemplate` or every op.
+#[test]
+fn a_template_instance_mounts_as_its_ops_do() {
+    fn template() -> crate::Template {
+        use crate::TemplateProp;
+        let styled = |props: &[(&str, StyleValue<'_>)]| {
+            let Op::SetStyle { style, patch, .. } = style_op(0, props) else {
+                unreachable!()
+            };
+            TemplateProp::Style(style, patch)
+        };
+        let mut t = crate::Template::new();
+        let root = t.push_element(
+            None,
+            Tag::View,
+            vec![
+                TemplateProp::Prop(Prop::TestId(Some("card".into()))),
+                styled(&[
+                    ("padding", StyleValue::Number(8.0)),
+                    ("width", StyleValue::Number(200.0)),
+                ]),
+            ],
+        );
+        let title = t.push_element(Some(root), Tag::Text, Vec::new());
+        t.push_text(title, "Title".into());
+        let row = t.push_element(
+            Some(root),
+            Tag::View,
+            vec![styled(&[("height", StyleValue::Number(4.0))])],
+        );
+        let body = t.push_element(Some(row), Tag::Text, Vec::new());
+        t.push_text(body, "Body".into());
+        t
+    }
+    let insert_root = Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    };
+    let mut by_ops = core();
+    let mut ops = Vec::new();
+    assert!(template().for_each_op(2, |op| ops.push(op)));
+    let count = ops.len();
+    ops.push(insert_root);
+    apply(&mut by_ops, ops);
+    let expected = format!("{:?}", by_ops.commit().unwrap().items);
+
+    let mut by_template = core();
+    let template = std::rc::Rc::new(template());
+    apply(
+        &mut by_template,
+        vec![
+            Op::CreateTemplate {
+                id: 2,
+                template: template.clone(),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    assert_eq!(
+        format!("{:?}", by_template.commit().unwrap().items),
+        expected
+    );
+    // One op from JS where the per-op path took one per change.
+    assert_eq!(by_template.work.ops, 2);
+    assert_eq!(by_ops.work.ops, count as u64 + 1);
+    // Another instance gets ids of its own, after the first's.
+    apply(
+        &mut by_template,
+        vec![Op::CreateTemplate {
+            id: 2 + 2 * template.len() as NodeId,
+            template,
+        }],
+    );
+    assert!(by_template.key(14).is_ok() && by_template.key(22).is_ok());
+}
+
+/// An instance whose ids would pass `u32::MAX` is refused whole.
+#[test]
+fn a_template_past_the_last_id_is_refused() {
+    let mut t = crate::Template::new();
+    let root = t.push_element(None, Tag::View, Vec::new());
+    t.push_element(Some(root), Tag::View, Vec::new());
+    let mut c = core();
+    assert!(matches!(
+        c.apply(Op::CreateTemplate {
+            id: u32::MAX - 1,
+            template: std::rc::Rc::new(t),
+        }),
+        Err(ApplyError::IdOutOfRange(_))
+    ));
+}
+
+/// An instance whose first error is not fatal (its root's id is taken)
+/// still reports the fatal one after it, and stops there.
+#[test]
+fn a_template_reports_its_fatal_error_over_an_earlier_one() {
+    let mut t = crate::Template::new();
+    let root = t.push_element(None, Tag::View, Vec::new());
+    t.push_element(Some(root), Tag::View, Vec::new());
+    t.push_element(Some(root), Tag::View, Vec::new());
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![Op::Create {
+            id: 2,
+            tag: Tag::View,
+        }],
+    );
+    c.set_max_nodes(3);
+    // The root (2) is taken, so its create fails without being fatal. The
+    // first child (4) fits the quota; the second (6) does not.
+    assert_eq!(
+        c.apply(Op::CreateTemplate {
+            id: 2,
+            template: std::rc::Rc::new(t),
+        }),
+        Err(ApplyError::TooManyNodes(3))
+    );
+}
+
 fn frame_of(batch: &MountBatch, id: NodeId) -> Option<Bounds<Points>> {
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::Frame { id: i, frame } if *i == id => Some(*frame),

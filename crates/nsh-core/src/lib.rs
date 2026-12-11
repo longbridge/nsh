@@ -117,6 +117,8 @@ extern crate self as nsh_core;
 /// from a gate of its own.
 #[doc(hidden)]
 pub use image::header as image_header;
+#[doc(hidden)]
+pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
