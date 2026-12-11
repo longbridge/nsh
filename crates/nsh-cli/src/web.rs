@@ -2648,10 +2648,14 @@ mod tests {
 
     #[test]
     fn a_rust_app_loads_a_part_when_it_first_makes_one_of_its_components() {
-        let marker = nsh_core::element::__private::BY_NAME_MARKER;
-        let wasm = prune::tests::module_named(
+        let marker = nsh_core::element::__private::TYPE_ID_MARKER;
+        // The gate registers the component the entry makes by name.
+        let wasm = prune::tests::module_linking(
             "nsh_part_plot",
-            &format!("nsh_core::element::component::{marker}"),
+            "a",
+            &format!("nsh_core::element::component::{marker}::<nsh_base::Plot>"),
+            true,
+            true,
         );
         let exports = prune::exports(&wasm).unwrap();
         let built = crate::build::rust_root();

@@ -58,12 +58,12 @@ pub(crate) fn unlinked(wasm: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// component of that part by name.
 const PART_GATE: &str = "nsh_part_";
 
-/// What an app's code runs only when it makes a component by name
-/// (`ComponentElement::by_name`): the stand-in its element is until the part
-/// that registers the component has run. Found by its name in the symbol
-/// table, which has the mangled path of the function. `nsh-core` owns the
-/// name and tests that it is still the function's.
-const BY_NAME_MARK: &str = nsh_core::element::__private::BY_NAME_MARKER;
+/// What an element of a component made by name
+/// (`ComponentElement::by_name`) and registering the component take: one
+/// function per component, the type it is made by. Found by its name in
+/// the symbol table, which has the mangled path of the function. `nsh-core`
+/// owns the name and tests that it is still the function's.
+const TYPE_ID_MARK: &str = nsh_core::element::__private::TYPE_ID_MARKER;
 
 /// The export of a Rust app's runtime that makes shaders run (the GLSL ES
 /// translation, naga): the page calls it the first time the app shows one.
@@ -71,7 +71,7 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 
 /// What an app's code runs only when it makes a shader view or a shader
 /// transition: the function `nsh-core` calls from each of them. Found like
-/// [`BY_NAME_MARK`], and `nsh-core` tests its name too.
+/// [`TYPE_ID_MARK`], and `nsh-core` tests its name too.
 const SHADER_MARK: &str = nsh_core::element::__private::SHADER_USE_MARKER;
 
 /// The gates of `wasm`, a Rust app's linkable runtime, the app does not
@@ -80,10 +80,12 @@ const SHADER_MARK: &str = nsh_core::element::__private::SHADER_USE_MARKER;
 /// loads.
 ///
 /// - The `nsh_part_*` gates, and `app_parts` (the gates of the parts of
-///   the app's own UI sets it loads on demand), go when the app makes no
-///   component by name (every one stays when it does: a part is loaded
-///   when its first component is made, and which one that is is not
-///   known).
+///   the app's own UI sets it loads on demand), go unless the code
+///   reachable from the other exports (and the part gates that stay) makes
+///   one of the components the part registers by name: a part is loaded
+///   when its first component is made by name. A gate whose components are
+///   not found (it reaches no [`TYPE_ID_MARK`]) stays when the app makes
+///   any component by name.
 /// - The shader gate goes when no code reachable from the other exports
 ///   (the part gates that stay among them) makes a shader view or a shader
 ///   transition.
@@ -108,25 +110,63 @@ pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Ve
             .map(|e| e.index)
             .collect()
     };
-    let reaches = |roots: Vec<u32>, mark: &str| -> anyhow::Result<bool> {
-        let live = module.mark_from(roots, Vec::new())?;
-        Ok(module
-            .func_names
-            .iter()
-            .any(|&(func, name)| live.funcs[func as usize] && name.contains(mark)))
-    };
+    let is_type_id = module.marked(TYPE_ID_MARK);
     let mut roots = funcs(&|e| !is_gate(e));
-    let by_name = reaches(roots.clone(), BY_NAME_MARK)?;
-    if by_name {
-        roots.extend(funcs(&is_part));
+    let mut live = module.mark_from(roots.clone(), Vec::new())?;
+
+    // The types each part gate registers: the first marked function on
+    // each path from the gate, stopping at a component's `make` too, past
+    // which lies the component's view (with what it makes by name).
+    let mut stop = module.marked(MAKE_MARK);
+    for (stop, &type_id) in stop.iter_mut().zip(&is_type_id) {
+        *stop |= type_id;
     }
-    let shaders = reaches(roots, SHADER_MARK)?;
+    let body_relocs = module.body_relocs()?;
+    let mut parts: Vec<(u32, Vec<u32>)> = Vec::new();
+    for gate in funcs(&is_part) {
+        let mut types = module.first_reached(gate, &body_relocs, &live, &stop)?;
+        types.retain(|&func| is_type_id[func as usize]);
+        parts.push((gate, types));
+    }
+    // A part that stays may make other components by name.
+    let mut kept = vec![false; parts.len()];
+    loop {
+        let made_by_name = |func: &u32| live.funcs[*func as usize];
+        let by_name = (0..is_type_id.len()).any(|func| is_type_id[func] && live.funcs[func]);
+        let mut more = false;
+        for ((gate, types), kept) in parts.iter().zip(&mut kept) {
+            let used = if types.is_empty() {
+                by_name
+            } else {
+                types.iter().any(made_by_name)
+            };
+            if used && !*kept {
+                *kept = true;
+                roots.push(*gate);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+        live = module.mark_from(roots.clone(), Vec::new())?;
+    }
+    let shaders = module
+        .func_names
+        .iter()
+        .any(|&(func, name)| live.funcs[func as usize] && name.contains(SHADER_MARK));
+    let kept_parts: Vec<u32> = parts
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| **kept)
+        .map(|((gate, _), _)| *gate)
+        .collect();
     Ok(module
         .exports
         .iter()
         .filter(|e| {
             if is_part(e) {
-                !by_name
+                e.kind == ExternalKind::Func && !kept_parts.contains(&e.index)
             } else if is_gate(e) {
                 !shaders
             } else {
@@ -139,7 +179,7 @@ pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Ve
 
 /// What an element of a component made by type takes for its `make`, and
 /// what registering the component takes: one function per component.
-/// Found like [`BY_NAME_MARK`], and `nsh-core` tests its name too.
+/// Found like [`TYPE_ID_MARK`], and `nsh-core` tests its name too.
 const MAKE_MARK: &str = nsh_core::element::__private::MAKE_MARKER;
 
 /// Of `gates`, gates of parts of the app's own UI sets in `wasm` (a Rust
@@ -174,12 +214,7 @@ pub(crate) fn made_by_type(
     };
     let roots: Vec<u32> = main.iter().filter_map(|name| export(name)).collect();
     let live = module.mark_from(roots, Vec::new())?;
-    let mut is_make = vec![false; module.func_count()];
-    for &(func, name) in &module.func_names {
-        if name.contains(MAKE_MARK) {
-            is_make[func as usize] = true;
-        }
-    }
+    let is_make = module.marked(MAKE_MARK);
     let body_relocs = module.body_relocs()?;
     for &gate in gates {
         let Some(start) = export(gate) else { continue };
@@ -617,6 +652,17 @@ impl<'a> Module<'a> {
 
     fn func_count(&self) -> usize {
         self.imported_funcs as usize + self.bodies.len()
+    }
+
+    /// The functions whose name in the symbol table has `mark`.
+    fn marked(&self, mark: &str) -> Vec<bool> {
+        let mut marked = vec![false; self.func_count()];
+        for &(func, name) in &self.func_names {
+            if name.contains(mark) {
+                marked[func as usize] = true;
+            }
+        }
+        marked
     }
 
     /// The function a relocation names.
@@ -1170,13 +1216,53 @@ pub(super) mod tests {
         assert_eq!(pruned.bodies.len(), 2);
     }
 
+    /// The function that tells component `ty` apart ([`TYPE_ID_MARK`]).
+    fn type_id(ty: &str) -> String {
+        format!("nsh_core::element::component::{TYPE_ID_MARK}::<{ty}>")
+    }
+
     #[test]
-    fn part_gates_stay_when_the_app_makes_a_component_by_name() {
-        let wasm = module_named(
-            "nsh_part_plot",
-            &format!("nsh_core::element::component::{BY_NAME_MARK}"),
-        );
+    fn part_gates_stay_when_the_app_makes_their_component_by_name() {
+        // The gate registers `Plot`, which the entry makes by name.
+        let wasm = module_linking("nsh_part_plot", "a", &type_id("nsh_base::Plot"), true, true);
+        Validator::new().validate_all(&wasm).unwrap();
         assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn part_gates_go_when_the_app_makes_only_other_components_by_name() {
+        // The entry makes another component by name (its type is the
+        // entry's own function here), not the gate's `Plot`.
+        let wasm = module_linking(
+            "nsh_part_plot",
+            &type_id("app::Other"),
+            &type_id("nsh_base::Plot"),
+            true,
+            false,
+        );
+        Validator::new().validate_all(&wasm).unwrap();
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), ["nsh_part_plot"]);
+        let pruned = pruned(&wasm);
+        Validator::new().validate_all(&pruned).unwrap();
+        let pruned = parts(&pruned);
+        assert!(
+            !pruned
+                .exports
+                .iter()
+                .any(|(name, _)| name.starts_with("nsh_part_"))
+        );
+        // The gate and the type only it reaches are gone.
+        assert_eq!(pruned.bodies.len(), 1);
+    }
+
+    #[test]
+    fn a_part_gate_whose_components_are_not_found_stays_when_the_app_makes_one_by_name() {
+        // The gate reaches no component's type: it stays when the entry
+        // makes any component by name, and goes when it makes none.
+        let wasm = module_named("nsh_part_plot", &type_id("app::Other"));
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+        let wasm = module_named("nsh_part_plot", "app::helper");
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), ["nsh_part_plot"]);
     }
 
     /// The gate of a part of an app's own UI set, as `web::ui_set_part_gate`
@@ -1184,15 +1270,15 @@ pub(super) mod tests {
     const APP_PART: &str = "nsh_ui_set_app_ui__Editor";
 
     #[test]
-    fn app_part_gates_go_with_nsh_base_parts_when_nothing_makes_a_component_by_name() {
-        let wasm = module_named(APP_PART, "nsh_core::element::component::missing_x");
+    fn app_part_gates_go_with_nsh_base_parts_when_their_component_is_not_made_by_name() {
+        let editor = type_id("app::Editor");
+        let wasm = module_linking(APP_PART, "a", &editor, true, false);
         // Not a part the app loads on demand: kept, as every other export.
         assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
         assert_eq!(unused_gates(&wasm, &[APP_PART]).unwrap(), [APP_PART]);
-        let wasm = module_named(
-            APP_PART,
-            &format!("nsh_core::element::component::{BY_NAME_MARK}"),
-        );
+        let wasm = module_linking(APP_PART, &type_id("app::Other"), &editor, true, false);
+        assert_eq!(unused_gates(&wasm, &[APP_PART]).unwrap(), [APP_PART]);
+        let wasm = module_linking(APP_PART, "a", &editor, true, true);
         assert!(unused_gates(&wasm, &[APP_PART]).unwrap().is_empty());
     }
 

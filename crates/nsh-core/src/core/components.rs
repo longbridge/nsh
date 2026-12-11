@@ -1899,10 +1899,11 @@ impl<M: TextEngine> Core<M> {
     /// Makes `host` the host of component element `c`: by its type, or
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
-        let Some(id) = c.by_name else {
+        let Some(type_id) = c.by_name else {
             self.create_instance_of(host, c.name, c.make, c.spec);
             return;
         };
+        let id = type_id();
         if self.is_host(host) {
             return;
         }
