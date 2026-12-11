@@ -532,20 +532,23 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces and
+/// cached canvas shadows.
 fn trim_background_caches() {
     nsh_core::image::budget().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
 }
 
 /// Releases rebuildable caches under OS memory pressure
 /// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
-/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
-/// surfaces.
+/// (L4), encoded image bytes and cached failures (L3), idle text-raster
+/// surfaces and cached canvas shadows.
 fn trim_on_memory_pressure() {
     nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
 }
 
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
