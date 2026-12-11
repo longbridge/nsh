@@ -4465,9 +4465,12 @@ style parent:parent:parent:text:"Grip 0 horizontal idle" opacity 0.5
 tap label:Resize
 expect Double clicks []
 tap label:Resize
-expect Double clicks [0]
 tap label:Resize
 expect Double clicks [0]
+tap label:Resize
+tap label:Resize
+tap label:Resize
+expect Double clicks [00]
 # A drag moves the boundary with the finger; nothing is reported until
 # it ends, then the group's sizes and the sidebar's, which the app
 # passes back.
@@ -4528,7 +4531,7 @@ expect Reported: 120, 279
 tap id:lock
 tap label:Resize
 tap label:Resize
-expect Double clicks [0]
+expect Double clicks [00]
 touch start label:Resize 4 50
 touch move 54 50
 touch end
