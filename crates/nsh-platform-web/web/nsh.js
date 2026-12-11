@@ -74,6 +74,11 @@ const FOCUSED = 4;
 /** `KeyboardEvent.key`s of modifiers: pressed alone, they leave the input
  * modality as it is (`inputWith`). */
 const MODALITY_KEYS_SKIPPED = new Set(["Shift", "Control", "Alt", "AltGraph", "Meta", "CapsLock", "Fn", "Hyper", "Super", "OS"]);
+/** Whether keydown `e` is a shortcut, held with Command, Control or Alt
+ * and not typing AltGr's character (`Modifiers::holds_shortcut`): as
+ * browsers decide `:focus-visible`, it leaves the input modality as it is. */
+const modalityShortcut = (e) =>
+  (e.metaKey || e.ctrlKey || e.altKey) && !e.getModifierState?.("AltGraph");
 const PRESS_EVENTS = ["onPress", "onLongPress", "onPressIn", "onPressOut"];
 /** A view listening to one of these receives files dragged in from the system. */
 const FILE_DROP_EVENTS = ["onFileDrop", "onFileDragEnter", "onFileDragLeave"];
@@ -11368,9 +11373,14 @@ class Player {
     // What the user gives input with, told before it acts (the capture
     // phase, ahead of the app's handlers and the browser's focus moves):
     // the core shows the focus by it (`focus-visible:`), as the browser
-    // decides `:focus-visible`. Only a change crosses to the engine.
+    // decides `:focus-visible`. Only a change crosses to the engine. A
+    // modifier alone or a shortcut (`modalityShortcut`) leaves it.
     root.addEventListener("pointerdown", () => this.inputWith(1), true);
-    window.addEventListener("keydown", (e) => MODALITY_KEYS_SKIPPED.has(e.key) || this.inputWith(0), true);
+    window.addEventListener(
+      "keydown",
+      (e) => MODALITY_KEYS_SKIPPED.has(e.key) || modalityShortcut(e) || this.inputWith(0),
+      true,
+    );
     root.addEventListener("pointerdown", (e) => this.pointerDown(e));
     // A responder that blocks native scrolling (`setResponder`, a
     // `TouchClaim`'s `block_native`) keeps its touches: the browser would
