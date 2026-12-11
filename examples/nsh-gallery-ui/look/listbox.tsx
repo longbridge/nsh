@@ -273,6 +273,13 @@ export function clearButtonLook(o?: ClearButtonOptions) {
 }
 
 /**
+ * Where a row's title starts inside the popup's padding: the row's 1-point
+ * border and its `OptionRow` padding. A group's heading and the footer start
+ * there too, as shadcn's `ComboboxLabel` and `ComboboxItem` share `px-2`.
+ */
+const optionInset = pointer ? 4 : 8;
+
+/**
  * A row's content (`renderItem`): the title, bolder with a check while
  * chosen (`group-selected:`); `lead` before it (a flag, a dot, a face, an
  * icon), `detail` under it, `note` after it.
@@ -287,7 +294,7 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
         // The row's 1-point border on each side.
         height: props.detail ? (pointer ? 38 : 52) : pointer ? 30 : 44,
         // With its border and the popup's padding, the trigger's inset: a select's chosen row lies over the trigger, title on title.
-        paddingHorizontal: pointer ? 3 : 7,
+        paddingHorizontal: optionInset - 1,
       }}
     >
       {props.lead}
@@ -311,7 +318,7 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
 
 /** A group's heading in a list (`renderGroup`): quiet, in sentence case. */
 export function ListboxHeader(props: { group: SelectGroup }) {
-  return <Text style={{ fontSize: 12, fontWeight: "600", color: colors.muted, paddingHorizontal: 9, paddingTop: 8, paddingBottom: 4 }}>{props.group.title}</Text>;
+  return <Text style={{ fontSize: 12, fontWeight: "600", color: colors.muted, paddingHorizontal: terminal ? 9 : optionInset, paddingTop: 8, paddingBottom: 4 }}>{props.group.title}</Text>;
 }
 
 /** What a list shows while its search matches nothing (`empty`). */
@@ -322,7 +329,7 @@ export function ListboxEmpty(props: { label: string }) {
 /** A list's footer under a hairline (`footerStyle`), and its text. */
 export const listboxFooter = {
   get style(): ViewStyle {
-    return { marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : 9, borderTopWidth: 1, borderColor: colors.border };
+    return { marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : optionInset, borderTopWidth: 1, borderColor: colors.border };
   },
   get text() {
     return { fontSize: 12, color: colors.muted };
