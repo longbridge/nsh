@@ -1240,7 +1240,7 @@ interface PerfStats {
 const inputModality: Accessor<"keyboard" | "pointer" | null>;
 ```
 
-用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
+用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算，按住 Command、Control 或 Alt 的快捷键也不算，与浏览器判断 `:focus-visible` 一致：用鼠标选中文字后按 Cmd+C 仍是 `"pointer"`），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
 
 在手机和平板上，手指是 `"pointer"`，硬件键盘的按键是 `"keyboard"`。屏幕键盘的按键算不算由平台决定（Web 上每个 `keydown` 都算），所以依赖它的选择应来自按压和按键，而不是在屏幕键盘上打字。
 
