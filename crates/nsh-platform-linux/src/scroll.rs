@@ -84,7 +84,7 @@ impl ScrollHost for Host<'_> {
     fn moved(&self, offset: Point<Points>) {
         self.view.invalidate_culled();
         self.view.queue_allocate();
-        self.view.queue_draw();
+        crate::view::queue_redraw(self.view);
         pin_sticky(self.surface, self.view);
         let scrolled =
             self.surface
@@ -115,7 +115,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn redraw(&self) {
-        self.view.queue_draw();
+        crate::view::queue_redraw(self.view);
     }
 
     fn attached(&self) -> bool {

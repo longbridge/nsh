@@ -1505,6 +1505,7 @@ fn follow_layout(surface: &Surface, id: NodeId) {
             }),
         }
     });
+    crate::view::invalidate_all();
     root.queue_draw();
 }
 
@@ -1527,6 +1528,7 @@ fn box_none_changed(surface: &Surface) {
             .collect()
     });
     for root in roots {
+        crate::view::invalidate_all();
         root.queue_draw();
     }
 }

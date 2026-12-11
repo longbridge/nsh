@@ -152,7 +152,7 @@ impl Mounter {
                     // its CSS / AT-SPI / mapped state.
                     child.insert_before(parent, before);
                     if same_parent {
-                        parent.queue_draw();
+                        crate::view::queue_redraw(parent);
                     } else {
                         parent.queue_allocate();
                     }
@@ -350,7 +350,7 @@ impl Mounter {
                 if let Some(view) = self.get(*id) {
                     let old = std::mem::replace(&mut view.state_mut().overflow, *extent);
                     if old != *extent {
-                        view.queue_draw();
+                        crate::view::queue_redraw(view);
                     }
                 }
             }
@@ -502,7 +502,7 @@ impl Mounter {
                 parent.moved();
             }
             parent.queue_allocate();
-            parent.queue_draw();
+            crate::view::queue_redraw(&parent);
             if parent.kind() == ViewKind::Stack {
                 crate::navigation::stack_changed(surface, &parent, None);
             }

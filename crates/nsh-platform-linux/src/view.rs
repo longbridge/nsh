@@ -577,6 +577,45 @@ const TEXT_OVERHANG: f32 = 2.0;
 /// A resize callback ([`NshView::on_resize`]).
 type Resized = Box<dyn Fn(f32, f32)>;
 
+/// A view's drawing, kept for its parent's next drawing.
+pub(crate) struct Cached {
+    /// [`EPOCH`] when it was drawn.
+    epoch: u64,
+    /// The surface scale it was drawn at.
+    scale: f32,
+    /// The culling clip it was drawn under.
+    clip: Option<ClipRect>,
+    node: Option<gsk::RenderNode>,
+}
+
+thread_local! {
+    /// Bumped when every view's drawing may change at once (theme, scale,
+    /// a popup opening): drops every kept drawing.
+    static EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// Set while a drawing includes something GTK redraws on its own (a
+    /// hosted widget, an overlay): the views it is in are not kept.
+    static UNCACHEABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Drops every kept drawing ([`Cached`]).
+pub(crate) fn invalidate_all() {
+    EPOCH.set(EPOCH.get().wrapping_add(1));
+}
+
+/// Queues a redraw of `widget`, dropping the kept drawings of the views it
+/// is in (the root draws the whole tree from them).
+pub(crate) fn queue_redraw(widget: &impl IsA<gtk::Widget>) {
+    let widget = widget.as_ref();
+    let mut at = Some(widget.clone());
+    while let Some(w) = at {
+        if let Some(view) = w.downcast_ref::<NshView>() {
+            view.imp().cache.borrow_mut().take();
+        }
+        at = w.parent();
+    }
+    widget.queue_draw();
+}
+
 mod imp {
     use super::*;
 
@@ -603,6 +642,9 @@ mod imp {
         /// Last integer size given to `size_allocate`, to detect direct GTK
         /// resizes that invalidate culled descendants.
         pub(crate) last_size: Cell<(i32, i32)>,
+        /// The render node of its last drawing ([`super::NshView::draw_cached`]),
+        /// reused by its parent's drawing until something it draws changes.
+        pub(crate) cache: RefCell<Option<super::Cached>>,
     }
 
     impl Default for NshView {
@@ -614,6 +656,7 @@ mod imp {
                 reader_focus: Default::default(),
                 culled_descendants: RefCell::new(Vec::new()),
                 last_size: Cell::new((0, 0)),
+                cache: RefCell::new(None),
             }
         }
     }
@@ -1027,7 +1070,7 @@ impl NshView {
         let descendants = std::mem::take(&mut *self.imp().culled_descendants.borrow_mut());
         for (_, weak) in descendants {
             if let Some(view) = weak.upgrade() {
-                view.queue_draw();
+                queue_redraw(&view);
             }
         }
     }
@@ -1124,7 +1167,7 @@ impl NshView {
     pub(crate) fn redraw(&self) {
         let damage = &self.imp().damage;
         damage.set((damage.get().0, true));
-        self.queue_draw();
+        queue_redraw(self);
     }
 
     /// Its frame, transform or shift changed: the parent places it again.
@@ -1133,7 +1176,7 @@ impl NshView {
         if let Some(parent) = self.parent() {
             parent.queue_allocate();
         }
-        self.queue_draw();
+        queue_redraw(self);
         crate::shader::ui_changed(self);
     }
 
@@ -1209,12 +1252,15 @@ impl NshView {
                             continue;
                         }
                         let _guard = set_clip_current(child_clip);
-                        self.snapshot_child(&widget, snapshot);
+                        self.draw_child(view, snapshot, child_clip);
                     } else {
-                        self.snapshot_child(&widget, snapshot);
+                        self.draw_child(view, snapshot, None);
                     }
                 }
                 None => {
+                    // GTK redraws what it hosts on its own: the views
+                    // around it draw anew every frame.
+                    UNCACHEABLE.set(true);
                     let _guard = active_clip.map(|_| set_clip_current(None));
                     self.snapshot_child(&widget, snapshot);
                 }
@@ -1223,6 +1269,96 @@ impl NshView {
         if culled_any {
             self.register_culled();
         }
+    }
+
+    /// Draws child view `view` at its place, as GTK's `snapshot_child`
+    /// would (its allocation's transform, its overflow clip, its widget
+    /// opacity), from its kept drawing while nothing in it changed: the
+    /// root draws the whole tree in one pass.
+    fn draw_child(&self, view: &NshView, snapshot: &gtk::Snapshot, clip: Option<ClipRect>) {
+        if !view.is_drawable() {
+            return;
+        }
+        let opacity = view.opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+        snapshot.save();
+        if let Some(m) = view.compute_transform(self) {
+            snapshot.transform_matrix(&m);
+        }
+        if opacity < 1.0 {
+            snapshot.push_opacity(opacity);
+        }
+        let clipped = view.overflow() == gtk::Overflow::Hidden;
+        if clipped {
+            snapshot.push_clip(&graphene::Rect::new(
+                0.0,
+                0.0,
+                view.width() as f32,
+                view.height() as f32,
+            ));
+        }
+        if let Some(node) = view.draw_cached(clip) {
+            snapshot.append_node(&node);
+        }
+        if clipped {
+            snapshot.pop();
+        }
+        if opacity < 1.0 {
+            snapshot.pop();
+        }
+        snapshot.restore();
+    }
+
+    /// Its drawing under the culling clip `clip`: the kept one while
+    /// nothing in it changed ([`queue_redraw`]), else drawn anew and kept
+    /// unless GTK redraws part of it on its own.
+    fn draw_cached(&self, clip: Option<ClipRect>) -> Option<gsk::RenderNode> {
+        let epoch = EPOCH.get();
+        let scale = surface_scale(self);
+        if let Some(c) = &*self.imp().cache.borrow()
+            && c.epoch == epoch
+            && c.scale == scale
+            && c.clip == clip
+        {
+            return c.node.clone();
+        }
+        let outer = UNCACHEABLE.replace(false);
+        let own = gtk::Snapshot::new();
+        self.draw(&own);
+        let node = own.to_node();
+        let uncacheable = UNCACHEABLE.get() || self.draws_on_its_own();
+        UNCACHEABLE.set(outer || uncacheable);
+        *self.imp().cache.borrow_mut() = (!uncacheable).then(|| Cached {
+            epoch,
+            scale,
+            clip,
+            node: node.clone(),
+        });
+        node
+    }
+
+    /// Whether GTK or a timer redraws it without telling its parent: an
+    /// animation, a canvas, a shader, a GPU surface, or a kind that hosts
+    /// a widget.
+    fn draws_on_its_own(&self) -> bool {
+        let s = self.state();
+        s.live.is_some()
+            || s.canvas.is_some()
+            || s.shader.is_some()
+            || s.gpu.is_some()
+            || !s.natives.is_empty()
+            || matches!(
+                s.kind,
+                ViewKind::Modal
+                    | ViewKind::HeaderItem
+                    | ViewKind::InputAccessory
+                    | ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::Input
+            )
     }
 
     /// Draws itself and its subtree into `snapshot` anew, in its own

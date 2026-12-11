@@ -2070,6 +2070,7 @@ fn read_clipboard_files(surface: &Rc<Surface>, id: u32) {
 /// and the root's background follow.
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platform::Appearance) {
     if surface.appearance.replace(appearance) != appearance {
+        crate::view::invalidate_all();
         update(surface, self::appearance());
     }
 }

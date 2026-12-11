@@ -301,7 +301,7 @@ fn tick(view: &NshView, now: f64, drawn: bool) -> (Next, bool) {
         if let Some(parent) = view.parent() {
             view.unparent();
             parent.queue_allocate();
-            parent.queue_draw();
+            crate::view::queue_redraw(&parent);
         }
         return (Next::Done, false);
     }
