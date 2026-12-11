@@ -786,6 +786,11 @@ step, does not mark the document changed, and a read-only editor folds too. What
 does not draw it does not take the caret into — a caret inside one goes to the end of its summary
 line, and a key that would step into it stops at the summary.
 
+A fold that holds nothing — an empty summary line and an empty body — is deleted by Backspace from
+anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
+content, so the whole block goes. A paragraph takes its place, joined into the textblock before
+when there is one, which takes the caret.
+
 ## Tables
 
 `TableKit` brings Tiptap's tables: `RichTable` (Tiptap's `Table`), `RichTableRow`, `RichTableHeader` and

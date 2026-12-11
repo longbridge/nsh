@@ -618,7 +618,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     window.set_default_size(pixels(content.width.0), pixels(content.height.0));
     let mode = open
         .placement
-        .map(|p| p.mode)
+        .map(|p| kept_mode(p.mode, maximized_is_meaningless()))
         .or(options.default_mode)
         .unwrap_or_default();
     match mode {
@@ -676,6 +676,11 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         if std::mem::replace(&mut view.state_mut().frame, frame) != frame {
             view.queue_allocate();
         }
+        // The core may have laid this root out at another size before it
+        // opened (a `<Window>` scene's root, laid out in the app root at the
+        // main surface's size): with no allocation that differs from
+        // `content` (a hidden title bar), `resize` never corrects it (#5541).
+        surface.control(|c| c.set_root_size(id, content, EdgeInsets::default()));
         crate::system::window_environment(surface);
         crate::navigation::resize_modals(surface);
         crate::system::root_resized(view, content.width.0, content.height.0);
@@ -1849,6 +1854,40 @@ fn report(surface: &Surface, id: NodeId, event: WindowEvent) {
 
 // --- State ------------------------------------------------------------------------------
 
+/// Whether the compositor tells every toplevel it is maximized, whatever
+/// its layout. Hyprland does (it marks each window maximized when it maps
+/// so GTK drops its client-side decorations, and never clears it), so
+/// there the flag says nothing about a tiled, floating or maximized window.
+fn maximized_is_meaningless() -> bool {
+    // Tests run under any desktop: they see GTK's flag as is.
+    thread_local! {
+        static HYPRLAND: bool =
+            !cfg!(test) && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    }
+    HYPRLAND.with(|h| *h)
+}
+
+/// Whether `window` is maximized as far as its kept mode goes.
+fn reported_maximized(window: &gtk::Window) -> bool {
+    maximized_flag(window.is_maximized(), maximized_is_meaningless())
+}
+
+/// The maximized flag GTK reports, ignored where the compositor sets it
+/// on every window.
+fn maximized_flag(maximized: bool, meaningless: bool) -> bool {
+    maximized && !meaningless
+}
+
+/// The kept `mode` a window reopens in: a maximized one kept where the
+/// flag is meaningless (an earlier build saved tiled windows so) opens
+/// normal, at its kept size, instead of maximized.
+fn kept_mode(mode: WindowMode, meaningless: bool) -> WindowMode {
+    match mode {
+        WindowMode::Maximized if meaningless => WindowMode::Normal,
+        mode => mode,
+    }
+}
+
 /// The mode of a window in full screen or maximized.
 fn mode_of(fullscreen: bool, maximized: bool) -> WindowMode {
     if fullscreen {
@@ -1897,7 +1936,7 @@ fn state_of(
         .as_ref()
         .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
         .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED));
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     if mode == WindowMode::Normal && !minimized {
         *normal = Some(bounds);
     }
@@ -1943,6 +1982,11 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
         return;
     };
     w.tracker.normal = normal;
+    // GTK 4 clears an unmapped window's allocation, so `state_of` returns `None`
+    // once it hides. Reuse the last reported state with `visible` and `focused`
+    // cleared only after the window has reported once, keeping `WindowRef.state()`
+    // `null` before its first show.
+    let next = next.or_else(|| w.tracker.last.and_then(|seen| hidden(&window, Some(seen))));
     let Some(next) = next else {
         return;
     };
@@ -2019,7 +2063,7 @@ pub(crate) fn launch_hidden(surface: &Surface) {
     main_state_changed(surface);
 }
 
-/// The state of a hidden main window, which GTK has no size for: where it
+/// The state of a hidden window, which GTK has no size for: where it
 /// was left (`seen`, its state when it last had a size: mode and bounds),
 /// or, not shown yet (nsh.json `window.defaultVisible: false`) or changed
 /// by the app since, as GTK holds it for its next show: in its mode, at
@@ -2048,7 +2092,7 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
         point(Points(0.0), Points(0.0)),
         size(Points(width as f32), Points(height as f32)),
     );
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, bounds));
     state.visible = false;
     Some(state)
@@ -2259,6 +2303,7 @@ pub(crate) fn launch_main(
     if !launch.attributes.is_empty() {
         main_attributes(surface, &launch.attributes);
     }
+    let kept = kept.map(|mode| kept_mode(mode, maximized_is_meaningless()));
     match kept.or(launch.default_mode).unwrap_or_default() {
         WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
@@ -2774,6 +2819,39 @@ fn launcher_params(app_id: &str, progress: Option<WindowProgress>, urgent: bool)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiled_windows_under_hyprland_keep_the_normal_mode() {
+        use super::{WindowMode, kept_mode, maximized_flag, mode_of};
+        // GNOME, KDE, sway: the flag means maximized.
+        assert_eq!(
+            mode_of(false, maximized_flag(true, false)),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            mode_of(false, maximized_flag(false, false)),
+            WindowMode::Normal
+        );
+        // Hyprland sets it on every window (#5424).
+        assert_eq!(
+            mode_of(false, maximized_flag(true, true)),
+            WindowMode::Normal
+        );
+        assert_eq!(
+            mode_of(true, maximized_flag(true, true)),
+            WindowMode::FullScreen
+        );
+        // A maximized mode an earlier build kept there reopens normal.
+        assert_eq!(kept_mode(WindowMode::Maximized, true), WindowMode::Normal);
+        assert_eq!(
+            kept_mode(WindowMode::Maximized, false),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            kept_mode(WindowMode::FullScreen, true),
+            WindowMode::FullScreen
+        );
+    }
+
     use nsh_core::desktop::ProgressState;
     use nsh_engine::Lifecycle;
 
@@ -2848,6 +2926,81 @@ mod tests {
                 WindowPlacement::new(WindowMode::Maximized, opening)
             );
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_hidden_app_window_reads_where_it_was_left() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            // Before its first show, stay unreported so `WindowRef.state()` remains `null`.
+            state_changed(&surface, 41);
+            assert_eq!(surface.windows.borrow()[&41].tracker.last, None);
+            // Once shown and hidden, GTK drops its size to zero: keep the last bounds and
+            // mode while clearing `visible` and `focused` immediately (no settle delay).
+            let mut seen = state(640.0);
+            seen.mode = WindowMode::Maximized;
+            seen.placement = WindowPlacement::new(WindowMode::Maximized, seen.bounds);
+            seen.visible = true;
+            seen.focused = true;
+            surface
+                .windows
+                .borrow_mut()
+                .get_mut(&41)
+                .expect("app window")
+                .tracker
+                .last = Some(seen);
+            state_changed(&surface, 41);
+            let windows = surface.windows.borrow();
+            let tracker = &windows[&41].tracker;
+            let left = tracker.last.expect("hidden app window state");
+            assert!(!left.visible && !left.focused);
+            assert_eq!(left.mode, seen.mode);
+            assert_eq!(left.bounds, seen.bounds);
+            assert_eq!(left.placement, seen.placement);
+            assert!(tracker.settle.is_none());
+            drop(windows);
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    #[test]
+    fn hiding_a_shown_app_window_updates_state() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&42].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            let shown = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("shown app window state");
+            hide(&surface, 42);
+            assert!(crate::gtk_test::wait_until(|| !window.is_mapped()));
+            let hidden_state = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("hidden app window state");
+            assert!(!hidden_state.visible && !hidden_state.focused);
+            assert_eq!(hidden_state.bounds, shown.bounds);
+            assert_eq!(hidden_state.placement, shown.placement);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            assert!(removed(&surface, &view));
         });
     }
 

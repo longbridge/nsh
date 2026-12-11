@@ -254,7 +254,10 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
-                let transient_flags = i32::from(
+                // Which of the source (1) and the placeholder (2) are pixel
+                // buffers, which `Images.java` copies into a bitmap rather
+                // than decodes (`Native.pixels`).
+                let pixel_flags = i32::from(
                     source
                         .as_ref()
                         .and_then(|s| s.data.as_ref())
@@ -293,7 +296,9 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
-                e.int(transient_flags);
+                e.int(pixel_flags);
+                // `imageRendering: "pixelated"`.
+                e.bool(options.rendering.is_pixelated());
             }
             MountItem::ScrollConfig {
                 id,
@@ -340,6 +345,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(c.cell as i32);
                     e.float(c.start.0);
                     e.float(c.end.0);
+                    e.bool(c.pinned);
                 }
                 // Animated offsets are the UI thread's graph's (`animation.rs`).
                 e.animation.push(MountItem::StickyCells { id, cells });
@@ -1497,7 +1503,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.prevent_back);
     e.int(match c.animation {
         ScreenAnimation::Default => 0,
-        ScreenAnimation::Fade => 1,
+        // A page fades around its shared elements.
+        ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,
     });
     for id in [c.left, c.right, c.title_view] {

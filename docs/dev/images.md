@@ -103,7 +103,10 @@
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
   `scale-down`, on every platform). The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
-  sends that item again, not a `ViewStyle`. iOS and macOS show the image in a picture layer inside the clipped image
+  sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
+  `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
+  `NEAREST_NEIGHBOR`, GSK's `Nearest`, Android's unfiltered bitmap paint, CSS's `image-rendering`; shrinking still
+  smooths, as CSS's). iOS and macOS show the image in a picture layer inside the clipped image
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
@@ -193,10 +196,12 @@
   its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
   transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
   back to bitmap storage if surface allocation fails).
-  The other backends copy into their own format; every other path
-  reading `ImageData::bytes()` (iOS's `NSData`, Android's `Native.imageBytes`, the web's `image_bytes`, `getSize`)
-  gets an uncompressed PNG (stored deflate blocks) built once on first use. Old frames leave the caches as any
-  unshown source does (L3 never keeps in-memory bytes; L4 entries without a lease are evicted).
+  iOS makes its images the same way (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
+  pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
+  image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
+  only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
+  format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
+  any unshown source does.
 - **Picked images** (`nsh`'s `Picker`, `nsh_core::picker`): `Picker.pickImages` sends the root `Command::PickImages` with a
   `PickRequest` checked in Rust (`limit`: 1 for a single pick, at most `MAX_PICKED` = 100; `max_dimension`, `quality`
   as a `Percentage`, `PickFormat::Compatible` / `Current`); the `picker` capability gates it (denied: `[]` and a log

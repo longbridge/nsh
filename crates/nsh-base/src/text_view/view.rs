@@ -585,6 +585,28 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             }
                         })
                     });
+                // A list of a streaming view without tasks at any depth (their
+                // boxes number the document's tasks): its column is
+                // made once, and only the items that changed are made again
+                // (`Cx::streaming_list`). Its shape alone is heard here.
+                let list_shape = row
+                    .with_untracked(|r| matches!(&*r.block, Block::List { .. }))
+                    .then(|| {
+                        computed(move || {
+                            if is_terminal() || !props.options.with(|o| o.streaming) {
+                                return None;
+                            }
+                            row.with(|r| match &*r.block {
+                                Block::List {
+                                    ordered,
+                                    start,
+                                    loose,
+                                    ..
+                                } if r.block.tasks() == 0 => Some((*ordered, *start, *loose)),
+                                _ => None,
+                            })
+                        })
+                    });
                 let code_shape = streamed_code.map(|code| {
                     computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
                 });
@@ -597,6 +619,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
                     {
                         return cx.streaming_grid(row, width, align);
+                    }
+                    if let Some(shape) = list_shape.and_then(|shape| shape.get())
+                        && cx.caret.is_none()
+                    {
+                        return cx.streaming_list(row, shape);
                     }
                     if let Some(code) = streamed_code
                         && let Some(shape) = code_shape.and_then(|shape| shape.get())
@@ -1197,191 +1224,213 @@ impl Cx {
     ) -> Vec<View> {
         let n = items.len();
         let depth = self.list_depth.get();
-        let terminal = is_terminal();
         // A terminal's numbers right-aligned to the widest, so the items'
         // content stays in line.
         let digits = (start as usize + n.saturating_sub(1)).to_string().len();
-        let rows = range.map(|i| {
-            let item = &items[i];
-            let key = format!("{key}.{i}");
-            // A press on a task's box reports it; the item's first line
-            // names the box to an assistive technology.
-            let press = item.checked.map(|checked| {
-                let index = self.task.get();
-                let scope = self.scope;
-                let mut label = String::new();
-                if let Some(Block::Paragraph { content, .. }) = item.children.first() {
-                    super::document::inline_text(content, &mut label);
-                }
-                let press = move || {
-                    scope.emit(TextViewEvent::TaskPress(TextViewTaskPressEvent {
-                        index,
-                        checked: !checked,
-                    }))
-                };
-                (label, press)
-            });
-            if item.checked.is_some() {
-                self.task.set(self.task.get() + 1);
-            }
-            let pressable = move |marker: View| match press.clone() {
-                Some((label, press)) => marker.label(label).on_press(press),
-                None => marker,
-            };
-            let marker = match item.checked {
-                // A ballot box and a space before the content.
-                Some(checked) if terminal => {
-                    let mut parts = vec![Part::ListMarker, Part::TaskMarker];
-                    if checked {
-                        parts.push(Part::TaskMarkerChecked);
-                    }
-                    // A ballot box, as a Markdown reader in a terminal
-                    // shows `[ ]` and `[x]`: checked in the accent.
-                    let marker = self
-                        .chrome(text(if checked { "☑ " } else { "☐ " }))
-                        .flex_none()
-                        .text_color(move || match checked {
-                            true => AdaptiveColor::from(crate::terminal::ACCENT),
-                            false => theme().muted_foreground,
-                        })
-                        .role(AccessibilityRole::Checkbox)
-                        .accessibility_state(AccessibilityState {
-                            checked: Some(if checked {
-                                nsh_core::Checked::True
-                            } else {
-                                nsh_core::Checked::False
-                            }),
-                            ..AccessibilityState::default()
-                        });
-                    self.parts(marker, &parts).into_element()
-                }
-                None if terminal => {
-                    let marker = if ordered {
-                        format!("{:>digits$}. ", start as usize + i)
-                    } else {
-                        format!("{} ", bullet(depth))
-                    };
-                    let marker = self
-                        .chrome(text(marker))
-                        .flex_none()
-                        .text_color(move || theme().muted_foreground);
-                    self.part(marker, Part::ListMarker).into_element()
-                }
-                Some(checked) => {
-                    let mut parts = vec![Part::ListMarker, Part::TaskMarker];
-                    if checked {
-                        parts.push(Part::TaskMarkerChecked);
-                    }
-                    // A box centered on the first line.
-                    let marker = self
-                        .chrome(view())
-                        .flex_none()
-                        .size(px(TASK_BOX))
-                        .mt(px((BODY_SIZE * BODY_LINE - TASK_BOX) / 2.0))
-                        .rounded(px(4.0))
-                        .border(px(1.5))
-                        .items_center()
-                        .justify_center()
-                        .role(AccessibilityRole::Checkbox)
-                        .accessibility_state(AccessibilityState {
-                            checked: Some(if checked {
-                                nsh_core::Checked::True
-                            } else {
-                                nsh_core::Checked::False
-                            }),
-                            ..AccessibilityState::default()
-                        });
-                    let marker = if checked {
-                        marker
-                            .bg(move || theme().primary)
-                            .border_color(move || theme().primary)
-                            .child(
-                                text("✓")
-                                    .text_size(px(11.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(move || theme().primary_foreground),
-                            )
-                    } else {
-                        marker.border_color(move || theme().muted_foreground)
-                    };
-                    self.parts(pressable(marker), &parts).into_element()
-                }
-                None => {
-                    let marker = if ordered {
-                        format!("{}.", start as usize + i)
-                    } else {
-                        bullet(depth).to_owned()
-                    };
-                    // In the indent before the content, its end against
-                    // it, as a browser places CSS `::marker`: wider numbers
-                    // reach further left and the content stays in line. Kept
-                    // out of text selection and pointer hit-testing so drags
-                    // across the indent or past an item's end never capture
-                    // the marker.
-                    let marker = self
-                        .chrome(text(marker))
-                        .absolute()
-                        .top(px(0.0))
-                        .right(relative(1.0))
-                        .w(px(MARKER_BOX))
-                        .pe(px(6.0))
-                        .text_right()
-                        .pointer_events(PointerEvents::None)
-                        .text_color(move || theme().muted_foreground);
-                    self.part(marker, Part::ListMarker).into_element()
-                }
-            };
-            let task = item.checked.is_some();
-            let done = item.checked == Some(true);
-            let content = view()
-                .flex_col()
-                .flex_1()
-                .gap(px(if loose { BLOCK_GAP } else { ITEM_GAP }))
-                .when(done, |v| {
-                    v.text_color(move || theme().muted_foreground)
-                        .line_through()
-                        .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
-                });
-            // A checked item's style is its own: an item nested in one,
-            // its marker included, takes the document's again.
-            let row = view()
-                .flex_row()
-                .when(self.in_done.get(), |v| {
-                    v.text_color(move || theme().foreground).no_underline()
-                })
-                .map(|v| {
-                    if terminal {
-                        v
-                    } else if task {
-                        v.gap(px(8.0)).ps(px(1.5))
-                    } else {
-                        v.ps(px(LIST_INDENT))
-                    }
-                });
-            // Before the content when a box, inside it (placed over the
-            // indent) when a bullet or a number.
-            // In a terminal the marker is text before the content, always.
-            let (before, inside) = if task || terminal {
-                (Some(marker), None)
-            } else {
-                (None, Some(marker))
-            };
-            // Inside, it is the content's first child: a selection takes
-            // the texts in tree order, and a marker comes before the
-            // item's text and its nested lists, as it reads.
-            let content = content.child(inside);
-            let in_done = self.in_done.replace(done);
-            let content = self.blocks(content, &item.children, &key, tail && i + 1 == n);
-            self.in_done.set(in_done);
-            self.part(row, Part::ListItem)
-                .child(before)
-                .child(self.part(content, Part::ListItemContent))
-        });
         self.list_depth.set(depth.saturating_add(1));
-        let rows: Vec<_> = rows.collect();
+        let rows = range
+            .map(|i| {
+                let key = format!("{key}.{i}");
+                self.list_item(
+                    (ordered, start, loose),
+                    &items[i],
+                    i,
+                    (depth, digits),
+                    &key,
+                    tail && i + 1 == n,
+                )
+            })
+            .collect();
         self.list_depth.set(depth);
         rows
+    }
+
+    /// Item `i` of a list, its nested blocks at the depth past `depth`
+    /// (`list_depth` as the caller set it); `tail` when it is the last
+    /// item of the document's last block.
+    fn list_item(
+        &self,
+        (ordered, start, loose): (bool, u32, bool),
+        item: &ListItem,
+        i: usize,
+        (depth, digits): (u8, usize),
+        key: &str,
+        tail: bool,
+    ) -> View {
+        let terminal = is_terminal();
+        // A press on a task's box reports it; the item's first line
+        // names the box to an assistive technology.
+        let press = item.checked.map(|checked| {
+            let index = self.task.get();
+            let scope = self.scope;
+            let mut label = String::new();
+            if let Some(Block::Paragraph { content, .. }) = item.children.first() {
+                super::document::inline_text(content, &mut label);
+            }
+            let press = move || {
+                scope.emit(TextViewEvent::TaskPress(TextViewTaskPressEvent {
+                    index,
+                    checked: !checked,
+                }))
+            };
+            (label, press)
+        });
+        if item.checked.is_some() {
+            self.task.set(self.task.get() + 1);
+        }
+        let pressable = move |marker: View| match press.clone() {
+            Some((label, press)) => marker.label(label).on_press(press),
+            None => marker,
+        };
+        let marker = match item.checked {
+            // A ballot box and a space before the content.
+            Some(checked) if terminal => {
+                let mut parts = vec![Part::ListMarker, Part::TaskMarker];
+                if checked {
+                    parts.push(Part::TaskMarkerChecked);
+                }
+                // A ballot box, as a Markdown reader in a terminal
+                // shows `[ ]` and `[x]`: checked in the accent.
+                let marker = self
+                    .chrome(text(if checked { "☑ " } else { "☐ " }))
+                    .flex_none()
+                    .text_color(move || match checked {
+                        true => AdaptiveColor::from(crate::terminal::ACCENT),
+                        false => theme().muted_foreground,
+                    })
+                    .role(AccessibilityRole::Checkbox)
+                    .accessibility_state(AccessibilityState {
+                        checked: Some(if checked {
+                            nsh_core::Checked::True
+                        } else {
+                            nsh_core::Checked::False
+                        }),
+                        ..AccessibilityState::default()
+                    });
+                self.parts(marker, &parts).into_element()
+            }
+            None if terminal => {
+                let marker = if ordered {
+                    format!("{:>digits$}. ", start as usize + i)
+                } else {
+                    format!("{} ", bullet(depth))
+                };
+                let marker = self
+                    .chrome(text(marker))
+                    .flex_none()
+                    .text_color(move || theme().muted_foreground);
+                self.part(marker, Part::ListMarker).into_element()
+            }
+            Some(checked) => {
+                let mut parts = vec![Part::ListMarker, Part::TaskMarker];
+                if checked {
+                    parts.push(Part::TaskMarkerChecked);
+                }
+                // A box centered on the first line.
+                let marker = self
+                    .chrome(view())
+                    .flex_none()
+                    .size(px(TASK_BOX))
+                    .mt(px((BODY_SIZE * BODY_LINE - TASK_BOX) / 2.0))
+                    .rounded(px(4.0))
+                    .border(px(1.5))
+                    .items_center()
+                    .justify_center()
+                    .role(AccessibilityRole::Checkbox)
+                    .accessibility_state(AccessibilityState {
+                        checked: Some(if checked {
+                            nsh_core::Checked::True
+                        } else {
+                            nsh_core::Checked::False
+                        }),
+                        ..AccessibilityState::default()
+                    });
+                let marker = if checked {
+                    marker
+                        .bg(move || theme().primary)
+                        .border_color(move || theme().primary)
+                        .child(
+                            text("✓")
+                                .text_size(px(11.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().primary_foreground),
+                        )
+                } else {
+                    marker.border_color(move || theme().muted_foreground)
+                };
+                self.parts(pressable(marker), &parts).into_element()
+            }
+            None => {
+                let marker = if ordered {
+                    format!("{}.", start as usize + i)
+                } else {
+                    bullet(depth).to_owned()
+                };
+                // In the indent before the content, its end against
+                // it, as a browser places CSS `::marker`: wider numbers
+                // reach further left and the content stays in line. Kept
+                // out of text selection and pointer hit-testing so drags
+                // across the indent or past an item's end never capture
+                // the marker.
+                let marker = self
+                    .chrome(text(marker))
+                    .absolute()
+                    .top(px(0.0))
+                    .right(relative(1.0))
+                    .w(px(MARKER_BOX))
+                    .pe(px(6.0))
+                    .text_right()
+                    .pointer_events(PointerEvents::None)
+                    .text_color(move || theme().muted_foreground);
+                self.part(marker, Part::ListMarker).into_element()
+            }
+        };
+        let task = item.checked.is_some();
+        let done = item.checked == Some(true);
+        let content = view()
+            .flex_col()
+            .flex_1()
+            .gap(px(if loose { BLOCK_GAP } else { ITEM_GAP }))
+            .when(done, |v| {
+                v.text_color(move || theme().muted_foreground)
+                    .line_through()
+                    .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
+            });
+        // A checked item's style is its own: an item nested in one,
+        // its marker included, takes the document's again.
+        let row = view()
+            .flex_row()
+            .when(self.in_done.get(), |v| {
+                v.text_color(move || theme().foreground).no_underline()
+            })
+            .map(|v| {
+                if terminal {
+                    v
+                } else if task {
+                    v.gap(px(8.0)).ps(px(1.5))
+                } else {
+                    v.ps(px(LIST_INDENT))
+                }
+            });
+        // Before the content when a box, inside it (placed over the
+        // indent) when a bullet or a number.
+        // In a terminal the marker is text before the content, always.
+        let (before, inside) = if task || terminal {
+            (Some(marker), None)
+        } else {
+            (None, Some(marker))
+        };
+        // Inside, it is the content's first child: a selection takes
+        // the texts in tree order, and a marker comes before the
+        // item's text and its nested lists, as it reads.
+        let content = content.child(inside);
+        let in_done = self.in_done.replace(done);
+        let content = self.blocks(content, &item.children, key, tail);
+        self.in_done.set(in_done);
+        self.part(row, Part::ListItem)
+            .child(before)
+            .child(self.part(content, Part::ListItemContent))
     }
 
     fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
@@ -2098,6 +2147,54 @@ impl Cx {
         )
     }
 
+    /// Keep the column and the items of a list mounted while its last item
+    /// is being written: an item is made again only when it changes, or
+    /// when it stops being the last. Lists with tasks (whose boxes number
+    /// the document's tasks) and terminals (whose numbers align to the
+    /// widest) use the general renderer.
+    fn streaming_list(
+        &self,
+        row: ReadSignal<Row>,
+        (ordered, start, loose): (bool, u32, bool),
+    ) -> AnyElement {
+        let cache = std::cell::RefCell::new(ListItemCache::default());
+        let items = computed(move || {
+            row.with(|r| {
+                let Block::List { items, .. } = &*r.block else {
+                    return Vec::new();
+                };
+                cache.borrow_mut().update(items, r.last)
+            })
+        });
+        let key = row.with_untracked(|r| r.index.to_string());
+        let depth = self.list_depth.get();
+        let cx = self.clone();
+        let rows = each(
+            items,
+            |r| r.index,
+            move |item, _| {
+                let cx = cx.clone();
+                let key = key.clone();
+                dynamic(move || {
+                    item.with(|r| {
+                        cx.list_depth.set(depth.saturating_add(1));
+                        let el = cx.list_item(
+                            (ordered, start, loose),
+                            &r.item,
+                            r.index,
+                            (depth, 0),
+                            &format!("{key}.{}", r.index),
+                            r.tail,
+                        );
+                        cx.list_depth.set(depth);
+                        el
+                    })
+                })
+            },
+        );
+        self.list_column(ordered).child(rows).into_element()
+    }
+
     fn grid_row_background(&self, r: usize, line: i16) -> AnyElement {
         let head = r == 0;
         let parts: &[Part] = if head {
@@ -2339,15 +2436,17 @@ impl Cx {
                 };
                 self.part(span, Part::TextStyle).into_element()
             }
+            // Smaller, and off the baseline as a browser's `<sup>` and
+            // `<sub>` (`vertical-align: super` / `sub`).
             Inline::Superscript { content } => self
                 .part(
-                    self.span(content, key).text_size(rems(0.75)),
+                    self.span(content, key).text_size(rems(0.75)).align_super(),
                     Part::Superscript,
                 )
                 .into_element(),
             Inline::Subscript { content } => self
                 .part(
-                    self.span(content, key).text_size(rems(0.75)),
+                    self.span(content, key).text_size(rems(0.75)).align_sub(),
                     Part::Subscript,
                 )
                 .into_element(),
@@ -2457,6 +2556,7 @@ impl Cx {
                 self.part(
                     text(number)
                         .text_size(rems(0.75))
+                        .align_super()
                         .text_color(move || theme().primary)
                         .role(AccessibilityRole::Link)
                         .on_press(move |press: &PressEvent| {
@@ -3148,6 +3248,55 @@ impl GridRowCache {
                 cells: cells.clone().into(),
                 floors: floors.into(),
             });
+        }
+        self.0.clone()
+    }
+}
+
+#[derive(Clone)]
+struct ListRow {
+    index: usize,
+    item: Rc<ListItem>,
+    // The last item of the document's last block, which the caret and a
+    // fading tail follow.
+    tail: bool,
+}
+
+/// By pointer: the cache keeps an unchanged item's allocation, so another
+/// allocation is a changed item.
+impl PartialEq for ListRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.tail == other.tail && Rc::ptr_eq(&self.item, &other.item)
+    }
+}
+
+/// The items of a streaming list, an unchanged one keeping its allocation.
+#[derive(Default)]
+struct ListItemCache(Vec<ListRow>);
+
+impl ListItemCache {
+    fn update(&mut self, items: &[ListItem], last: bool) -> Vec<ListRow> {
+        let same = self
+            .0
+            .iter()
+            .zip(items)
+            .take_while(|(old, item)| *old.item == **item)
+            .count();
+        self.0.truncate(same);
+        self.0.extend(
+            items
+                .iter()
+                .enumerate()
+                .skip(same)
+                .map(|(index, item)| ListRow {
+                    index,
+                    item: Rc::new(item.clone()),
+                    tail: false,
+                }),
+        );
+        let n = self.0.len();
+        for (i, r) in self.0.iter_mut().enumerate() {
+            r.tail = last && i + 1 == n;
         }
         self.0.clone()
     }
