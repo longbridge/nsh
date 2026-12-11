@@ -26,6 +26,7 @@ mod context;
 #[cfg(feature = "dev")]
 mod dev;
 mod encode;
+mod gpu;
 mod host;
 mod image_cache;
 mod java;
