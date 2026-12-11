@@ -867,6 +867,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Strikethrough { content } => wrap("~~", content, out),
         Inline::Underline { content } => tag("u", content, out),
         Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::SearchMatch { content, .. } => md_inlines(content, out),
         // Markdown has no colors: a colored run is written as the HTML
         // span that carries its color, its content Markdown.
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
@@ -1153,6 +1154,7 @@ fn html_inline(inline: &Inline, out: &mut String) {
         Inline::Strikethrough { content } => tag("del", content, out),
         Inline::Underline { content } => tag("u", content, out),
         Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::SearchMatch { content, .. } => html_inlines(content, out),
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
             Some(color) => {
                 out.push_str("<span style=\"color: ");

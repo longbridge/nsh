@@ -146,6 +146,11 @@ parts! {
     /// Highlighted text (`<mark>`; on the document's color when it gives
     /// one).
     highlight => Highlight,
+    /// A search match (`searchMatches`; a translucent amber behind it).
+    search_match => SearchMatch,
+    /// The current search match (`currentSearchMatch`), after
+    /// `searchMatch`'s look (a stronger amber).
+    current_search_match => CurrentSearchMatch,
     /// Text in styles the document gives it (`<span style="color: …">`,
     /// `<font color>`; in the document's color when it gives one).
     text_style => TextStyle,
