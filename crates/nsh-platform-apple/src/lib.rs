@@ -46,6 +46,11 @@ pub mod notifications;
 // NSH keeps compatible.
 #[doc(hidden)]
 pub mod picked_image;
+// Pixel buffers as Core Graphics images for the macOS and iOS image loaders,
+// no API of apps': hidden from the docs, so it stays out of what NSH keeps
+// compatible.
+#[doc(hidden)]
+pub mod rgba;
 // Whether a view shows through the ancestors that clip it, for the backends'
 // view trees, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.
