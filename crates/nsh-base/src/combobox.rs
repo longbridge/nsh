@@ -272,6 +272,26 @@ impl ValueState {
     }
 }
 
+/// The methods of a [`Combobox`]'s ref.
+pub struct ComboboxApi {
+    field: ElementRef,
+    disabled: Prop<bool>,
+}
+
+#[methods]
+impl ComboboxApi {
+    /// Takes the keyboard focus into the input (showing the software
+    /// keyboard), as focusing an `Input` does: a form moving the focus to
+    /// a field it found invalid, a styled combobox giving it back after a
+    /// press on a part of its own (a chip's remove button). The list stays
+    /// as it is. A disabled combobox stays unfocused.
+    pub fn focus(&self) {
+        if !self.disabled.get_untracked() {
+            self.field.focus();
+        }
+    }
+}
+
 /// What asked for the list to open, which says what it highlights when
 /// no item is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +324,7 @@ enum Opening {
 /// the list's rows are the items' titles from the row's start, with `✓` at
 /// the row's end while chosen, one full-width row each, which the terminal marks while highlighted (no
 /// `renderItem`, `renderGroup` or row classes there) ([`crate::terminal`]).
-#[component]
+#[component(methods = ComboboxApi)]
 pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
     let value = ValueState::new(props.value, props.default_value);
@@ -341,6 +361,10 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     // the input in it takes the keyboard.
     let anchor = element_ref();
     let field = element_ref();
+    cx.methods(ComboboxApi {
+        field,
+        disabled: props.disabled,
+    });
     // Something was typed since the list opened: the input shows the
     // query, else (one value) the chosen item's title.
     let typed = signal(false);
