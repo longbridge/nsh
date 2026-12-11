@@ -3248,6 +3248,75 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.ListFormat` reads any iterable (or `undefined` as empty),
+    /// rejects non-iterables, and closes the iterator when an element is
+    /// not a string primitive (ECMA-402 `StringListFromIterable`).
+    #[test]
+    fn formats_lists_iterables() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = () => new Intl.ListFormat("en");
+            const throws = (fn) => {{
+              try {{ fn(); return "no-throw"; }} catch (e) {{ return e.name; }}
+            }};
+            report(en().format(new Set(["a", "b"])));
+            report(JSON.stringify(en().format()));
+            report(JSON.stringify(en().format(undefined)));
+            report(String(en().formatToParts().length));
+            report(String(en().formatToParts(undefined).length));
+            report(en().format(["x", "y"].values()));
+            report(en().format((function*() {{ yield "p"; yield "q"; }})()));
+            report(en().format("ab"));
+            report(JSON.stringify(en().formatToParts("ab")));
+            report(throws(() => en().format(null)));
+            report(throws(() => en().format(42)));
+            report(throws(() => en().format({{ length: 1, 0: "a" }})));
+            report(throws(() => en().formatToParts(null)));
+            report(throws(() => en().format([new String("a")])));
+            let closed = false;
+            const bad = {{
+              [Symbol.iterator]() {{
+                let i = 0;
+                return {{
+                  next() {{
+                    return i++ === 0
+                      ? {{ value: "a", done: false }}
+                      : {{ value: 123, done: false }};
+                  }},
+                  return() {{
+                    closed = true;
+                    return {{ done: true }};
+                  }},
+                }};
+              }},
+            }};
+            report(throws(() => en().format(bad)) + ":" + closed);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "a and b",
+                r#""""#,
+                r#""""#,
+                "0",
+                "0",
+                "x and y",
+                "p and q",
+                "a and b",
+                r#"[{"type":"element","value":"a"},{"type":"literal","value":" and "},{"type":"element","value":"b"}]"#,
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError:true",
+            ]
+        );
+    }
+
     /// A host with the language data of `languages`, registered as the
     /// bundle's `i18n` registers it (`nsh-i18n`).
     fn host_with_languages(languages: &[&str]) -> Host {
