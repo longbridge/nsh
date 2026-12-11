@@ -241,6 +241,55 @@ const FRAME_HELD_MS = 16;
  * (`present`): far more than two frames, so it only waits that long while
  * frames stop (a hidden tab). */
 const ENTER_LATE_MS = 250;
+/** How long a side module's download may go without progress (no response
+ * yet, or no new bytes of its body) before a load that asks for the module
+ * again gives it up and requests the module anew (`loadSide`). Progress, not
+ * age: a large module that keeps receiving bytes on a slow link is never
+ * cut, and a download nobody asks for again keeps waiting. A hung request
+ * (a connection that went dead without the browser noticing, a proxy that
+ * holds the response) would otherwise hold every later load of the module. */
+const SIDE_STALL_MS = 10_000;
+
+/** A side module download's progress (`compileSide`): when it last
+ * progressed (`at`), whether it still waits on the network (`waiting`), and
+ * what gives it up (`controller`). */
+function sideWatch() {
+  return { controller: new AbortController(), at: performance.now(), waiting: true };
+}
+
+/** Marks `watch` as progressed each time `response`'s body (a clone of the
+ * one being compiled) receives bytes, and as no longer waiting once all
+ * arrived. */
+async function watchBody(response, watch) {
+  const reader = response.body.getReader();
+  const signal = watch.controller.signal;
+  const cancel = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      const { done } = await reader.read();
+      watch.at = performance.now();
+      if (done) break;
+    }
+    watch.waiting = false;
+  } catch {
+    // Reported by the compiling read.
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+/** `promise`, or its rejection with `signal`'s reason once `signal` aborts
+ * (`promise` as it is without a signal). */
+function abortable(promise, signal) {
+  if (!signal || !promise) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 
 /** View kinds whose frames, appearing and disappearing are navigation's. */
 const NAVIGATED = new Set(["stack", "screen", "modal", "header", "accessory"]);
@@ -2057,7 +2106,9 @@ class Player {
     const names = Object.keys(table ?? {}).filter((name) => !table[name].onDemand);
     for (const name of names) {
       if (this.sideModules.has(name) || this.sideLoads.has(name)) continue;
-      const compiled = this.compileSide(table[name].url, { priority: "low" });
+      const track = { watch: sideWatch() };
+      const compiled = this.compileSide(table[name].url, { priority: "low" }, track.watch);
+      compiled.track = track;
       compiled.catch(() => {
         if (this.sideModules.get(name) === compiled) this.sideModules.delete(name);
       });
@@ -2082,51 +2133,120 @@ class Player {
    * download that fails (the network, a server error) rejects as it is:
    * streaming compilation rejects it with the same `TypeError` as a module
    * served with another type, so the type is checked before, not guessed
-   * from the error.
+   * from the error. `watch` (`sideWatch`), when given, follows the
+   * download's progress, and aborting its controller gives the download up.
    */
-  async compileSide(url, init) {
-    // A request the page made ahead (`prefetched`): an entry's side module.
-    // Made before the app started, a failed one is made again once.
-    const ahead = this.options.prefetched?.(url);
-    const response = (await ahead?.catch(() => null)) ?? await fetch(url, init);
-    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-    // Streaming compilation takes exactly `application/wasm`; a module
-    // served with another type is compiled from its bytes.
-    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
-    if (type !== "application/wasm" || !WebAssembly.compileStreaming) {
-      return WebAssembly.compile(await response.arrayBuffer());
+  async compileSide(url, init, watch) {
+    const signal = watch?.controller.signal;
+    try {
+      // A request the page made ahead (`prefetched`): an entry's side module.
+      // Made before the app started, a failed one is made again once.
+      const ahead = this.options.prefetched?.(url);
+      const response = (await abortable(ahead?.catch(() => null), signal)) ?? await fetch(url, signal ? { ...init, signal } : init);
+      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+      if (watch) {
+        watch.at = performance.now();
+        if (response.body) watchBody(response.clone(), watch);
+        else watch.waiting = false;
+      }
+      // Streaming compilation takes exactly `application/wasm`; a module
+      // served with another type is compiled from its bytes.
+      const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+      if (type !== "application/wasm" || !WebAssembly.compileStreaming) {
+        return WebAssembly.compile(await abortable(response.arrayBuffer(), signal));
+      }
+      return await abortable(WebAssembly.compileStreaming(response), signal);
+    } finally {
+      if (watch) watch.waiting = false;
     }
-    return WebAssembly.compileStreaming(response);
   }
 
   /**
    * The exports of side module `name`, once it and what it needs loaded.
    * Callers share one load; a failed one (the network, a server error) is
    * forgotten, so the next load that needs the module tries again, while
-   * the side modules it needs that did load stay loaded.
+   * the side modules it needs that did load stay loaded. A load asked for
+   * again while its download, or that of a side module it needs, has made
+   * no progress for `SIDE_STALL_MS` gives that download up and tries again
+   * (`restartStalledSides`); its callers wait for the new try.
    */
   loadSide(name, table) {
     let load = this.sideLoads.get(name);
-    if (!load) {
-      const side = table?.[name];
-      if (!side) return Promise.reject(new Error(`no side module ${name}`));
-      load = this.instantiateSide(name, side, table);
-      this.sideLoads.set(name, load);
-      load.catch(() => {
-        if (this.sideLoads.get(name) === load) this.sideLoads.delete(name);
-      });
+    if (load) {
+      this.restartStalledSides(name, table);
+      return load;
     }
+    const side = table?.[name];
+    if (!side) return Promise.reject(new Error(`no side module ${name}`));
+    const tries = { attempt: this.trySide(name, side, table) };
+    // A try given up for a new one rejects after `tries` moved on to the
+    // new one: only the latest try settles the load.
+    load = (async () => {
+      for (;;) {
+        const attempt = tries.attempt;
+        try {
+          return await attempt.done;
+        } catch (err) {
+          if (tries.attempt === attempt) throw err;
+        }
+      }
+    })();
+    load.tries = tries;
+    this.sideLoads.set(name, load);
+    load.catch(() => {
+      if (this.sideLoads.get(name) === load) this.sideLoads.delete(name);
+    });
     return load;
   }
 
-  async instantiateSide(name, { url, gate, needs }, table) {
+  /** Starts a new try at loading side module `name` (`loadSide`). */
+  trySide(name, side, table) {
+    const attempt = {
+      aborted: false,
+      track: null,
+      abort() {
+        this.aborted = true;
+        this.track?.watch?.controller.abort(new DOMException(`${side.url} made no progress`, "AbortError"));
+      },
+    };
+    attempt.done = this.instantiateSide(name, side, table, attempt);
+    // The load (`loadSide`) awaits it, unless a newer try replaced it.
+    attempt.done.catch(() => {});
+    return attempt;
+  }
+
+  /**
+   * Gives up the pending try at loading side module `name`, and those of
+   * the side modules it needs, whose download made no progress for
+   * `SIDE_STALL_MS`, and starts each again.
+   */
+  restartStalledSides(name, table) {
+    const tries = this.sideLoads.get(name)?.tries;
+    if (!tries) return;
+    const watch = tries.attempt.track?.watch;
+    if (watch?.waiting && performance.now() - watch.at > SIDE_STALL_MS) {
+      const stalled = tries.attempt;
+      tries.attempt = this.trySide(name, table[name], table);
+      stalled.abort();
+    }
+    for (const need of table?.[name]?.needs ?? []) this.restartStalledSides(need, table);
+  }
+
+  async instantiateSide(name, { url, gate, needs }, table, attempt) {
     const imports = { main: this.mainExports };
     // Compiled ahead when it was prefetched or kept by an earlier load;
     // else now, at full priority, while the side modules it needs load:
     // only its instance waits for theirs.
     const ahead = this.sideModules.get(name);
     this.sideModules.delete(name);
-    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? this.compileSide(url)) : this.compileSide(url);
+    const track = (attempt.track = ahead?.track ?? { watch: null });
+    const compile = () => {
+      // A try given up while it waited for the module compiled ahead.
+      if (attempt.aborted) throw new DOMException(`${url} made no progress`, "AbortError");
+      return this.compileSide(url, undefined, (track.watch = sideWatch()));
+    };
+    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? compile()) : compile();
+    compiled.track = track;
     // A failure is the load's, once the side modules it needs are in; until
     // then it is not unhandled.
     compiled.catch(() => {});

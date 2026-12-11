@@ -362,7 +362,7 @@ demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link n
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. A component made by name reads the same context and takes the same Rust props as
 one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
-when the page is back online or shown again (`web/nsh.js`), and the components still waiting for it are made then. The parts of one set gated before the app starts make up
+when the page is back online or shown again (`web/nsh.js`), and the components still waiting for it are made then. A download that stopped making progress is given up and made again the next time the part is asked for; one that keeps receiving bytes is left to finish, however slow. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
 main module, the smallest of them, so a large part never moves there for its place in the order.
