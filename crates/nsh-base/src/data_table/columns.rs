@@ -324,8 +324,12 @@ impl Columns {
     }
 
     /// Sets definition `def`'s width (clamped to its limits), which it then
-    /// keeps instead of growing; whether a width shown changed.
+    /// keeps instead of growing; whether a width shown changed. A width that
+    /// is not a number is no width: it changes nothing.
     pub(crate) fn set_width(&mut self, def: usize, width: f32) -> bool {
+        if width.is_nan() {
+            return false;
+        }
         self.settled[def] = true;
         self.set_base(def, width)
     }
@@ -676,6 +680,17 @@ mod tests {
         assert!(c.set_width(2, 1.0));
         assert_eq!(c.width(2), 20.0);
         assert_eq!(c.total(), 60.0 + 400.0 + 20.0 + 120.0);
+    }
+
+    #[test]
+    fn a_width_that_is_not_a_number_changes_nothing() {
+        let mut c = table();
+        let (width, total) = (c.width(1), c.total());
+        assert!(!c.set_width(1, f32::NAN));
+        assert_eq!(c.width(1), width);
+        assert_eq!(c.total(), total);
+        // The column was not settled by it: it still grows.
+        assert!(c.start(2).is_finite());
     }
 
     #[test]
