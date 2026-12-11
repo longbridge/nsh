@@ -70,6 +70,17 @@ view()
 3. **`style` 优先于类名。** 样式键就是与它同名的 CSS 属性，也就是类名设置的那个属性，因此它只替换这一个属性：`style={{ paddingLeft: 8 }}` 替换 `pl-4`，保留 `pr-4`。
 4. `!` 让一个类变为 important：`!p-0`。
 
+网格的简写类也遵循这个顺序。`row-span-2` 会设置起止两条行线，因此 `row-start-1 row-span-2`
+会覆盖显式起始行，由网格自动放置跨行项。如果同一列的第一行已被占用，跨行项可能从第二行开始。
+把 `row-start-1` 放在最后即可保留起始行，也可以用 `row-[1_/_3]` 一次写明两条行线。
+
+```tsx
+<View class="grid grid-cols-2 grid-rows-[40px_40px_40px]">
+  <View class="col-start-2 row-start-1"><Text>已占用</Text></View>
+  <View class="col-start-2 row-span-2 row-start-1"><Text>从第一行开始</Text></View>
+</View>
+```
+
 Rust 组件（`nsh/base` 的以及应用自己 crate 中的组件）在 TSX 中同样接受 `class` 和 `classList`；你的类会合并在组件自身样式之后，同等优先级时以你的为准。
 
 ## 变体
