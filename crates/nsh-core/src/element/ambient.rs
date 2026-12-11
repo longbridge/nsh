@@ -2055,8 +2055,9 @@ impl super::ElementRef {
     ///
     /// It listens while the current owner lives, to whatever element
     /// carries the ref, and runs at the end of the commit round the focus
-    /// moved in (what it changes goes out in the same batch). The focus is
-    /// what the platform reports: an input's, or a view's that Tab or
+    /// moved in (what it changes goes out in the same batch). For one
+    /// focus move, watches for the elements it left run before the ones
+    /// it enters. The focus is what the platform reports: an input's, or a view's that Tab or
     /// `focus()` reached where the keyboard moves between views (macOS,
     /// the web).
     pub fn on_focus_in(&self, listener: impl Fn() + 'static) {
@@ -2332,7 +2333,10 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
 }
 
 /// What the user last gave the surface input with (TS: `inputModality()`):
-/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone
+/// nor a shortcut (held with Command, Control or Alt, as a browser's
+/// `:focus-visible` ignores them: Cmd+C after selecting with the mouse
+/// leaves `Pointer`),
 /// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
 /// down, `None` before either. It is the input `focus-visible:` follows.
 /// Reading it in a binding subscribes it, and it changes only when the

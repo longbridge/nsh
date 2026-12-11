@@ -108,6 +108,9 @@ final class Native {
     static final int FLOATING_CURSOR = 96;
     static final int READY = 97;
     static final int PREFETCH = 98;
+    static final int TRANSITION_START = 99;
+    static final int TRANSITION_END = 100;
+    static final int GESTURE_CANCEL = 101;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -453,6 +456,16 @@ final class Native {
      * read-back, or are read back again (null). Whether libnsh presents to it.
      */
     static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
+
+    /**
+     * GPU view {@code id}'s frames go to {@code surface} (its `TextureView`'s,
+     * {@code width} × {@code height} px), rendered into it at once; null:
+     * the texture's surface is gone. Whether frames should come.
+     */
+    static native boolean gpuWindow(long handle, int id, android.view.Surface surface, int width, int height);
+
+    /** GPU view {@code id}'s texture is {@code width} × {@code height} px; whether frames should come. */
+    static native boolean gpuSize(long handle, int id, int width, int height);
 
     /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,

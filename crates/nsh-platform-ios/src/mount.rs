@@ -807,6 +807,10 @@ pub(crate) struct Mounter {
     keyboard_pending: bool,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// The longest of the current batch's layout animations, in seconds
+    /// with its delay: a shared-element page change lasts as long as the
+    /// moves the core sent with it ([`StackHost::reconcile`]).
+    batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
     /// The inputs whose value from JS the current batch dropped as stale:
@@ -1001,6 +1005,7 @@ impl Mounter {
             panned: None,
             keyboard_pending: false,
             layout_animation: None,
+            batch_motion: 0.0,
             created: Vec::new(),
             stale_values: Vec::new(),
             disappearing: Default::default(),
@@ -1103,6 +1108,7 @@ impl Mounter {
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
+        self.batch_motion = 0.0;
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -2185,7 +2191,15 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => self.set_view_props(id, *props),
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
-            MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
+            MountItem::LayoutAnimation(animation) => {
+                let longest = [animation.create, animation.update, animation.delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|t| (t.delay_ms.max(0.0) + t.run_ms()) as f64 / 1000.0)
+                    .fold(0.0, f64::max);
+                self.batch_motion = self.batch_motion.max(longest);
+                self.layout_animation = Some(animation);
+            }
             MountItem::ScreenConfig { id, config } => {
                 // Found before the screen is borrowed; it lives on a page
                 // below, already mounted.
@@ -4734,6 +4748,7 @@ impl Mounter {
                 )
             };
             let scale = self.display_scale();
+            let motion = self.batch_motion;
             let Some(Slot {
                 native: Native::Stack(stack),
                 ..
@@ -4743,7 +4758,7 @@ impl Mounter {
             };
             let overlays = &mut self.shaders;
             // Pictured before the change, which then happens at once.
-            stack.reconcile(&screens, leaving, shaders, |view, shader, pops| {
+            stack.reconcile(&screens, leaving, shaders, motion, |view, shader, pops| {
                 let Some(window) = view.window() else {
                     return false;
                 };
@@ -5690,10 +5705,11 @@ impl Mounter {
             )
         };
         let scale = self.display_scale();
+        let motion = self.batch_motion;
         let overlays = &mut self.shaders;
         split
             .compact
-            .reconcile(&screens, leaving, shaders, |view, shader, pops| {
+            .reconcile(&screens, leaving, shaders, motion, |view, shader, pops| {
                 let Some(window) = view.window() else {
                     return false;
                 };

@@ -104,7 +104,7 @@ pub(crate) struct ToastOptions {
 pub(crate) struct ToastEntry {
     /// Its id.
     id: String,
-    /// The app's value.
+    /// The app's value as JSON data.
     value: JsonValue,
     /// Its lifecycle phase.
     status: ToastTransitionStatus,
@@ -154,7 +154,8 @@ impl ToastManager {
     }
 
     /// Adds the newest toast, replacing one with the same `id`, whose value
-    /// it returns.
+    /// it returns. Pass JSON data for `value`. Keep callbacks and JSX in
+    /// application state keyed by `id`.
     pub(crate) fn push(
         &mut self,
         id: String,

@@ -1444,12 +1444,11 @@ fn updater_redirect_allowed(from: &str, to: &str) -> bool {
     if is_updater_url(to) {
         return true;
     }
-    let origin = |url| {
-        nsh_core::access::parse_url(url)
-            .filter(|parts| parts.scheme == "http")
-            .map(|parts| (parts.host, parts.port.unwrap_or(80)))
-    };
-    origin(from).is_some_and(|from| origin(to) == Some(from))
+    // Same origin as WHATWG reads it (an empty port is the default one), so
+    // that `to` cannot name a host or port other than the one that loads.
+    from.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        && nsh_core::access::is_same_origin(from, to)
 }
 
 /// The platform's HTTP stack, used by JS `fetch`.
@@ -6519,6 +6518,15 @@ mod updater_range_tests {
             "http://10.0.0.3:8080/latest.json"
         ));
         assert!(!updater_redirect_allowed(feed, "file:///etc/passwd"));
+        // An empty port is the scheme's default one.
+        assert!(updater_redirect_allowed(
+            "http://10.0.0.2/a",
+            "http://10.0.0.2:/b"
+        ));
+        assert!(updater_redirect_allowed(
+            "http://10.0.0.2:/a",
+            "http://10.0.0.2/b"
+        ));
         // Never from HTTPS down to plain HTTP, even on the same host.
         assert!(!updater_redirect_allowed(
             "https://10.0.0.2/latest.json",

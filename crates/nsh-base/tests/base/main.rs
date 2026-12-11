@@ -59,6 +59,8 @@ mod term;
 mod term_cells;
 #[cfg(feature = "term")]
 mod term_input;
+#[cfg(feature = "term")]
+mod term_updates;
 mod terminal;
 mod text_view;
 mod time_field;

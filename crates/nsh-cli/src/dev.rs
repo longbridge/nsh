@@ -66,6 +66,16 @@ pub(crate) struct DevSession {
     published_extensions: std::cell::RefCell<Vec<nsh_dev::protocol::DevExtension>>,
 }
 
+/// `nsh run --auto-reload` / `nsh dev --auto-reload`: hosts apply each
+/// build as it comes instead of offering "Update ready · Reload".
+static AUTO_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes development sessions started from now on reload their hosts
+/// on every build ([`DevServer::set_auto_reload`]).
+pub(crate) fn set_auto_reload(on: bool) {
+    AUTO_RELOAD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Where a dev server listens.
 #[derive(Clone, Copy)]
 pub(crate) struct Listen {
@@ -115,6 +125,7 @@ impl DevSession {
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
         server.install_commands(install_commands(&app_dir));
         server.set_limits(limits.map(|l| l.to_string()));
+        server.set_auto_reload(AUTO_RELOAD.load(std::sync::atomic::Ordering::Relaxed));
         // `nsh test --attach` drives the hosts that take its steps, from this
         // machine, with the token only this user reads.
         let attach = match crate::dev_port::AttachFile::new(server.local_addr().port()) {
