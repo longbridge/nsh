@@ -231,7 +231,7 @@ impl Shaders {
                     continue;
                 };
                 let Some(canvas) = Canvas::of(canvas, (w, h, scale)) else {
-                    return;
+                    continue;
                 };
                 let (pixels, _, _, stride) = quiet(|| {
                     let kept: Vec<_> = members

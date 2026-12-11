@@ -5561,20 +5561,32 @@ class Player {
   shareBackdrops() {
     const ratio = devicePixelRatio || 1;
     const due = [];
+    const others = [];
     for (const el of this.shaderViews) {
       const s = el._shader;
-      if (!s || !el.isConnected || !el._shaderVisible || s.nav || s.failed || !(s.stale & 2)) continue;
-      if (s.layer.role >= 3 || !this.shaderDraws(s.layer, el)) continue;
+      if (!s || !el.isConnected || !el._shaderVisible || s.nav || s.failed || s.layer.role >= 3) continue;
+      const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
+      if (!(s.dirty || runs || s.stale)) continue;
       const box = this.shaderBox(el);
       if (!box) continue;
-      const [w, h, m] = box;
-      const r = el.getBoundingClientRect();
-      const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
-      const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
-      due.push({ el, box, x: r.left - m, y: r.top - m, pw, ph });
+      if (s.stale & 2 && this.shaderDraws(s.layer, el)) due.push({ el, box });
+      else others.push({ el, box });
     }
     if (due.length < 2) return;
-    for (const set of this.backdropSets(due, ratio)) {
+    const drawn = [...due, ...others];
+    for (const d of drawn) {
+      const [w, h, m] = d.box;
+      const r = d.el.getBoundingClientRect();
+      d.x = r.left - m;
+      d.y = r.top - m;
+      d.right = r.right + m;
+      d.bottom = r.bottom + m;
+      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+    }
+    const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    for (const set of this.backdropSets(apart, ratio)) {
       const { x, y, w, h, at } = set;
       const c = (this._sharedBackdrop ??= document.createElement("canvas"));
       const cx = c.getContext("2d");
@@ -5852,9 +5864,6 @@ class Player {
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
       if (!shared) {
-        // Before the first view paints: what the others drew this frame
-        // shows in a shared backdrop a frame later, as it already does in
-        // the backdrop of a view painted before them.
         shared = true;
         this.shareBackdrops();
       }

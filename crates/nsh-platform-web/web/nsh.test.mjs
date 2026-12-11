@@ -4986,6 +4986,42 @@ test("backdrops close together on whole pixels share one painting", () => {
   assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
 });
 
+test("a backdrop that meets another shader drawing this frame paints its own", () => {
+  const { player } = fakePlayer();
+  const reader = (left, top, width, height, stale = 2, dirty = false) => ({
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, width, height],
+    _shader: { layer: { role: 0, overflow: 0 }, stale, dirty, pictures: [] },
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const card = reader(0, 0, 100, 60);
+  const inCard = reader(10, 10, 40, 40);
+  const first = reader(0, 100, 40, 40);
+  const second = reader(48, 100, 40, 40);
+  const onEffect = reader(96, 100, 40, 40);
+  const effect = reader(130, 90, 20, 20, 0, true);
+  const still = reader(40, 90, 4, 4, 0, false);
+  player.shaderViews = new Set([card, inCard, first, second, onEffect, effect, still]);
+  player.shaderDraws = () => true;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  player._sharedBackdrop = { getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  let paints = 0;
+  player.paintHost = () => {
+    paints += 1;
+  };
+  const savedRatio = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 1;
+  try {
+    player.shareBackdrops();
+  } finally {
+    globalThis.devicePixelRatio = savedRatio;
+  }
+  const own = [card, inCard, first, second, onEffect].map((el) => Boolean(el._shader.stale & 2));
+  assert.deepEqual(own, [true, true, false, false, true]);
+  assert.equal(paints, 1);
+});
+
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
   const { player } = fakePlayer();
   const made = [];

@@ -163,6 +163,7 @@ pub type Cut = (CGRect, Vec<(usize, usize)>, (usize, usize));
 /// [`Cut`] of `areas` at `scale`.
 pub fn cut(areas: &[(CGRect, (usize, usize))], scale: CGFloat) -> Option<Cut> {
     let union = areas.iter().map(|a| a.0).reduce(union)?;
+    // Every area lies inside the union, so the sign check only guards float noise.
     let whole = |v: CGFloat| (v - v.round()).abs() < 1e-3 && v > -1e-3;
     let at = areas
         .iter()
