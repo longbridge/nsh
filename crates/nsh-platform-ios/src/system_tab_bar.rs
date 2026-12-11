@@ -24,9 +24,9 @@ use objc2::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    NSFontAttributeName, NSForegroundColorAttributeName, UIColor, UIControlState, UIFont, UIImage,
-    UIImageOrientation, UIImageRenderingMode, UIResponder, UIScreen, UITabBar, UITabBarDelegate,
-    UITabBarItem, UITraitEnvironment, UIView,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIColor,
+    UIControlState, UIFont, UIImage, UIImageOrientation, UIImageRenderingMode, UIResponder,
+    UIScreen, UITabBar, UITabBarDelegate, UITabBarItem, UITraitEnvironment, UIView,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -458,14 +458,32 @@ fn set_dot_badge(item: &UITabBarItem) {
 pub(crate) struct SystemTabBar {
     bar: Retained<NshTabBar>,
     items: Rc<RefCell<Vec<Retained<UITabBarItem>>>>,
+    /// The current tabs' titles, in order: the items' titles, or with the
+    /// titles hidden their VoiceOver labels.
+    titles: Vec<String>,
+    /// `titleVisibility` is `"hidden"`.
+    titles_hidden: bool,
     mtm: MainThreadMarker,
     _delegate: Retained<TabDelegate>,
+}
+
+/// Shows `title` under `item`'s icon, or with `hidden` gives it to VoiceOver
+/// alone: an item with no title is still a tab VoiceOver names.
+fn set_title(item: &UITabBarItem, title: &str, hidden: bool, mtm: MainThreadMarker) {
+    let title = NSString::from_str(title);
+    if hidden {
+        item.setTitle(None);
+        item.setAccessibilityLabel(Some(&title), mtm);
+    } else {
+        item.setTitle(Some(&title));
+        item.setAccessibilityLabel(None, mtm);
+    }
 }
 
 impl SystemTabBar {
     /// Makes the items from the tabs the app gave and shows them, with the
     /// current selection.
-    fn rebuild(&self, tabs: Vec<Tab>) {
+    fn rebuild(&mut self, tabs: Vec<Tab>) {
         let ivars = self.bar.ivars();
         let generation = ivars.icon_generation.get().wrapping_add(1);
         ivars.icon_generation.set(generation);
@@ -473,6 +491,7 @@ impl SystemTabBar {
         let mut cached = ivars.svg_icons.take();
         let mut drawn = HashMap::new();
         let mut pending = Vec::new();
+        self.titles = tabs.iter().map(|tab| tab.title.clone()).collect();
         let items: Vec<_> = tabs
             .into_iter()
             .enumerate()
@@ -507,10 +526,11 @@ impl SystemTabBar {
                 );
                 let item = UITabBarItem::initWithTitle_image_tag(
                     UITabBarItem::alloc(self.mtm),
-                    Some(&NSString::from_str(&title)),
+                    None,
                     image.as_deref(),
                     index as isize,
                 );
+                set_title(&item, &title, self.titles_hidden, self.mtm);
                 // Drawn as a template, tinted as `image` is.
                 if let Some(selected_image) = selected_image {
                     item.setSelectedImage(Some(&selected_image));
@@ -600,6 +620,21 @@ impl NativeComponent for SystemTabBar {
                 let items = value.and_then(JsonValue::as_array);
                 self.rebuild(items.map(|items| parse_items(items)).unwrap_or_default());
             }
+            ("titleVisibility", value) => {
+                // Removed (or a name this backend does not know): visible,
+                // the default.
+                let hidden = value.and_then(JsonValue::as_str) == Some("hidden");
+                if hidden == self.titles_hidden {
+                    return;
+                }
+                self.titles_hidden = hidden;
+                // The items stay: only their titles change, as with a
+                // selection.
+                for (item, title) in self.items.borrow().iter().zip(&self.titles) {
+                    set_title(item, title, hidden, self.mtm);
+                }
+                self.bar.setNeedsLayout();
+            }
             ("hidden", value) => {
                 let hidden = value.and_then(JsonValue::as_bool).unwrap_or(false);
                 // The visible stack owns the other hiding reason.
@@ -642,6 +677,8 @@ pub(crate) fn factory() -> ComponentFactory {
         Box::new(SystemTabBar {
             bar,
             items,
+            titles: Vec::new(),
+            titles_hidden: false,
             mtm,
             _delegate: delegate,
         }) as Box<dyn NativeComponent>

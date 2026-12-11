@@ -86,6 +86,11 @@ final class TabBarComponent implements NshComponent {
      */
     private Map<String, Bitmap> svgIcons = new HashMap<>();
     private int selected;
+    /**
+     * {@code titleVisibility} is {@code "hidden"}: the tabs show their icons alone, each indicator centered in its
+     * tab, and the title is what TalkBack says for the tab (its content description, as with a title).
+     */
+    private boolean titlesHidden;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
     /** The theme's {@code background} (null: none, the system's surface color): the bar's, unless the element has one. */
@@ -118,6 +123,11 @@ final class TabBarComponent implements NshComponent {
      * Material's 64 dp bar leaves it, and the bar grows to keep it whole (64 dp is Material's least height).
      */
     private void fit() {
+        if (titlesHidden) {
+            // The icons alone keep Material's height, the indicators in its middle.
+            setContent(px(BAR_DP));
+            return;
+        }
         // A label down to its text's descent: the font's padding below that is empty, and may reach into the space
         // under the label (at the default size the label then fits Material's 64 dp).
         int labels = 0;
@@ -126,7 +136,11 @@ final class TabBarComponent implements NshComponent {
             android.graphics.Paint.FontMetricsInt font = item.label.getPaint().getFontMetricsInt();
             labels = Math.max(labels, item.label.getMeasuredHeight() - (font.bottom - font.descent));
         }
-        int next = Math.max(px(BAR_DP), px(TOP_DP) + px(INDICATOR_H_DP) + px(LABEL_GAP_DP) + labels + px(BOTTOM_DP));
+        setContent(Math.max(px(BAR_DP), px(TOP_DP) + px(INDICATOR_H_DP) + px(LABEL_GAP_DP) + labels + px(BOTTOM_DP)));
+    }
+
+    /** The tabs' height ({@link #content}, px), reported to the core with the inset below it. */
+    private void setContent(int next) {
         if (next == content) return;
         content = next;
         events.setSize(0, (content + inset) / density);
@@ -154,6 +168,10 @@ final class TabBarComponent implements NshComponent {
             case "hidden":
                 setHidden(Boolean.TRUE.equals(value));
                 break;
+            case "titleVisibility":
+                // Removed (or a name this backend does not know): visible, the default.
+                setTitlesHidden("hidden".equals(value));
+                break;
             case "tint":
                 setTint(value instanceof String ? argb((String) value) : null);
                 break;
@@ -163,6 +181,14 @@ final class TabBarComponent implements NshComponent {
             default:
                 break;
         }
+    }
+
+    /** Hides or shows the tabs' titles; the tabs stay. */
+    private void setTitlesHidden(boolean value) {
+        if (value == titlesHidden) return;
+        titlesHidden = value;
+        for (Item item : items) item.showTitle();
+        fit();
     }
 
     /** Hides or shows the bar for {@code hidesBottomBarWhenPushed} on the visible stack. */
@@ -672,6 +698,16 @@ final class TabBarComponent implements NshComponent {
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = px(LABEL_GAP_DP);
             addView(label, lp);
+            showTitle();
+        }
+
+        /**
+         * Shows its title under the indicator, or with the titles hidden leaves the indicator alone in the middle of
+         * the tab. The content description keeps the title either way.
+         */
+        void showTitle() {
+            label.setVisibility(titlesHidden ? View.GONE : View.VISIBLE);
+            setGravity(titlesHidden ? Gravity.CENTER : Gravity.CENTER_HORIZONTAL);
         }
 
         /**

@@ -7795,7 +7795,53 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+        // Titles show unless the app hides them.
+        assert_eq!(
+            value("titleVisibility"),
+            Some(serde_json::json!("visible")),
+            "{os:?}"
+        );
     }
+}
+
+/// `titleVisibility="hidden"` reaches the system's bar as its name, which the
+/// platforms read to show the icons alone; the tabs keep their titles.
+#[test]
+fn a_tab_bar_can_hide_its_titles() {
+    let (_engine, rx) = start_in(
+        r##"import { mount } from "nsh";
+import { TabBar } from "nsh/mobile";
+
+mount(() => (
+  <TabBar items={[{ title: "Records", icon: "list.bullet" }]} titleVisibility="hidden" />
+));
+"##,
+        Environment {
+            os: nsh_core::platform::Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    let props = batches
+        .iter()
+        .find_map(|batch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ComponentProps { props, .. } => Some(props.clone()),
+                _ => None,
+            })
+        })
+        .expect("its props reach it");
+    let value = |key: &str| {
+        props
+            .iter()
+            .find(|(name, _)| &**name == key)
+            .and_then(|(_, value)| value.clone())
+    };
+    assert_eq!(value("titleVisibility"), Some(serde_json::json!("hidden")));
+    assert_eq!(
+        value("items"),
+        Some(serde_json::json!([{ "title": "Records", "icon": "list.bullet" }]))
+    );
 }
 
 /// Choosing a tab sends the bar only its new `selectedIndex`: the tabs,
