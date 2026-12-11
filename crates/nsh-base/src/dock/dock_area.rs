@@ -696,12 +696,13 @@ impl Default for SizeBounds {
     }
 }
 
-/// Optional per-column bounds for [`AreaCx`]: left dock (`sidebar`) and
-/// the `"content"` panel in the center split.
+/// Optional per-column bounds for [`AreaCx`]: the left dock, and the center
+/// split's child that holds only the named panel. The owner names the panel,
+/// so the area knows nothing of what its panels are.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AreaBounds {
     pub(crate) left: SizeBounds,
-    pub(crate) content: SizeBounds,
+    pub(crate) center_panel: Option<(&'static str, SizeBounds)>,
 }
 
 /// What the area's views and listeners share (`Copy`: handles).
@@ -834,8 +835,8 @@ impl AreaCx {
         }
     }
 
-    fn content_bounds(self) -> Option<SizeBounds> {
-        self.bounds.map(|bounds| bounds.get().content)
+    fn center_panel_bounds(self) -> Option<(&'static str, SizeBounds)> {
+        self.bounds.and_then(|bounds| bounds.get().center_panel)
     }
 
     /// Reports `event` to whoever renders the area.
@@ -1261,23 +1262,21 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
         let Some(Shape::Split(split)) = shape else {
             return Vec::new();
         };
-        let content_bounds = a.content_bounds();
+        let center_panel = a.center_panel_bounds();
         let mut slots: Vec<Slot> = split
             .children
             .iter()
             .zip(&split.sizes)
             .map(|(&child, &size)| {
-                let (visible, is_content) = a.area.with(|area| {
+                let (visible, bounds) = a.area.with(|area| {
                     let panels = area.panels_under(child);
                     let visible = panels.iter().any(|panel| a.visible(panel));
-                    let is_content = panels.len() == 1 && panels[0].as_str() == "content";
-                    (visible, is_content)
+                    let bounds = match (center_panel, panels.as_slice()) {
+                        (Some((id, bounds)), [panel]) if panel.as_str() == id => bounds,
+                        _ => SizeBounds::default(),
+                    };
+                    (visible, bounds)
                 });
-                let bounds = if is_content {
-                    content_bounds.unwrap_or_default()
-                } else {
-                    SizeBounds::default()
-                };
                 Slot {
                     node: child,
                     size,

@@ -616,7 +616,7 @@ fn dock_columns(props: SplitViewProps, visibility: Visibility, triple: Memo<bool
     let content_spec = computed(move || props.content_width.get().resolve_desktop(CONTENT_WIDTH));
     let bounds = computed(move || AreaBounds {
         left: sidebar_spec.get().1,
-        content: content_spec.get().1,
+        center_panel: Some((CONTENT, content_spec.get().1)),
     });
     // The widths the user dragged the columns to, laid over the layout
     // the visibility and size class give, so a resize outlives the drag
