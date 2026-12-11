@@ -46,9 +46,11 @@ const MAX_TASK_ROUNDS: u32 = 64;
 struct ByName {
     id: std::any::TypeId,
     props: Box<dyn crate::element::builder::AnyProps>,
-    /// The run that made its host: it goes with that run.
+    /// The run that made its host: it goes with that run, and reads its
+    /// context until a view places it.
     owner: crate::element::Owner,
-    /// Where its element was built: its context comes from there.
+    /// Where its element was built: it reads what this one sees and its
+    /// placement does not.
     caller: crate::element::Owner,
 }
 

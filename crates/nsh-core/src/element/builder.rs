@@ -519,8 +519,9 @@ pub(crate) struct ComponentEl {
     /// what registers it (a web runtime's side module). Its type
     /// (`component_type_id`).
     pub(crate) by_name: Option<fn() -> std::any::TypeId>,
-    /// Where it was built: the component reads the context from there,
-    /// whichever component places it and whenever it is made.
+    /// Where it was built: the component reads the context of where it is
+    /// placed, then, for the types that one does not provide, this one's
+    /// (whichever component places it and whenever it is made).
     pub(crate) caller: super::Owner,
 }
 
