@@ -284,7 +284,7 @@ const optionInset = pointer ? 4 : 8;
  * chosen (`group-selected:`); `lead` before it (a flag, a dot, a face, an
  * icon), `detail` under it, `note` after it.
  */
-export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.Element; detail?: string }) {
+export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.Element; detail?: string; check?: boolean }) {
   return (
     <View
       style={{
@@ -309,9 +309,12 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
       <If when={props.note}>
         <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text>
       </If>
-      <View class="opacity-0 group-selected:opacity-100" style={{ width: 16, alignItems: "center" }}>
-        <Icon name="check" size={14} tint={colors.accent} />
-      </View>
+      {/* A list whose rows are never chosen (a command list) keeps no room for the check: its notes end at the row's inset, as shadcn's `CommandShortcut`. */}
+      <If when={props.check ?? true}>
+        <View class="opacity-0 group-selected:opacity-100" style={{ width: 16, alignItems: "center" }}>
+          <Icon name="check" size={14} tint={colors.accent} />
+        </View>
+      </If>
     </View>
   );
 }

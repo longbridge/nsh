@@ -1844,6 +1844,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 </View>
               }
               note={item.disabled ? "At 100%" : pointer ? command(item.value).keys : undefined}
+              check={false}
             />
           )}
           renderGroup={(group) => <ListboxHeader group={group} />}
