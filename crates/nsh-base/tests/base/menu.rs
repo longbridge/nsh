@@ -2403,21 +2403,83 @@ fn MenuWithoutTrigger() -> impl IntoElement {
     view().child(context_menu().child(view().test_id("row").child(text("Row"))))
 }
 
+/// A trigger made by a closure (`dynamic`).
+#[component]
+fn MenuWithDynamicTrigger() -> impl IntoElement {
+    view().child(
+        context_menu()
+            .trigger(dynamic(|| {
+                Some(
+                    view()
+                        .test_id("row")
+                        .w(px(200.0))
+                        .h(px(40.0))
+                        .child(text("Row")),
+                )
+            }))
+            .child(menu_item().child(text("Rename"))),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Props)]
+struct RowWithMenuProps {
+    trigger: Prop<Option<Slot>>,
+}
+
+/// A component of the app's that passes its own `trigger` on to the menu.
+#[component]
+fn RowWithMenu(props: RowWithMenuProps) -> impl IntoElement {
+    view().child(
+        context_menu()
+            .trigger(props.trigger.place(|t| t))
+            .child(menu_item().child(text("Rename"))),
+    )
+}
+
+#[component]
+fn MenuWithForwardedTrigger() -> impl IntoElement {
+    view().child(
+        row_with_menu().trigger(
+            view()
+                .test_id("row")
+                .w(px(200.0))
+                .h(px(40.0))
+                .child(text("Row")),
+        ),
+    )
+}
+
+/// One test, the cases one after another: the log is shared.
 #[test]
 fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
     static LOGGER: Capture = Capture;
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
+    let cases = [
+        ("a trigger", nsh_testing::windowed_root::<PressableRow>()),
+        (
+            "a dynamic trigger",
+            nsh_testing::windowed_root::<MenuWithDynamicTrigger>(),
+        ),
+        (
+            "a trigger passed on",
+            nsh_testing::windowed_root::<MenuWithForwardedTrigger>(),
+        ),
+    ];
+    for (case, root) in cases {
+        let before = warned_of_no_trigger();
+        let app = start_on(root, Os::Web);
+        assert!(
+            app.seen.lock().unwrap().test_ids.contains_key("row"),
+            "{case}: the trigger is shown"
+        );
+        assert_eq!(warned_of_no_trigger(), before, "{case}: warned");
+    }
     let before = warned_of_no_trigger();
-    let _app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
+    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
     assert_eq!(
         warned_of_no_trigger(),
-        before,
-        "a menu with a trigger warns"
-    );
-    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
-    assert!(
-        warned_of_no_trigger() > before,
-        "a menu without a trigger is silent"
+        before + 1,
+        "a menu without a trigger warns once"
     );
 }
