@@ -168,7 +168,7 @@ texts are diffed to counts other than those reported last (new props, a hunk kep
 5 changes" line follows the props with no ref call. The ref's methods that return a value (`hunks()`, `stats()`) give
 Promises in JS, as every component method with a result does (`docs/dev/components.md`).
 
-`DiffView.stats(old, new, options?)` (`#[module] impl DiffView`, as `TextView.parse`) gives the same counts without a view: it runs
+`DiffView.stats(oldText, newText, options?)` (`#[module] impl DiffView`, as `TextView.parse`) gives the same counts without a view: it runs
 `DiffModel::compute_with` and `DiffStats::of`, the code `Dv::stats` uses, so the two cannot differ.
 
 ## Highlighting
