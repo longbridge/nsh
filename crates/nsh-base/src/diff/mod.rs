@@ -7,6 +7,7 @@
 mod controller;
 mod files;
 pub(crate) mod geometry;
+mod highlight;
 mod layout;
 mod model;
 mod parts;

@@ -126,6 +126,16 @@ impl DiffModel {
         line_in(new, &self.new_starts, line)
     }
 
+    /// Bytes of the requested old lines, with their line breaks.
+    pub(super) fn old_bytes(&self, old: &str, lines: Range<usize>) -> Range<usize> {
+        lines_span(old, &self.old_starts, lines)
+    }
+
+    /// Bytes of the requested new lines, with their line breaks.
+    pub(super) fn new_bytes(&self, new: &str, lines: Range<usize>) -> Range<usize> {
+        lines_span(new, &self.new_starts, lines)
+    }
+
     /// The byte range of old line `line` without its line break (the end of the text past the last line).
     #[cfg(test)]
     pub(crate) fn old_line_range(&self, old: &str, line: usize) -> Range<usize> {

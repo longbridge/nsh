@@ -427,7 +427,9 @@ pub(crate) fn press(
             .downcast_ref::<gdk::KeyEvent>()
             .is_some_and(gdk::KeyEvent::is_modifier)
     });
-    if !modifier {
+    // Nor does a shortcut (held with Control, Alt or Super; AltGr is
+    // Level 3, no Alt).
+    if !modifier && !crate::input::modifiers(modifiers).holds_shortcut() {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
     }
     // A binding a previous press's raw dispatch reported must not leave its

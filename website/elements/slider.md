@@ -254,8 +254,9 @@ keys:
 | Page Up, Page Down | A tenth of the range up or down (along the scale), by at least one step. |
 | Home, End | As far down or up as the thumb goes (a range's start up to its end). |
 
-In a right-to-left layout a horizontal slider runs from the right, its `min` at the right end: Left is a step up and
-Right a step down, and a drag to the left raises the value. A vertical slider keeps Right and Up as a step up.
+The horizontal slider follows its track's layout direction, including a `direction` set by an ancestor.
+In a right-to-left track its `min` is at the right end: Left is a step up, Right a step down, and a drag to the left
+raises the value. A vertical slider keeps Right and Up as a step up.
 
 Each key that changes the value reports `onChange` and then `onChangeEnd`. Arrows and pages repeat while held. The keys
 reach the slider only while no text input edits.
