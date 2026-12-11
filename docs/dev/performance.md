@@ -123,6 +123,22 @@ commit 983 µs, first frame 4,254 µs). `python3 examples/bench/jank/jank.py --r
 432 ms median `[410, 432, 468]`; animation 120 Hz, 0.42 ms p95, 8.33 ms p50/p95 gap; scroll 120 Hz, 1.56 ms p95,
 8.33/8.34 ms p50/p95 gap).
 
+Static subtree templates (`nsh-bundler` `jsx.rs`, `nsh-js` `dom.rs`, `nsh-core` `ops.rs` and `Core::apply`,
+2026-12-09, Apple M3, macOS 27.2, debug `nsh test --trace`, median of 5 runs, against `340f32387`): a static view or
+text subtree is one `template` per module and one `Op::CreateTemplate` per instance, its styles and props decoded once.
+Mount items and nodes are unchanged; the work moves out of JS, and the core clones the decoded styles it used to
+receive freshly decoded.
+
+| App | Ops | Mount items / nodes | JS eval | First commit | First frame |
+|---|---:|---:|---:|---:|---:|
+| `examples/bench/StaticTs.tsx` (200 static cards) | 4,804 → 404 | 4,605 / 1,202 (same) | 12.0 → 4.8 ms | 26.5 → 27.8 ms | 39.5 → 33.7 ms |
+| `examples/counter/App.tsx` | 56 → 50 | 50 / 15 (same) | 3.56 → 3.60 ms | 672 → 688 µs | 5.14 → 5.20 ms |
+| `examples/bench/GridTs.tsx` | 2,415 → 2,413 | 2,218 / 405 (same) | noise | noise | noise |
+| `examples/bench/RowsTs.tsx` | 1,040 (same) | 912 / 217 (same) | 5.16 → 5.17 ms | 13.3 → 13.0 ms | 19.8 → 19.7 ms |
+
+GridTs and RowsTs have almost no static subtrees (their rows are dynamic); on this machine their timings varied by
+50% between runs either way.
+
 Batched Web DOM text measurement (`nsh-platform-web` `src/{ffi.rs,text.rs}`, `web/nsh.js`, 2026-12-09, Linux x86_64,
 AMD Ryzen 9 7950X, `--profile web`, against `9e5cf94dc`):
 
