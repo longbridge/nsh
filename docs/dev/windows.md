@@ -17,9 +17,8 @@ Windows 10 1809 or later (Windows 11 recommended) and:
 
 - the MSVC toolchain: Visual Studio Build Tools with the "Desktop development with C++" workload (the compiler for
   QuickJS) and the Windows SDK;
-- LLVM, for `libclang`: `nsh-js` turns on rquickjs' `bindgen` feature on every native target, so QuickJS' bindings
-  are generated at build time. bindgen finds LLVM in `C:\Program Files\LLVM`, else set `LIBCLANG_PATH` to its `bin`
-  (CI does).
+- LLVM provides `libclang` for the QuickJS bindings on Windows. bindgen finds LLVM in
+  `C:\Program Files\LLVM`. For other installations, set `LIBCLANG_PATH` to LLVM's `bin` directory.
 
 Off Windows the crates are empty (like the other platform crates off their targets), so check them on Windows:
 
