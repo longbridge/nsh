@@ -3,7 +3,11 @@
 //! stop and the screen readers' description, value, actions, active
 //! descendant and controlled element.
 
-use std::{cell::RefCell, time::Duration};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use super::*;
 use crate::{
@@ -15,6 +19,7 @@ use crate::{
 thread_local! {
     static HEARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static STEP: Cell<Option<Signal<u8>>> = const { Cell::new(None) };
+    static SEED_SOURCE: RefCell<Option<Weak<str>>> = const { RefCell::new(None) };
 }
 
 fn action(name: &str, label: Option<&str>) -> AccessibilityActionDef {
@@ -456,6 +461,124 @@ fn a_tsx_hosts_attributes_win_over_what_a_rust_view_gives_its_root() {
     assert_eq!(props.accessibility.description.as_deref(), Some("tsx"));
     // What [`Wraps`] gives and JS does not stays.
     assert_eq!(props.focusable, Some(true));
+}
+
+#[component]
+fn BoundBuilderProp() -> impl IntoElement {
+    let on = signal(true);
+    ON.with(|s| s.set(Some(on)));
+    acts()
+        .says("unused")
+        .says(move || SharedString::from(if on.get() { "first" } else { "second" }))
+}
+
+#[test]
+fn a_bound_builder_prop_replaces_a_static_value_and_keeps_following_its_parent() {
+    let mut c = core();
+    c.mount_root(&Root::new::<BoundBuilderProp>(|| ()));
+    c.commit().unwrap();
+    let root = labeled(&c, "acts");
+    assert_eq!(
+        props_of(&c, root).accessibility.description.as_deref(),
+        Some("first")
+    );
+    turn_off(&mut c);
+    c.commit().unwrap();
+    assert_eq!(labeled(&c, "acts"), root);
+    assert_eq!(
+        props_of(&c, root).accessibility.description.as_deref(),
+        Some("second")
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ConsumeSeedProps {
+    seed: crate::element::Prop<SharedString>,
+}
+
+#[component]
+fn ConsumeSeed(props: ConsumeSeedProps) -> impl IntoElement {
+    let mut seed = props.seed;
+    let initial = seed.get_untracked();
+    seed.__set(crate::element::Reactive::Static(SharedString::default()));
+    view()
+        .label("seed")
+        .accessibility_description(initial.as_str().to_owned())
+}
+
+#[component]
+fn GiveOwnedSeed() -> impl IntoElement {
+    let source: Arc<str> = "mounted seed".into();
+    SEED_SOURCE.with(|saved| *saved.borrow_mut() = Some(Arc::downgrade(&source)));
+    consume_seed().seed(SharedString::from(source))
+}
+
+#[test]
+fn a_consumed_static_seed_has_no_owner_after_mount() {
+    let mut c = core();
+    c.mount_root(&Root::new::<GiveOwnedSeed>(|| ()));
+    c.commit().unwrap();
+    let a11y = props_of(&c, labeled(&c, "seed")).accessibility;
+    assert_eq!(a11y.description.as_deref(), Some("mounted seed"));
+    let source = SEED_SOURCE.with(|saved| saved.borrow_mut().take().unwrap());
+    assert!(source.upgrade().is_none());
+}
+
+#[component]
+fn ForwardHeldSeed(props: ConsumeSeedProps) -> impl IntoElement {
+    view()
+        .label("parent seed")
+        .accessibility_description(props.seed)
+        .child(ConsumeSeed::element(props))
+}
+
+#[test]
+fn consuming_a_seed_in_typed_props_preserves_its_parents_held_value() {
+    let mut c = core();
+    c.mount_root(&Root::new::<ForwardHeldSeed>(|| ConsumeSeedProps {
+        seed: "parent value".into(),
+    }));
+    c.commit().unwrap();
+    for label in ["parent seed", "seed"] {
+        let a11y = props_of(&c, labeled(&c, label)).accessibility;
+        assert_eq!(a11y.description.as_deref(), Some("parent value"));
+    }
+}
+
+#[component]
+fn RemountSeed() -> impl IntoElement {
+    let step = signal(0u8);
+    STEP.with(|s| s.set(Some(step)));
+    let child = consume_seed().seed("original").into_element();
+    view().child(dynamic(move || {
+        if step.get() == 1 {
+            view().label("empty").into_element()
+        } else {
+            crate::element::AnyElement(child.0.clone())
+        }
+    }))
+}
+
+#[test]
+fn a_retained_element_supplies_its_static_builder_value_to_each_new_instance() {
+    let mut c = core();
+    c.mount_root(&Root::new::<RemountSeed>(|| ()));
+    c.commit().unwrap();
+    let first = labeled(&c, "seed");
+    assert_eq!(
+        props_of(&c, first).accessibility.description.as_deref(),
+        Some("original")
+    );
+    set_step(&mut c, 1);
+    c.commit().unwrap();
+    assert!(c.key(first).is_err());
+    set_step(&mut c, 2);
+    c.commit().unwrap();
+    let second = labeled(&c, "seed");
+    assert_eq!(
+        props_of(&c, second).accessibility.description.as_deref(),
+        Some("original")
+    );
 }
 
 /// A root that names its own active descendant and controlled element (a

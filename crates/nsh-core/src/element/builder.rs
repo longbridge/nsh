@@ -503,6 +503,79 @@ impl<P: Clone + 'static> AnyProps for P {
     }
 }
 
+/// Static setter arguments live with the element until an instance takes them.
+/// A retained element can mount again. Ordinary bound props stay in the caller's
+/// reactive scope so changes continue to reach the mounted component.
+#[derive(Clone)]
+pub(crate) struct BuilderProps<P> {
+    fields: P,
+    values: Vec<StaticProp<P>>,
+}
+
+#[derive(Clone)]
+struct StaticProp<P> {
+    index: usize,
+    apply: Rc<ApplyStaticProp<P>>,
+}
+
+type ApplyStaticProp<P> = dyn Fn(&mut P, StaticTarget);
+
+#[derive(Clone, Copy)]
+enum StaticTarget {
+    Builder,
+    Instance,
+}
+
+impl<P: super::Props> BuilderProps<P> {
+    fn new(fields: P) -> Self {
+        Self {
+            fields,
+            values: Vec::new(),
+        }
+    }
+
+    pub(super) fn install(&self, instance: &mut P) {
+        instance.update_from(&self.fields);
+        for value in &self.values {
+            (value.apply)(instance, StaticTarget::Instance);
+        }
+    }
+
+    fn fields_mut(&mut self) -> &mut P {
+        // Direct access to the typed props must see earlier fluent setters.
+        // Give this builder fresh handles: another clone can still be mounted.
+        for value in self.values.drain(..) {
+            (value.apply)(&mut self.fields, StaticTarget::Builder);
+        }
+        &mut self.fields
+    }
+
+    fn set<T: Clone + PartialEq + 'static>(
+        &mut self,
+        index: usize,
+        field: fn(&mut P) -> &mut super::Prop<T>,
+        value: Reactive<T>,
+    ) {
+        // Last setter wins, also when a binding replaces a static argument.
+        if let Some(i) = self.values.iter().position(|entry| entry.index == index) {
+            self.values.swap_remove(i);
+        }
+        match value {
+            Reactive::Static(value) => self.values.push(StaticProp {
+                index,
+                apply: Rc::new(move |props, target| {
+                    let slot = field(props);
+                    match target {
+                        StaticTarget::Instance => slot.initialize_value(value.clone()),
+                        StaticTarget::Builder => *slot = super::Prop::new(value.clone()),
+                    }
+                }),
+            }),
+            binding => *field(&mut self.fields) = super::Prop::from(binding),
+        }
+    }
+}
+
 /// A nested component of a view.
 pub(crate) struct ComponentEl {
     pub(crate) name: &'static str,
@@ -3373,11 +3446,32 @@ impl<C: Component> ComponentElement<C> {
     /// Its props, for the setters a `#[component]` makes on its element.
     #[doc(hidden)]
     pub fn __props_mut(&mut self) -> &mut C::Props {
+        self.builder_props().fields_mut()
+    }
+
+    /// Sets a generated held field on the element.
+    #[doc(hidden)]
+    pub fn __set_held<T: Clone + PartialEq + 'static>(
+        &mut self,
+        index: usize,
+        field: fn(&mut C::Props) -> &mut super::Prop<T>,
+        value: Reactive<T>,
+    ) {
+        self.builder_props().set(index, field, value);
+    }
+
+    /// Sets a plain field, leaving the other builder arguments deferred.
+    #[doc(hidden)]
+    pub fn __set_plain(&mut self, set: impl FnOnce(&mut C::Props)) {
+        set(&mut self.builder_props().fields);
+    }
+
+    fn builder_props(&mut self) -> &mut BuilderProps<C::Props> {
         match &mut self.node.kind {
             ElKind::Component(c) => c
                 .props
                 .as_any_mut()
-                .downcast_mut::<C::Props>()
+                .downcast_mut::<BuilderProps<C::Props>>()
                 .expect("a component element holds its component's props"),
             _ => unreachable!("a component element is a component's"),
         }
@@ -3389,7 +3483,7 @@ impl<C: Component> ComponentElement<C> {
             name: super::component::name_of::<C>(),
             make: super::component::make_instance::<C>,
             spec: ComponentSpec::of::<C>,
-            props: Box::new(props),
+            props: Box::new(BuilderProps::new(props)),
             on_event: Vec::new(),
             by_name: None,
             caller: super::Owner::current_or_detached(),
@@ -3422,7 +3516,7 @@ impl<C: Component> ComponentElement<C> {
             name: super::component::name_of::<C>(),
             make: super::component::missing_instance,
             spec: super::component::missing_spec,
-            props: Box::new(props),
+            props: Box::new(BuilderProps::new(props)),
             on_event: Vec::new(),
             by_name: Some(super::component::component_type_id::<C>),
             caller: super::Owner::current_or_detached(),

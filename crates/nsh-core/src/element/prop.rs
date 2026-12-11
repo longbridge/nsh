@@ -170,6 +170,17 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
         self.node.with_untracked::<T, R>("a prop", f)
     }
 
+    /// Installs a builder-owned static argument on the instance. A caller
+    /// may have supplied a prop handle in the original struct and then
+    /// overridden it with a setter; never write the new value into that handle.
+    pub(super) fn initialize_value(&mut self, value: T) {
+        if self.origin == Origin::Value {
+            self.__set(Reactive::Static(value));
+        } else {
+            *self = Self::new(value);
+        }
+    }
+
     /// The prop of an instance, made when its view is: a value it was given
     /// stays in the signal it was made with (the instance's props are made
     /// under an owner that lives as long as the instance); a parent's
@@ -237,7 +248,9 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
         if self == new {
             return false;
         }
-        *self = *new;
+        // A held handle in typed props belongs to the supplying component.
+        // Follow it like any other parent signal when making the child.
+        *self = Self::of(new.node, Origin::Bound);
         true
     }
 }

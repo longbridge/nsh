@@ -592,16 +592,16 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                         )
                     };
                     let assign = if is_held {
-                        quote!(#ui::Prop::from(#value))
+                        quote!(self.0.__set_held(#index, |p| &mut p.#ident, #ui::Reactive::Static(#value)))
                     } else {
-                        value
+                        quote!(self.0.__set_plain(|p| p.#ident = #value))
                     };
                     Some(quote! {
                         $($vis)* fn #ident(
                             mut self,
                             style: impl ::core::ops::FnOnce(#ui::StyleRefinement) -> #ui::StyleRefinement,
                         ) -> Self {
-                            self.0.__props_mut().#ident = #assign;
+                            #assign;
                             self
                         }
                     })
@@ -620,7 +620,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                                 mut self,
                                 value: impl #ui::IntoReactive<<$props as #ui::__private::PropField<#index>>::Value>,
                             ) -> Self {
-                                self.0.__props_mut().#ident = #ui::Prop::from(#ui::IntoReactive::into_reactive(value));
+                                self.0.__set_held(#index, |p| &mut p.#ident, #ui::IntoReactive::into_reactive(value));
                                 self
                             }
                         }
@@ -630,7 +630,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                                 mut self,
                                 value: impl #ui::IntoProp<<$props as #ui::__private::PropField<#index>>::Value, M>,
                             ) -> Self {
-                                self.0.__props_mut().#ident = #ui::Prop::from(#ui::IntoProp::into_prop(value));
+                                self.0.__set_held(#index, |p| &mut p.#ident, #ui::IntoProp::into_prop(value));
                                 self
                             }
                         }
@@ -650,7 +650,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                                 mut self,
                                 value: <$props as #ui::__private::PropField<#index>>::Value,
                             ) -> Self {
-                                self.0.__props_mut().#ident = value;
+                                self.0.__set_plain(|p| p.#ident = value);
                                 self
                             }
                         }
@@ -660,7 +660,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                                 mut self,
                                 value: impl ::core::convert::Into<<$props as #ui::__private::PropField<#index>>::Value>,
                             ) -> Self {
-                                self.0.__props_mut().#ident = ::core::convert::Into::into(value);
+                                self.0.__set_plain(|p| p.#ident = ::core::convert::Into::into(value));
                                 self
                             }
                         }
@@ -678,9 +678,9 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                         ::core::option::Option::Some(#ui::Renderer::new(render))
                     };
                     let assign = if is_held {
-                        quote!(#ui::Prop::from(#value))
+                        quote!(self.0.__set_held(#index, |p| &mut p.#ident, #ui::Reactive::Static(#value)))
                     } else {
-                        value
+                        quote!(self.0.__set_plain(|p| p.#ident = #value))
                     };
                     Some(quote! {
                         $($vis)* fn #ident<E: #ui::IntoElement>(
@@ -689,7 +689,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                                 &<<$props as #ui::__private::PropField<#index>>::Value as #ui::__private::RendererOf>::Item,
                             ) -> E + 'static,
                         ) -> Self {
-                            self.0.__props_mut().#ident = #assign;
+                            #assign;
                             self
                         }
                     })

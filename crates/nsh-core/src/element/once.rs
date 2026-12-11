@@ -215,13 +215,13 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
     }
 
     fn set_props(&mut self, props: &dyn Any) {
-        match props.downcast_ref::<C::Props>() {
+        match props.downcast_ref::<super::builder::BuilderProps<C::Props>>() {
             // Before the view: the props it starts with, values in its own
             // signals.
             Some(p) if self.state.owner.is_none() => {
                 let props = &mut self.props;
                 self.state.with_initial(&mut || {
-                    props.update_from(p);
+                    p.install(props);
                 });
             }
             // After: a new element is a new instance (the core never
