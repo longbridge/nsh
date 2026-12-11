@@ -44,9 +44,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel, NSResponder, NSTextView,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
+    NSPanel, NSResponder, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
@@ -214,6 +214,10 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
             | NSWindowCollectionBehavior::IgnoresCycle
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
+    // Match the root view's explicit appearance (`setColorScheme`, `nsh.json`),
+    // falling back to the owner window's when the surface follows the system,
+    // so an embedded `AppView`'s popups do not pick up its host app's appearance.
+    panel.setAppearance(panel_appearance(root, owner).as_deref());
     let host = PopupHost::new(mtm, surface.key(), root.id());
     panel.setContentView(Some(&host));
     let popup = Rc::new(Popup {
@@ -267,10 +271,36 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     crate::sight::moved();
 }
 
-/// Whether the focus is moving with an overlay's view into its panel: the
-/// view had it already, and reports no focus again.
+/// Whether AppKit is transferring an overlay's first responder into its
+/// panel. The logical keyboard focus stays on that view during the move.
 pub(crate) fn refocusing() -> bool {
     REFOCUSING.get()
+}
+
+/// The appearance a popup panel takes: its root view's explicit one when
+/// forced, else its owner window's.
+fn panel_appearance(root: &NshView, owner: &NSWindow) -> Option<Retained<NSAppearance>> {
+    root.ns().appearance().or_else(|| owner.appearance())
+}
+
+/// The app's appearance changed (`setColorScheme`, or the host window's
+/// effective appearance under `"system"`): open popups of `surface` follow,
+/// falling back to their owner window's appearance when cleared.
+pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance>) {
+    let key = surface.key();
+    OPEN.with_borrow(|open| {
+        for popup in open.iter().filter(|p| p.surface == key) {
+            let fallback;
+            let target = match appearance {
+                Some(appearance) => Some(appearance),
+                None => {
+                    fallback = popup.owner.appearance();
+                    fallback.as_deref()
+                }
+            };
+            popup.panel.setAppearance(target);
+        }
+    });
 }
 
 fn close(popup: &Rc<Popup>) {

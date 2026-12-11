@@ -10,6 +10,7 @@ use std::cell::RefCell;
 
 mod class;
 mod declarations;
+mod event;
 mod native_components;
 mod native_module;
 

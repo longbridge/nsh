@@ -276,6 +276,9 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
+        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+            crate::popup::set_appearance(surface, None);
+        }
         update(surface);
     }
 }
@@ -532,20 +535,23 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces and
+/// cached canvas shadows.
 fn trim_background_caches() {
     nsh_core::image::budget().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
 }
 
 /// Releases rebuildable caches under OS memory pressure
 /// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
-/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
-/// surfaces.
+/// (L4), encoded image bytes and cached failures (L3), idle text-raster
+/// surfaces and cached canvas shadows.
 fn trim_on_memory_pressure() {
     nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
 }
 
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
@@ -1105,15 +1111,17 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 }
 
 /// Gives AppKit the surface's appearance: its root view (the AppKit views
-/// it hosts, the dialogs, which take the root's), the app's own windows
-/// and, in the standalone runner, the application. The application's is
-/// what AppKit draws the UI it owns in (the dimming behind a sheet, a
-/// window it opens itself); an embedded `AppView` leaves its host app's
-/// alone. `System` clears them all: they follow the system's again.
+/// it hosts, the dialogs, which take the root's), the app's own windows,
+/// open popup panels and, in the standalone runner, the application. The
+/// application's is what AppKit draws the UI it owns in (the dimming behind
+/// a sheet, a window it opens itself); an embedded `AppView` leaves its host
+/// app's alone. `System` clears them all: they follow the host window's or
+/// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
     let appearance = ns_appearance(surface.appearance.get());
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
+    crate::popup::set_appearance(surface, appearance.as_deref());
     if surface.standalone.get() {
         NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
     }

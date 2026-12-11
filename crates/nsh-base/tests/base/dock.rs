@@ -779,6 +779,94 @@ fn a_drag_over_a_group_s_content_shows_the_indicator_and_no_line() {
 }
 
 #[test]
+fn escape_during_a_drag_cancels_it() {
+    let mut app = start(two_groups(), 1000.0);
+    app.drag_and_hold(
+        "id:tab-a",
+        point(px(680.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_until(
+        "the indicator over c",
+        std::time::Duration::from_secs(5),
+        shows_indicator,
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_until(
+        "the indicator gone",
+        std::time::Duration::from_secs(5),
+        |screen| !shows_indicator(screen),
+    )
+    .unwrap();
+    // The pointer lifts where it was: nothing moves.
+    app.drop_held().unwrap();
+    app.wait_for("Layout h([*a b]:400 [*c])").unwrap();
+    assert!(!shows_indicator(app.screen()));
+    // The next drag drops as usual.
+    app.drag(
+        "id:tab-a",
+        point(px(560.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+}
+
+/// Escape is the area's only while a tab is dragged: at compact width,
+/// before and after a drag, it dismisses the presented drawer.
+#[test]
+fn escape_without_a_drag_still_dismisses_a_compact_drawer() {
+    let mut app = start(with_files(), 400.0);
+    app.press("id:toggle-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Panel files", std::time::Duration::from_secs(5))
+        .unwrap();
+    // A drag of the strip, cancelled by Escape: the drawer stays shut.
+    app.drag_and_hold(
+        "id:tab-c",
+        point(px(-170.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.drop_held().unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Layout h([*a b]:400 [*c])")),
+        "the drag moved nothing"
+    );
+    assert!(!app.shows("Panel files"));
+    // After it, Escape dismisses the drawer again; during a drag of the
+    // drawer's own tab it cancels the drag first, and the drawer stays.
+    app.press("id:toggle-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+    app.drag_and_hold(
+        "id:tab-files",
+        point(px(0.0), px(300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.drop_held().unwrap();
+    assert!(app.shows("Panel files"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Layout h([*a b]:400 [*c]) left [*files]")),
+        "the drag moved nothing"
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Panel files", std::time::Duration::from_secs(5))
+        .unwrap();
+}
+
+#[test]
 fn at_compact_width_a_drag_along_the_strip_shows_the_insertion_line() {
     let mut app = start(two_groups(), 400.0);
     let a = frame_of(&app, "tab-a");

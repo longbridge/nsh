@@ -1693,13 +1693,13 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
         m.host = host;
     }
     nav.order.push(id);
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     // Animated in at the end of the batch, with the options it brings
     // (until then it does not show).
     if nav.modals[&id].config.animation != ModalAnimation::None {
         set_fade(view, 0.0);
     }
-    nav.presenting.push(id);
 }
 
 /// Where the keyboard focus may go (Tab): the newest modal, else the whole

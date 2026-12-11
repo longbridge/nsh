@@ -38300,6 +38300,22 @@ mod rust_windows {
             )
     }
 
+    /// A dialog whose first control sits in a disabled view, before an
+    /// enabled one.
+    #[component]
+    fn DisabledGroupFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(
+                    view()
+                        .disabled(true)
+                        .child(view().on_press(|| {}).child(text("off")))
+                        .child(input()),
+                )
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
     /// A dialog whose only control is after a hidden overlay of its own
     /// holding another.
     #[component]
@@ -38346,6 +38362,20 @@ mod rust_windows {
             let ok = text_parent(&batch, "ok").expect("the ok button");
             assert_eq!(focus_commands(&batch), [ok], "{os:?}");
         }
+    }
+
+    #[test]
+    fn a_dialog_passes_over_the_controls_of_a_disabled_view() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&Root::of::<DisabledGroupFocusDialog>());
+        let batch = c.commit().unwrap();
+        let ok = text_parent(&batch, "ok").expect("the ok button");
+        assert_eq!(focus_commands(&batch), [ok]);
     }
 
     #[test]
@@ -80451,4 +80481,192 @@ fn a_group_reader_with_a_long_list_leaves_its_group_after_a_row_is_released() {
     group_reader_leaves_after_a_row_is_released("flex flex-col group-hover:space-y-2");
     // What its children inherit changes.
     group_reader_leaves_after_a_row_is_released("text-black group-hover:text-red-500");
+}
+
+/// A scroll view 100 high (2) over `rows` texts long enough to wrap
+/// (10, 12, ...): far from the viewport they are estimated.
+fn long_document(rows: u32) -> Core<FakeEngine> {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for i in 0..rows {
+        let id = 10 + 2 * i;
+        ops.extend([
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: id + 1,
+                text: format!(
+                    "Row {i} {}",
+                    "Variable width body. ".repeat(1 + (i % 9) as usize)
+                ),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c
+}
+
+/// The offset the scrolls of `batch` leave scroll view 2 at, from `from`.
+fn scrolled_from(batch: &MountBatch, from: f32) -> f32 {
+    batch.items.iter().fold(from, |y, item| match item {
+        MountItem::ScrollBy { id: 2, dy, .. } => y + dy.0,
+        MountItem::Command {
+            id: 2,
+            command: Command::ScrollTo { y, .. },
+        } => y.0,
+        _ => y,
+    })
+}
+
+#[test]
+fn end_keeps_the_end_while_what_shows_there_is_measured() {
+    let mut c = long_document(400);
+    let batch = c.commit().unwrap();
+    let content = scroll_content_size(&batch, 2).unwrap().height.0;
+    // End: the platform lands where the estimate puts the end, and the
+    // texts there are made.
+    let end = content - 100.0;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(end)), 0);
+    let batch = c.commit().unwrap();
+    let last = 10 + 2 * 399;
+    assert!(created_in(&batch).contains(&last));
+    let content = scroll_content_size(&batch, 2).map_or(content, |s| s.height.0);
+    let at = scrolled_from(&batch, end);
+    assert!((at - (content - 100.0)).abs() < 0.5, "at {at} of {content}");
+    // What shows at the end grows (measured otherwise than estimated):
+    // the batch that lays it out scrolls to the new end with it.
+    c.apply(style_op(last, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    let grown = scroll_content_size(&batch, 2).unwrap().height.0;
+    assert!(grown > content);
+    let now = scrolled_from(&batch, at);
+    assert!((now - (grown - 100.0)).abs() < 0.5, "at {now} of {grown}");
+    // The user scrolling away releases the pin.
+    let issued = batch
+        .items
+        .iter()
+        .filter(|i| matches!(i, MountItem::ScrollBy { id: 2, .. }))
+        .count() as u32;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(now - 40.0)), issued + 9);
+    c.commit();
+    c.apply(style_op(last, &[("height", StyleValue::Number(500.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(scrolled_from(&batch, 0.0), 0.0, "no scroll once released");
+}
+
+#[test]
+fn a_small_step_to_the_end_does_not_pin() {
+    let mut c = long_document(400);
+    let batch = c.commit().unwrap();
+    let content = scroll_content_size(&batch, 2).unwrap().height.0;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(content - 140.0)), 0);
+    c.commit();
+    // A wheel step reaching the end is no jump: growth below is not
+    // followed.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(content - 100.0)), 0);
+    c.commit();
+    let last = 10 + 2 * 399;
+    c.apply(style_op(last, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(scrolled_from(&batch, 0.0), 0.0);
+}
+#[test]
+fn home_on_estimated_text_stays_at_the_start() {
+    let mut c = long_document(400);
+    let batch = c.commit().unwrap();
+    let estimated = scroll_content_size(&batch, 2).unwrap().height.0;
+    let end = estimated - 100.0;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(end)), 0);
+    let batch = c.commit().unwrap();
+    let at = scrolled_from(&batch, end);
+    let issued = batch
+        .items
+        .iter()
+        .filter(|i| matches!(i, MountItem::ScrollBy { id: 2, .. }))
+        .count() as u32;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(at)), issued);
+    // Home.
+    c.set_scroll_offset(2, point(Points::ZERO, Points::ZERO), issued);
+    let batch = c.commit().unwrap();
+    assert_eq!(scrolled_from(&batch, 0.0), 0.0);
+    assert!(created_in(&batch).contains(&10));
+}
+
+/// Scroll view 2 of [`long_document`] after End, pinned, with the last
+/// row's id.
+fn pinned_at_end() -> (Core<FakeEngine>, NodeId) {
+    let mut c = long_document(400);
+    let batch = c.commit().unwrap();
+    let content = scroll_content_size(&batch, 2).unwrap().height.0;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(content - 100.0)), 0);
+    c.commit();
+    (c, 10 + 2 * 399)
+}
+
+#[test]
+fn an_apps_scroll_to_releases_the_edge_pin() {
+    let (mut c, last) = pinned_at_end();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: Points::ZERO,
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    c.apply(style_op(last, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
+        "the app's scroll holds"
+    );
+}
+
+#[test]
+fn a_settled_edge_pin_does_not_follow_later_growth() {
+    let (mut c, last) = pinned_at_end();
+    // A later commit lays out and finds the end in place: settled (the
+    // first row, one line, keeps its height).
+    c.apply(style_op(10, &[("height", StyleValue::Number(16.0))]))
+        .unwrap();
+    c.commit();
+    c.apply(style_op(last, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
+        "growth after the pin settled is not followed"
+    );
 }

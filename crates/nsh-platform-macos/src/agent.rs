@@ -762,6 +762,7 @@ impl Native for MacNative {
             NSApplication::sharedApplication(MainThreadMarker::from(window))
                 .setAppearance(appearance.as_deref());
             crate::window::set_appearance(surface, appearance.as_deref());
+            crate::popup::set_appearance(surface, appearance.as_deref());
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
