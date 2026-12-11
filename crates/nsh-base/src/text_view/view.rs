@@ -1820,8 +1820,8 @@ impl Cx {
     }
 
     /// A table as one grid, so its columns line up across rows: each column
-    /// fits its content when there is room (the spare width shared out),
-    /// shrinks (its cells wrapping) down to a floor when the view is
+    /// takes a share of the width in proportion to its estimated content
+    /// ([`grid_tracks`]), shrinks (its cells wrapping) down to a floor when the view is
     /// narrower, and below the floors the grid keeps them and scrolls
     /// horizontally ([`column_floor`]).
     ///
@@ -2035,13 +2035,14 @@ impl Cx {
             }
             None
         };
-        let floors: Vec<f32> = (0..columns)
+        let (floors, widths): (Vec<f32>, Vec<f32>) = (0..columns)
             .map(|c| {
                 let cells = std::iter::once(&table.head).chain(&table.rows);
-                column_floor(cells.filter_map(|row| at(row, c).map(|i| &row[i])))
+                let cells = cells.filter_map(|row| at(row, c).map(|i| &row[i]));
+                (column_floor(cells.clone()), column_width(cells))
             })
-            .collect();
-        let tracks = grid_tracks(&floors);
+            .unzip();
+        let tracks = grid_tracks(&floors, &widths);
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
@@ -2103,6 +2104,9 @@ impl Cx {
         let floors = computed(move || {
             projection.with(|rows| rows.last().map(|r| r.floors.clone()).unwrap_or_default())
         });
+        let widths = computed(move || {
+            projection.with(|rows| rows.last().map(|r| r.widths.clone()).unwrap_or_default())
+        });
         let key = row.with_untracked(|r| r.index.to_string());
         let cx = self.clone();
         cx.line.set(TABLE_SIZE * TABLE_LINE);
@@ -2140,7 +2144,7 @@ impl Cx {
             },
         );
         self.grid_frame(
-            move || floors.with(|f| grid_tracks(f)),
+            move || floors.with(|f| widths.with(|w| grid_tracks(f, w))),
             move || Length::from(rems(floors.with(|f| f.iter().sum()))),
             None,
             vec![rows],
@@ -3204,10 +3208,18 @@ fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
     .then(|| (n, table.align.clone()))
 }
 
-fn grid_tracks(floors: &[f32]) -> SharedString {
+/// Each column at least its floor, and the spare width shared out in
+/// proportion to its estimated content width ([`column_width`]). The
+/// shares are flexible (`fr`), not `auto`: an `auto` maximum is the cells'
+/// measured max-content, so the cell being written (or a text measured
+/// again in a later layout round of the same commit) would move every
+/// column and re-place every cell of every row. These tracks change only
+/// when the estimates do.
+fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
     floors
         .iter()
-        .map(|f| format!("minmax({f:.2}rem, auto)"))
+        .zip(widths)
+        .map(|(f, w)| format!("minmax({f:.2}rem, {:.2}fr)", w.max(*f).max(1.0)))
         .collect::<Vec<_>>()
         .join(" ")
         .into()
@@ -3220,6 +3232,9 @@ struct GridRow {
     // Column floors through this row, so replacing even the widest last
     // cell restores the right minimum without measuring earlier cells.
     floors: Rc<[f32]>,
+    // Estimated content widths through this row ([`column_width`]), the
+    // columns' shares of the spare width.
+    widths: Rc<[f32]>,
 }
 
 #[derive(Default)]
@@ -3236,17 +3251,19 @@ impl GridRowCache {
             .count();
         self.0.truncate(same);
         for (index, cells) in rows.enumerate().skip(same) {
-            let mut floors = self
-                .0
-                .last()
-                .map_or_else(|| vec![0.0; columns], |r| r.floors.to_vec());
-            for (floor, cell) in floors.iter_mut().zip(cells) {
+            let (mut floors, mut widths) = self.0.last().map_or_else(
+                || (vec![0.0; columns], vec![0.0; columns]),
+                |r| (r.floors.to_vec(), r.widths.to_vec()),
+            );
+            for ((floor, width), cell) in floors.iter_mut().zip(&mut widths).zip(cells) {
                 *floor = floor.max(column_floor(std::iter::once(cell)));
+                *width = width.max(column_width(std::iter::once(cell)));
             }
             self.0.push(GridRow {
                 index,
                 cells: cells.clone().into(),
                 floors: floors.into(),
+                widths: widths.into(),
             });
         }
         self.0.clone()
@@ -3526,14 +3543,24 @@ fn column_floor<'a>(cells: impl Iterator<Item = &'a super::TableCell>) -> f32 {
     const MIN: f32 = 10.0;
     const MAX: f32 = 30.0;
     const PADDING: f32 = 2.0;
-    let content = cells
+    let content = column_content(cells);
+    (content + PADDING).min((content / 2.0).clamp(MIN, MAX))
+}
+
+/// A column's estimated width in ems when nothing wraps: its widest line
+/// and the cell padding.
+fn column_width<'a>(cells: impl Iterator<Item = &'a super::TableCell>) -> f32 {
+    column_content(cells) + 2.0
+}
+
+fn column_content<'a>(cells: impl Iterator<Item = &'a super::TableCell>) -> f32 {
+    cells
         .map(|cell| {
             let mut text = String::new();
             super::document::inline_text(&cell.content, &mut text);
             text.lines().map(text_width).fold(0.0, f32::max)
         })
-        .fold(0.0, f32::max);
-    (content + PADDING).min((content / 2.0).clamp(MIN, MAX))
+        .fold(0.0, f32::max)
 }
 
 /// The width of `line` in ems, estimated: wide (East Asian) characters
@@ -3730,10 +3757,20 @@ mod tests {
         let narrower = cache.update(&table, 1);
         assert!(Rc::ptr_eq(&initial[1].cells, &narrower[1].cells));
         assert_eq!(narrower[2].floors, initial[1].floors);
+        assert_eq!(narrower[2].widths, initial[1].widths);
         table.rows.clear();
         let truncated = cache.update(&table, 1);
         assert_eq!(truncated.len(), 1);
         assert!(Rc::ptr_eq(&initial[0].cells, &truncated[0].cells));
+    }
+
+    #[test]
+    fn table_tracks_share_the_spare_width_by_estimated_content() {
+        // Flexible shares, so measuring a cell again cannot move a column.
+        assert_eq!(
+            grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
+            "minmax(10.00rem, 24.00fr) minmax(4.00rem, 4.00fr)"
+        );
     }
 
     fn image(src: &str) -> Inline {
