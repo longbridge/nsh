@@ -572,10 +572,17 @@ impl PerfMonitor {
             .collect();
         let fps = match (shown.first(), shown.last()) {
             (Some(&first), Some(&last)) if shown.len() >= 2 && last > first => {
-                // The span to now when the frames stopped: an app that went
-                // idle reads as fewer frames, not as its last burst.
-                let span = now.duration_since(first).max(last.duration_since(first));
-                (shown.len() - 1) as f32 / span.as_secs_f32()
+                // `n` frames span `n - 1` intervals up to the last one. While
+                // frames keep coming, the part of an interval since the last
+                // frame is not counted: measured to now, a steady 120 Hz read
+                // 119 whenever the snapshot fell late in a refresh. Once the
+                // frames stopped (no frame for two refreshes), the span runs
+                // to now, so an app that went idle reads as fewer frames, not
+                // as its last burst.
+                let refresh = Duration::from_secs_f32(1.0 / inner.refresh.unwrap_or(60.0));
+                let since_last = now.saturating_duration_since(last);
+                let end = if since_last > refresh * 2 { now } else { last };
+                (shown.len() - 1) as f32 / end.duration_since(first).as_secs_f32()
             }
             _ => 0.0,
         };
@@ -892,6 +899,30 @@ mod tests {
         // 2ms frames could run at 500 per second, but not on a 120 Hz display.
         assert!((snapshot.max_fps - 120.0).abs() < 0.5);
         assert_eq!(snapshot.dropped, 0.0);
+    }
+
+    /// A steady 120 Hz reads 120 wherever in a refresh the snapshot falls,
+    /// and an app whose frames stopped reads fewer frames.
+    #[test]
+    fn a_steady_rate_reads_whole_wherever_it_is_sampled() {
+        let monitor = PerfMonitor::new();
+        let start = Instant::now();
+        let period = Duration::from_micros(8333);
+        let count = WARMUP + 240;
+        for i in 0..count {
+            monitor.record_work(ms(1), true);
+            monitor.vsync(start + period * i, period);
+        }
+        let last = start + period * (count - 1);
+        for late in [Duration::ZERO, period / 4, period / 2, period * 9 / 10] {
+            let fps = monitor.snapshot_at(last + late).fps;
+            assert!(
+                (fps - 120.0).abs() < 0.5,
+                "{fps} at {late:?} after the last frame"
+            );
+        }
+        let fps = monitor.snapshot_at(last + ms(500)).fps;
+        assert!(fps < 90.0, "{fps} half a second after the frames stopped");
     }
 
     #[test]
