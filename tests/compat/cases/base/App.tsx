@@ -34,6 +34,7 @@ import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
+import BaseNavTransition from "./base-nav-transition";
 import BaseNavHeaderItems from "./base-nav-header-items";
 import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
@@ -134,6 +135,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-host-props": BaseHostProps,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
+  "base-nav-transition": BaseNavTransition,
   "base-nav-header-items": BaseNavHeaderItems,
   "base-nav-stack": BaseNavStack,
   "base-nav-stack-change": BaseNavStackChange,

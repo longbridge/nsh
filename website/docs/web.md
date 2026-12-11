@@ -524,6 +524,7 @@ The page reports the rest of the environment, and keeps it current:
 | `fontScale()` | the root element's font size / 16 px (the browser's text size setting) |
 | `pixelRatio()` | `devicePixelRatio` (it changes with zoom and screens) |
 | `colorScheme()` | `prefers-color-scheme` |
+| `accentColor()` | the `AccentColor` system color in light and dark, `null` where the browser has none |
 | `safeArea()` | `env(safe-area-inset-*)` where it overlaps the container (`viewport-fit=cover` pages on phones) |
 | `keyboardFrame()` | how much of the container the on-screen keyboard covers (`visualViewport`) |
 
@@ -541,8 +542,8 @@ The page reports the rest of the environment, and keeps it current:
 
 ## Split bundles
 
-A TSX web app does not need to download all of its code before the first screen shows (a Rust app is one `nsh.wasm`,
-which the browser compiles while it downloads). `nsh package --target web` publishes TSX apps split, with each chunk as `<name>.<digest>.js` and the page mapping chunks to those files. To split a bundle yourself, `nsh build --split` puts the modules that `import()` loads into chunks of their own, next to `bundle.js`:
+A web app does not need to download all of its code before the first screen shows. A Rust app splits along its
+components ([Rust apps](#rust-apps)). `nsh package --target web` publishes TSX apps split, with each chunk as `<name>.<digest>.js` and the page mapping chunks to those files. To split a bundle yourself, `nsh build --split` puts the modules that `import()` loads into chunks of their own, next to `bundle.js`:
 
 ```sh
 nsh build --release --split -o site/app
@@ -566,6 +567,33 @@ The [gallery](/gallery) loads each demo this way: `lazy` (in `examples/gallery/u
 ```tsx
 const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 ```
+
+### Rust apps
+
+A Rust app (`nsh.json` `"root"`) loads a screen on demand by making its component by name: `ComponentElement::<C>::by_name(props)`
+in place of `c()`. On the web the component's code, and the code only it uses, is a module of its own that is
+downloaded the first time the component is made; until then it shows nothing, and it then appears with the props and
+handlers it was given. What it shares with the first screen stays in `nsh.wasm`. On the other platforms `by_name`
+makes the component as `c()` does.
+
+This works for the components of `nsh/base` (`RichEditor`, the pickers) and for those of the app's own UI set that
+its `#[native_module]` function registers in a statement of their own ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)).
+A component the app also makes by type stays in `nsh.wasm`. A screen of the app's own is usually the larger part, as
+it brings what it makes by type with it:
+
+```rust
+#[native_module("tasks/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+    registry.register::<TaskNotes>(); // a statement of its own
+}
+
+// On the task page: the notes, and the rich text editor they show, download
+// the first time a task opens.
+view().child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
+```
+
+`nsh package --target web -v` lists the parts it loads on demand and those it keeps in `nsh.wasm`.
 
 ## Search engines
 

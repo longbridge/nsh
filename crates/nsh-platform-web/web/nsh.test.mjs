@@ -8,9 +8,27 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
+
+test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
+  const appended = [];
+  const doc = {
+    documentElement: { append: node => appended.push(node) },
+    createElement: () => {
+      const node = { style: {}, remove: () => appended.splice(appended.indexOf(node), 1) };
+      return node;
+    },
+  };
+  const shades = { light: "rgb(0, 95, 184)", dark: "rgb(96, 205, 255)" };
+  const computed = node => ({ color: node.style.color === "AccentColor" ? shades[node.style.colorScheme] : "" });
+  assert.deepEqual(webAccent(doc, () => true, computed), { light: "#005FB8", dark: "#60CDFF" });
+  // The probe is gone again.
+  assert.equal(appended.length, 0);
+  assert.equal(webAccent(doc, () => false, computed), null);
+  assert.equal(webAccent(undefined, () => true, computed), null);
+});
 
 test("the network is the browser's link, none while it is offline", () => {
   const network = (onLine, connection) => webNetwork({ onLine, connection });
@@ -1903,6 +1921,27 @@ test("a WOFF decoder that does not load is answered, and the first frame shows w
   assert.equal(loaded, 1);
   assert.ok(!classes.has("nsh-hidden"));
   clearTimeout(player.fontTimer);
+});
+
+test("a part of a Rust app's own UI set made by name loads its side module, then the gate is announced", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  const loads = [];
+  player.loadSide = async (name) => loads.push(name);
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  await player.loadData("ui_set:app_ui__Editor");
+  assert.deepEqual(loads, [gate]);
+  assert.deepEqual(after, [gate]);
+  // A runtime published whole (development) runs the gate it exports.
+  const { player: whole } = fakePlayer();
+  let ran = 0;
+  whole.wasm[gate] = () => ran++;
+  const announced = [];
+  whole.call = (f) => f({ nsh_after_gate: (p, l) => announced.push(whole.str(p, l)) });
+  await whole.loadData("ui_set:app_ui__Editor");
+  assert.equal(ran, 1);
+  assert.deepEqual(announced, [gate]);
 });
 
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
@@ -7154,6 +7193,9 @@ test("a selectable view's selection carries the box around it", (t) => {
         }
         return false;
       },
+      // No scroll view in it: a press finds no cells to put in order.
+      querySelectorAll: () => [],
+      matches,
       _matches: matches,
     };
     return node;

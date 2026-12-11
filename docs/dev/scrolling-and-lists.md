@@ -96,17 +96,19 @@
   below the viewport moves nothing; Rust components: `ListLayout::follow_end`, on their own lists and the lists they place; with
   `animated` (`ListLayout::follow_end_animated`), a step of the end of a quarter viewport or more at once is left to an
   animated scroll to the end, pinned like `scrollToEnd({ animated: true })` so `follow_pin` retargets it as the content
-  goes on growing and the user's drag ends it; smaller steps, and every step while that scroll is in flight, are not
+  goes on growing and the user's drag ends it; smaller steps, a step of the list's own resize (`ListState::resized`: its cells' cross size or its viewport changed, rows reflowing), and every step while that scroll is in flight, are not
   `anchor_end`'s, `ListState::take_animated_end`), `alignment` (`bottom`, GPUI's `ListAlignment::Bottom`: rows in reading order, opens at the end with no scroll command to pin, follows it within `follow_end` or a point's rounding, `ListState::anchor_end`; it waits for an appended last row's measurement the window will reach, so one scroll lands on its real size; short content lies at the bottom, `ListState::leading`), `stickyHeaderIndices` (one column, not inverted) + `stickyHeaderOffset` (where they stick: the core subtracts a number from the sticky ranges, so platforms pin as they do without one; an animated node rides along in `StickyCell::offset`, `ListState::sticky_node`, and the platforms add its value as they pin), `header` /
   `footer` / `empty` / `separator` (a component, called once and untracked, or an element; a signal or memo, as `<If>` and `<Each>` are, is the slot's insert's to track: `slot` in `nsh-js` `list.rs`, `web/browser/list.js`), `contentStyle`
   (padding and gaps, numbers; `alignItems`: `stretch` (default), `flex-start`, `center` or `flex-end` on the cross axis) /
   `contentClass` (`p-*`, `gap-*`, `items-start` / `items-center` / `items-end` / `items-stretch`), `initialScrollAtEnd` (opens at the end before the first frame, keeps it while rows measure, and takes precedence over `initialScrollIndex`; short content stays at the top), `initialScrollIndex`, `onLoadMore` + `loadMoreThreshold`,
-  `onLoadMoreAtStart` + `loadMoreAtStartThreshold` (below), `onViewableItemsChange` +
+  `onLoadMoreAtStart` + `loadMoreAtStartThreshold` (below), `onPrefetch` (below), `onViewableItemsChange` +
   `viewabilityConfig` (`itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
   made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
-  are pinned natively on every scroll (`MountItem::StickyCells`: translate by `clamp(offset + value - start, 0, end - start)`, `value` the cell's animated offset or 0);
+  are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
+origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
+`value` the cell's animated offset or 0);
   cells with an animated offset are pinned again on the animation graph's frames too (the desktops' `Animator::sticky_views`,
   iOS's `apply_animations`, Android's output code 15, the web's `sticky-offset` output), so they follow a moving bar
   while the content stands still;
@@ -132,6 +134,14 @@
   a reply streaming into it, or one whole in view) keeps its top, as rows read from their top: the rows above it stay
   and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
   top) and one the top cuts through grow upwards, keeping the rows under them.
+- **Prefetch** (`ListState::prefetch`, raised by the core for lists that listen): after a window update, the
+  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (the sign of
+  `ListState::lead`; towards the end until the user scrolls back) less the rows the last lookahead held, as
+  `onPrefetch({ first, last })` item ranges, at most two (a lookahead grown on both sides). The list keeps only the
+  last lookahead and the count it was taken at: an idle list reports nothing, a row that leaves and comes back is
+  reported again, and a change of the items starts over. The event goes out with the commit's other events, after its
+  batch, so it never delays the frame that scrolled; the core knows nothing of images or text, the app warms them
+  (`Image.prefetch`).
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
   `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
   the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.

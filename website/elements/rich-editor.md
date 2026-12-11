@@ -61,6 +61,12 @@ observes the session's updated `composing` value and any committed text, so an a
 while composition is active and release it when it ends. Starting or canceling composition can keep the document
 and its revision unchanged; `onChange` reports document edits.
 
+When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
+`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
+being composed is dropped rather than typed into the new content later. Text the input method already committed is in
+the document as usual, and a change elsewhere in the document leaves the composition going.
+
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
 typing and an input method's commit, once per change. An app can use it to offer editing, as a
@@ -779,6 +785,11 @@ before the summary, opens or closes it. The fold is the view's, not an edit: it 
 step, does not mark the document changed, and a read-only editor folds too. What a closed block
 does not draw it does not take the caret into — a caret inside one goes to the end of its summary
 line, and a key that would step into it stops at the summary.
+
+A fold that holds nothing — an empty summary line and an empty body — is deleted by Backspace from
+anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
+content, so the whole block goes. A paragraph takes its place, joined into the textblock before
+when there is one, which takes the caret.
 
 ## Tables
 

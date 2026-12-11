@@ -2563,6 +2563,37 @@ fn the_apps_appearance_overrides_the_systems() {
     assert_eq!(background(&later), Some(nsh_core::Color(0xffff_ffff)));
 }
 
+const ACCENT: &str = r#"import { accentColor, mount, setColorScheme, Text } from "nsh";
+
+setTimeout(() => setColorScheme("light"), 20);
+
+mount(() => <Text>{`accent ${accentColor()}`}</Text>);
+"#;
+
+#[test]
+fn the_accent_color_is_the_shade_of_the_appearance_shown() {
+    let accent = Environment {
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_with(ACCENT, accent, None, Some(r#"{ "appearance": "dark" }"#));
+    // The app's dark appearance over the system's light, then light again.
+    let first = until(&rx, |b| shows(b, "accent #60CDFF"));
+    assert!(
+        first.iter().any(|b| shows(b, "accent #60CDFF")),
+        "{first:?}"
+    );
+    let later = until(&rx, |b| shows(b, "accent #005FB8"));
+    assert!(
+        later.iter().any(|b| shows(b, "accent #005FB8")),
+        "{later:?}"
+    );
+    // A system without one.
+    let (_engine, rx) = start_with(ACCENT, Environment::default(), None, None);
+    let none = until(&rx, |b| shows(b, "accent null"));
+    assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
+}
+
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
 mount(() => (
@@ -9993,8 +10024,27 @@ fn base_plot_sankey_moves_to_new_flows() {
             )
         })
     };
-    let (_engine, rx) = start(BASE_PLOT_SANKEY_UPDATE);
-    let mut all = until(&rx, |b| shows(b, "late"));
+    // On a manual clock: the first layouts are drawn before the app's 50 ms
+    // timer switches the flows, however slow the machine is.
+    let mut config = app_config(BASE_PLOT_SANKEY_UPDATE, Environment::default(), None, None);
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let advance = |ms: u64| {
+        let (done, moved) = crossbeam_channel::bounded(1);
+        engine
+            .control()
+            .advance_clock(Duration::from_millis(ms), move || {
+                let _ = done.send(());
+            });
+        moved.recv_timeout(Duration::from_secs(10)).unwrap();
+    };
+    advance(20);
+    let mut all = until(&rx, |_| false);
+    assert!(!all.iter().any(|b| shows(b, "late")), "not switched yet");
+    advance(40);
+    all.extend(until(&rx, |b| shows(b, "late")));
+    advance(300);
     all.extend(until(&rx, |_| false));
     assert!(all.iter().any(updates), "the flows move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();

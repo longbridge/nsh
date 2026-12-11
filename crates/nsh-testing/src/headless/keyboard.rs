@@ -164,8 +164,12 @@ impl Headless {
     /// finish before its release is reported. True ends a typed-ahead batch
     /// after that Back transition; the caller settles the remaining events.
     pub(super) fn send_key(&mut self, keys: &str) -> Result<bool, String> {
-        self.input_with(nsh_core::platform::InputModality::Keyboard);
         let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
+        // As the platforms do: a shortcut (held with Command, Control or
+        // Alt) is no keyboard input for `focus-visible:`.
+        if !stroke.modifiers.holds_shortcut() {
+            self.input_with(nsh_core::platform::InputModality::Keyboard);
+        }
         // A text input the newest modal over its window covers (the app
         // left the focus under a dialog where the platform does not move it
         // into the modal) edits nothing: the modal's window has the keys,
@@ -246,13 +250,20 @@ impl Headless {
         // Its `KeyDown` and `KeyUp` are both reported to whatever view is
         // focused when the source reports them; the simulator moves the
         // focus between them as a Tab or a dialog can.
+        // A focused input lets on only the keys it does not use (a
+        // function key, Tab on a single-line input): those reach the rules
+        // around it, as on the desktops and the web.
         let mut raw = false;
-        let captured = if self.screen.focused().is_none()
-            && self.delivers_raw_input()
-            && let Some(view) = self.screen.key_focus()
-            && self.screen.accepts_key_focus(view)
-        {
-            if self.screen.hosts_native(view) {
+        let field = input.filter(|&field| {
+            self.delivers_raw_input() && self.screen.input_passes_key(field, &stroke)
+        });
+        let captured = if let Some(view) = field.or_else(|| {
+            self.screen
+                .key_focus()
+                .filter(|_| self.screen.focused().is_none() && self.delivers_raw_input())
+                .filter(|&view| self.screen.accepts_key_focus(view))
+        }) {
+            if field.is_none() && self.screen.hosts_native(view) {
                 return Ok(false);
             }
             let mut event = view_key_event(&stroke);
@@ -405,12 +416,16 @@ impl Headless {
         // the view focused now (a default may have moved it) with the
         // capture rule mounted now. A native input or native content owns
         // the release it receives.
-        if raw
-            && self.screen.focused().is_none()
-            && let Some(view) = self.screen.key_focus()
-            && self.screen.accepts_key_focus(view)
-            && !self.screen.hosts_native(view)
-        {
+        let release = match self.screen.focused() {
+            Some(field) => self
+                .screen
+                .input_passes_key(field, &stroke)
+                .then_some(field),
+            None => self.screen.key_focus().filter(|&view| {
+                self.screen.accepts_key_focus(view) && !self.screen.hosts_native(view)
+            }),
+        };
+        if raw && let Some(view) = release {
             let mut up = view_key_event(&stroke);
             up.timestamp = self.event_time(self.clock.now());
             up.default_prevented = self.screen.captures_key(view, &stroke);

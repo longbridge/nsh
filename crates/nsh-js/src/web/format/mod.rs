@@ -59,6 +59,7 @@ mod list;
 mod locale;
 mod number;
 mod numbering;
+mod plural;
 mod relative;
 mod zone;
 
@@ -641,23 +642,23 @@ fn list_format(cx: Ctx, options: Raw) -> R<list::Format> {
     Ok(Format { kind, style })
 }
 
-/// The items of `list`: an array-like object whose items are strings
-/// (ECMA-402's `ToStringList`).
+/// The items of `list`: `undefined` (empty) or an iterable whose items are
+/// string primitives (ECMA-402's `StringListFromIterable`).
 fn list_items(cx: Ctx, list: Raw) -> R<Vec<String>> {
-    if !js::is_object(list) {
-        return Err(js::type_error(cx, "Argument must be an object"));
+    if js::is_undefined(list) {
+        return Ok(Vec::new());
     }
-    let length = js::to_number(cx, js::get(cx, list, "length")?.raw())?;
-    let length = length.max(0.0).min(2f64.powi(53)) as usize;
-    let mut items = Vec::with_capacity(length.min(256));
-    for i in 0..length {
-        let item = js::get(cx, list, &i.to_string())?;
+    let mut items = Vec::new();
+    // `for_each` resolves `Symbol.iterator` via prototype lookup (so string
+    // primitives iterate by code point) and runs `IteratorClose` on error.
+    js::for_each(cx, list, |item| {
         // SAFETY: an inline tag check.
         if !unsafe { qjs::JS_IsString(item.raw()) } {
             return Err(js::type_error(cx, "List items must be strings"));
         }
         items.push(js::to_string(cx, item.raw())?);
-    }
+        Ok(())
+    })?;
     Ok(items)
 }
 

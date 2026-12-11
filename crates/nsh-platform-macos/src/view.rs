@@ -1036,11 +1036,11 @@ define_class!(
         fn become_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
-            if accepted && let Some(surface) = self.keyboard_surface() {
+            if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID && !crate::popup::refocusing() {
+                if view.id() != ROOT_ID {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
                     // view, as a field does; one a click focuses is
@@ -1057,7 +1057,7 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if accepted && let Some(surface) = self.keyboard_surface() {
+            if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
                 // Not when leaving the tree: its focus went unannounced
                 // (`input::removed`).

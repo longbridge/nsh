@@ -818,8 +818,6 @@ struct Node {
     events: EventMask,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
-    /// `verticalAlign`: where it sits in its line as an attachment.
-    vertical_align: crate::style::VerticalAlign,
     /// Laid out right to left (the resolved `direction`).
     rtl: bool,
     /// `direction`: `None` inherits.
@@ -917,6 +915,9 @@ struct Node {
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
+    /// `verticalAlign`: where it sits in its line as an attachment, or
+    /// how far a span's baseline is shifted; most nodes keep the default.
+    vertical_align: crate::style::VerticalAlign,
     image: Option<Box<ImageState>>,
     /// Switches, sliders, activity indicators, web views and videos.
     control: Option<Box<NativeProps>>,
@@ -1037,6 +1038,7 @@ impl Default for Rare {
     fn default() -> Self {
         Self {
             inline_style: StylePatch::default(),
+            vertical_align: crate::style::VerticalAlign::Baseline,
             image: None,
             component: None,
             control: None,
@@ -1346,7 +1348,6 @@ impl Node {
             pointer_auto_inside: false,
             events: EventMask::default(),
             z_index: 0,
-            vertical_align: crate::style::VerticalAlign::Baseline,
             rtl: false,
             direction: None,
             has_logical: false,
@@ -1396,8 +1397,9 @@ struct TextContext<P> {
     spacers: Vec<u32>,
     /// `text.layout_hash()`, computed once per content.
     layout_hash: u64,
-    /// Platform typesetting state, created on first use.
-    prepared: Option<P>,
+    /// Platform typesetting state, created on first use or taken from an
+    /// equal text's ([`crate::text::SharedPrepared`]).
+    prepared: Option<Rc<P>>,
     /// Natural width of the widest UAX #14 unbreakable segment.
     min_content: Option<Points>,
     /// An input's [`FIELD_SAMPLE`] in its style: what its width comes from
@@ -1836,7 +1838,7 @@ pub struct Core<M: TextEngine> {
     /// Final layouts kept for Rust components' `on_text_layout` until
     /// their `TextLayout` events are dispatched ([`keep_geometry`]).
     geometries: rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
-    measure_cache: MeasureCache,
+    measure_cache: MeasureCache<M::Prepared>,
     /// Counts the commits of resizes ([`Core::mark_near_screen`]).
     resizing_commit: u32,
     /// The next layout follows a change of the viewport, or the text that
@@ -3616,6 +3618,7 @@ impl<M: TextEngine> Core<M> {
                             start: Points(r.start),
                             end: Points(r.end),
                             offset: r.offset,
+                            pinned: r.pinned,
                         })
                         .collect(),
                 });
@@ -3677,6 +3680,42 @@ impl<M: TextEngine> Core<M> {
     /// Applies one op from JS.
     pub fn apply(&mut self, op: Op) -> Result<(), ApplyError> {
         self.work.ops += 1;
+        if let Op::CreateTemplate { id, template } = op {
+            return self.create_template(id, &template);
+        }
+        self.apply_js(op)
+    }
+
+    /// Creates an instance of `template` rooted at `id`
+    /// ([`Op::CreateTemplate`]): applies the ops it stands for as JS's
+    /// own (a component may take them), each as if JS had sent it, so the
+    /// subtree is the one those ops make. Every op applies up to a fatal
+    /// failure, which is returned; else the first failure is.
+    fn create_template(
+        &mut self,
+        id: NodeId,
+        template: &crate::Template,
+    ) -> Result<(), ApplyError> {
+        let mut result: Result<(), ApplyError> = Ok(());
+        let fits = template.for_each_op(id, |op| {
+            // As with ops sent one by one, none applies past a fatal error.
+            if result.as_ref().is_err_and(ApplyError::is_fatal) {
+                return;
+            }
+            if let Err(e) = self.apply_js(op)
+                && (result.is_ok() || e.is_fatal())
+            {
+                result = Err(e);
+            }
+        });
+        if !fits {
+            return Err(ApplyError::IdOutOfRange(id));
+        }
+        result
+    }
+
+    /// Applies one op from JS (no template).
+    fn apply_js(&mut self, op: Op) -> Result<(), ApplyError> {
         if !self.detached_parents.is_empty()
             && !matches!(
                 op,
@@ -3816,6 +3855,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(())
             }
             Op::Create { id, tag } => self.create(id, tag),
+            Op::CreateTemplate { id, template } => self.create_template(id, &template),
             Op::CreateText { id, text } => {
                 let idx = id as usize;
                 if self.slots.contains(idx) || self.runs.contains_key(&id) {
@@ -4656,6 +4696,11 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
+        // The typesetting states equal texts shared in this commit's rounds
+        // go once it is laid out, as each block's own went in its round.
+        if self.measure_cache.resizing.is_none() {
+            self.measure_cache.shared.clear();
+        }
         self.pair_shared_elements();
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
@@ -4708,6 +4753,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
@@ -6303,7 +6349,10 @@ impl<M: TextEngine> Core<M> {
             // move by its steps).
             let children = node.children.clone();
             for c in children {
-                self.mark(c, dirty::VIEW | dirty::ANIMATION);
+                // Not one released, still listed after a deferred detach.
+                if self.nodes.contains(c as usize) {
+                    self.mark(c, dirty::VIEW | dirty::ANIMATION);
+                }
             }
         }
         let node = &mut self.nodes[key as usize];
@@ -6395,14 +6444,17 @@ impl<M: TextEngine> Core<M> {
         // nothing visual: the comparisons below are skipped.
         let view_same = view.same(&node.view_style);
         let new_view = view.get();
-        // `objectPosition` is the image's (`MountItem::Image`), not the view's.
-        let position_changed =
-            !view_same && node.view_style.object_position != new_view.object_position;
+        // `objectPosition` and `imageRendering` are the image's
+        // (`MountItem::Image`), not the view's.
+        let position_changed = !view_same
+            && (node.view_style.object_position != new_view.object_position
+                || node.view_style.image_rendering != new_view.image_rendering);
         let view_changed = !view_same
             && (!position_changed
                 || node.view_style
                     != ViewStyle {
                         object_position: node.view_style.object_position,
+                        image_rendering: node.view_style.image_rendering,
                         ..new_view.clone()
                     });
         // A span's background and visibility are part of its block's text.
@@ -6425,11 +6477,11 @@ impl<M: TextEngine> Core<M> {
         let animation_changed = node.rare().animated != animated;
         let paint_changed = !opt_rc_eq(node.rare().paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
-        // An attachment's place in its line is part of its block's text.
-        let align_changed =
-            node.vertical_align != vertical_align && node.inline && node.kind != Kind::Text;
+        // An attachment's place in its line is part of its block's text,
+        // and so is a span's baseline shift.
+        let align_changed = node.rare().vertical_align != vertical_align && node.inline;
         // ... and so is the content's of a render placed there.
-        let content_align_changed = node.vertical_align != vertical_align && !node.inline;
+        let content_align_changed = node.rare().vertical_align != vertical_align && !node.inline;
         let accent_changed = !view_same && node.view_style.accent_color != new_view.accent_color;
         // The color transition the texts inside ease their inherited color
         // with ([`Inherited::color_transition`]).
@@ -6443,7 +6495,7 @@ impl<M: TextEngine> Core<M> {
         }
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
-        node.vertical_align = vertical_align;
+        node.set_rare(vertical_align, |r| &mut r.vertical_align);
         if !view_same || animation_changed {
             self.sync_reclaim_self(key);
         }
@@ -6692,7 +6744,10 @@ impl<M: TextEngine> Core<M> {
     fn update_children_direction(&mut self, key: Key) {
         let children = self.nodes[key as usize].children.clone();
         for child in children {
-            self.update_direction(child);
+            // Not one released, still listed after a deferred detach.
+            if self.nodes.contains(child as usize) {
+                self.update_direction(child);
+            }
         }
     }
 
@@ -7939,6 +7994,7 @@ impl<M: TextEngine> Core<M> {
             Prop::Scroll(prop) => {
                 if let Some(scroll) = node.scroll.as_mut() {
                     let centered = centers_content(&scroll.behavior);
+                    let zoomed = scroll.behavior.zooms();
                     let b = &mut scroll.behavior;
                     match prop {
                         ScrollProp::Paging(on) => b.paging = on,
@@ -7996,6 +8052,9 @@ impl<M: TextEngine> Core<M> {
                                 },
                             ));
                         }
+                    }
+                    if scroll.behavior.zooms() != zoomed {
+                        self.scrollbars_pending.push(key);
                     }
                     // Its content extent is measured another way
                     // (`scroll_extent`): laid out again to report it.
@@ -8630,7 +8689,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(root) = node.root.as_mut() {
                     root.modal.animation = match a {
                         ScreenAnimation::Default => ModalAnimation::Slide,
-                        ScreenAnimation::Fade => ModalAnimation::Fade,
+                        ScreenAnimation::Fade | ScreenAnimation::Shared => ModalAnimation::Fade,
                         ScreenAnimation::None => ModalAnimation::None,
                     };
                     flags |= dirty::MODAL;
@@ -8663,7 +8722,14 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HeaderLeftItems(v) => c.left_items = v,
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
-                        ScreenProp::Animation(v) => c.animation = v,
+                        ScreenProp::Animation(v) => {
+                            c.animation = v;
+                            let heroes = &mut self.shared.heroes;
+                            heroes.retain(|&k| k != key);
+                            if v == ScreenAnimation::Shared {
+                                heroes.push(key);
+                            }
+                        }
                         ScreenProp::ZoomTransition(v) => {
                             let on = v.is_some();
                             root.zoom_transition = v;
@@ -9383,6 +9449,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty()
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
+            || !self.shared.heroes.is_empty()
         {
             self.shared_released(old_key);
         }
@@ -9512,6 +9579,11 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let child = self.key(child_id)?;
+        // A page pushed in this commit may grow its heroes out of the page
+        // below (`pair_heroes`); its `animation` may come after.
+        if self.nodes[child as usize].kind == Kind::Screen {
+            self.shared.pushed.push(child);
+        }
         let from = self.nodes[child as usize].parent;
         if from != NO_KEY {
             self.input_bar_moves(child);
@@ -10024,6 +10096,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether `c`, listed in `parent`'s children, is still its child. Until
+    /// [`Self::flush_detached_node`] compacts them, a deferred detach
+    /// ([`Self::unlink_inner`]) leaves the entries of children taken out,
+    /// or released (their keys freed), in the list: walks over the children
+    /// that can run before that flush (while Remove / Release / Create ops
+    /// are applied) skip them.
+    pub(super) fn own_child(&self, parent: Key, c: Key) -> bool {
+        self.nodes
+            .get(c as usize)
+            .is_some_and(|n| n.parent == parent)
+    }
+
     /// Compacts `parent`'s logical, ranked, and layout child vectors after
     /// deferred detaches in one linear pass.
     pub(super) fn flush_detached_node(&mut self, parent: Key) {
@@ -10185,6 +10269,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty()
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
+            || !self.shared.heroes.is_empty()
         {
             self.shared_released(key);
         }
@@ -10476,6 +10561,25 @@ impl<M: TextEngine> Core<M> {
         mounted
     }
 
+    /// A batch carries one keymap: each item holds the whole table, so
+    /// the last replaces the ones before it, and a platform rebuilds its
+    /// shortcuts once however many bindings changed in the commit.
+    fn drop_superseded_keymaps(&mut self) {
+        let Some(last) = self
+            .mount
+            .iter()
+            .rposition(|m| matches!(m, MountItem::Keymap(_)))
+        else {
+            return;
+        };
+        let mut at = 0;
+        self.mount.retain(|m| {
+            let i = at;
+            at += 1;
+            i == last || !matches!(m, MountItem::Keymap(_))
+        });
+    }
+
     /// The focus a pointer gave came or went: the keymap whose bindings
     /// ask for it is mounted again, so the platform matches the next keys
     /// with it. One item per move, only for an app that asks.
@@ -10615,21 +10719,22 @@ impl<M: TextEngine> Core<M> {
 
     /// The first view under modal `key` (depth first) the keyboard focus
     /// can go to: an enabled input, or an enabled view that takes presses
-    /// or is `focusable`. Not in a hidden subtree, another modal or an
-    /// overlay shown elsewhere (or not at all). An overlay shown in this
-    /// modal's own root view counts where the app put it, as in the Tab
-    /// order: a dialog may draw its panel in one.
+    /// or is `focusable`, with no disabled view around it. Not in a hidden
+    /// subtree, another modal or an overlay shown elsewhere (or not at
+    /// all). An overlay shown in this modal's own root view counts where
+    /// the app put it, as in the Tab order: a dialog may draw its panel in
+    /// one.
     /// `Err` when an input under it focuses itself (`autoFocus`).
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
         let host = self.nodes[key as usize].id;
         let mut found = None;
-        let mut stack: Vec<Key> = self.nodes[key as usize]
+        let mut stack: Vec<(Key, bool)> = self.nodes[key as usize]
             .children
             .iter()
             .rev()
-            .copied()
+            .map(|&c| (c, false))
             .collect();
-        while let Some(k) = stack.pop() {
+        while let Some((k, ancestor_disabled)) = stack.pop() {
             let node = &self.nodes[k as usize];
             let shown_elsewhere =
                 node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host != Some(host));
@@ -10639,7 +10744,7 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let disabled = ancestor_disabled || node.states & crate::tailwind::state::DISABLED != 0;
             let focusable = node.props.as_ref().and_then(|p| p.focusable);
             if let Some(input) = node.input.as_ref() {
                 if input.config.auto_focus {
@@ -10655,7 +10760,7 @@ impl<M: TextEngine> Core<M> {
             {
                 found = Some(node.id);
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children.iter().rev().map(|&c| (c, disabled)));
         }
         Ok(found)
     }
@@ -11719,6 +11824,7 @@ impl<M: TextEngine> Core<M> {
                         blur_radius: image.options.blur_radius,
                         fade_ms: image.options.fade_ms,
                         position: node.view_style.object_position,
+                        rendering: node.view_style.image_rendering,
                         current_color: image.svg_current_color.then(|| self.resolved_paint(key).1),
                     },
                 });
@@ -12303,7 +12409,12 @@ impl<M: TextEngine> Core<M> {
         stack.extend(
             children
                 .iter()
-                .filter(|&&c| self.nodes[c as usize].kind != Kind::RawText)
+                // Not one released, still listed after a deferred detach.
+                .filter(|&&c| {
+                    self.nodes
+                        .get(c as usize)
+                        .is_some_and(|n| n.kind != Kind::RawText)
+                })
                 .map(|&c| (c, passes.clone())),
         );
     }
@@ -12580,6 +12691,16 @@ impl<M: TextEngine> Core<M> {
                 Kind::Text => {
                     let start = out.len_utf16();
                     let mut inner = style.inherit(&child.text_style);
+                    // `verticalAlign` (`sub`, `super`, a length) moves
+                    // its baseline from its parent's, and the spans inside
+                    // it with it, as CSS shifts an inline box.
+                    if let Some(shift) = child
+                        .rare()
+                        .vertical_align
+                        .baseline_shift(style.font_size, inner.approx_line_height())
+                    {
+                        inner.baseline_shift += shift;
+                    }
                     if let Some(mut b) = span_background(&child.view_style, child.id) {
                         (b.top, b.bottom) = span_vertical_padding(child);
                         inner.background = Some(b);
@@ -12597,17 +12718,35 @@ impl<M: TextEngine> Core<M> {
                     let hovers = tracked & crate::tailwind::state::HOVERED != 0;
                     // Horizontal padding takes room in the line, as a CSS
                     // inline box's does: an empty attachment at each end in
-                    // the span's style, so its background spans it too.
+                    // the span's style, so its background spans it too,
+                    // glued to the span's characters by a word joiner on
+                    // its inner side, so a line breaks around the padded
+                    // span as around its characters, never between them and
+                    // their padding (`crate::text::PADDING_GLUE`). Both are
+                    // synthetic: offsets for the app skip them.
                     let (first, last) = span_padding(child, out.rtl);
-                    let pad = |out: &mut AttributedText, spacers: &mut Vec<u32>, w: f32| {
-                        if w > 0.0 {
+                    let pad =
+                        |out: &mut AttributedText, spacers: &mut Vec<u32>, w: f32, start: bool| {
+                            if w <= 0.0 {
+                                return;
+                            }
+                            let glue = |out: &mut AttributedText, spacers: &mut Vec<u32>| {
+                                spacers.push(out.len_utf16());
+                                let mut buf = [0; 4];
+                                out.push(crate::text::PADDING_GLUE.encode_utf8(&mut buf), inner);
+                            };
+                            if !start {
+                                glue(out, spacers);
+                            }
                             spacers.push(out.len_utf16());
                             out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
-                        }
-                    };
-                    pad(out, &mut parts.spacers, first);
+                            if start {
+                                glue(out, spacers);
+                            }
+                        };
+                    pad(out, &mut parts.spacers, first, true);
                     self.collect_text(c, inner, out, parts, in_press || press);
-                    pad(out, &mut parts.spacers, last);
+                    pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
                     // no presses (a `RichEditor`'s link mark: the editor's
@@ -12677,10 +12816,30 @@ impl<M: TextEngine> Core<M> {
                                 copy.clone(),
                             ));
                         }
+                        // A baseline shift (`sub`, `super`, a length) is
+                        // resolved here, where the font around it is known,
+                        // and added to the shift of the spans it is in.
+                        let align = self.attachment_align(c);
+                        let shift = align
+                            .baseline_shift(style.font_size, style.approx_line_height())
+                            .map(|own| own + style.baseline_shift)
+                            .unwrap_or(style.baseline_shift);
+                        let align = if is_baseline_shift(align) {
+                            crate::style::VerticalAlign::Baseline
+                        } else {
+                            align
+                        };
+                        parts.alignments.set_shift(out.len_utf16(), shift);
+                        // Engines shift it by its alignments' shift alone:
+                        // its placeholder's run is not shifted again.
+                        let style = ResolvedTextStyle {
+                            baseline_shift: Points::ZERO,
+                            ..style
+                        };
                         parts.alignments.push(
                             out,
                             crate::geometry::size_pt(size.width, size.height),
-                            self.attachment_align(c),
+                            align,
                             style,
                         );
                     }
@@ -12697,14 +12856,13 @@ impl<M: TextEngine> Core<M> {
     fn attachment_align(&self, key: Key) -> crate::style::VerticalAlign {
         use crate::style::VerticalAlign;
         let node = &self.nodes[key as usize];
-        if node.vertical_align != VerticalAlign::Baseline
-            || !self.components.renders.is_place(node.id)
-        {
-            return node.vertical_align;
+        let align = node.rare().vertical_align;
+        if align != VerticalAlign::Baseline || !self.components.renders.is_place(node.id) {
+            return align;
         }
         self.render_content(key)
             .map_or(VerticalAlign::Baseline, |content| {
-                self.nodes[content as usize].vertical_align
+                self.nodes[content as usize].rare().vertical_align
             })
     }
 
@@ -12751,7 +12909,10 @@ impl<M: TextEngine> Core<M> {
     fn attachment_baselines(&mut self, key: Key) -> Vec<(Key, Points)> {
         let mut keys = Vec::new();
         self.attachments_of(key, &mut keys);
-        keys.retain(|&a| self.attachment_align(a) == crate::style::VerticalAlign::Baseline);
+        keys.retain(|&a| {
+            let align = self.attachment_align(a);
+            align == crate::style::VerticalAlign::Baseline || is_baseline_shift(align)
+        });
         keys.into_iter()
             .filter_map(|a| Some((a, self.first_text_baseline(a, true)?)))
             .collect()
@@ -12786,7 +12947,7 @@ impl<M: TextEngine> Core<M> {
                 return None;
             };
             let had_prepared = cx.prepared.is_some();
-            let baseline = text_baseline(engine, cx, width.max(0.0));
+            let baseline = text_baseline(engine, &mut self.measure_cache, cx, width.max(0.0));
             if !had_prepared && cx.prepared.is_some() {
                 self.measure_cache.record_prepared(layout);
             }
@@ -12857,7 +13018,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
-        let space = attachment_space(block_layout.and_then(|l| self.text_cx(l).attachment_width));
+        let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -12879,7 +13040,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_root(layout, space);
+                self.layout_attachment(layout, width);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -12941,7 +13102,6 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
-        let space = attachment_space(Some(width));
         let mut resized = false;
         for &id in &attached {
             let Ok(a) = self.key(id) else { continue };
@@ -12949,7 +13109,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let before = self.rounded_layout(layout).size;
-            self.layout_root(layout, space);
+            self.layout_attachment(layout, Some(width));
             if self.rounded_layout(layout).size == before {
                 // The same size lays its content out as before.
                 continue;
@@ -12969,6 +13129,23 @@ impl<M: TextEngine> Core<M> {
             self.attachments_resized = true;
         }
         resized
+    }
+
+    /// Lays out attachment `layout` in its text's content width `width`
+    /// ([`attachment_space`]). One whose own width is auto shrinks to fit,
+    /// as an `inline-block` does: its max-content width when that fits in
+    /// `width`, else `width` (its content wraps). A layout root with an auto
+    /// width would otherwise fill all of `width`.
+    fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
+        if let Some(width) = width
+            && self.layout.style(layout).size.width.is_auto()
+        {
+            self.layout_root(layout, attachment_space(None));
+            if self.layout.unrounded_layout(layout).size.width <= width {
+                return;
+            }
+        }
+        self.layout_root(layout, attachment_space(width));
     }
 
     /// Text blocks whose attachments' content changed are built again.
@@ -13783,6 +13960,7 @@ impl<M: TextEngine> Core<M> {
             // of them when the list's cross size or columns changed.
             let list_state = self.nodes[key as usize].list.as_mut().expect("list");
             let resized = list_state.cells_cross != cross;
+            list_state.resized |= resized;
             list_state.cells_cross = cross;
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
             for &cell in &cells {
@@ -13805,8 +13983,140 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Prepares the texts under `roots` that are about to be measured for
+    /// the first time, together ([`TextEngine::prepare_batch`]): a page of
+    /// new texts is prepared on several threads where the engine can, not
+    /// one by one as the layout reaches each. Texts with a layout already
+    /// or far from the screen (estimated, `cull.rs`) are left to the
+    /// layout, which may not need to prepare them.
+    ///
+    /// A text takes the typesetting state an equal text of this commit
+    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
+    /// still to be prepared make one request, and share the state the
+    /// batch returns for it.
+    fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
+        let mut found = Vec::new();
+        for &root in roots {
+            self.layout.each_dirty_context(root, |node, cx| {
+                if let LeafContext::Text(t) = cx
+                    && t.prepared.is_none()
+                    && t.laid_out.is_none()
+                    && t.cache.is_none()
+                    && !t.deferred
+                    && !t.text.text.is_empty()
+                {
+                    found.push(node);
+                }
+            });
+        }
+        // Nested boundaries reach a text twice.
+        found.sort_unstable_by_key(|&node| u64::from(node));
+        found.dedup();
+        if found.len() < MIN_BATCH {
+            return;
+        }
+        let started = self.measure_cache.timing.then(crate::time::Instant::now);
+        let colors_from_text = self.text_engine.draws_colors_from_text();
+        // The distinct texts to prepare, and which of them each block takes.
+        let mut texts: Vec<(
+            u64,
+            Arc<AttributedText>,
+            crate::AttachmentAlignments,
+            crate::TextOptions,
+        )> = Vec::new();
+        let mut first: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
+        let mut takes: Vec<(LayoutId, usize)> = Vec::with_capacity(found.len());
+        for node in found {
+            let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(node) else {
+                continue;
+            };
+            if let Some(shared) = self.measure_cache.shared.get(
+                cx.layout_hash,
+                &cx.text,
+                &cx.alignments,
+                &cx.options,
+                colors_from_text,
+            ) {
+                cx.prepared = Some(shared);
+                self.measure_cache.record_prepared(node);
+                continue;
+            }
+            // Equal as `SharedPrepared` matches them: colors aside when the
+            // engine draws them from the text.
+            let same = first.get(&cx.layout_hash).filter(|&&i| {
+                let (_, text, alignments, options) = &texts[i];
+                *alignments == cx.alignments
+                    && *options == cx.options
+                    && (Arc::ptr_eq(text, &cx.text)
+                        || if colors_from_text {
+                            text.same_but_colors(&cx.text)
+                        } else {
+                            **text == *cx.text
+                        })
+            });
+            let i = match same {
+                Some(&i) => i,
+                None => {
+                    first.entry(cx.layout_hash).or_insert(texts.len());
+                    texts.push((
+                        cx.layout_hash,
+                        cx.text.clone(),
+                        cx.alignments.clone(),
+                        cx.options,
+                    ));
+                    texts.len() - 1
+                }
+            };
+            takes.push((node, i));
+        }
+        if texts.is_empty() {
+            return;
+        }
+        let requests: Vec<_> = texts
+            .iter()
+            .map(|(_, text, alignments, options)| crate::PrepareRequest {
+                text,
+                alignments,
+                options,
+            })
+            .collect();
+        let prepared = self.text_engine.prepare_batch(&requests);
+        debug_assert_eq!(
+            prepared.len(),
+            requests.len(),
+            "prepare_batch must return one prepared text per request"
+        );
+        drop(requests);
+        self.measure_cache.prepares += prepared.len() as u64;
+        let prepared: Vec<Rc<M::Prepared>> = prepared
+            .into_iter()
+            .zip(&texts)
+            .map(|(prepared, (key, text, alignments, options))| {
+                let prepared = Rc::new(prepared);
+                self.measure_cache
+                    .shared
+                    .insert(*key, text, alignments, options, &prepared);
+                prepared
+            })
+            .collect();
+        for (node, i) in takes {
+            if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                t.prepared = Some(prepared[i].clone());
+                self.measure_cache.record_prepared(node);
+            }
+        }
+        if let Some(started) = started {
+            self.measure_cache.typeset += started.elapsed();
+        }
+    }
+
     /// Lays out the tree under `root` within `available`.
     fn layout_root(&mut self, root: LayoutId, available: taffy::Size<AvailableSpace>) {
+        if self.text_engine.prepares_in_batches() {
+            self.prepare_new_texts(&[root]);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout
             .compute_layout_with_measure(root, available, measure);
@@ -13816,6 +14126,10 @@ impl<M: TextEngine> Core<M> {
     /// (`LayoutTree::relayout_boundaries`), returning those laid out on
     /// their own: their subtrees' frames are new.
     fn relayout_boundaries(&mut self) -> Vec<Key> {
+        if self.text_engine.prepares_in_batches() && !self.layout.dirty_boundaries().is_empty() {
+            let roots = self.layout.dirty_boundaries().to_vec();
+            self.prepare_new_texts(&roots);
+        }
         let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
         self.layout.relayout_boundaries(measure)
     }
@@ -13967,7 +14281,7 @@ impl<M: TextEngine> Core<M> {
                     // Lines broken narrower than the width they are typeset at
                     // in the box, where they go in it as the text is aligned.
                     let full = typeset(content.size.width);
-                    let width = pretty_width(engine, cx, full);
+                    let width = pretty_width(engine, cache, cx, full);
                     if width < full {
                         let spare = (content.size.width - width).max(Points::ZERO);
                         content.origin.x += match cx.text.align {
@@ -14075,11 +14389,9 @@ impl<M: TextEngine> Core<M> {
                     // a window's resize does to most text, typeset for nothing.
                     Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
                     _ => {
-                        let prepared = cx.prepared.get_or_insert_with(|| {
-                            engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
-                        });
+                        let prepared = prepared_of(engine, cache, cx);
                         let layout =
-                            engine.layout(prepared, Size::new(typeset(size.width), size.height));
+                            engine.layout(&prepared, Size::new(typeset(size.width), size.height));
                         (layout, true)
                     }
                 };
@@ -14121,8 +14433,8 @@ impl<M: TextEngine> Core<M> {
                     cx.prepared = None;
                 }
             }
-            if prepared.capacity() > MeasureCache::PREPARED_SCRATCH_CAP {
-                prepared.shrink_to(MeasureCache::PREPARED_SCRATCH_CAP);
+            if prepared.capacity() > MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP {
+                prepared.shrink_to(MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP);
             }
             self.measure_cache.prepared_layouts = prepared;
         }
@@ -14885,6 +15197,7 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
+        list.resized |= list.viewport > 0.0 && main != list.viewport;
         list.viewport = main;
         list.inset = inset;
         list.offset += anchor;
@@ -15068,6 +15381,21 @@ impl<M: TextEngine> Core<M> {
                     EventPayload::Map(vec![
                         ("first", PayloadValue::Number(first)),
                         ("last", PayloadValue::Number(last)),
+                    ]),
+                ));
+            }
+        }
+        // Raised only for lists that listen: the rows next in the
+        // direction of travel, off the frame that scrolled (JS hears it
+        // after this commit's batch).
+        if events.contains(EventKind::Prefetch) {
+            for (first, last) in list.prefetch().into_iter().flatten() {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Prefetch,
+                    EventPayload::Map(vec![
+                        ("first", PayloadValue::Number(f64::from(first))),
+                        ("last", PayloadValue::Number(f64::from(last))),
                     ]),
                 ));
             }
@@ -15830,7 +16158,7 @@ fn commit_text<M: TextEngine>(
 /// its `numberOfLines` already keeps fewer. At least one line shows (cut).
 fn lines_in_box<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
     height: Points,
@@ -15844,10 +16172,8 @@ fn lines_in_box<M: TextEngine>(
     if measured.height.0 <= height.0 + SLACK {
         return None;
     }
-    let prepared = cx
-        .prepared
-        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
-    let layout = engine.layout(prepared, Size::new(width, measured.height));
+    let prepared = prepared_of(engine, cache, cx);
+    let layout = engine.layout(&prepared, Size::new(width, measured.height));
     let lines = engine.lines(&layout);
     let (fit, total) = match lines.as_slice() {
         [] => return None,
@@ -15999,7 +16325,7 @@ fn estimate_text(
 /// for each row a scroll makes.
 fn line_height<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     text: &AttributedText,
 ) -> Option<Points> {
     let [span] = text.spans.as_slice() else {
@@ -16059,7 +16385,7 @@ fn text_metrics(text: &AttributedText) -> (f32, f32) {
 
 fn min_content_width<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
 ) -> Points {
     if let Some(width) = cx.min_content {
@@ -16135,9 +16461,9 @@ fn min_content_width<M: TextEngine>(
 
 /// The space an attachment of a text is laid out in, as CSS lays out an
 /// `inline-block` in its containing block: `width`, the text's content
-/// box's, which its percentages are of and which it shrinks to fit (its
-/// own content's width when narrower, its min-content width at least), and
-/// its content's height. Before the text has a width, its max-content.
+/// box's, which its percentages are of, and its content's height. Before
+/// the text has a width, its max-content. One with an auto width shrinks
+/// to fit in it ([`Core::layout_attachment`]).
 fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
     taffy::Size {
         width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
@@ -16150,7 +16476,7 @@ fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
 /// are made once.
 fn leaf_measure<'a, M: TextEngine>(
     engine: &'a M,
-    cache: &'a mut MeasureCache,
+    cache: &'a mut MeasureCache<M::Prepared>,
 ) -> impl FnMut(
     taffy::LayoutInput,
     LayoutId,
@@ -16181,7 +16507,7 @@ fn leaf_measure<'a, M: TextEngine>(
 /// bottom edges without it.
 fn measure_leaf<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     input: taffy::LayoutInput,
     mut cx: Option<&mut LeafContext<M::Prepared>>,
     style: &taffy::Style,
@@ -16203,7 +16529,7 @@ fn measure_leaf<M: TextEngine>(
             .border
             .resolve_or_zero(input.parent_size.width, resolve);
         let width = output.size.width - padding.left - padding.right - border.left - border.right;
-        if let Some(baseline) = text_baseline(engine, cx, width.max(0.0)) {
+        if let Some(baseline) = text_baseline(engine, cache, cx, width.max(0.0)) {
             output.baselines.first = Some(padding.top + border.top + baseline.0);
         }
     }
@@ -16215,6 +16541,7 @@ fn measure_leaf<M: TextEngine>(
 /// measured by an estimate (`cull.rs`), which is not typeset.
 fn text_baseline<M: TextEngine>(
     engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: f32,
 ) -> Option<Points> {
@@ -16227,10 +16554,8 @@ fn text_baseline<M: TextEngine>(
     {
         return baseline;
     }
-    let prepared = cx
-        .prepared
-        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
-    let baseline = engine.first_baseline(prepared, Points(width));
+    let prepared = prepared_of(engine, cache, cx);
+    let baseline = engine.first_baseline(&prepared, Points(width));
     cx.baseline = Some((width, baseline));
     baseline
 }
@@ -16238,7 +16563,7 @@ fn text_baseline<M: TextEngine>(
 /// A leaf's size ([`measure_leaf`]).
 fn measure_leaf_size<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     input: taffy::LayoutInput,
     cx: Option<&mut LeafContext<M::Prepared>>,
     style: &taffy::Style,
@@ -16363,7 +16688,7 @@ fn measure_leaf_size<M: TextEngine>(
 /// box's ([`measure_leaf_size`]).
 fn measure_content<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: Option<&mut LeafContext<M::Prepared>>,
     known: taffy::Size<Option<f32>>,
     available: taffy::Size<AvailableSpace>,
@@ -16426,9 +16751,40 @@ fn measure_content<M: TextEngine>(
     }
 }
 
+/// `cx`'s typesetting state: its own, an equal text's
+/// ([`crate::text::SharedPrepared`]), or prepared now and kept for the
+/// next equal text.
+fn prepared_of<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &mut TextContext<M::Prepared>,
+) -> Rc<M::Prepared> {
+    if let Some(prepared) = &cx.prepared {
+        return prepared.clone();
+    }
+    let key = cx.layout_hash;
+    let shared = cache.shared.get(
+        key,
+        &cx.text,
+        &cx.alignments,
+        &cx.options,
+        engine.draws_colors_from_text(),
+    );
+    let prepared = shared.unwrap_or_else(|| {
+        cache.prepares += 1;
+        let prepared = Rc::new(engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+        cache
+            .shared
+            .insert(key, &cx.text, &cx.alignments, &cx.options, &prepared);
+        prepared
+    });
+    cx.prepared = Some(prepared.clone());
+    prepared
+}
+
 fn measure_text<M: TextEngine>(
     engine: &M,
-    cache: &mut MeasureCache,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     max_width: Option<f32>,
 ) -> Size<Points> {
@@ -16483,9 +16839,8 @@ fn measure_text<M: TextEngine>(
                 );
             }
             let started = cache.timing.then(crate::time::Instant::now);
-            let prepared = cx
-                .prepared
-                .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+            let prepared = prepared_of(engine, cache, cx);
+            let prepared = &*prepared;
             // Round the width up to a device pixel so the text is never
             // laid out narrower than it measured (and wraps).
             let ratio = cache.pixel_ratio();
@@ -16552,6 +16907,7 @@ fn measure_text<M: TextEngine>(
 /// text that cannot do better keeps the box's width.
 fn pretty_width<M: TextEngine>(
     engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Points {
@@ -16560,7 +16916,7 @@ fn pretty_width<M: TextEngine>(
     {
         return p.gave;
     }
-    let out = narrower_lines(engine, cx, width).unwrap_or(width);
+    let out = narrower_lines(engine, cache, cx, width).unwrap_or(width);
     if let Some(p) = &mut cx.pretty {
         p.asked = width.0;
         p.gave = out;
@@ -16577,6 +16933,7 @@ const PRETTY_MARGIN: Points = Points(2.0);
 
 fn narrower_lines<M: TextEngine>(
     engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Option<Points> {
@@ -16593,11 +16950,12 @@ fn narrower_lines<M: TextEngine>(
         free.max_lines = 0;
         engine.prepare_with(&free, &cx.alignments, &cx.options)
     };
-    let local;
+    let (local, own);
     let prepared = match cx.pretty.as_deref_mut() {
-        _ if clamp == 0 => &*cx
-            .prepared
-            .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options)),
+        _ if clamp == 0 => {
+            own = prepared_of(engine, cache, cx);
+            &*own
+        }
         Some(p) => &*p.unclamped.get_or_insert_with(unclamped),
         None => {
             local = unclamped();
@@ -16889,6 +17247,21 @@ const DISABLED_OFF: [EventKind; 8] = [
 /// Whether `disabled` changes what a view with `events` mounts.
 fn disabling_changes(events: EventMask) -> bool {
     DISABLED_OFF.iter().any(|&e| events.contains(e))
+}
+
+/// Whether `align` moves the baseline an attachment stands on (`sub`,
+/// `super`, a length) rather than placing it by the font's edges: the
+/// core stands it on the baseline with that shift
+/// ([`crate::AttachmentAlignments::shift`]).
+fn is_baseline_shift(align: crate::style::VerticalAlign) -> bool {
+    use crate::style::VerticalAlign;
+    matches!(
+        align,
+        VerticalAlign::Sub
+            | VerticalAlign::Super
+            | VerticalAlign::Length(_)
+            | VerticalAlign::Percent(_)
+    )
 }
 
 /// A span's horizontal padding at its first and last character, in

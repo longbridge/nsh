@@ -19,7 +19,7 @@ mod motion;
 mod ops;
 mod reach;
 
-pub(crate) use self::reach::Reach;
+pub(crate) use self::{driver::first_frame_stall, reach::Reach};
 pub use self::{
     animator::{AnimValues, Animator},
     driver::{MAX_SAMPLES, sample_driver, sample_easing},

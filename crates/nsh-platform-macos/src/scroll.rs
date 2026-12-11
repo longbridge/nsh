@@ -65,8 +65,7 @@ use nsh_core::{
     geometry::point,
     scroll::{
         ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
-        reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
-        wheel_glide::Glide,
+        reveal_focus_delta, snap_duration, thumb_place, thumb_scroll, wheel_glide::Glide,
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
@@ -2366,7 +2365,7 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, offset, horizontal, layered) = {
+    let (cells, origin, horizontal, layered) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
@@ -2377,13 +2376,10 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         // AppKit walk the window's views at the next commit, several ms a
         // frame on a long page. Their frames follow with the bounds.
         let layered = s.live.commit_armed;
-        let lead = if s.horizontal {
-            s.behavior.content_inset.left.0
-        } else {
-            s.behavior.content_inset.top.0
-        };
+        let inset = s.behavior.content_inset;
+        let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
-        (Rc::clone(&s.sticky), main(s) - lead, s.horizontal, layered)
+        (Rc::clone(&s.sticky), origin, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
@@ -2391,8 +2387,8 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     let mut shifted = Vec::new();
     for c in cells.iter() {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
-        let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
-        let shift = if horizontal { (t, 0.0) } else { (0.0, t) };
+        let shift2 = c.shift(origin, horizontal, Points(extra));
+        let shift = (shift2.x.0, shift2.y.0);
         with_cell(surface, view, c.cell, |cell| {
             let changed = {
                 let mut cs = cell.state_mut();
@@ -2501,7 +2497,7 @@ pub(crate) fn front_sticky(view: &NshView) {
 
 /// `ScrollConfig`.
 pub(crate) fn config(
-    _surface: &Rc<Surface>,
+    surface: &Rc<Surface>,
     view: &NshView,
     horizontal: bool,
     indicator: bool,
@@ -2532,7 +2528,8 @@ pub(crate) fn config(
             child.place();
         }
     }
-    apply_offset(_surface, view);
+    apply_offset(surface, view);
+    pin_sticky(surface, view);
     update_overlays(view);
 }
 
@@ -2746,6 +2743,7 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
     }
     if inset {
         apply_offset(surface, view);
+        pin_sticky(surface, view);
     }
     if inset || refresh {
         update_overlays(view);
@@ -2845,7 +2843,13 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let moved = current(view) != target;
         moved_to(surface, view, target);
+        if moved {
+            emit(surface, view, EventKind::ScrollEnd);
+        }
     }
     report(surface, view);
 }

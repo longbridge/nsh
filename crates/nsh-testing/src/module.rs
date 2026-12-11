@@ -265,6 +265,13 @@ impl Testing {
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(scale) = options.font_scale
+            && !(scale.is_finite() && scale > 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): fontScale must be a positive number, got {scale}"
+            )));
+        }
         let (network, mut server) = network_setup(options.network);
         let host_handlers = options
             .host
@@ -286,6 +293,7 @@ impl Testing {
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
+            font_scale: options.font_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -436,6 +444,10 @@ pub struct OpenOptions {
     pub locale_settings: Option<LocaleSettingsOptions>,
     /// The user asked for less motion (false).
     pub reduced_motion: Option<bool>,
+    /// The user's text size relative to the default (`fontScale()`, 1):
+    /// on a desktop the system's text size setting no longer changes the
+    /// test's layout or screenshots.
+    pub font_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -1425,7 +1437,8 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`. The values are those the app set last: while an animation
+/// `#rrggbbaa`; the corner radii and borders are listed only when the view
+/// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1438,6 +1451,18 @@ pub struct ViewStyle {
     pub opacity: f64,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f64,
+    /// The radius of each corner in points: top left, top right, bottom
+    /// right, bottom left. Absent when every corner is square.
+    #[prop(skip_none)]
+    pub corner_radii: Option<Vec<f64>>,
+    /// The width of each border in points: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_widths: Option<Vec<f64>>,
+    /// The color of each border, `#rrggbbaa`: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_colors: Option<Vec<String>>,
 }
 
 impl From<crate::screen::ViewStyle> for ViewStyle {
@@ -1446,8 +1471,20 @@ impl From<crate::screen::ViewStyle> for ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
+            corner_radii: points(style.corner_radii),
+            border_widths: points(style.border_widths),
+            border_colors: points(style.border_widths)
+                .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
         }
     }
+}
+
+/// `values` in points, `None` when all are zero.
+fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .any(|v| v.0 > 0.0)
+        .then(|| values.iter().map(|v| f64::from(v.0)).collect())
 }
 
 /// Where layout placed a view (`app.layout`), in the root's points.
@@ -1568,10 +1605,12 @@ impl WaitOptions {
 /// How long a wait lasts when a test gives `ms` milliseconds: a negative
 /// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
 /// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
 fn wait_time(ms: f64) -> Result<Duration, JsError> {
     Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
         .ok()
-        .filter(|time| *time <= LONGEST_WAIT)
+        .filter(|time| !ms.is_nan() && *time <= LONGEST_WAIT)
         .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
@@ -1802,6 +1841,7 @@ pub(crate) struct Launch {
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
+    pub(crate) font_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.

@@ -455,6 +455,7 @@ export async function createHost(player) {
 | `fontScale()` | 根元素字号 / 16 px（浏览器的文字大小设置） |
 | `pixelRatio()` | `devicePixelRatio`（随缩放和屏幕变化） |
 | `colorScheme()` | `prefers-color-scheme` |
+| `accentColor()` | 浅色和深色下的 `AccentColor` 系统颜色，浏览器没有时为 `null` |
 | `safeArea()` | 与容器重叠部分的 `env(safe-area-inset-*)`（手机上 `viewport-fit=cover` 的页面） |
 | `keyboardFrame()` | 屏幕键盘遮住容器的高度（`visualViewport`） |
 
@@ -472,7 +473,7 @@ export async function createHost(player) {
 
 ## 拆分 bundle
 
-TSX Web 应用不必在第一个界面出现之前下载全部代码（Rust 应用是一个 `nsh.wasm`，浏览器边下载边编译）。`nsh package --target web` 以拆分方式发布 TSX 应用：每个 chunk 写成 `<name>.<digest>.js`，由页面把 chunk 映射到这些文件。要自己拆分 bundle，可以用 `nsh build --split`，它把 `import()` 加载的模块放进各自的 chunk，放在 `bundle.js` 旁边：
+Web 应用不必在第一个界面出现之前下载全部代码。Rust 应用按组件拆分（[Rust 应用](#rust-应用)）。`nsh package --target web` 以拆分方式发布 TSX 应用：每个 chunk 写成 `<name>.<digest>.js`，由页面把 chunk 映射到这些文件。要自己拆分 bundle，可以用 `nsh build --split`，它把 `import()` 加载的模块放进各自的 chunk，放在 `bundle.js` 旁边：
 
 ```sh
 nsh build --release --split -o site/app
@@ -496,6 +497,29 @@ await player.runModule(entry, {
 ```tsx
 const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 ```
+
+### Rust 应用
+
+Rust 应用（`nsh.json` 的 `"root"`）按名字创建组件来按需加载一个界面：用 `ComponentElement::<C>::by_name(props)` 代替 `c()`。
+在 Web 上，这个组件的代码以及只有它用到的代码是单独的模块，在第一次创建这个组件时才下载；在此之前它不显示任何内容，下载后带着传给它的
+props 和事件处理函数出现。它和第一个界面共用的代码留在 `nsh.wasm` 里。在其他平台上，`by_name` 和 `c()` 一样创建组件。
+
+这适用于 `nsh/base` 的组件（`RichEditor`、各种选择器），也适用于应用自己的 UI 集合里、由 `#[native_module]` 函数用单独语句注册的组件
+（[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）。应用同时按类型创建的组件留在 `nsh.wasm` 里。应用自己的界面通常是更大的一块，
+因为它按类型创建的组件会随它一起下载：
+
+```rust
+#[native_module("tasks/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+    registry.register::<TaskNotes>(); // 单独一条语句
+}
+
+// 任务页面上：备注以及其中的富文本编辑器，在第一次打开任务时才下载。
+view().child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
+```
+
+`nsh package --target web -v` 会列出按需加载的部分，以及留在 `nsh.wasm` 里的部分。
 
 ## 搜索引擎
 

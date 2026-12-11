@@ -91,3 +91,7 @@ skrifa.workspace = true
 crossbeam-channel.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# A GPU view's renderer (`src/gpu_view.rs`'s tests).
+nsh-gpu.workspace = true

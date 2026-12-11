@@ -615,7 +615,10 @@ impl<M: TextEngine> Core<M> {
     /// The platform reports what the user gave the surface input with
     /// last ([`InputModality`]), before the focus moves it causes: a key
     /// typed while the focus does not show makes it show, as browsers
-    /// do. A pointer leaves a focus that shows as it is: only a move of
+    /// do. A shortcut (a key held with Command, Control or Alt,
+    /// [`crate::keymap::Modifiers::holds_shortcut`]) is no input here:
+    /// platforms do not report it, so the focus a shortcut moves shows by
+    /// the input before it. A pointer leaves a focus that shows as it is: only a move of
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
@@ -648,7 +651,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether the focus moving now is the keyboard's, by the surface's
     /// last input: unless that was a pointer, so the keyboard's moves
-    /// count (Tab, a group's arrows, a shortcut) and so does a move the
+    /// count (Tab, a group's arrows) and so does a move the
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
@@ -1489,21 +1492,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// How long the transitions of view `id` run, its delay included, with
-    /// its styles now (a component waiting for its exit,
-    /// [`crate::element::ElementRef::transition_time`]); zero for a view
-    /// with none, or gone.
+    /// How long the transitions and finite keyframe animation of view `id` run,
+    /// delays included, with its styles now (a component waiting for its exit,
+    /// [`crate::element::ElementRef::transition_time`]); zero for a view with
+    /// neither, or gone.
     pub(super) fn transition_time(&self, id: NodeId) -> std::time::Duration {
         let Ok(key) = self.key(id) else {
             return std::time::Duration::ZERO;
         };
-        self.nodes[key as usize]
-            .view_style
-            .transition
-            .filter(|t| t.properties.0 != 0)
-            .map_or(std::time::Duration::ZERO, |t| {
-                std::time::Duration::from_secs_f32((t.run_ms() + t.delay.max(0.0)) / 1000.0)
-            })
+        crate::transition::settle_time(&self.nodes[key as usize].view_style)
     }
 
     /// Replaces the theme: every class is resolved again.
@@ -2781,7 +2778,12 @@ impl<M: TextEngine> Core<M> {
             {
                 self.ch_styled.push((k, node.id));
             }
-            stack.extend_from_slice(&node.children);
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
         }
     }
 
@@ -3200,6 +3202,9 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            // Its children as they are: not those a deferred detach still
+            // lists (released ones among them).
+            self.flush_detached_node(key);
             if self.nodes[key as usize].positional.has(Positional::QUEUED) {
                 self.nodes[key as usize]
                     .positional
