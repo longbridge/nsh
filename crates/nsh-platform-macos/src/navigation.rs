@@ -1809,10 +1809,11 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     }
     view.insert_before(&host, None);
     nav.order.push(id);
+    // Window.open can still claim this root. Set its frame now and let
+    // the batch finish before reporting the host's size.
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     nav.raise_modals(surface);
-    // Animated in at the end of the batch, with the options it brings.
-    nav.presenting.push(id);
 }
 
 /// Modal `id` is shown in a window of its own (`Window.open`) instead:
