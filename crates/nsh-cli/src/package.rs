@@ -208,7 +208,7 @@ pub(crate) struct AppConfig {
     pub(crate) version: Option<String>,
     /// Build number.
     pub(crate) build: Option<u32>,
-    /// App icon: a square PNG, ideally 1024×1024, relative to `nsh.json`;
+    /// App icon: a square PNG (ideally 1024×1024) or SVG, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
@@ -983,7 +983,7 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) development: bool,
 }
 
-/// `nsh.json` `"icon"`: one PNG for every target, or one per platform
+/// `nsh.json` `"icon"`: one PNG or SVG for every target, or one per platform
 /// (`{ "macos": "icon-mac.png", "windows": "icon-win.png" }`) since their
 /// conventions differ (macOS draws its artwork inset on a transparent
 /// canvas, Windows edge to edge). A platform left out gets no icon.
@@ -1002,7 +1002,7 @@ pub(crate) enum AppIcon {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "serde_json::Value")]
 pub(crate) enum PlatformIcon {
-    /// A PNG.
+    /// A PNG or SVG.
     Image(PathBuf),
     /// Android: the layers of an adaptive icon (`{ "foreground": ..,
     /// "background": .., "monochrome": .. }`).
@@ -1028,7 +1028,7 @@ impl From<serde_json::Value> for PlatformIcon {
                 }
             }
             _ => PlatformIcon::Invalid(
-                "expected the path of a PNG, or (Android) an adaptive icon's layers".into(),
+                "expected the path of a PNG or SVG, or (Android) an adaptive icon's layers".into(),
             ),
         }
     }
@@ -1062,7 +1062,7 @@ impl AppIcon {
 
 impl AppConfig {
     /// The app's icon for `target` (`nsh.json` `"icon"`, or `--icon`): a
-    /// PNG. Android's may be adaptive instead ([`AppConfig::android_icon`]).
+    /// PNG or SVG. Android's may be adaptive instead ([`AppConfig::android_icon`]).
     pub(crate) fn icon(&self, target: PackageTarget) -> Option<&Path> {
         match self.icon.as_ref()?.of(target)? {
             android::Icon::Image(icon) => Some(icon),
@@ -1070,7 +1070,7 @@ impl AppConfig {
         }
     }
 
-    /// The app's Android launcher icon: a PNG or an adaptive icon.
+    /// The app's Android launcher icon: a PNG, SVG or adaptive icon.
     pub(crate) fn android_icon(&self) -> Option<android::Icon<'_>> {
         self.icon.as_ref()?.of(PackageTarget::Android)
     }
@@ -1241,7 +1241,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
                         }
                         PlatformIcon::Adaptive(_) => {
                             ignored.push(format!(
-                                "icon.{platform}: an adaptive icon is Android's only; give the path of a PNG"
+                                "icon.{platform}: an adaptive icon is Android's only; give the path of a PNG or SVG"
                             ));
                             return None;
                         }
@@ -1577,6 +1577,71 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
     }
 }
 
+struct PackageIconPng(PathBuf);
+
+impl Drop for PackageIconPng {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+// Draw on the square canvas the packagers expect, without stretching the
+// artwork. The renderer returns premultiplied RGBA, but PNG stores straight
+// alpha; don't darken translucent edges when the platform reads it back.
+fn render_package_svg(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
+    const SIDE: u32 = 1024;
+    let mut raster = nsh_core::svg::rasterize(bytes, SIDE)?;
+    for pixel in raster.pixels.chunks_exact_mut(4) {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    let pixels = image::RgbaImage::from_raw(raster.width, raster.height, raster.pixels)
+        .context("read rasterized app icon pixels")?;
+    if raster.width == SIDE && raster.height == SIDE {
+        return Ok(pixels);
+    }
+    let mut canvas = image::RgbaImage::new(SIDE, SIDE);
+    image::imageops::replace(
+        &mut canvas,
+        &pixels,
+        i64::from((SIDE - raster.width) / 2),
+        i64::from((SIDE - raster.height) / 2),
+    );
+    Ok(canvas)
+}
+
+/// Normalizes only the selected target's regular SVG icon. Existing PNGs
+/// and Android adaptive layers still go to their original packagers.
+fn prepare_package_icon(
+    config: &mut AppConfig,
+    target: PackageTarget,
+    dir: &Path,
+) -> anyhow::Result<Option<PackageIconPng>> {
+    let Some(source) = config.icon(target).filter(|path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+    }) else {
+        return Ok(None);
+    };
+    let image = render_package_svg(
+        &fs::read(source).with_context(|| format!("read {}", source.display()))?,
+    )
+    .with_context(|| format!("rasterize app icon {}", source.display()))?;
+
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("package-icon-{}.png", std::process::id()));
+    let mut file =
+        fs::File::create_new(&path).with_context(|| format!("create {}", path.display()))?;
+    let cleanup = PackageIconPng(path);
+    image.write_to(&mut file, image::ImageFormat::Png)?;
+    config.icon = Some(AppIcon::All(cleanup.0.clone()));
+    Ok(Some(cleanup))
+}
+
 pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
@@ -1702,6 +1767,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
     }
+    let _icon_png = prepare_package_icon(
+        &mut options.config,
+        options.target,
+        &config_dir(&entry).join(".nsh"),
+    )?;
     let config = &options.config;
     let (name, id) = release_name_and_id(&entry, config)?;
     let links = config.app_links();
@@ -5384,6 +5454,51 @@ mod tests {
         // iOS has no counterpart.
         let ios = info_plist("A", "com.a", "a", &config, "iphoneos").unwrap();
         assert!(!ios.contains_key("LSUIElement"));
+    }
+
+    #[test]
+    fn package_svg_icon_is_centered_and_written_as_straight_alpha_png() {
+        let dir = std::env::temp_dir().join(format!("nsh-svg-package-icon-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let source = dir.join("logo.SVG");
+        fs::write(&entry, "").unwrap();
+        fs::write(
+            &source,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+                <rect width="40" height="20" fill="red" opacity="0.5"/>
+            </svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "icon": { "web": "logo.SVG", "windows": "missing.svg", "linux": "icon.png" } }"#,
+        )
+        .unwrap();
+        let mut config = read_config(&entry).unwrap();
+        let scratch = dir.join(".nsh");
+        // Other targets' icons are neither decoded nor rewritten.
+        assert!(
+            prepare_package_icon(&mut config, PackageTarget::Linux, &scratch)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            config.icon(PackageTarget::Linux),
+            Some(dir.join("icon.png").as_path())
+        );
+        let generated = prepare_package_icon(&mut config, PackageTarget::Web, &scratch)
+            .unwrap()
+            .unwrap();
+        let png = config.icon(PackageTarget::Web).unwrap().to_owned();
+        let image = image::open(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (1024, 1024));
+        assert_eq!(image.get_pixel(512, 128).0, [0, 0, 0, 0]);
+        assert_eq!(image.get_pixel(512, 512).0, [255, 0, 0, 128]);
+        drop(generated);
+        assert!(!png.exists());
+        assert!(source.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
