@@ -240,7 +240,8 @@ pub use crate::{
         SliderValue, slider,
     },
     split_view::{
-        ColumnVisibility, SplitView, SplitViewElement, SplitViewEvent, SplitViewProps, split_view,
+        ColumnVisibility, SplitColumnWidth, SplitView, SplitViewElement, SplitViewEvent,
+        SplitViewProps, split_view,
     },
     switch::{Switch, SwitchElement, SwitchEvent, SwitchProps, switch},
     table::{
