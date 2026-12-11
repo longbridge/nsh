@@ -96,8 +96,9 @@
 //! down, TalkBack's volume keys), which move it 10 points as a whole drag
 //! would (reported with `onResize`; nothing while `disabled`), and its
 //! value is the size of the panel before it in that panel's range
-//! (`accessibilityValue`'s `now`, `min`, `max`). On desktops and in desktop
-//! browsers, enabled handles are Tab stops. The focused handle's axis keys
+//! (`accessibilityValue`'s `now`, `min`, `max`). On Windows, Linux and in
+//! desktop browsers, enabled handles are Tab stops. Native macOS follows
+//! AppKit's Tab order, which skips split dividers. The focused handle's axis keys
 //! move it 10 points at a time through the same resizing path. Terminal
 //! handles keep their one-Cell steps.
 

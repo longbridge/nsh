@@ -172,7 +172,8 @@ fn workspace() -> impl IntoElement {
 
 - 每个手柄对屏幕阅读器来说是一个可调节的元素，`handleAccessibilityLabel` 是它的标签。它的值是它前面那个面板的尺寸，范围是那个面板的 `minSize` 到 `maxSize`。
 - 用 VoiceOver 在手柄上向上或向下轻扫，或使用 TalkBack 的音量键，会让它移动 10 点，与拖动效果相同；分组通过 `onResize` 报告。`disabled` 分组的手柄保持不动。
-- 在桌面和桌面浏览器中，Tab 可聚焦启用的手柄。左右键移动竖直分隔条，上下键移动水平分隔条。每次最多移动 10 点，并遵守面板的尺寸限制。可以在 `handleClass` 中使用 `group-focus-visible:` 来显示键盘焦点。
+- 在 Windows、Linux 和桌面浏览器中，Tab 可聚焦启用的手柄。拖动手柄也可能使其获得键盘焦点。左右键移动竖直分隔条，上下键移动水平分隔条。每次最多移动 10 点，并遵守面板的尺寸限制。长按方向键会重复调整，`onResize` 报告每一次实际尺寸变化。可以在 `handleClass` 中使用 `group-focus-visible:` 来显示键盘焦点。
+- 在原生 macOS 上，Tab 在分隔条两侧的控件之间移动。可通过拖动分隔条或使用 VoiceOver 调整面板尺寸。
 - 面板的内容属于应用，和其他地方一样被读出。
 
 标签、角色和播报的一般用法见[无障碍](../docs/accessibility.md)。

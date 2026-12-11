@@ -8,6 +8,7 @@ use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
     element::{Style, StyleRefinement},
     geometry::{Along, Axis, Bounds},
+    platform::Os,
     prelude::*,
 };
 
@@ -142,7 +143,7 @@ pub fn ResizablePanelGroup(
     // points) beside each other, a row (24 points, the least a terminal
     // gives a row of) one above the other. Without handles they touch.
     let terminal = terminal_cell().is_some();
-    let desktop_keys = is_desktop() && !terminal;
+    let desktop_keys = is_desktop() && os() != Os::MacOs && !terminal;
     let (column, row) = match (shows_handles, terminal) {
         (false, _) => (px(0.0), px(0.0)),
         (true, false) => (HANDLE_SIZE, HANDLE_SIZE),

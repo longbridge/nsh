@@ -193,9 +193,13 @@ the whole drag, wherever the pointer goes.
   is the size of the panel before it, within that panel's `minSize` and `maxSize`.
 - Swiping up or down on a handle with VoiceOver, or TalkBack's volume keys, moves it 10 points, as a drag would; the
   group reports it with `onResize`. A `disabled` group's handles stay where they are.
-- On desktops and in desktop browsers, Tab reaches enabled handles. Left and Right move a vertical divider.
+- On Windows, Linux and in desktop browsers, Tab reaches enabled handles. Dragging a handle can also give it
+  keyboard focus. Left and Right move a vertical divider.
   Up and Down move a horizontal divider. Each key moves the boundary up to 10 points in that direction within
-  the panels' limits. Use `group-focus-visible:` in `handleClass` to show keyboard focus on the indicator.
+  the panels' limits. Holding a key repeats the step and reports each size change through `onResize`.
+  Use `group-focus-visible:` in `handleClass` to show keyboard focus on the indicator.
+- On native macOS, Tab moves between controls on either side of the divider. Drag the divider or use VoiceOver
+  to resize the panels.
 - The panels' content is the app's and is read as it is anywhere else.
 
 See [Accessibility](../docs/accessibility.md) for labels, roles and announcements in general.

@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { mount, platform, signal, Text, View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
 mount(() => {
@@ -7,7 +7,7 @@ mount(() => {
   const reports = signal(0);
   const focus = signal("");
   return (
-    <View class="p-4 gap-2">
+    <View testID={`host-${platform.os}`} class="flex-1 p-4 gap-2 bg-white text-black">
       <View testID="vertical" focusable={false} class="h-6" onPress={() => vertical.set(true)}>
         <Text>Vertical</Text>
       </View>
@@ -29,7 +29,7 @@ mount(() => {
       <View focusable role="button" class="h-6" onFocus={() => focus.set("after")}>
         <Text>After</Text>
       </View>
-      <Text>{`Focus ${focus()}, reports ${reports()}`}</Text>
+      <Text>{`Last focused control: ${focus()}, reports ${reports()}`}</Text>
     </View>
   );
 });
