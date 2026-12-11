@@ -44,11 +44,11 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel, NSResponder, NSTextField,
-    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel, NSResponder, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -227,23 +227,17 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         focused: Cell::new(false),
     });
     // A view of the overlay that has the focus already (focused as it
-    // opened) keeps it in the panel: AppKit hands it over as the panel
-    // shows, which reports no focus again. A single-line field edits
-    // through its window's field editor, which the window keeps as the field
-    // moves into the panel (#5397): the field itself takes the focus over,
-    // with the text it had selected.
-    let mut selection = None;
+    // opened) keeps it in the panel, which reports no focus again; a text
+    // view editing there keeps its selection.
     let focused = focus_window(owner).firstResponder().and_then(|r| {
-        let r = r.downcast::<NSView>().ok()?;
-        let r = match r.downcast_ref::<NSTextView>() {
-            Some(editor) if editor.isFieldEditor() => {
-                selection = Some(editor.selectedRange());
-                text_field_of(&r)?
-            }
-            _ => r,
-        };
-        Some(r).filter(|v| v.isDescendantOf(view.ns()))
+        r.downcast::<NSView>()
+            .ok()
+            .filter(|v| v.isDescendantOf(view.ns()))
     });
+    let selection = focused
+        .as_deref()
+        .and_then(|v| v.downcast_ref::<NSTextView>())
+        .map(|t| t.selectedRange());
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
@@ -254,33 +248,23 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     popup.panel.orderFront(None);
     if let Some(responder) = focused {
+        // A field moved to another window begins editing again there, with
+        // that window's field editor and its whole text selected, and the
+        // field editor it had is left in no window: the focus goes to the
+        // one the panel edits with now.
+        let responder = popup
+            .panel
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSView>().ok())
+            .filter(|v| v.isDescendantOf(view.ns()))
+            .unwrap_or(responder);
         make_first_responder(owner, Some(&responder));
-        if let Some(range) = selection
-            && let Some(field) = responder.downcast_ref::<NSTextField>()
-            && let Some(editor) = field.currentEditor()
-        {
-            let length = editor.string().length();
-            let start = range.location.min(length);
-            editor.setSelectedRange(NSRange::new(start, range.length.min(length - start)));
+        if let (Some(range), Some(text)) = (selection, responder.downcast_ref::<NSTextView>()) {
+            text.setSelectedRange(range);
         }
     }
     REFOCUSING.set(false);
     crate::sight::moved();
-}
-
-/// The text field a field editor (`editor`) is editing: the nearest one
-/// it is inside.
-fn text_field_of(editor: &NSView) -> Option<Retained<NSView>> {
-    // SAFETY: AppKit's views, read on the main thread.
-    let mut view = unsafe { editor.superview() };
-    while let Some(v) = view {
-        if v.downcast_ref::<NSTextField>().is_some() {
-            return Some(v);
-        }
-        // SAFETY: as above.
-        view = unsafe { v.superview() };
-    }
-    None
 }
 
 /// Whether the focus is moving with an overlay's view into its panel: the

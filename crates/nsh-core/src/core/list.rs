@@ -672,6 +672,8 @@ pub(super) struct StickyRange {
     pub(super) end: f32,
     /// An animated value it sticks further from the viewport's start by.
     pub(super) offset: Option<crate::animation::NodeId>,
+    /// Pinned to the viewport on both axes (a built-in scroll bar).
+    pub(super) pinned: bool,
 }
 
 #[derive(Debug)]
@@ -2656,6 +2658,7 @@ impl ListState {
                 start: at + start,
                 end: at + end,
                 offset: self.sticky_node,
+                pinned: false,
             };
         }
         StickyRange {
@@ -2663,6 +2666,7 @@ impl ListState {
             start,
             end,
             offset: self.sticky_node,
+            pinned: false,
         }
     }
 
@@ -3945,6 +3949,7 @@ mod tests {
                 start: -20.0,
                 end: 1430.0,
                 offset: None,
+                pinned: false,
             }
         );
         assert_eq!(l.sticky_range(30, 2, 50.0).start, 1480.0);
@@ -3978,6 +3983,7 @@ mod tests {
                 start: 0.0,
                 end: 1450.0,
                 offset: None,
+                pinned: false,
             }
         );
         assert_eq!(l.sticky_range(30, 1, 50.0).end, f32::INFINITY);
@@ -4743,6 +4749,7 @@ mod tests {
                 start: 80.0,
                 end: 100.0 + 1500.0 - 50.0 - 20.0,
                 offset: None,
+                pinned: false,
             }
         );
         // The last one stops with its bottom at the list's end (5100).
