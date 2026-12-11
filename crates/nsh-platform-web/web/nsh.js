@@ -2717,7 +2717,8 @@ class Player {
    * first: a side module, or an export of a module published whole.
    */
   async loadData(name) {
-    // A part of nsh/base a Rust app made a component of by name, the
+    // A part of nsh/base or of the app's own UI sets (`ui_set:<set>__<part>`)
+    // a Rust app made a component of by name, the
     // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
@@ -2725,7 +2726,7 @@ class Player {
     // nothing, and the next one asks again; the fonts that waited are
     // refused, unless a font asked for the decoder again meanwhile (they
     // then wait for that load).
-    const lazy = /^(part|feature):(.+)$/.exec(name);
+    const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
       const after = () => this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));
