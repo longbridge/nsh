@@ -40,7 +40,9 @@ pub(crate) struct SurfaceGpu {
     views: Option<GpuViews>,
     /// The GPU views, to size them and tell those out of sight.
     shown: Vec<glib::WeakRef<NshView>>,
-    ticking: bool,
+    /// The root view whose frame clock runs the tick callback: that of a
+    /// window that shows ([`crate::window::tick_root`]).
+    ticking: Option<NshView>,
     /// The surface, for its tick callback (set with the first view).
     surface: std::rc::Weak<Surface>,
 }
@@ -171,23 +173,38 @@ fn sync(surface: &Surface) -> bool {
     views.wants_frame()
 }
 
-/// Starts the root's tick callback while a view wants a frame.
+/// Starts the tick callback while a view wants a frame, on the clock of a
+/// window that shows: under `run_app` the main window stays hidden while
+/// the app's own `window()` shows the content, and a hidden window's clock
+/// never ticks (#5688).
 fn start(surface: &Surface) {
-    if surface.gpu.borrow().ticking || !sync(surface) {
+    if !sync(surface) {
         return;
     }
+    let root = crate::window::tick_root(surface);
     let weak = {
         let mut gpu = surface.gpu.borrow_mut();
-        gpu.ticking = true;
+        if gpu.ticking.as_ref() == Some(&root) {
+            return;
+        }
+        gpu.ticking = Some(root.clone());
         gpu.surface.clone()
     };
-    surface.root.add_tick_callback(move |_, _| {
-        let go_on = weak.upgrade().is_some_and(|s| frame(&s));
-        if go_on {
+    root.add_tick_callback(move |view, _| {
+        let Some(surface) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        // Another window's clock took over.
+        if surface.gpu.borrow().ticking.as_ref() != Some(view) {
+            return glib::ControlFlow::Break;
+        }
+        if frame(&surface) {
             glib::ControlFlow::Continue
         } else {
-            if let Some(surface) = weak.upgrade() {
-                surface.gpu.borrow_mut().ticking = false;
+            // A newer clock may have taken over while the frame ran.
+            let mut gpu = surface.gpu.borrow_mut();
+            if gpu.ticking.as_ref() == Some(view) {
+                gpu.ticking = None;
             }
             glib::ControlFlow::Break
         }
@@ -248,6 +265,22 @@ pub(crate) fn reveal(surface: &Rc<Surface>) {
     if surface.gpu.borrow().views.is_some() {
         start(surface);
     }
+}
+
+/// Runs [`reveal`] on the frame clock of `toplevel`: the root's window and
+/// each window the app opens, which has a clock of its own.
+pub(crate) fn reveal_on_frames(toplevel: &gtk::Widget, surface: &Rc<Surface>) {
+    let weak = Rc::downgrade(surface);
+    toplevel.connect_realize(move |toplevel| {
+        if let Some(clock) = toplevel.frame_clock() {
+            let weak = weak.clone();
+            clock.connect_layout(move |_| {
+                if let Some(surface) = weak.upgrade() {
+                    reveal(&surface);
+                }
+            });
+        }
+    });
 }
 
 /// Draws a GPU view's last frame over its box, inside its rounded corners.
