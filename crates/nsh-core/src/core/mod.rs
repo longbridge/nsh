@@ -2,6 +2,7 @@ mod canvas_render;
 mod classes;
 mod components;
 mod cull;
+mod edge_pin;
 mod focus_ring;
 mod follow;
 mod layout_cache;
@@ -475,6 +476,10 @@ struct ScrollState {
     /// Views in its content are culled (`cull.rs`): it is in
     /// [`Core::culling`].
     culls: bool,
+    /// The edge the user jumped it to (Home, End, a scrollbar flung to
+    /// an end), kept while what was estimated is measured
+    /// (`edge_pin.rs`).
+    edge: Option<edge_pin::EdgePin>,
 }
 
 impl Default for ScrollState {
@@ -504,6 +509,7 @@ impl Default for ScrollState {
             page_sticky: Vec::new(),
             view_sticky: Vec::new(),
             culls: false,
+            edge: None,
         }
     }
 }
@@ -1942,6 +1948,8 @@ pub struct Core<M: TextEngine> {
     containers: Vec<classes::Container>,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
+    /// The scroll views pinned to an edge (`edge_pin.rs`).
+    edge_pinned: Vec<Key>,
     /// The views whose lists' sticky cells changed in this commit.
     sticky_views: Vec<Key>,
     /// Views with `position: sticky` ([`Core::update_sticky_views`]).
@@ -2465,6 +2473,7 @@ impl<M: TextEngine> Core<M> {
             attachments_fitted: Vec::new(),
             containers: Vec::new(),
             outer_asked: Vec::new(),
+            edge_pinned: Vec::new(),
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
             sticky_scrollers: Vec::new(),
@@ -3109,6 +3118,9 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(list) = node.list.as_mut() {
             list.reported(if horizontal { x } else { y }, applied);
+        }
+        if moved {
+            self.edge_reported(key, applied);
         }
         self.cull_moved(key);
         if dependents {
@@ -4893,6 +4905,9 @@ impl<M: TextEngine> Core<M> {
                 self.emit_frames(key);
             }
             self.keep_resize_anchors(anchors);
+            if !self.edge_pinned.is_empty() {
+                self.keep_edge_pins();
+            }
         }
         self.lap(Phase::Layout);
         // Placeholders sized again are laid out again, in another round,
@@ -5302,6 +5317,7 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .is_some_and(|s| s.horizontal);
                 let to = if horizontal { x.0 } else { y.0 };
+                self.edge_released(key);
                 self.scroll_issued(
                     key,
                     PendingScroll::To {
@@ -10328,6 +10344,9 @@ impl<M: TextEngine> Core<M> {
             }
             if scroll.asked.is_some() {
                 self.outer_asked.retain(|&k| k != key);
+            }
+            if scroll.edge.is_some() {
+                self.edge_pinned.retain(|&k| k != key);
             }
             self.sticky_views.retain(|&k| k != key);
             self.sticky_scrollers.retain(|&k| k != key);
