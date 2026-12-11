@@ -17,11 +17,11 @@ use std::{
     time::Duration,
 };
 
-use gtk4::{gio, glib, prelude::*};
+use gtk4::{glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, element::codes, platform::web_evaluation as script,
 };
-use webkit6::{WebView, prelude::*};
+use super::webkit::WebView;
 
 /// How often a pending Promise is polled.
 const POLL: Duration = Duration::from_millis(25);
@@ -138,13 +138,7 @@ impl Evaluations {
 
     fn cleanup(&self, entry: Pending) {
         if let Some(web) = self.web() {
-            web.evaluate_javascript(
-                &entry.cleanup,
-                None,
-                None,
-                None::<&gio::Cancellable>,
-                |_| {},
-            );
+            web.evaluate_javascript(&entry.cleanup, |_| {});
         }
     }
 
@@ -177,19 +171,13 @@ impl Evaluations {
             return;
         };
         let state = Rc::downgrade(self);
-        web.evaluate_javascript(
-            source,
-            None,
-            None,
-            None::<&gio::Cancellable>,
-            move |result| {
+        web.evaluate_javascript(source, move |result| {
                 let Some(state) = state.upgrade() else { return };
                 if !state.active(request, serial) {
                     return;
                 }
                 let text = match result {
-                    Ok(value) if value.is_string() => Some(value.to_str().to_string()),
-                    Ok(_) => None,
+                    Ok(text) => text,
                     Err(err) => {
                         log::debug!("web view: evaluate: {err}");
                         state.finish(
