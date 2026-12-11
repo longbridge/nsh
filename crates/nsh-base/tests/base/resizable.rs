@@ -14,6 +14,79 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 
+#[component]
+fn KeyboardDivider() -> impl IntoElement {
+    let focus = signal("");
+    let reports = signal(0);
+    let stop = move |name: &'static str| {
+        view()
+            .focusable(true)
+            .on_focus(move || focus.set(name))
+            .child(text(name))
+    };
+    view()
+        .child(stop("Before"))
+        .child(
+            h_resizable()
+                .w(px(240.0))
+                .h(px(50.0))
+                .on_resize(move |_: &Vec<Points>| reports.update(|count| *count += 1))
+                .child(
+                    resizable_panel()
+                        .test_id("first")
+                        .size(px(100.0))
+                        .size_range(px(70.0)..px(115.0)),
+                )
+                .child(resizable_panel()),
+        )
+        .child(stop("After"))
+        .child(text(move || format!("{}:{}", focus.get(), reports.get())))
+}
+
+#[test]
+fn desktop_divider_keys_follow_the_platform_tab_order() {
+    use nsh_core::platform::{Idiom, Os};
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<KeyboardDivider>());
+        config.environment.os = os;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Before").unwrap();
+        let width = |app: &Headless| {
+            app.screen()
+                .layout("id:first")
+                .unwrap()
+                .unwrap()
+                .bounds
+                .size
+                .width
+        };
+        app.press_key("tab").unwrap();
+        app.wait_for("text:Before:0").unwrap();
+        app.press_key("tab").unwrap();
+        if os == Os::MacOs {
+            app.wait_for("text:After:0").unwrap();
+            app.press_key("right").unwrap();
+            assert_eq!(width(&app), px(100.0));
+            app.press_key("shift+tab").unwrap();
+            app.wait_for("text:Before:0").unwrap();
+        } else {
+            for (expected, reports) in [(110.0, 1), (115.0, 2), (115.0, 2)] {
+                app.press_key("right").unwrap();
+                assert_eq!(width(&app), px(expected));
+                app.wait_for(&format!("text:Before:{reports}")).unwrap();
+            }
+            app.press_key("tab").unwrap();
+            app.wait_for("text:After:2").unwrap();
+            app.press_key("left").unwrap();
+            assert_eq!(width(&app), px(115.0));
+            app.press_key("shift+tab").unwrap();
+            app.press_key("left").unwrap();
+            assert_eq!(width(&app), px(105.0));
+        }
+    }
+}
+
 /// The sizes, rounded, as the app shows them.
 fn shown(sizes: &[Points]) -> String {
     sizes

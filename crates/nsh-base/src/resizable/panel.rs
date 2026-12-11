@@ -8,6 +8,7 @@ use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
     element::{Style, StyleRefinement},
     geometry::{Along, Axis, Bounds},
+    platform::Os,
     prelude::*,
 };
 
@@ -36,7 +37,7 @@ pub struct ResizablePanelGroupProps {
     /// classes say otherwise (`bg-border` for a hairline on either axis,
     /// `w-[3px]` thicker; `group-hover:` and `group-active:` restyle it
     /// while the pointer is over the band and while it is pressed or
-    /// dragged).
+    /// dragged, and `group-focus-visible:` styles its keyboard focus).
     pub handle_class: Prop<Option<SharedString>>,
     /// The style of each handle's indicator, over `handleClass`.
     #[prop(default)]
@@ -68,9 +69,9 @@ pub struct ResizablePanelGroupProps {
 /// The events of a [`ResizablePanelGroup`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ResizablePanelGroupEvent {
-    /// A drag of a handle ended and moved it: the size of every visible
-    /// panel along the axis, in the order they are laid out (left to
-    /// right, top to bottom). Pass them back as the panels' `size` to keep the layout
+    /// A drag, keyboard step or accessibility action moved a handle.
+    /// Reports every visible panel's size along the axis in layout order
+    /// (left to right, top to bottom). Pass the sizes back to keep the layout
     /// (when the app makes the group again, saved with its settings).
     /// A main-axis resize of the group also ends an active drag and reports
     /// its last applied sizes, so the app retains the user's preference.
@@ -142,6 +143,7 @@ pub fn ResizablePanelGroup(
     // points) beside each other, a row (24 points, the least a terminal
     // gives a row of) one above the other. Without handles they touch.
     let terminal = terminal_cell().is_some();
+    let desktop_keys = is_desktop() && os() != Os::MacOs && !terminal;
     let (column, row) = match (shows_handles, terminal) {
         (false, _) => (px(0.0), px(0.0)),
         (true, false) => (HANDLE_SIZE, HANDLE_SIZE),
@@ -180,7 +182,6 @@ pub fn ResizablePanelGroup(
             move |spot, _| {
                 let HandleSpot { axis, index, .. } = spot.get_untracked();
                 let state = signal(ResizeHandleState::Idle);
-                // What a drag's end, or a screen reader's step, changed.
                 let report = move |ended: Option<Report>| {
                     if let Some((sizes, panels)) = ended {
                         for (emit, size) in panels {
@@ -190,10 +191,30 @@ pub fn ResizablePanelGroup(
                     }
                 };
                 let (dragged, stepped, read) = (group.clone(), group.clone(), group.clone());
+                let step = move |by| {
+                    if !props.disabled.get_untracked() {
+                        report(stepped.edit(|m| m.step(index, by)));
+                    }
+                };
                 band(axis, None, props.disabled, state, move |drag| match drag {
                     Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
                     Drag::Move(by) => dragged.edit(|m| m.drag(by)),
                     Drag::End(_) => report(dragged.edit(Model::end_drag)),
+                })
+                .when(desktop_keys, |band| {
+                    let focused = signal(false);
+                    let keys = match axis {
+                        Axis::Horizontal => HORIZONTAL_KEYS,
+                        Axis::Vertical => VERTICAL_KEYS,
+                    };
+                    crate::keys::bind_while(
+                        move || focused.get() && !props.disabled.get() && !state.get().is_active(),
+                        keys,
+                        step.clone(),
+                    );
+                    band.focusable(move || !props.disabled.get())
+                        .on_focus(move || focused.set(true))
+                        .on_blur(move || focused.set(false))
                 })
                 .optional_label(props.handle_accessibility_label)
                 // Screen readers adjust it a step at a time, and read the
@@ -214,13 +235,11 @@ pub fn ResizablePanelGroup(
                 ])
                 .on_accessibility_action(move |action: &str| {
                     let by = match action {
-                        "increment" => ACCESSIBILITY_STEP,
-                        "decrement" => -ACCESSIBILITY_STEP,
+                        "increment" => px(RESIZE_STEP),
+                        "decrement" => px(-RESIZE_STEP),
                         _ => return,
                     };
-                    if !props.disabled.get_untracked() {
-                        report(stepped.edit(|m| m.step(index, by)));
-                    }
+                    step(by);
                 })
                 .absolute()
                 .style_with(move |s| {
@@ -305,8 +324,8 @@ pub struct ResizablePanelProps {
 /// The events of a [`ResizablePanel`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ResizablePanelEvent {
-    /// A drag of a handle of its group ended and changed its size: the
-    /// new one, to pass back as its `size`.
+    /// A drag, keyboard step or accessibility action changed this
+    /// panel's size. Pass the new size back as `size` to keep it.
     #[args(size)]
     Resize(Points),
 }
@@ -875,8 +894,16 @@ impl Model {
     }
 }
 
-/// How far a screen reader's increment or decrement moves a handle.
-const ACCESSIBILITY_STEP: Points = px(10.0);
+/// How far a keyboard or screen reader step moves a handle.
+const RESIZE_STEP: f32 = 10.0;
+const HORIZONTAL_KEYS: &[(&str, bool, Points)] = &[
+    ("left", true, px(-RESIZE_STEP)),
+    ("right", true, px(RESIZE_STEP)),
+];
+const VERTICAL_KEYS: &[(&str, bool, Points)] = &[
+    ("up", true, px(-RESIZE_STEP)),
+    ("down", true, px(RESIZE_STEP)),
+];
 
 /// Where a handle goes: the boundary after panel `index`, its band
 /// starting `at` along the axis.
