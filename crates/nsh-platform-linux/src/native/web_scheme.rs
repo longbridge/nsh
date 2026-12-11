@@ -33,6 +33,7 @@ use std::{
 
 use gtk4::{gio, glib, prelude::*};
 use nsh_core::web_resource::{WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme};
+
 use super::webkit::{LoadEvent, MessageHeaders, URISchemeRequest, URISchemeResponse, WebView};
 
 /// The schemes one web view serves.

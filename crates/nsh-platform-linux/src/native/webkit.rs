@@ -346,7 +346,6 @@ impl Settings {
     }
 }
 
-
 macro_rules! object {
     ($(#[$doc:meta] $name:ident = $get:ident $(: $parent:ident)?;)*) => {$(
         glib::wrapper! {
@@ -447,8 +446,17 @@ fn enum_arg(value: &glib::Value) -> i32 {
 }
 
 /// The object argument `n` of a signal.
-fn arg<T: glib::object::ObjectType + glib::value::FromValueOptional<'static> + for<'a> glib::value::FromValue<'a>>(values: &[glib::Value], n: usize) -> T {
-    values[n].get::<T>().expect("WebKitGTK passes the declared argument")
+fn arg<
+    T: glib::object::ObjectType
+        + glib::value::FromValueOptional<'static>
+        + for<'a> glib::value::FromValue<'a>,
+>(
+    values: &[glib::Value],
+    n: usize,
+) -> T {
+    values[n]
+        .get::<T>()
+        .expect("WebKitGTK passes the declared argument")
 }
 
 fn boolean(b: bool) -> Option<glib::Value> {
@@ -459,7 +467,12 @@ fn boolean(b: bool) -> Option<glib::Value> {
 pub(crate) fn is_cancelled_load(err: &glib::Error) -> bool {
     let api = loaded();
     // SAFETY: plain getters.
-    let (network, policy) = unsafe { ((api.webkit_network_error_quark)(), (api.webkit_policy_error_quark)()) };
+    let (network, policy) = unsafe {
+        (
+            (api.webkit_network_error_quark)(),
+            (api.webkit_policy_error_quark)(),
+        )
+    };
     let domain = err.domain().into_glib();
     (domain == network && err_code(err) == 302) || (domain == policy && err_code(err) == 102)
 }
@@ -495,11 +508,17 @@ impl MessageHeaders {
     /// Response headers to hand to a [`URISchemeResponse`].
     pub(crate) fn new_response() -> MessageHeaders {
         // SAFETY: returns a new reference.
-        MessageHeaders { raw: unsafe { (loaded().soup_message_headers_new)(HEADERS_RESPONSE) }, _owner: None }
+        MessageHeaders {
+            raw: unsafe { (loaded().soup_message_headers_new)(HEADERS_RESPONSE) },
+            _owner: None,
+        }
     }
 
     fn borrowed(raw: Ptr, owner: &impl IsA<glib::Object>) -> Option<MessageHeaders> {
-        (!raw.is_null()).then(|| MessageHeaders { raw, _owner: Some(owner.clone().upcast()) })
+        (!raw.is_null()).then(|| MessageHeaders {
+            raw,
+            _owner: Some(owner.clone().upcast()),
+        })
     }
 
     pub(crate) fn append(&self, name: &str, value: &str) {
@@ -512,7 +531,12 @@ impl MessageHeaders {
     pub(crate) fn one(&self, name: &str) -> Option<String> {
         let name = c(name);
         // SAFETY: live headers; the string is theirs.
-        unsafe { string((loaded().soup_message_headers_get_one)(self.raw, name.as_ptr())) }
+        unsafe {
+            string((loaded().soup_message_headers_get_one)(
+                self.raw,
+                name.as_ptr(),
+            ))
+        }
     }
 
     /// `Content-Disposition`'s kind (`attachment`, `inline`).
@@ -521,7 +545,12 @@ impl MessageHeaders {
         let mut params = ptr::null_mut();
         // SAFETY: live headers; both outputs are ours to free.
         unsafe {
-            if (loaded().soup_message_headers_get_content_disposition)(self.raw, &mut kind, &mut params) == 0 {
+            if (loaded().soup_message_headers_get_content_disposition)(
+                self.raw,
+                &mut kind,
+                &mut params,
+            ) == 0
+            {
                 return None;
             }
             if !params.is_null() {
@@ -545,13 +574,25 @@ impl UserContentManager {
     pub(crate) fn register_script_message_handler(&self, name: &str) -> bool {
         let name = c(name);
         // SAFETY: a live manager, the default world.
-        unsafe { (loaded().webkit_user_content_manager_register_script_message_handler)(self.raw(), name.as_ptr(), ptr::null()) != 0 }
+        unsafe {
+            (loaded().webkit_user_content_manager_register_script_message_handler)(
+                self.raw(),
+                name.as_ptr(),
+                ptr::null(),
+            ) != 0
+        }
     }
 
     pub(crate) fn unregister_script_message_handler(&self, name: &str) {
         let name = c(name);
         // SAFETY: a live manager, the default world.
-        unsafe { (loaded().webkit_user_content_manager_unregister_script_message_handler)(self.raw(), name.as_ptr(), ptr::null()) }
+        unsafe {
+            (loaded().webkit_user_content_manager_unregister_script_message_handler)(
+                self.raw(),
+                name.as_ptr(),
+                ptr::null(),
+            )
+        }
     }
 
     /// Adds `source` to the top frame at `time`.
@@ -560,7 +601,13 @@ impl UserContentManager {
         let source = c(source);
         // SAFETY: a new script, referenced by the manager, then released.
         unsafe {
-            let script = (api.webkit_user_script_new)(source.as_ptr(), TOP_FRAME, time as c_int, ptr::null(), ptr::null());
+            let script = (api.webkit_user_script_new)(
+                source.as_ptr(),
+                TOP_FRAME,
+                time as c_int,
+                ptr::null(),
+                ptr::null(),
+            );
             (api.webkit_user_content_manager_add_script)(self.raw(), script);
             (api.webkit_user_script_unref)(script);
         }
@@ -577,7 +624,13 @@ impl UserContentManager {
         let source = c(source);
         // SAFETY: a new sheet, referenced by the manager, then released.
         unsafe {
-            let sheet = (api.webkit_user_style_sheet_new)(source.as_ptr(), TOP_FRAME, STYLE_LEVEL_USER, ptr::null(), ptr::null());
+            let sheet = (api.webkit_user_style_sheet_new)(
+                source.as_ptr(),
+                TOP_FRAME,
+                STYLE_LEVEL_USER,
+                ptr::null(),
+                ptr::null(),
+            );
             (api.webkit_user_content_manager_add_style_sheet)(self.raw(), sheet);
             (api.webkit_user_style_sheet_unref)(sheet);
         }
@@ -589,14 +642,22 @@ impl UserContentManager {
     }
 
     /// `script-message-received::<name>`, with the message as a string.
-    pub(crate) fn connect_script_message_received(&self, name: &str, f: impl Fn(String) + 'static) -> glib::SignalHandlerId {
-        self.connect_local(&format!("script-message-received::{name}"), false, move |values| {
-            let value: glib::Object = arg(values, 1);
-            // SAFETY: a JSCValue; the string is ours.
-            let text = unsafe { owned((loaded().jsc_value_to_string)(value.as_ptr() as Ptr)) };
-            f(text.unwrap_or_default());
-            None
-        })
+    pub(crate) fn connect_script_message_received(
+        &self,
+        name: &str,
+        f: impl Fn(String) + 'static,
+    ) -> glib::SignalHandlerId {
+        self.connect_local(
+            &format!("script-message-received::{name}"),
+            false,
+            move |values| {
+                let value: glib::Object = arg(values, 1);
+                // SAFETY: a JSCValue; the string is ours.
+                let text = unsafe { owned((loaded().jsc_value_to_string)(value.as_ptr() as Ptr)) };
+                f(text.unwrap_or_default());
+                None
+            },
+        )
     }
 }
 
@@ -607,7 +668,9 @@ impl NetworkSession {
         let (data, cache) = (data.map(c), cache.map(c));
         let p = |s: &Option<CString>| s.as_ref().map_or(ptr::null(), |s| s.as_ptr());
         // SAFETY: returns a new full reference.
-        Ok(unsafe { from_glib_full((api.webkit_network_session_new)(p(&data), p(&cache)) as *mut _) })
+        Ok(unsafe {
+            from_glib_full((api.webkit_network_session_new)(p(&data), p(&cache)) as *mut _)
+        })
     }
 
     /// Keeps cookies in the SQLite file `path`.
@@ -618,12 +681,19 @@ impl NetworkSession {
         unsafe {
             let cookies = (api.webkit_network_session_get_cookie_manager)(self.raw());
             if !cookies.is_null() {
-                (api.webkit_cookie_manager_set_persistent_storage)(cookies, path.as_ptr(), COOKIES_SQLITE);
+                (api.webkit_cookie_manager_set_persistent_storage)(
+                    cookies,
+                    path.as_ptr(),
+                    COOKIES_SQLITE,
+                );
             }
         }
     }
 
-    pub(crate) fn connect_download_started(&self, f: impl Fn(&Download) + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_download_started(
+        &self,
+        f: impl Fn(&Download) + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("download-started", false, move |values| {
             f(&arg(values, 1));
             None
@@ -634,13 +704,19 @@ impl NetworkSession {
 /// The async-ready callback of `evaluate_javascript`.
 type Evaluated = Box<dyn FnOnce(Result<Option<String>, glib::Error>)>;
 
-unsafe extern "C" fn evaluated(source: *mut glib::gobject_ffi::GObject, result: *mut gio::ffi::GAsyncResult, data: Ptr) {
+unsafe extern "C" fn evaluated(
+    source: *mut glib::gobject_ffi::GObject,
+    result: *mut gio::ffi::GAsyncResult,
+    data: Ptr,
+) {
     // SAFETY: `data` is the boxed callback given below, called once.
     let done: Box<Evaluated> = unsafe { Box::from_raw(data as *mut Evaluated) };
     let api = loaded();
     let mut error = ptr::null_mut();
     // SAFETY: the view and result of this evaluation.
-    let value = unsafe { (api.webkit_web_view_evaluate_javascript_finish)(source as Ptr, result, &mut error) };
+    let value = unsafe {
+        (api.webkit_web_view_evaluate_javascript_finish)(source as Ptr, result, &mut error)
+    };
     if !error.is_null() {
         // SAFETY: an error that is ours.
         done(Err(unsafe { from_glib_full(error) }));
@@ -648,7 +724,9 @@ unsafe extern "C" fn evaluated(source: *mut glib::gobject_ffi::GObject, result: 
     }
     // SAFETY: a JSCValue that is ours.
     let text = unsafe {
-        let text = ((api.jsc_value_is_string)(value) != 0).then(|| owned((api.jsc_value_to_string)(value))).flatten();
+        let text = ((api.jsc_value_is_string)(value) != 0)
+            .then(|| owned((api.jsc_value_to_string)(value)))
+            .flatten();
         glib::gobject_ffi::g_object_unref(value as *mut _);
         text
     };
@@ -659,9 +737,13 @@ impl WebView {
     /// The view's web context.
     pub(crate) fn context(&self) -> Option<WebContext> {
         // SAFETY: a live view; the context is borrowed.
-        unsafe { from_glib_none((loaded().webkit_web_view_get_context)(self.raw()) as *mut glib::gobject_ffi::GObject) }
+        unsafe {
+            from_glib_none((loaded().webkit_web_view_get_context)(self.raw())
+                as *mut glib::gobject_ffi::GObject)
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn network_session(&self) -> Option<NetworkSession> {
         self.property("network-session")
     }
@@ -672,7 +754,12 @@ impl WebView {
     }
 
     pub(crate) fn background_color(&self) -> gdk::RGBA {
-        let mut rgba = gdk::ffi::GdkRGBA { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 };
+        let mut rgba = gdk::ffi::GdkRGBA {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 0.0,
+        };
         // SAFETY: a live view, an output color.
         unsafe { (loaded().webkit_web_view_get_background_color)(self.raw(), &mut rgba) };
         // SAFETY: a plain struct.
@@ -681,20 +768,38 @@ impl WebView {
 
     pub(crate) fn set_background_color(&self, rgba: &gdk::RGBA) {
         // SAFETY: a live view, a color it copies.
-        unsafe { (loaded().webkit_web_view_set_background_color)(self.raw(), rgba.to_glib_none().0) }
+        unsafe {
+            (loaded().webkit_web_view_set_background_color)(self.raw(), rgba.to_glib_none().0)
+        }
     }
 
     /// Runs `script` in the page; `done` gets its value when a string.
-    pub(crate) fn evaluate_javascript(&self, script: &str, done: impl FnOnce(Result<Option<String>, glib::Error>) + 'static) {
+    pub(crate) fn evaluate_javascript(
+        &self,
+        script: &str,
+        done: impl FnOnce(Result<Option<String>, glib::Error>) + 'static,
+    ) {
         let script = c(script);
         let data: Box<Evaluated> = Box::new(Box::new(done));
         // SAFETY: a live view; `evaluated` takes the callback back once.
         unsafe {
-            (loaded().webkit_web_view_evaluate_javascript)(self.raw(), script.as_ptr(), -1, ptr::null(), ptr::null(), ptr::null_mut(), Some(evaluated), Box::into_raw(data) as Ptr)
+            (loaded().webkit_web_view_evaluate_javascript)(
+                self.raw(),
+                script.as_ptr(),
+                -1,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                Some(evaluated),
+                Box::into_raw(data) as Ptr,
+            )
         }
     }
 
-    pub(crate) fn connect_load_changed(&self, f: impl Fn(&WebView, LoadEvent) + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_load_changed(
+        &self,
+        f: impl Fn(&WebView, LoadEvent) + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("load-changed", false, move |values| {
             let event = match enum_arg(&values[1]) {
                 0 => LoadEvent::Started,
@@ -708,14 +813,20 @@ impl WebView {
     }
 
     /// `load-failed`: `f` returns whether it handled the error.
-    pub(crate) fn connect_load_failed(&self, f: impl Fn(&glib::Error) -> bool + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_load_failed(
+        &self,
+        f: impl Fn(&glib::Error) -> bool + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("load-failed", false, move |values| {
             let err = values[3].get::<glib::Error>().expect("load-failed's error");
             boolean(f(&err))
         })
     }
 
-    pub(crate) fn connect_decide_policy(&self, f: impl Fn(&PolicyDecision, PolicyDecisionType) -> bool + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_decide_policy(
+        &self,
+        f: impl Fn(&PolicyDecision, PolicyDecisionType) -> bool + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("decide-policy", false, move |values| {
             let kind = match enum_arg(&values[2]) {
                 0 => PolicyDecisionType::NavigationAction,
@@ -728,12 +839,20 @@ impl WebView {
     }
 
     /// `permission-request`, with the request object.
-    pub(crate) fn connect_permission_request(&self, f: impl Fn(&glib::Object) -> bool + 'static) -> glib::SignalHandlerId {
-        self.connect_local("permission-request", false, move |values| boolean(f(&arg(values, 1))))
+    pub(crate) fn connect_permission_request(
+        &self,
+        f: impl Fn(&glib::Object) -> bool + 'static,
+    ) -> glib::SignalHandlerId {
+        self.connect_local("permission-request", false, move |values| {
+            boolean(f(&arg(values, 1)))
+        })
     }
 
     /// `web-process-terminated`, with its reason's number.
-    pub(crate) fn connect_web_process_terminated(&self, f: impl Fn(i32) + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_web_process_terminated(
+        &self,
+        f: impl Fn(i32) + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("web-process-terminated", false, move |values| {
             f(enum_arg(&values[1]));
             None
@@ -754,17 +873,31 @@ impl WebContext {
             // SAFETY: `data` is the `fn` given below.
             let start: fn(&URISchemeRequest) = unsafe { std::mem::transmute(data) };
             // SAFETY: a borrowed request.
-            let request: URISchemeRequest = unsafe { from_glib_none(request as *mut glib::gobject_ffi::GObject) };
+            let request: URISchemeRequest =
+                unsafe { from_glib_none(request as *mut glib::gobject_ffi::GObject) };
             start(&request);
         }
         let scheme = c(scheme);
         // SAFETY: a live context; the callback is a plain `fn`.
-        unsafe { (loaded().webkit_web_context_register_uri_scheme)(self.raw(), scheme.as_ptr(), Some(trampoline), start as Ptr, None) }
+        unsafe {
+            (loaded().webkit_web_context_register_uri_scheme)(
+                self.raw(),
+                scheme.as_ptr(),
+                Some(trampoline),
+                start as Ptr,
+                None,
+            )
+        }
     }
 
     pub(crate) fn security_manager(&self) -> Option<SecurityManager> {
         // SAFETY: a live context; the manager is borrowed.
-        unsafe { from_glib_none((loaded().webkit_web_context_get_security_manager)(self.raw()) as *mut glib::gobject_ffi::GObject) }
+        unsafe {
+            from_glib_none(
+                (loaded().webkit_web_context_get_security_manager)(self.raw())
+                    as *mut glib::gobject_ffi::GObject,
+            )
+        }
     }
 }
 
@@ -772,13 +905,23 @@ impl SecurityManager {
     pub(crate) fn register_uri_scheme_as_secure(&self, scheme: &str) {
         let scheme = c(scheme);
         // SAFETY: a live manager.
-        unsafe { (loaded().webkit_security_manager_register_uri_scheme_as_secure)(self.raw(), scheme.as_ptr()) }
+        unsafe {
+            (loaded().webkit_security_manager_register_uri_scheme_as_secure)(
+                self.raw(),
+                scheme.as_ptr(),
+            )
+        }
     }
 
     pub(crate) fn register_uri_scheme_as_cors_enabled(&self, scheme: &str) {
         let scheme = c(scheme);
         // SAFETY: a live manager.
-        unsafe { (loaded().webkit_security_manager_register_uri_scheme_as_cors_enabled)(self.raw(), scheme.as_ptr()) }
+        unsafe {
+            (loaded().webkit_security_manager_register_uri_scheme_as_cors_enabled)(
+                self.raw(),
+                scheme.as_ptr(),
+            )
+        }
     }
 }
 
@@ -804,7 +947,8 @@ impl NavigationPolicyDecision {
             if action.is_null() {
                 return None;
             }
-            from_glib_none((api.webkit_navigation_action_get_request)(action) as *mut glib::gobject_ffi::GObject)
+            from_glib_none((api.webkit_navigation_action_get_request)(action)
+                as *mut glib::gobject_ffi::GObject)
         }
     }
 }
@@ -812,17 +956,26 @@ impl NavigationPolicyDecision {
 impl ResponsePolicyDecision {
     pub(crate) fn response(&self) -> Option<URIResponse> {
         // SAFETY: borrowed from the decision.
-        unsafe { from_glib_none((loaded().webkit_response_policy_decision_get_response)(self.raw()) as *mut glib::gobject_ffi::GObject) }
+        unsafe {
+            from_glib_none(
+                (loaded().webkit_response_policy_decision_get_response)(self.raw())
+                    as *mut glib::gobject_ffi::GObject,
+            )
+        }
     }
 
     pub(crate) fn is_main_frame_main_resource(&self) -> bool {
         // SAFETY: a live decision.
-        unsafe { (loaded().webkit_response_policy_decision_is_main_frame_main_resource)(self.raw()) != 0 }
+        unsafe {
+            (loaded().webkit_response_policy_decision_is_main_frame_main_resource)(self.raw()) != 0
+        }
     }
 
     pub(crate) fn is_mime_type_supported(&self) -> bool {
         // SAFETY: a live decision.
-        unsafe { (loaded().webkit_response_policy_decision_is_mime_type_supported)(self.raw()) != 0 }
+        unsafe {
+            (loaded().webkit_response_policy_decision_is_mime_type_supported)(self.raw()) != 0
+        }
     }
 
     pub(crate) fn ignore(&self) {
@@ -835,7 +988,11 @@ impl URIRequest {
         let api = api()?;
         let uri = c(uri);
         // SAFETY: returns a new full reference.
-        Ok(unsafe { from_glib_full((api.webkit_uri_request_new)(uri.as_ptr()) as *mut glib::gobject_ffi::GObject) })
+        Ok(unsafe {
+            from_glib_full(
+                (api.webkit_uri_request_new)(uri.as_ptr()) as *mut glib::gobject_ffi::GObject
+            )
+        })
     }
 
     pub(crate) fn uri(&self) -> Option<String> {
@@ -850,7 +1007,10 @@ impl URIRequest {
 
     pub(crate) fn http_headers(&self) -> Option<MessageHeaders> {
         // SAFETY: borrowed from the request.
-        MessageHeaders::borrowed(unsafe { (loaded().webkit_uri_request_get_http_headers)(self.raw()) }, self)
+        MessageHeaders::borrowed(
+            unsafe { (loaded().webkit_uri_request_get_http_headers)(self.raw()) },
+            self,
+        )
     }
 }
 
@@ -862,7 +1022,11 @@ impl URIResponse {
 
     pub(crate) fn suggested_filename(&self) -> Option<String> {
         // SAFETY: the response's string.
-        unsafe { string((loaded().webkit_uri_response_get_suggested_filename)(self.raw())) }
+        unsafe {
+            string((loaded().webkit_uri_response_get_suggested_filename)(
+                self.raw(),
+            ))
+        }
     }
 
     pub(crate) fn mime_type(&self) -> Option<String> {
@@ -877,7 +1041,10 @@ impl URIResponse {
 
     pub(crate) fn http_headers(&self) -> Option<MessageHeaders> {
         // SAFETY: borrowed from the response.
-        MessageHeaders::borrowed(unsafe { (loaded().webkit_uri_response_get_http_headers)(self.raw()) }, self)
+        MessageHeaders::borrowed(
+            unsafe { (loaded().webkit_uri_response_get_http_headers)(self.raw()) },
+            self,
+        )
     }
 }
 
@@ -915,17 +1082,27 @@ pub(crate) fn answer_permission(request: &glib::Object, allow: bool) {
 impl Download {
     pub(crate) fn web_view(&self) -> Option<WebView> {
         // SAFETY: borrowed from the download.
-        unsafe { from_glib_none((loaded().webkit_download_get_web_view)(self.raw()) as *mut gtk::ffi::GtkWidget) }
+        unsafe {
+            from_glib_none(
+                (loaded().webkit_download_get_web_view)(self.raw()) as *mut gtk::ffi::GtkWidget
+            )
+        }
     }
 
     pub(crate) fn request(&self) -> Option<URIRequest> {
         // SAFETY: borrowed from the download.
-        unsafe { from_glib_none((loaded().webkit_download_get_request)(self.raw()) as *mut glib::gobject_ffi::GObject) }
+        unsafe {
+            from_glib_none((loaded().webkit_download_get_request)(self.raw())
+                as *mut glib::gobject_ffi::GObject)
+        }
     }
 
     pub(crate) fn response(&self) -> Option<URIResponse> {
         // SAFETY: borrowed from the download.
-        unsafe { from_glib_none((loaded().webkit_download_get_response)(self.raw()) as *mut glib::gobject_ffi::GObject) }
+        unsafe {
+            from_glib_none((loaded().webkit_download_get_response)(self.raw())
+                as *mut glib::gobject_ffi::GObject)
+        }
     }
 
     pub(crate) fn cancel(&self) {
@@ -950,25 +1127,39 @@ impl Download {
     }
 
     /// `decide-destination`: `f` returns whether it handled it.
-    pub(crate) fn connect_decide_destination(&self, f: impl Fn(&Download) -> bool + 'static) -> glib::SignalHandlerId {
-        self.connect_local("decide-destination", false, move |values| boolean(f(&arg(values, 0))))
+    pub(crate) fn connect_decide_destination(
+        &self,
+        f: impl Fn(&Download) -> bool + 'static,
+    ) -> glib::SignalHandlerId {
+        self.connect_local("decide-destination", false, move |values| {
+            boolean(f(&arg(values, 0)))
+        })
     }
 
-    pub(crate) fn connect_created_destination(&self, f: impl Fn() + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_created_destination(
+        &self,
+        f: impl Fn() + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("created-destination", false, move |_| {
             f();
             None
         })
     }
 
-    pub(crate) fn connect_failed(&self, f: impl Fn(&glib::Error) + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_failed(
+        &self,
+        f: impl Fn(&glib::Error) + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("failed", false, move |values| {
             f(&values[1].get::<glib::Error>().expect("failed's error"));
             None
         })
     }
 
-    pub(crate) fn connect_finished(&self, f: impl Fn(&Download) + 'static) -> glib::SignalHandlerId {
+    pub(crate) fn connect_finished(
+        &self,
+        f: impl Fn(&Download) + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("finished", false, move |values| {
             f(&arg(values, 0));
             None
@@ -989,29 +1180,47 @@ impl URISchemeRequest {
 
     pub(crate) fn http_method(&self) -> Option<String> {
         // SAFETY: the request's string.
-        unsafe { string((loaded().webkit_uri_scheme_request_get_http_method)(self.raw())) }
+        unsafe {
+            string((loaded().webkit_uri_scheme_request_get_http_method)(
+                self.raw(),
+            ))
+        }
     }
 
     pub(crate) fn web_view(&self) -> Option<WebView> {
         // SAFETY: borrowed from the request.
-        unsafe { from_glib_none((loaded().webkit_uri_scheme_request_get_web_view)(self.raw()) as *mut gtk::ffi::GtkWidget) }
+        unsafe {
+            from_glib_none(
+                (loaded().webkit_uri_scheme_request_get_web_view)(self.raw())
+                    as *mut gtk::ffi::GtkWidget,
+            )
+        }
     }
 
     pub(crate) fn finish_with_response(&self, response: &URISchemeResponse) {
         // SAFETY: a live request and response.
-        unsafe { (loaded().webkit_uri_scheme_request_finish_with_response)(self.raw(), response.raw()) }
+        unsafe {
+            (loaded().webkit_uri_scheme_request_finish_with_response)(self.raw(), response.raw())
+        }
     }
 
     pub(crate) fn finish_error(&self, error: &glib::Error) {
         // SAFETY: a live request; the error is copied.
-        unsafe { (loaded().webkit_uri_scheme_request_finish_error)(self.raw(), error.as_ptr() as *mut _) }
+        unsafe {
+            (loaded().webkit_uri_scheme_request_finish_error)(self.raw(), error.as_ptr() as *mut _)
+        }
     }
 }
 
 impl URISchemeResponse {
     pub(crate) fn new(stream: &impl IsA<gio::InputStream>, length: i64) -> Self {
         // SAFETY: returns a new full reference.
-        unsafe { from_glib_full((loaded().webkit_uri_scheme_response_new)(stream.as_ref().as_ptr() as Ptr, length) as *mut glib::gobject_ffi::GObject) }
+        unsafe {
+            from_glib_full((loaded().webkit_uri_scheme_response_new)(
+                stream.as_ref().as_ptr() as Ptr,
+                length,
+            ) as *mut glib::gobject_ffi::GObject)
+        }
     }
 
     pub(crate) fn set_content_type(&self, mime: &str) {
@@ -1030,7 +1239,11 @@ impl URISchemeResponse {
         let api = loaded();
         // SAFETY: the call takes a reference, ours or a new one.
         unsafe {
-            let raw = if headers._owner.is_some() { (api.soup_message_headers_ref)(headers.raw) } else { headers.raw };
+            let raw = if headers._owner.is_some() {
+                (api.soup_message_headers_ref)(headers.raw)
+            } else {
+                headers.raw
+            };
             std::mem::forget(headers);
             (api.webkit_uri_scheme_response_set_http_headers)(self.raw(), raw);
         }
@@ -1052,29 +1265,30 @@ mod tests {
                 "loaded before first use"
             );
         }
-        if gtk::init().is_err() {
+        let ran = crate::gtk_test::run(|| {
+            let Ok(session) = NetworkSession::new_ephemeral() else {
+                eprintln!("WebKitGTK missing: skipped");
+                return;
+            };
+            let content = UserContentManager::new().unwrap();
+            let web = WebView::new(&session, &content).unwrap();
+            assert!(web.is::<gtk::Widget>());
+            let settings = web.settings().expect("settings");
+            settings.set_enable_javascript_markup(false);
+            assert!(!settings.property::<bool>("enable-javascript-markup"));
+            settings.set_user_agent(Some("nsh-test"));
+            assert_eq!(
+                settings.property::<Option<String>>("user-agent").as_deref(),
+                Some("nsh-test")
+            );
+            assert!(!web.can_go_back() && !web.can_go_forward());
+            web.load_html("<p>hi</p>", None);
+            let mapped = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+            assert!(mapped.contains("libwebkitgtk-6.0"));
+            let _ = (web.uri(), web.title());
+        });
+        if ran.is_none() {
             eprintln!("no display: skipped");
-            return;
         }
-        let Ok(session) = NetworkSession::new_ephemeral() else {
-            eprintln!("WebKitGTK missing: skipped");
-            return;
-        };
-        let content = UserContentManager::new().unwrap();
-        let web = WebView::new(&session, &content).unwrap();
-        assert!(web.is::<gtk::Widget>());
-        let settings = web.settings().expect("settings");
-        settings.set_enable_javascript_markup(false);
-        assert!(!settings.property::<bool>("enable-javascript-markup"));
-        settings.set_user_agent(Some("nsh-test"));
-        assert_eq!(
-            settings.property::<Option<String>>("user-agent").as_deref(),
-            Some("nsh-test")
-        );
-        assert!(!web.can_go_back() && !web.can_go_forward());
-        web.load_html("<p>hi</p>", None);
-        let mapped = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-        assert!(mapped.contains("libwebkitgtk-6.0"));
-        let _ = (web.uri(), web.title());
     }
 }

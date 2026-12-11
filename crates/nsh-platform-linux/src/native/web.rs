@@ -89,13 +89,15 @@ use nsh_core::{
     },
 };
 use nsh_engine::{Access, EngineControl};
-use super::webkit::{
-    Download, LoadEvent, NavigationPolicyDecision, NetworkSession, PolicyDecisionType,
-    ResponsePolicyDecision, URIRequest, URIResponse, UserContentManager,
-    UserMediaPermissionRequest, UserScriptInjectionTime, WebView,
-};
 
-use super::{Emitter, UNSCROLLABLE, error, fill_sized};
+use super::{
+    Emitter, UNSCROLLABLE, error, fill_sized,
+    webkit::{
+        Download, LoadEvent, NavigationPolicyDecision, NetworkSession, PolicyDecisionType,
+        ResponsePolicyDecision, URIRequest, URIResponse, UserContentManager,
+        UserMediaPermissionRequest, UserScriptInjectionTime, WebView,
+    },
+};
 use crate::{decor::rgba, surface::Surface, view::NshView};
 
 /// The script message handler the bridge posts to.
@@ -771,27 +773,25 @@ fn started_download(shared: &Rc<Shared>, download: &Download) {
     {
         let shared = shared.clone();
         let state = state.clone();
-        handlers.push(
-            download.connect_decide_destination(move |download| {
-                // `true` in every case: WebKit never chooses a destination of
-                // its own (`~/Downloads`); the core picks one or cancels.
-                if !state.offered.replace(true) {
-                    // A view being torn down offers nothing: the core has no
-                    // session for it, and nothing may be written.
-                    if shared.live.get() && shared.offers_downloads() {
-                        let offer = offer_of(&state, download);
-                        shared.report(EventKind::DownloadOffer, webview::download_offer(&offer));
-                    } else {
-                        // Nothing holds it: nothing may be written.
-                        state.ended.set(true);
-                        state.disconnect();
-                        shared.downloads.borrow_mut().remove(&state.id);
-                        download.cancel();
-                    }
+        handlers.push(download.connect_decide_destination(move |download| {
+            // `true` in every case: WebKit never chooses a destination of
+            // its own (`~/Downloads`); the core picks one or cancels.
+            if !state.offered.replace(true) {
+                // A view being torn down offers nothing: the core has no
+                // session for it, and nothing may be written.
+                if shared.live.get() && shared.offers_downloads() {
+                    let offer = offer_of(&state, download);
+                    shared.report(EventKind::DownloadOffer, webview::download_offer(&offer));
+                } else {
+                    // Nothing holds it: nothing may be written.
+                    state.ended.set(true);
+                    state.disconnect();
+                    shared.downloads.borrow_mut().remove(&state.id);
+                    download.cancel();
                 }
-                true
-            }),
-        );
+            }
+            true
+        }));
     }
     {
         let shared = shared.clone();
@@ -1009,13 +1009,9 @@ fn offer_of(state: &DownloadState, download: &Download) -> DownloadOffer {
     DownloadOffer {
         id: state.id.clone(),
         filename: download_name(suggested.as_deref().unwrap_or_default(), &url),
-        mime_type: response
-            .as_ref()
-            .and_then(|response| response.mime_type()),
+        mime_type: response.as_ref().and_then(|response| response.mime_type()),
         bytes: response.as_ref().and_then(declared_bytes),
-        method: request
-            .as_ref()
-            .and_then(|request| request.http_method()),
+        method: request.as_ref().and_then(|request| request.http_method()),
         url,
         source: WebDownloadSource::Transfer,
     }
@@ -1103,14 +1099,8 @@ fn file_name(suggested: &str) -> String {
 /// `{ url, title, loading, canGoBack, canGoForward }` of a page.
 fn navigation_state(web: &WebView, loading: bool) -> EventPayload {
     EventPayload::Map(vec![
-        (
-            "url",
-            PayloadValue::Str(web.uri().unwrap_or_default()),
-        ),
-        (
-            "title",
-            PayloadValue::Str(web.title().unwrap_or_default()),
-        ),
+        ("url", PayloadValue::Str(web.uri().unwrap_or_default())),
+        ("title", PayloadValue::Str(web.title().unwrap_or_default())),
         ("loading", PayloadValue::Bool(loading)),
         ("canGoBack", PayloadValue::Bool(web.can_go_back())),
         ("canGoForward", PayloadValue::Bool(web.can_go_forward())),
