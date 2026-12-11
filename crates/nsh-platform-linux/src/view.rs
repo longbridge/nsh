@@ -695,8 +695,6 @@ mod imp {
             if opacity <= 0.0 {
                 return;
             }
-            // `mixBlendMode`: all it draws is blended with what is behind it.
-            let blended = crate::backdrop::begin_blend(snapshot, &obj, &state);
             let draw_extra = state
                 .uses_draw_extra(obj.first_child().is_some())
                 .then(|| state.extra_transform())
@@ -722,7 +720,6 @@ mod imp {
                 );
                 snapshot.push_rounded_clip(&rounded(rect, radii.to_array().map(|r| r.0)));
             }
-            crate::backdrop::draw_filtered(snapshot, &obj, &state, draw_extra.as_ref());
             let filters = crate::decor::push_filters(snapshot, &state);
             let (phase, changed) = self.damage.get();
             let phase = phase ^ changed;
@@ -844,9 +841,6 @@ mod imp {
             }
             if draw_extra.is_some() {
                 snapshot.restore();
-            }
-            if blended {
-                crate::backdrop::end_blend(snapshot);
             }
         }
     }
@@ -1198,7 +1192,7 @@ impl NshView {
                     }
                     snapshot.save();
                     if let Some(m) = widget.compute_transform(self) {
-                        apply_transform(snapshot, &m);
+                        snapshot.transform_matrix(&m);
                     }
                     view.draw(snapshot);
                     snapshot.restore();
@@ -1355,35 +1349,6 @@ fn child_clip_rect(
         return (None, true);
     }
     (child_clip, false)
-}
-
-/// Applies `m` to what `snapshot` draws next. A flat one (what places a
-/// view, its transform's 3D parts aside) goes in as a translation, a
-/// rotation and a scale: GSK's Cairo renderer cannot draw under a general
-/// matrix and fills the area with its fallback pink.
-pub(crate) fn apply_transform(snapshot: &gtk::Snapshot, m: &graphene::Matrix) {
-    let v = |r, c| m.value(r, c);
-    let flat = v(0, 3).abs() < 1e-5 && v(1, 3).abs() < 1e-5 && (v(3, 3) - 1.0).abs() < 1e-5;
-    // graphene's rows are the images of the x and y axes.
-    let (xx, yx, xy, yy, x0, y0) = (v(0, 0), v(0, 1), v(1, 0), v(1, 1), v(3, 0), v(3, 1));
-    // A skew (axes not at right angles) has no rotation and scale.
-    if !flat || (xx * xy + yx * yy).abs() > 1e-5 {
-        snapshot.transform_matrix(m);
-        return;
-    }
-    snapshot.translate(&graphene::Point::new(x0, y0));
-    if yx.abs() > 1e-6 || xy.abs() > 1e-6 {
-        snapshot.rotate(yx.atan2(xx).to_degrees());
-    }
-    let sx = xx.hypot(yx);
-    let sy = if sx > 0.0 {
-        (xx * yy - xy * yx) / sx
-    } else {
-        yy
-    };
-    if (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6 {
-        snapshot.scale(sx, sy);
-    }
 }
 
 #[cfg(test)]
