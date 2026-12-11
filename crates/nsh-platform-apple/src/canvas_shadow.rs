@@ -14,7 +14,8 @@
 //! and relative to the pixel its bounds start in, matches to 1/64 of a
 //! pixel, and its shadow starts at the same quarter of a pixel: the image
 //! is then drawn at whole pixels, at most an eighth of a pixel from where
-//! Core Graphics would blur it. A blur of [`WHOLE_PIXEL_BLUR`] or more
+//! Core Graphics would blur it. Core Graphics moves a shadow by its offset
+//! rounded to whole device pixels, and so does the image. A blur of [`WHOLE_PIXEL_BLUR`] or more
 //! keeps one image per shape, at the nearest whole pixel: half a pixel is
 //! lost in a Gaussian that wide, and a shape moving by fractions of a pixel
 //! (an animation at 3x) would otherwise need four images per axis.
@@ -25,9 +26,12 @@
 //! Graphics' deviation is half its `blur`): where a horizontal band of the
 //! path is crossed by vertical lines alone, every row farther than
 //! `pad = ceil(1.5 blur) + 1` pixels from both of its ends is the same.
-//! Such a band ([`band`]) longer than `2 pad + 1` by a whole pixel or more
-//! is shortened to `2 pad + 1` and the quarter of a pixel (whole pixel for
-//! wide blurs) its length has past whole pixels over that ([`shorten`])
+//! Points partway along those lines (where Core Graphics starts a rounded
+//! rectangle: the middle of its right side) do not split a band. Such a
+//! band ([`band`]) longer than `2 pad + 1` by a whole pixel or more is
+//! shortened to `2 pad + 1` and a whole number of quarters of a pixel
+//! (whole pixels for wide blurs) that puts its far end within an eighth of
+//! a pixel of its place, counting the start's own rounding ([`shorten`]),
 //! before the path is compared and blurred, and the image is drawn in
 //! slices: the rows before the band's middle row and after it at their
 //! size, the middle row stretched over the rows removed. Columns crossed by
@@ -118,7 +122,7 @@ struct Cache {
 #[derive(Default)]
 struct Scratch {
     elements: Vec<Element>,
-    values: Vec<i32>,
+    band: BandScratch,
     key: Vec<i32>,
 }
 
@@ -165,9 +169,12 @@ pub fn fill_shadow(
     };
     let k = linear(to_pixels, from_shadow);
     let blur = blur * (k.a * k.d - k.b * k.c).abs().sqrt();
+    // Core Graphics moves a shadow by whole device pixels: it rounds the
+    // offset (half away from zero; measured on 1x bitmap contexts, 2.5 px
+    // and 0.51 px draw as 3 and 1, 0.49 px as 0, -2.5 px as -3).
     let offset = CGSize::new(
-        k.a * offset.width + k.c * offset.height,
-        k.b * offset.width + k.d * offset.height,
+        (k.a * offset.width + k.c * offset.height).round(),
+        (k.b * offset.width + k.d * offset.height).round(),
     );
     if !blur.is_finite() || !offset.width.is_finite() || !offset.height.is_finite() {
         return false;
@@ -310,8 +317,10 @@ impl Element {
 /// path's bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Band {
-    /// Where it starts (the last coordinate before it).
+    /// Where it starts and ends (coordinates of points). Points between
+    /// them (along straight sides) move to its start.
     start: i32,
+    end: i32,
     /// Its length once shortened.
     len: i32,
     /// How far the points past it move back.
@@ -378,8 +387,10 @@ impl Shape {
             let (pixel, q) = phase(shadow_at[axis], steps);
             quarter[axis] = q;
             at[axis] = pixel - margin;
-            bands[axis] = band(elements, lo, axis, min_len, &mut scratch.values)
-                .and_then(|(start, end)| shorten(start, end, min_len, steps as i32));
+            // What the image's start misses the shadow's by.
+            let error = ((shadow_at[axis] - pixel - q as f64 / 4.0) * UNIT).round() as i32;
+            bands[axis] = band(elements, lo, axis, min_len, &mut scratch.band)
+                .and_then(|(start, end)| shorten(start, end, min_len, error, steps as i32));
             size[axis] = hi[axis] - lo[axis] - bands[axis].map_or(0.0, |b| b.shift as f64 / UNIT);
             if size[axis] + 2.0 * margin + 1.0 > MAX_SIDE {
                 return None;
@@ -416,7 +427,8 @@ impl Shape {
         let [x, y] = [0, 1].map(|axis| {
             let v = coord(&p, axis);
             match self.bands[axis] {
-                Some(b) if units(v, origin[axis]) > b.start => v - b.shift as f64 / UNIT,
+                Some(b) if units(v, origin[axis]) >= b.end => v - b.shift as f64 / UNIT,
+                Some(b) if units(v, origin[axis]) > b.start => origin[axis] + b.start as f64 / UNIT,
                 _ => v,
             }
         });
@@ -436,26 +448,38 @@ fn units(v: f64, origin: f64) -> i32 {
 /// `v` (in 1/64 pixels) moved back past a shortened band.
 fn shifted(v: i32, band: Option<Band>) -> i32 {
     match band {
-        Some(b) if v > b.start => v - b.shift,
+        Some(b) if v >= b.end => v - b.shift,
+        Some(b) if v > b.start => b.start,
         _ => v,
     }
 }
 
-/// The widest gap, at least `min_len` long, between the coordinates (in
-/// 1/64 pixels from `origin`) of `elements`' points along `axis` (0 for x)
-/// that only straight lines across it span, each keeping its other
-/// coordinate: the path's cross-section is the same all through it, and
-/// so is its shadow's but near the gap's ends. Closing lines count, the
-/// implicit ones of open subpaths too (a fill closes them); a curve over
-/// the gap rules it out. Its start and end.
+/// The longest stretch, at least `min_len` long, along `axis` (0 for x;
+/// coordinates in 1/64 pixels from `origin`) through which the path's
+/// cross-section stays the same, so its shadow's does but near the ends:
+/// its start and end.
+///
+/// The gaps between the distinct coordinates of `elements`' points
+/// (control points included) are its pieces. A gap counts when only
+/// straight lines across it span it, each keeping its other coordinate;
+/// closing lines count, the implicit ones of open subpaths too (a fill
+/// closes them), and a curve or a slanted line over a gap rules it out.
+/// Neighboring gaps join when the same lines (place and direction) cross
+/// both and no other segment touches the coordinate between them: a point
+/// partway along a straight side (where Core Graphics starts a rounded
+/// rectangle, or two lines meet in one) does not split it.
 fn band(
     elements: &[Element],
     origin: [f64; 2],
     axis: usize,
     min_len: i32,
-    values: &mut Vec<i32>,
+    scratch: &mut BandScratch,
 ) -> Option<(i32, i32)> {
-    let other = 1 - axis;
+    let BandScratch {
+        values,
+        crossing,
+        previous,
+    } = scratch;
     values.clear();
     values.extend(
         elements
@@ -466,28 +490,89 @@ fn band(
     values.sort_unstable();
     values.dedup();
     let mut best: Option<(i32, i32)> = None;
+    let mut run: Option<i32> = None;
     for pair in values.windows(2) {
         let (start, end) = (pair[0], pair[1]);
-        if end - start < min_len || best.is_some_and(|(s, e)| e - s >= end - start) {
+        if !crossings(elements, origin, axis, start, end, crossing) {
+            run = None;
             continue;
         }
-        let mut crossed_straight = true;
-        segments(elements, |line, points| {
-            let along = points.iter().map(|p| units(coord(p, axis), origin[axis]));
-            let (lo, hi) = along.fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
-            if lo <= start && hi >= end {
-                let across = |p: &CGPoint| units(coord(p, other), origin[other]);
-                if !line || across(&points[0]) != across(&points[1]) {
-                    crossed_straight = false;
-                }
+        run = match run {
+            Some(from) if crossing == previous && !touched(elements, origin, axis, start) => {
+                Some(from)
             }
-            crossed_straight
-        });
-        if crossed_straight {
-            best = Some((start, end));
+            _ => Some(start),
+        };
+        std::mem::swap(crossing, previous);
+        let from = run.unwrap_or(start);
+        if end - from >= min_len && best.is_none_or(|(s, e)| end - from > e - s) {
+            best = Some((from, end));
         }
     }
     best
+}
+
+/// Buffers [`band`] reuses.
+#[derive(Default)]
+struct BandScratch {
+    values: Vec<i32>,
+    crossing: Vec<(i32, i32)>,
+    previous: Vec<(i32, i32)>,
+}
+
+/// The straight lines across `axis` that span `start` to `end` (their
+/// other coordinate and direction, sorted) into `out`; false when a curve
+/// or a slanted line spans it.
+fn crossings(
+    elements: &[Element],
+    origin: [f64; 2],
+    axis: usize,
+    start: i32,
+    end: i32,
+    out: &mut Vec<(i32, i32)>,
+) -> bool {
+    let other = 1 - axis;
+    out.clear();
+    let mut straight = true;
+    segments(elements, |line, points| {
+        let along = |p: &CGPoint| units(coord(p, axis), origin[axis]);
+        let (lo, hi) = points
+            .iter()
+            .map(along)
+            .fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        if lo <= start && hi >= end {
+            let across = |p: &CGPoint| units(coord(p, other), origin[other]);
+            if line && across(&points[0]) == across(&points[1]) {
+                let direction = (along(&points[1]) - along(&points[0])).signum();
+                out.push((across(&points[0]), direction));
+            } else {
+                straight = false;
+            }
+        }
+        straight
+    });
+    out.sort_unstable();
+    straight
+}
+
+/// Whether a segment other than a straight line across `axis` reaches the
+/// coordinate `at` (1/64 pixels from `origin`).
+fn touched(elements: &[Element], origin: [f64; 2], axis: usize, at: i32) -> bool {
+    let other = 1 - axis;
+    let mut touched = false;
+    segments(elements, |line, points| {
+        let along = |p: &CGPoint| units(coord(p, axis), origin[axis]);
+        let across = |p: &CGPoint| units(coord(p, other), origin[other]);
+        let (lo, hi) = points
+            .iter()
+            .map(along)
+            .fold((i32::MAX, i32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        if lo <= at && hi >= at && !(line && across(&points[0]) == across(&points[1])) {
+            touched = true;
+        }
+        !touched
+    });
+    touched
 }
 
 /// Calls `visit` with each segment of `elements` (whether it is a straight
@@ -533,16 +618,22 @@ fn segments(elements: &[Element], mut visit: impl FnMut(bool, &[CGPoint]) -> boo
 }
 
 /// A band from `start` to `end` (1/64 pixels) shortened to `min_len` and
-/// the fraction of a pixel its length has past whole pixels over that,
-/// rounded to a step (of `steps` per pixel, half to even): it loses whole
-/// pixels, and its far end keeps its place within half a step. None when
-/// it is not a whole pixel longer than `min_len`.
-fn shorten(start: i32, end: i32, min_len: i32, steps: i32) -> Option<Band> {
+/// less than a pixel, losing whole pixels, for an image drawn with its
+/// start `error` (1/64 pixels) short of the shadow's: what the band keeps
+/// past `min_len` is a whole number of steps (of `steps` per pixel, rounded
+/// half to even) that lands the band's far end, `error` included, within
+/// half a step of where it is. None when it loses no whole pixel.
+///
+/// Rounding the far end on its own (ignoring `error`) would add the start's
+/// rounding to it: up to a quarter of a pixel off with quarter steps, which
+/// a sharp shadow (a blur of 3 px) shows along the whole far edge.
+fn shorten(start: i32, end: i32, min_len: i32, error: i32, steps: i32) -> Option<Band> {
     let unit = UNIT as i32;
     let excess = end - start - min_len;
-    let mut removed = excess.div_euclid(unit);
-    // The fraction in steps, rounded half to even (as Java's `rint`).
-    let scaled = (excess - removed * unit) * steps;
+    let target = excess + error;
+    let mut removed = target.div_euclid(unit);
+    // The rest in steps, rounded half to even.
+    let scaled = (target - removed * unit) * steps;
     let (mut kept, rest) = (scaled / unit, scaled % unit);
     if rest * 2 > unit || (rest * 2 == unit && kept % 2 == 1) {
         kept += 1;
@@ -554,6 +645,7 @@ fn shorten(start: i32, end: i32, min_len: i32, steps: i32) -> Option<Band> {
     let kept = kept * unit / steps;
     (removed >= 1).then_some(Band {
         start,
+        end,
         len: min_len + kept,
         shift: excess - kept,
         removed: removed as u32,
@@ -870,20 +962,24 @@ mod tests {
     fn shortening_keeps_whole_pixels_and_the_far_ends_quarter() {
         let min = 21 * 64;
         // 3.3 px over: 3 px go, 0.3 rounds to a quarter.
-        let b = shorten(10, 10 + min + 3 * 64 + 19, min, 4).unwrap();
+        let b = shorten(10, 10 + min + 3 * 64 + 19, min, 0, 4).unwrap();
         assert_eq!((b.removed, b.len, b.shift), (3, min + 16, 3 * 64 + 3));
+        // An image drawn 10/64 px short of the shadow: the far end lands
+        // within a step of its place (3 px less 179/64 px, 3/64 px off).
+        let b = shorten(10, 10 + min + 3 * 64 + 19, min, 10, 4).unwrap();
+        assert_eq!((b.removed, b.len, b.shift), (3, min + 32, 179));
         // 2.9 px over: rounds up to 3 whole pixels.
-        let b = shorten(0, min + 2 * 64 + 58, min, 4).unwrap();
+        let b = shorten(0, min + 2 * 64 + 58, min, 0, 4).unwrap();
         assert_eq!((b.removed, b.len, b.shift), (3, min, 3 * 64 - 6));
         // An eighth rounds half to even: down from 0, up from 1 quarter.
-        assert_eq!(shorten(0, min + 64 + 8, min, 4).unwrap().len, min);
-        assert_eq!(shorten(0, min + 64 + 24, min, 4).unwrap().len, min + 32);
+        assert_eq!(shorten(0, min + 64 + 8, min, 0, 4).unwrap().len, min);
+        assert_eq!(shorten(0, min + 64 + 24, min, 0, 4).unwrap().len, min + 32);
         // Whole pixels for wide blurs.
-        let b = shorten(0, min + 5 * 64 + 40, min, 1).unwrap();
-        assert_eq!((b.removed, b.len, b.shift), (6, min, 5 * 64 + 40 - 64));
+        let b = shorten(0, min + 5 * 64 + 40, min, 0, 1).unwrap();
+        assert_eq!((b.removed, b.len, b.shift), (6, min, 5 * 64 + 40));
         // Less than a pixel over: kept as it is.
-        assert_eq!(shorten(0, min + 30, min, 4), None);
-        assert_eq!(shorten(0, min - 1, min, 4), None);
+        assert_eq!(shorten(0, min + 30, min, 0, 4), None);
+        assert_eq!(shorten(0, min - 1, min, 0, 4), None);
     }
 
     #[test]
@@ -902,7 +998,7 @@ mod tests {
             (rb.start, rb.len, rb.shift - 257 * 64)
         );
         assert_eq!(rb.removed - ra.removed, 257);
-        assert_eq!(a.size, b.size);
+        assert!((a.size.0 - b.size.0).abs() < 1e-9 && (a.size.1 - b.size.1).abs() < 1e-9);
         // A wider one shortens across too, to the same key.
         let c = shape(
             &mut scratch,
@@ -1010,14 +1106,22 @@ mod tests {
                             .map(|(a, b)| a.abs_diff(*b))
                             .max()
                             .unwrap();
-                        let off = blurred
+                        let mean = blurred
                             .iter()
                             .zip(&cached)
-                            .filter(|(a, b)| a.abs_diff(**b) > 2)
-                            .count();
+                            .map(|(a, b)| a.abs_diff(*b) as f64)
+                            .sum::<f64>()
+                            / blurred.len() as f64;
+                        // The image lands within an eighth of a pixel of
+                        // Core Graphics' shadow (half a pixel from 24 px of
+                        // blur), the far ends of shortened bands too: edges
+                        // differ by a few levels, nowhere by more than 8.
+                        // Unshortened cached shadows differ as much: the
+                        // tallest at blur 30 by 0.28 a byte on average, in
+                        // 18 thousand bytes by more than 2.
                         assert!(
-                            worst <= 8 && off * 1000 < blurred.len(),
-                            "blur {blur}, h {h}, {offset:?}: worst {worst}, {off} off"
+                            worst <= 8 && mean < 0.5,
+                            "blur {blur}, h {h}, {offset:?}: worst {worst}, mean {mean}"
                         );
                     }
                 }

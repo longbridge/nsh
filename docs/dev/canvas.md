@@ -168,12 +168,14 @@ every frame (a dragged card) keeps the full scans rather than paying for an inde
 fill with a blurred shadow draws its shadow from an image Core Graphics blurred once, cached per thread (128 images,
 8 M pixels; an image drawn in the last 250 ms is not evicted for another), instead of blurring it on the CPU per
 draw. The key is the path in device pixels to 1/64 px from its bounds, the blur, the fill rule, the colors and the
-quarter pixel the shadow starts in (the whole pixel from 24 px of blur); the image lands on whole pixels. Shapes
+quarter pixel the shadow starts in (the whole pixel from 24 px of blur); the image lands on whole pixels, moved by
+the shadow offset rounded to whole device pixels as Core Graphics moves its own shadows. Shapes
 that differ only in the length of straight sides share one image: a band of the path crossed only by straight lines
-across it (a rectangle's or rounded rectangle's sides between the corners) casts the same shadow rows all through
-it but near its ends, so a band longer than `2 pad + 1` (`pad = ceil(1.5 blur) + 1` px, three of Core Graphics'
-deviations, which are half its `blur`) by a whole pixel or more is shortened in the key to that length and its
-fraction of a pixel rounded to the quarter (whole pixels from 24 px of blur), and the image is drawn in slices with
+across it (a rectangle's or rounded rectangle's sides between the corners; points partway along them do not split
+it) casts the same shadow rows all through it but near its ends, so a band longer than `2 pad + 1`
+(`pad = ceil(1.5 blur) + 1` px, three of Core Graphics' deviations, which are half its `blur`) by a whole pixel or
+more is shortened in the key to that length and whole quarters of a pixel (whole pixels from 24 px of blur) chosen
+so the far end, the start's rounding counted, lands within an eighth of a pixel of its place, and the image is drawn in slices with
 the band's middle row, or column, stretched unfiltered over what was removed: nine slices for a rectangle, from an
 image of its corners. Notes of many lengths thus share an image per phase and color. Android's canvas
 (`CanvasShadows.java`) keys and slices shadows the same way. Strokes, text, images, gradients, other composites,
