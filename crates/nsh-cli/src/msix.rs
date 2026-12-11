@@ -21,7 +21,11 @@
 //! `"fileTypes"` (`nsh-platform-windows`'s `linking.rs`) never reaches the
 //! system: the manifest declares them instead (`windows.protocol` and
 //! `windows.fileTypeAssociation`). Windows then starts the app with the URL
-//! or the file as its argument, as the registration would.
+//! or the file as its argument, as the registration would. The login item's
+//! `Run` value stays in the package the same way: an app that may launch at
+//! login gets a startup task, its `TaskId` the app's id and off until the
+//! app turns it on, which the runner then uses (`nsh-platform-windows`'s
+//! `login_item.rs`).
 
 use std::{
     fs,
@@ -86,6 +90,9 @@ pub(crate) struct Identity {
     pub(crate) schemes: Vec<String>,
     /// The file types the app opens (`"fileTypes"`, checked).
     pub(crate) file_types: Vec<nsh_core::file_type::FileType>,
+    /// The startup task's id, the app's (the runner finds it by that), when
+    /// the app may launch at login.
+    pub(crate) startup_task: Option<String>,
 }
 
 impl Identity {
@@ -123,6 +130,7 @@ impl Identity {
             executable,
             schemes: protocols(config.app_links().schemes())?,
             file_types: associations(config.file_types(), ui::warn),
+            startup_task: config.launch_at_login().then(|| id.to_owned()),
         })
     }
 }
@@ -296,8 +304,15 @@ pub(crate) fn manifest(identity: &Identity) -> String {
         executable,
         schemes,
         file_types,
+        startup_task,
     } = identity;
-    let extensions = extensions(display_name, schemes, file_types);
+    let extensions = extensions(
+        display_name,
+        executable,
+        schemes,
+        file_types,
+        startup_task.as_deref(),
+    );
     let (name, publisher, publisher_display_name, display_name, executable) = (
         xml(name),
         xml(publisher),
@@ -307,7 +322,7 @@ pub(crate) fn manifest(identity: &Identity) -> String {
     );
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10" IgnorableNamespaces="uap rescap desktop">
   <Identity Name="{name}" Publisher="{publisher}" Version="{version}" ProcessorArchitecture="{arch}"/>
   <Properties>
     <DisplayName>{display_name}</DisplayName>
@@ -333,20 +348,23 @@ pub(crate) fn manifest(identity: &Identity) -> String {
     )
 }
 
-/// The application's `<Extensions>`: a protocol per scheme and a file type
+/// The application's `<Extensions>`: a protocol per scheme, a file type
 /// association per file type with extensions (one known only by its Apple
-/// content types names no files on Windows); empty without either.
+/// content types names no files on Windows) and the startup task; empty
+/// without any.
 fn extensions(
     display_name: &str,
+    executable: &str,
     schemes: &[String],
     file_types: &[nsh_core::file_type::FileType],
+    startup_task: Option<&str>,
 ) -> String {
     let file_types: Vec<_> = file_types
         .iter()
         .filter(|t| !t.extensions.is_empty())
         .cloned()
         .collect();
-    if schemes.is_empty() && file_types.is_empty() {
+    if schemes.is_empty() && file_types.is_empty() && startup_task.is_none() {
         return String::new();
     }
     let mut out = String::from("\n      <Extensions>");
@@ -383,6 +401,17 @@ fn extensions(
           </uap:FileTypeAssociation>
         </uap:Extension>"#,
         );
+    }
+    if let Some(task) = startup_task {
+        out.push_str(&format!(
+            r#"
+        <desktop:Extension Category="windows.startupTask" Executable="{}" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="{}" Enabled="false" DisplayName="{}"/>
+        </desktop:Extension>"#,
+            xml(executable),
+            xml(task),
+            xml(display_name)
+        ));
     }
     out.push_str("\n      </Extensions>");
     out
@@ -733,6 +762,7 @@ mod tests {
             executable: "App.exe".into(),
             schemes: Vec::new(),
             file_types: Vec::new(),
+            startup_task: None,
         });
         assert!(manifest.contains(r#"Publisher="CN=A &amp; B""#));
         assert!(
@@ -742,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn the_manifest_declares_the_schemes_and_file_types() {
+    fn the_manifest_declares_the_schemes_file_types_and_startup_task() {
         let file_types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Video & Audio", "extensions": ["mp4", "mov"] },
             { "name": "video-audio", "extensions": ["mkv"] },
@@ -758,6 +788,7 @@ mod tests {
             executable: "App.exe".into(),
             schemes: protocols(&["myapp".into(), "my-app.x".into()]).unwrap(),
             file_types,
+            startup_task: Some("com.example.app".into()),
         });
         let app = manifest
             .split("<Application ")
@@ -780,6 +811,10 @@ mod tests {
         assert!(app.contains(r#"<uap:FileTypeAssociation Name="videoaudio2">"#));
         // A type known only by its Apple content types names no files here.
         assert!(!app.contains("Markdown"));
+        assert!(app.contains(
+            r#"<desktop:Extension Category="windows.startupTask" Executable="App.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="com.example.app" Enabled="false" DisplayName="My App"/>"#
+        ));
         // `<Extensions>` follows `<uap:VisualElements>`.
         assert!(app.find("<uap:VisualElements").unwrap() < app.find("<Extensions>").unwrap());
         assert!(protocols(&["x".into()]).is_err());
@@ -812,6 +847,7 @@ mod tests {
             executable: "App.exe".into(),
             schemes: Vec::new(),
             file_types: types,
+            startup_task: None,
         });
         assert!(!manifest.contains("Plain Text"));
         assert_eq!(

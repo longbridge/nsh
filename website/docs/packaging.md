@@ -885,6 +885,8 @@ The manifest declares the app's URL schemes (`"schemes"`, [UrlScheme](../modules
 package as they open the app installed from the `.zip` or the installer. A scheme in an MSIX has 2 to 39 characters.
 A file type extension is declared once, by the first type that lists it, and only with one part (`tgz`, not
 `tar.gz`); `nsh package` warns about the extensions it leaves out.
+An app that may [launch at login](../modules/nsh-desktop.md#opening-at-login) (no `"capabilities"`, or
+`"application": true`) gets a startup task, off until the app turns it on with `setLaunchAtLogin(true)`.
 
 ### Sign and distribute
 

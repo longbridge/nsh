@@ -757,7 +757,7 @@ the change, `ENAMETOOLONG` when the app's quoted path is longer than a Windows l
 | Platform | What it sets | Shown in |
 |---|---|---|
 | macOS | The app bundle's login item (`SMAppService.mainApp`), kept for its bundle id: every copy of the app shares it. | System Settings, Login Items |
-| Windows | A value of the current user's `Run` key named by the app id, holding this executable's path. A value naming another copy reads as `false`; the installer `nsh package` builds removes it when it uninstalls the copy it names. | Settings' startup apps, Task Manager's Startup apps |
+| Windows | A value of the current user's `Run` key named by the app id, holding this executable's path. A value naming another copy reads as `false`; the installer `nsh package` builds removes it when it uninstalls the copy it names. Installed from an [MSIX](../docs/packaging.md#msix), the package's startup task instead; one the user turned off in Settings or Task Manager reads as `false`, and only they turn it on again. | Settings' startup apps, Task Manager's Startup apps |
 | Linux | An XDG autostart entry, `~/.config/autostart/<app id>.desktop`, starting this executable. One the desktop's settings turned off reads as `false`, and turning it on writes it on again. Not in a Flatpak or Snap sandbox. | The desktop's autostart settings |
 
 It works in standalone apps, those `nsh package` builds among them; under `nsh run` it reads `false`, so check it in a

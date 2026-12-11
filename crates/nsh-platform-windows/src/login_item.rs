@@ -22,6 +22,15 @@
 //! reads as approved. The installer `nsh package` makes removes the value on
 //! uninstall when it names that installation's executable
 //! (`nsh-cli`'s `windows.rs`).
+//!
+//! An app run from an MSIX package writes the `Run` key into the package's
+//! own registry, which the system never reads. There the login item is the
+//! package's startup task instead: `nsh package --format msix` declares one
+//! whose `TaskId` is the app's id, off until the app turns it on
+//! (`nsh-cli`'s `msix.rs`), and WinRT's `StartupTask` reads and changes it
+//! ([`startup_task`]). The user turning it off in Settings or Task Manager
+//! (`DisabledByUser`) reads as `requiresApproval`, as for the `Run` key; a
+//! package without the task (made by another tool) has no login item.
 
 use std::{
     io,
@@ -31,7 +40,11 @@ use std::{
 use nsh_core::desktop::{LoginItemBackend, LoginItemStatus};
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR},
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
+            ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
+        },
+        Storage::Packaging::Appx::GetCurrentPackageFullName,
         System::Registry::{
             HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
             RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -57,6 +70,9 @@ pub(crate) struct LoginItem {
     approved: String,
     /// The program the app started from, taken as the app starts.
     program: Option<PathBuf>,
+    /// The app runs from an MSIX package: its startup task is the login
+    /// item, not the `Run` key.
+    packaged: bool,
 }
 
 impl LoginItem {
@@ -66,6 +82,7 @@ impl LoginItem {
             run: RUN.to_owned(),
             approved: APPROVED.to_owned(),
             program: nsh_core::restart::program_path().ok(),
+            packaged: packaged(),
         }
     }
 
@@ -113,11 +130,108 @@ impl LoginItem {
 
 impl LoginItemBackend for LoginItem {
     fn status(&self) -> io::Result<LoginItemStatus> {
+        if self.packaged {
+            return startup_task::status(self.name()?);
+        }
         self.status_for(&self.program()?)
     }
 
     fn set(&self, enabled: bool) -> io::Result<LoginItemStatus> {
+        if self.packaged {
+            return startup_task::set(self.name()?, enabled);
+        }
         self.set_for(&self.program()?, enabled)
+    }
+}
+
+/// Whether this process runs from an MSIX package (it has a package
+/// identity).
+fn packaged() -> bool {
+    let mut length = 0u32;
+    // SAFETY: no buffer, so it only reports the name's length, or that
+    // there is no package.
+    let code = unsafe { GetCurrentPackageFullName(&mut length, None) };
+    // A packaged process is told the buffer is too small; any other answer
+    // (no package, or a failure) leaves the app on the `Run` key.
+    code == ERROR_INSUFFICIENT_BUFFER
+}
+
+/// The package's startup task named by the app's id, through WinRT. Its
+/// calls block on their asynchronous operations, which the core's login
+/// item thread allows; WinRT joins that thread to the process's
+/// multithreaded apartment the first time it is used (`windows-core`'s
+/// factory cache, as COM was not initialized there).
+mod startup_task {
+    use std::io;
+
+    use nsh_core::desktop::LoginItemStatus;
+    use windows::{
+        ApplicationModel::{StartupTask, StartupTaskState},
+        core::HSTRING,
+    };
+
+    /// The package's task `id`, `None` when it declares none of that id.
+    fn task(id: &str) -> windows::core::Result<Option<StartupTask>> {
+        let tasks = StartupTask::GetForCurrentPackageAsync()?.join()?;
+        let id = HSTRING::from(id);
+        for task in tasks {
+            if task.TaskId()? == id {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A WinRT error as an I/O error. A Win32 error carried in an `HRESULT`
+    /// (`0x8007xxxx`, as `E_ACCESSDENIED`) becomes that Win32 error, so its
+    /// errno-like kind (`EACCES`, ...) reaches the app; `windows`' own
+    /// conversion keeps the whole `HRESULT`, which no kind matches.
+    fn io_error(error: windows::core::Error) -> io::Error {
+        let code = error.code().0 as u32;
+        if code & 0xFFFF_0000 == 0x8007_0000 {
+            io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+        } else {
+            io::Error::from_raw_os_error(code as i32)
+        }
+    }
+
+    fn status_of(state: StartupTaskState) -> LoginItemStatus {
+        match state {
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => {
+                LoginItemStatus::Enabled
+            }
+            // Only the user turns it back on, in Settings or Task Manager.
+            StartupTaskState::DisabledByUser => LoginItemStatus::RequiresApproval,
+            _ => LoginItemStatus::Disabled,
+        }
+    }
+
+    pub(super) fn status(id: &str) -> io::Result<LoginItemStatus> {
+        let status = || -> windows::core::Result<_> {
+            let Some(task) = task(id)? else {
+                return Ok(LoginItemStatus::Unavailable);
+            };
+            Ok(status_of(task.State()?))
+        };
+        status().map_err(io_error)
+    }
+
+    /// Turns the task on (`RequestEnableAsync`: a full-trust app is not
+    /// asked, and a task the user or a policy turned off stays off) or off.
+    pub(super) fn set(id: &str, enabled: bool) -> io::Result<LoginItemStatus> {
+        let set = || -> windows::core::Result<_> {
+            let Some(task) = task(id)? else {
+                return Ok(LoginItemStatus::Unavailable);
+            };
+            let state = if enabled {
+                task.RequestEnableAsync()?.join()?
+            } else {
+                task.Disable()?;
+                task.State()?
+            };
+            Ok(status_of(state))
+        };
+        set().map_err(io_error)
     }
 }
 
@@ -418,6 +532,7 @@ mod tests {
                 run: format!(r"{}\Run", self.0),
                 approved: format!(r"{}\Approved", self.0),
                 program: None,
+                packaged: false,
             }
         }
 
