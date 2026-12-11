@@ -80614,3 +80614,59 @@ fn home_on_estimated_text_stays_at_the_start() {
     assert_eq!(scrolled_from(&batch, 0.0), 0.0);
     assert!(created_in(&batch).contains(&10));
 }
+
+/// Scroll view 2 of [`long_document`] after End, pinned, with the last
+/// row's id.
+fn pinned_at_end() -> (Core<FakeEngine>, NodeId) {
+    let mut c = long_document(400);
+    let batch = c.commit().unwrap();
+    let content = scroll_content_size(&batch, 2).unwrap().height.0;
+    c.set_scroll_offset(2, point(Points::ZERO, Points(content - 100.0)), 0);
+    c.commit();
+    (c, 10 + 2 * 399)
+}
+
+#[test]
+fn an_apps_scroll_to_releases_the_edge_pin() {
+    let (mut c, last) = pinned_at_end();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: Points::ZERO,
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    c.apply(style_op(last, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
+        "the app's scroll holds"
+    );
+}
+
+#[test]
+fn a_settled_edge_pin_does_not_follow_later_growth() {
+    let (mut c, last) = pinned_at_end();
+    // A later commit lays out and finds the end in place: settled (the
+    // first row, one line, keeps its height).
+    c.apply(style_op(10, &[("height", StyleValue::Number(16.0))]))
+        .unwrap();
+    c.commit();
+    c.apply(style_op(last, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
+        "growth after the pin settled is not followed"
+    );
+}

@@ -11,9 +11,12 @@
 //! in the same batch, and culling makes the views of the edge in the
 //! round that follows, before the batch goes out.
 //!
-//! The pin holds until the user scrolls away from the edge. Only plain
-//! vertical scroll views pin: lists target their own end
-//! (`Core::key_scrolled`, `PinTarget::End`).
+//! The pin lasts while the edge settles: it is released by the first
+//! commit after its last correction that finds the edge in place, by any
+//! move of the user's, and by a scroll the core sends the view (an app's
+//! `scrollTo`). It does not make a plain scroll view follow content that
+//! keeps growing once it settled. Only plain vertical scroll views pin:
+//! lists target their own end (`Core::key_scrolled`, `PinTarget::End`).
 
 use super::*;
 
@@ -22,6 +25,14 @@ use super::*;
 pub(super) enum Edge {
     Start,
     End,
+}
+
+/// A scroll view's pin: its edge, and the batch that last scrolled it
+/// back there (or pinned it).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EdgePin {
+    edge: Edge,
+    moved: u64,
 }
 
 /// How near an edge a report must land to count as reaching it.
@@ -33,8 +44,10 @@ impl<M: TextEngine> Core<M> {
     /// move of the user's releases the pin. Reports that predate the
     /// core's own scrolls ([`issue`](parent_viewport)) change nothing.
     pub(super) fn edge_reported(&mut self, key: Key, applied: u32) {
+        let batch = self.batches;
         let node = &mut self.nodes[key as usize];
         let plain = node.kind == Kind::Scroll && node.list.is_none();
+        let bounds = parent_viewport::scroll_bounds(node);
         let viewport = node.frame.size.height.0;
         let Some(scroll) = node.scroll.as_deref_mut() else {
             return;
@@ -47,18 +60,26 @@ impl<M: TextEngine> Core<M> {
         if applied < scroll.issued || scroll.step.1 == 0.0 {
             return;
         }
+        let Some((min, max)) = bounds else { return };
         let y = scroll.offset.1;
-        let content = scroll.content.map_or(0.0, |c| c.height.0);
-        let end = (content - viewport).max(0.0);
         let jump = scroll.step.1.abs() > viewport;
         let edge = match () {
-            _ if jump && end > 0.0 && y >= end - AT_EDGE => Some(Edge::End),
-            _ if jump && y <= AT_EDGE => Some(Edge::Start),
+            _ if jump && max > min && y >= max - AT_EDGE => Some(Edge::End),
+            _ if jump && y <= min + AT_EDGE => Some(Edge::Start),
             _ => None,
         };
-        let was = std::mem::replace(&mut scroll.edge, edge);
-        if edge.is_some() && was.is_none() {
+        let pin = edge.map(|edge| EdgePin { edge, moved: batch });
+        let was = std::mem::replace(&mut scroll.edge, pin);
+        if pin.is_some() && was.is_none() {
             self.edge_pinned.push(key);
+        }
+    }
+
+    /// The core sends scroll view `key` a scroll of its own (an app's
+    /// `scrollTo`): it goes where that puts it, not back to an edge.
+    pub(super) fn edge_released(&mut self, key: Key) {
+        if let Some(scroll) = self.nodes[key as usize].scroll.as_deref_mut() {
+            scroll.edge = None;
         }
     }
 
@@ -78,22 +99,30 @@ impl<M: TextEngine> Core<M> {
         let Some(node) = self.nodes.get_mut(view as usize) else {
             return false;
         };
-        let viewport = node.frame.size.height.0;
+        let bounds = parent_viewport::scroll_bounds(node);
+        let batch = self.batches;
         let Some(scroll) = node.scroll.as_deref_mut() else {
             return false;
         };
-        let Some(edge) = scroll.edge else {
+        let Some(pin) = scroll.edge.as_mut() else {
             return false;
         };
-        let Some(content) = scroll.content else {
+        let Some((min, max)) = bounds.filter(|_| scroll.content.is_some()) else {
             return true;
         };
-        let to = match edge {
-            Edge::Start => 0.0,
-            Edge::End => (content.height.0 - viewport).max(0.0),
+        let to = match pin.edge {
+            Edge::Start => min,
+            Edge::End => max,
         };
         let by = to - scroll.offset.1;
-        if by.abs() >= 0.01 {
+        if by.abs() < 0.01 {
+            // Settled: in place through a whole later commit.
+            if batch > pin.moved {
+                scroll.edge = None;
+                return false;
+            }
+        } else {
+            pin.moved = batch;
             // Reports of the platform follow; what culling makes next
             // should not wait for them.
             scroll.offset.1 = to;

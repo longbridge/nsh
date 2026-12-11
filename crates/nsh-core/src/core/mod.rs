@@ -479,7 +479,7 @@ struct ScrollState {
     /// The edge the user jumped it to (Home, End, a scrollbar flung to
     /// an end), kept while what was estimated is measured
     /// (`edge_pin.rs`).
-    edge: Option<edge_pin::Edge>,
+    edge: Option<edge_pin::EdgePin>,
 }
 
 impl Default for ScrollState {
@@ -5317,6 +5317,7 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .is_some_and(|s| s.horizontal);
                 let to = if horizontal { x.0 } else { y.0 };
+                self.edge_released(key);
                 self.scroll_issued(
                     key,
                     PendingScroll::To {
@@ -10343,6 +10344,9 @@ impl<M: TextEngine> Core<M> {
             }
             if scroll.asked.is_some() {
                 self.outer_asked.retain(|&k| k != key);
+            }
+            if scroll.edge.is_some() {
+                self.edge_pinned.retain(|&k| k != key);
             }
             self.sticky_views.retain(|&k| k != key);
             self.sticky_scrollers.retain(|&k| k != key);
