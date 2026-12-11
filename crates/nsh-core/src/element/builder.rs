@@ -519,6 +519,10 @@ pub(crate) struct ComponentEl {
     /// what registers it (a web runtime's side module). Its type
     /// (`component_type_id`).
     pub(crate) by_name: Option<fn() -> std::any::TypeId>,
+    /// Where it was built: the component reads the context of where it is
+    /// placed, then, for the types that one does not provide, this one's
+    /// (whichever component places it and whenever it is made).
+    pub(crate) caller: super::Owner,
 }
 
 impl Clone for ComponentEl {
@@ -530,6 +534,7 @@ impl Clone for ComponentEl {
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
             by_name: self.by_name,
+            caller: self.caller,
         }
     }
 }
@@ -3387,6 +3392,7 @@ impl<C: Component> ComponentElement<C> {
             props: Box::new(props),
             on_event: Vec::new(),
             by_name: None,
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,
@@ -3419,6 +3425,7 @@ impl<C: Component> ComponentElement<C> {
             props: Box::new(props),
             on_event: Vec::new(),
             by_name: Some(super::component::component_type_id::<C>),
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,
