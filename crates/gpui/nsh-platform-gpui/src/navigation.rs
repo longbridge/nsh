@@ -1446,11 +1446,11 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     // `<Window>` shows over that window's content, not in the main one.
     view.insert_before(&host(surface, m.window()), None);
     nav.order.push(id);
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     // Shown at the end of the batch, as the options it brings say (its
     // `ModalConfig` comes after this item); until then it does not show.
     set_fade(view, 0.0);
-    nav.presenting.push(id);
 }
 
 /// Where the keyboard focus may go (Tab): the newest modal, else the whole
