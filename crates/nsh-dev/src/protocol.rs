@@ -353,6 +353,13 @@ pub enum ServerMessage {
         /// session, and leaves the app as it runs (no test's setup).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         attach: bool,
+        /// The developer asked for automatic reloads (`nsh run
+        /// --auto-reload`): a host that asks before reloading
+        /// ([`ClientMessage::Hello`]'s `reload_prompt`) applies each build
+        /// as it comes instead, and the server starts the session again
+        /// after a change to the app's Rust code without waiting for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_reload: bool,
     },
     /// What a test session's app starts with (after [`ServerMessage::Hello`],
     /// before the first bundle): the storage it finds, in place of its
@@ -1485,6 +1492,27 @@ mod tests {
             serde_json::to_string(&ServerMessage::RestartReady).unwrap(),
             r#"{"type":"restart_ready"}"#
         );
+        // A server that does not say keeps the prompt; one that does
+        // (`nsh run --auto-reload`) turns it off.
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1}"#).unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Hello {
+                auto_reload: false,
+                ..
+            }
+        ));
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1,"auto_reload":true}"#)
+                .unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Hello {
+                auto_reload: true,
+                ..
+            }
+        ));
     }
 
     #[test]
