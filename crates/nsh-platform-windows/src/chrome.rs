@@ -705,6 +705,7 @@ fn popup_local(
                     icon: None,
                     symbol: None,
                     destructive: false,
+                    subtitle: None,
                 })
             }
         })
@@ -3415,6 +3416,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let text = |labels: &MenuLabels| String::from_utf16(&item_text(&action, labels)).unwrap();
         assert_eq!(text(&MenuLabels::default()), "Copy\tCtrl+C\0");
@@ -3435,6 +3437,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     }
 

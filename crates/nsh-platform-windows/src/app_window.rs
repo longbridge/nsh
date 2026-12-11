@@ -2630,6 +2630,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         });
         let menu = MenuItem::Submenu {
             label: label.into(),

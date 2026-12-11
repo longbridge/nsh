@@ -2837,6 +2837,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     let quit = MenuAction {
         id: 0,
@@ -2849,6 +2850,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     assert_eq!(
         &*menu,

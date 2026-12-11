@@ -956,6 +956,9 @@ pub struct MenuAction {
     pub symbol: Option<String>,
     /// Shown as a destructive action on iOS (red); the desktops ignore it.
     pub destructive: bool,
+    /// A second line under its label, on macOS 14.4 and later
+    /// (`NSMenuItem.subtitle`); the other desktops show the label alone.
+    pub subtitle: Option<String>,
 }
 
 impl MenuAction {
@@ -1278,6 +1281,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let menu = |label: &str, roles: &[Option<MenuRole>]| MenuItem::Submenu {
@@ -1647,6 +1651,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         vec![MenuItem::Submenu {
@@ -1872,6 +1877,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let sub = |items: Vec<MenuItem>| MenuItem::Submenu {
@@ -2055,6 +2061,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let menu = vec![MenuItem::Submenu {
@@ -2087,6 +2094,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let fires = |shortcut, when| item(shortcut, when).fires_while_editing();
         assert!(fires("ctrl+z", When::Always));
@@ -2115,6 +2123,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let items = [
@@ -2250,6 +2259,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let section = |enabled: bool| MenuItem::Submenu {

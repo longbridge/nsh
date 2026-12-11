@@ -1110,6 +1110,7 @@ impl MenuValue {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             }),
             MenuValue::Submenu {
                 label,
