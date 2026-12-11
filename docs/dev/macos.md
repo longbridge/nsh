@@ -19,7 +19,8 @@ layout. `defaultVisible` and the main window's `show()` no longer apply.
 
 ## Building and checking
 
-The crates need only Xcode's command line tools (the macOS SDK) and, for QuickJS, clang. Off macOS they are empty (like
+The crates need Xcode's command line tools (the macOS SDK and clang). QuickJS uses its bundled Rust bindings for
+`aarch64-apple-darwin` and `x86_64-apple-darwin`. Off macOS the platform crates are empty (like
 the other platform crates off their targets). They are built for the machine itself, so the CLI finds them in
 `target/<profile>` and builds them first in a checkout; `cargo xtask dist` puts them in `dist/nsh/runtime/macos/`.
 
