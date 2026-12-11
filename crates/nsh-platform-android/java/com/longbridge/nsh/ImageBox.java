@@ -145,8 +145,8 @@ final class ImageBox extends View implements Node {
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
-    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
-    boolean transientSource, transientPlaceholder;
+    /** The source or the placeholder is a pixel buffer (`ImageSrc::rgba`): copied into a bitmap, not decoded. */
+    boolean pixelSource, pixelPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;

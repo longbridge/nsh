@@ -39,6 +39,8 @@ pub(crate) struct State {
     /// `nsh/host`: listeners, kept events and calls waiting for answers.
     pub(crate) host_channel: crate::host_channel::HostChannel,
     pub(crate) chunks: crate::chunks::Chunks,
+    /// `nsh/extensions`: the run's extensions and their activation.
+    pub(crate) extensions: crate::extensions::Extensions,
     /// The native modules the context serves (the loader reads it).
     pub(crate) modules: ModuleTable,
 }
@@ -97,6 +99,7 @@ pub(crate) fn install(
             keymap: Default::default(),
             host_channel: Default::default(),
             chunks: Default::default(),
+            extensions: Default::default(),
             modules: ModuleTable::new(ui_sets),
         }));
         qjs::JS_SetContextOpaque(raw, state as *mut c_void);
@@ -131,6 +134,7 @@ pub(crate) fn uninstall(cx: &Ctx<'_>) {
         state.classes.free_all();
         state.hot.free_all();
         state.chunks.free_all();
+        state.extensions.free_all();
         state.keymap.free_all();
         state.host_channel.free_all();
         state.web.free_all();

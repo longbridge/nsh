@@ -4162,6 +4162,14 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     report_scroll(surface, view, &input);
 }
 
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    view.state()
+        .input
+        .as_ref()
+        .is_some_and(|input| input.config.borrow().multiline)
+}
+
 /// Clears text undo records before a deleted input's editor can be released.
 pub(crate) fn deleted(view: &NshView) {
     let Some(input) = view.state().input.clone() else {

@@ -799,13 +799,15 @@ impl ElementRef {
         answer
     }
 
-    /// How long the element's transitions run (`transition*`: the
-    /// longest duration plus its delay), with the styles of the commit
-    /// this call goes out with, so a class or style set before it counts;
-    /// zero when it has none or no rendered element carries the ref. The
-    /// platforms run transitions without reporting their end: a component
-    /// that keeps an element through its exit (a popup's ending style)
-    /// waits this long. Await it in a task.
+    /// How long the element's transitions run (`transition*`: the longest
+    /// duration plus its delay) and its keyframe animation with an end
+    /// (`animation*`: its delay and iterations; an endless one counts none),
+    /// whichever ends last, with the styles of the commit this call goes out
+    /// with, so a class or style set before it counts; zero when it has none or
+    /// no rendered element carries the ref. An animation still set then counts
+    /// in full, even one that has already run. The platforms run transitions
+    /// without reporting their end: a component that keeps an element through
+    /// its exit (a popup's ending style) waits this long. Await it in a task.
     pub fn transition_time(&self) -> Answer<std::time::Duration> {
         let (answer, slot) = Answer::new();
         let pending = slot.clone();

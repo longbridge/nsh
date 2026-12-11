@@ -42,9 +42,13 @@ fn a_fractional_line_height_is_measured_exactly() {
     // Rounded up per label, a column of labels drifts down a point each.
     let engine = WebTextEngine::default();
     let mut t = AttributedText::default();
-    let mut style = ResolvedTextStyle::default();
-    style.line_height = Points(22.75);
-    t.push("one two three", style);
+    t.push(
+        "one two three",
+        ResolvedTextStyle {
+            line_height: Points(22.75),
+            ..ResolvedTextStyle::default()
+        },
+    );
     let p = engine.prepare(&t);
     assert_eq!(engine.measure(&p, None).height, Points(22.75));
     assert_eq!(engine.measure(&p, Some(Points(60.0))).height, Points(68.25));

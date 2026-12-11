@@ -44,9 +44,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel, NSResponder, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel, NSResponder, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
@@ -227,13 +227,17 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         focused: Cell::new(false),
     });
     // A view of the overlay that has the focus already (focused as it
-    // opened) keeps it in the panel: AppKit hands it over as the panel
-    // shows, which reports no focus again.
+    // opened) keeps it in the panel, which reports no focus again; a text
+    // view editing there keeps its selection.
     let focused = focus_window(owner).firstResponder().and_then(|r| {
         r.downcast::<NSView>()
             .ok()
             .filter(|v| v.isDescendantOf(view.ns()))
     });
+    let selection = focused
+        .as_deref()
+        .and_then(|v| v.downcast_ref::<NSTextView>())
+        .map(|t| t.selectedRange());
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
@@ -244,7 +248,20 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     popup.panel.orderFront(None);
     if let Some(responder) = focused {
+        // A field moved to another window begins editing again there, with
+        // that window's field editor and its whole text selected, and the
+        // field editor it had is left in no window: the focus goes to the
+        // one the panel edits with now.
+        let responder = popup
+            .panel
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSView>().ok())
+            .filter(|v| v.isDescendantOf(view.ns()))
+            .unwrap_or(responder);
         make_first_responder(owner, Some(&responder));
+        if let (Some(range), Some(text)) = (selection, responder.downcast_ref::<NSTextView>()) {
+            text.setSelectedRange(range);
+        }
     }
     REFOCUSING.set(false);
     crate::sight::moved();

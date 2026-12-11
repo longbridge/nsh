@@ -2433,7 +2433,7 @@ mod tests {
 
     fn string_literals(body: &str) -> std::collections::BTreeSet<&str> {
         assert!(
-            body.matches('"').count() % 2 == 0,
+            body.matches('"').count().is_multiple_of(2),
             "unbalanced quotation marks"
         );
         body.split('"')

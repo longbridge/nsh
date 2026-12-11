@@ -760,6 +760,20 @@ pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: 
     true
 }
 
+/// Whether the focused field lets the key of canonical shortcut `stroke`
+/// go on to its ancestors' raw key listeners and capture rules: a function
+/// key, or Tab on a single-line field, and never while composing
+/// ([`nsh_core::keyboard::input_passes_key`]).
+pub(crate) fn passes_key(
+    surface: &Surface,
+    view: &NshView,
+    stroke: Option<&nsh_core::keymap::Keystroke>,
+) -> bool {
+    let multiline = input_of(view).is_some_and(|input| input.multiline());
+    let composing = ime::marked_text_range(surface).is_some();
+    nsh_core::keyboard::input_passes_key(stroke, multiline, composing)
+}
+
 /// The field that has the keyboard focus.
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let view = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))?;
