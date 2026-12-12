@@ -614,6 +614,25 @@ Things that were found the hard way. Read the section of the area you change bef
   So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
   filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
   blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
+- **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
+  `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
+  sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
+  (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
+  (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
+  of them are leaves that draw only inside their bounds (a box without children, a canvas, an image; no outer shadow,
+  outline, filter or elevation) lying inside it or under its `overflow: hidden` (`Box.recheck`): that clips nothing.
+  Only leaves, since an invalidation does not always reach the boxes above (`View.invalidate` reports nothing from a
+  view out of a window, or from an empty one: a DataTable's 0 × 0 box of cells placed outside it), and a box
+  clipping one whose descendants spilled would hide them. Second, a node a frame reaches twice once it changed
+  damages without bounds (`RenderNode::prepareTreeImpl`, "We hit the same node a second time"), and
+  `drawInCorners` drew every child once per piece. Nested, those pieces also multiplied the nodes the RenderThread's
+  `prepareTree` walks each frame: the gallery's Styles page, its blurred cards in view, spent 1.7 s there per frame
+  while scrolled. Each piece now draws only the children that may draw in it
+  (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
+  comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
+  used to record again on any change inside), and after any layout under it, since a change there can come from a
+  view whose invalidation reports nothing. Text is never a leaf that stays inside (its glyphs may reach past
+  their line boxes), so a changing text still damages up to the nearest clip.
 - **Android, backdrop blur**: `Backdrop` records what lies behind the view into a `RenderNode` before every frame,
   and hwui draws that whole node into a layer and blurs it every frame. The node is recorded at the size where the
   blur's deviation is 4 px (Skia's GPU blur scales its input down to that before blurring anyway) and stretched
