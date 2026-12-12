@@ -18,7 +18,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Apk, MIN_SDK, Sdk, class_file,
+    Apk, Sdk, class_file,
     library_manifest::{self, Additions, Element, Placeholders},
     library_resources::{self, Symbols},
 };
@@ -281,7 +281,13 @@ pub(super) fn prepare(apk: &Apk<'_>, work: &Path) -> anyhow::Result<Contents> {
                 apk.target_sdk
             );
         }
-        let parts = library_manifest::resolve(&aar.manifest, &from, &placeholders, &mut warnings)?;
+        let parts = library_manifest::resolve(
+            &aar.manifest,
+            &from,
+            apk.min_sdk,
+            &placeholders,
+            &mut warnings,
+        )?;
         manifests.push((parts, from.clone()));
         // Its classes go the jars' way, from the work directory.
         let dir = work.join("aar").join(i.to_string());
@@ -375,7 +381,7 @@ pub(super) fn dex(
     }
     fs::create_dir_all(&merged)?;
     let inputs: Vec<PathBuf> = intermediate.iter().map(|(dex, _)| dex.clone()).collect();
-    let output = merge_command(sdk, &inputs, apk.dev, &merged)
+    let output = merge_command(sdk, &inputs, apk.min_sdk, apk.dev, &merged)
         .output()
         .context("run the SDK's d8 (is a JDK installed?)")?;
     if !output.status.success() {
@@ -704,14 +710,15 @@ fn intermediate_dex(
     // `dex-v1`: what this makes; a change to the `d8` command takes a new
     // version, which leaves the entries of the old one unused.
     let key = format!(
-        "dex-v1\0{}\0{}\0{MIN_SDK}\0{}\0{}",
+        "dex-v1\0{}\0{}\0{}\0{}\0{}",
         jar.sha256,
         build_tools_version(sdk),
+        apk.min_sdk,
         mode(apk.dev),
         apk.target_sdk
     );
     cached(apk, &key, &format!("the dex of {}", jar.shown), |out| {
-        let output = intermediate_command(sdk, &jar.path, android_jar, apk.dev, out)
+        let output = intermediate_command(sdk, &jar.path, android_jar, apk.min_sdk, apk.dev, out)
             .output()
             .context("run the SDK's d8 (is a JDK installed?)")?;
         if !output.status.success() {
@@ -1000,19 +1007,21 @@ fn mode(dev: bool) -> &'static str {
     if dev { "--debug" } else { "--release" }
 }
 
-/// `d8` on one jar: dex that a later run merges, desugared for the
-/// runtime's minimum API level against the platform's `android.jar`.
+/// `d8` on one jar: dex that a later run merges, desugared for the app's
+/// minimum API level (`min_api`, [`Apk::min_sdk`]) against the platform's
+/// `android.jar`.
 fn intermediate_command(
     sdk: &Sdk,
     jar: &Path,
     android_jar: &Path,
+    min_api: u32,
     dev: bool,
     out: &Path,
 ) -> Command {
     let mut cmd = Command::new(sdk.tool("d8"));
     cmd.arg("--intermediate")
         .arg(mode(dev))
-        .args(["--min-api", &MIN_SDK.to_string()])
+        .args(["--min-api", &min_api.to_string()])
         .arg("--lib")
         .arg(android_jar)
         .arg("--output")
@@ -1022,11 +1031,12 @@ fn intermediate_command(
 }
 
 /// `d8` merging the intermediate dex of every jar into `out`
-/// (`classes.dex`, and more files when the methods do not fit one).
-fn merge_command(sdk: &Sdk, inputs: &[PathBuf], dev: bool, out: &Path) -> Command {
+/// (`classes.dex`, and more files when the methods do not fit one), for
+/// the same minimum API level as the intermediate dex.
+fn merge_command(sdk: &Sdk, inputs: &[PathBuf], min_api: u32, dev: bool, out: &Path) -> Command {
     let mut cmd = Command::new(sdk.tool("d8"));
     cmd.arg(mode(dev))
-        .args(["--min-api", &MIN_SDK.to_string()])
+        .args(["--min-api", &min_api.to_string()])
         .arg("--output")
         .arg(out)
         .args(inputs);
@@ -1353,6 +1363,7 @@ mod tests {
             &sdk,
             Path::new("/app/libs/sdk.jar"),
             Path::new("/sdk/platforms/android-35/android.jar"),
+            26,
             false,
             Path::new("/cache/key"),
         );
@@ -1378,6 +1389,7 @@ mod tests {
                 PathBuf::from("/cache/a/classes.dex"),
                 PathBuf::from("/cache/b/classes.dex"),
             ],
+            26,
             true,
             Path::new("/work/libraries-dex"),
         );
@@ -1393,6 +1405,24 @@ mod tests {
                 "/cache/b/classes.dex",
             ]
         );
+        // An app that raises its minimum (`android.minSdk`) has its
+        // libraries desugared for that level.
+        let raised = |cmd: &Command| args(cmd).windows(2).any(|pair| pair == ["--min-api", "28"]);
+        assert!(raised(&intermediate_command(
+            &sdk,
+            Path::new("/app/libs/sdk.jar"),
+            Path::new("/sdk/platforms/android-35/android.jar"),
+            28,
+            false,
+            Path::new("/cache/key"),
+        )));
+        assert!(raised(&merge_command(
+            &sdk,
+            &[PathBuf::from("/cache/a/classes.dex")],
+            28,
+            false,
+            Path::new("/work/libraries-dex"),
+        )));
     }
 
     #[test]

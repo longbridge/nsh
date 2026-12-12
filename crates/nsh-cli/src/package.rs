@@ -424,6 +424,13 @@ pub(crate) struct AndroidConfig {
     ///
     /// [`android::DEFAULT_TARGET_SDK`]: crate::android::DEFAULT_TARGET_SDK
     pub(crate) target_sdk: Option<u32>,
+    /// The oldest API level the app runs on (`minSdkVersion`; default
+    /// [`android::MIN_SDK`], the runtime's): an app raises it for Java
+    /// libraries that need a later Android, never lowers it below the
+    /// runtime's. Read through [`AndroidConfig::min_sdk`].
+    ///
+    /// [`android::MIN_SDK`]: crate::android::MIN_SDK
+    min_sdk: Option<u32>,
     /// The app may make plain HTTP requests
     /// (`android:usesCleartextTraffic`): servers on a local network without
     /// TLS. Off by default, as Android has it from API 28 on.
@@ -500,6 +507,24 @@ impl AndroidConfig {
         if level < MIN_SDK {
             bail!(
                 "nsh.json android.targetSdk {level} is below the minimum, {MIN_SDK} (Android 8.0)"
+            );
+        }
+        Ok(level)
+    }
+
+    /// `minSdk`, checked: no lower than the runtime's minimum, no higher
+    /// than the level the app targets.
+    pub(crate) fn min_sdk(&self) -> anyhow::Result<u32> {
+        use crate::android::MIN_SDK;
+        let level = self.min_sdk.unwrap_or(MIN_SDK);
+        if level < MIN_SDK {
+            bail!("nsh.json android.minSdk {level} is below the minimum, {MIN_SDK} (Android 8.0)");
+        }
+        let target = self.target_sdk()?;
+        if level > target {
+            bail!(
+                "nsh.json android.minSdk {level} is above the level the app targets, {target}: \
+                 set android.targetSdk to {level} or more"
             );
         }
         Ok(level)
@@ -2184,6 +2209,7 @@ fn package_android(
     };
     fs::create_dir_all(options.out)?;
     let target_sdk = config.android.target_sdk()?;
+    let min_sdk = config.android.min_sdk()?;
     let permissions = config.android.permissions()?;
     let apk_path = options
         .out
@@ -2203,6 +2229,7 @@ fn package_android(
             version_name: version,
             version_code: config.build.unwrap_or(1),
             target_sdk,
+            min_sdk,
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
@@ -4399,6 +4426,34 @@ mod tests {
             36
         );
         assert!(target(serde_json::json!({ "android": { "targetSdk": 21 } })).is_err());
+    }
+
+    #[test]
+    fn android_min_sdk_defaults_and_is_checked() {
+        let min = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .min_sdk()
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(min(serde_json::json!({})), Ok(crate::android::MIN_SDK));
+        assert_eq!(
+            min(serde_json::json!({ "android": { "minSdk": 28 } })),
+            Ok(28)
+        );
+        let error = min(serde_json::json!({ "android": { "minSdk": 21 } })).unwrap_err();
+        assert!(error.contains("below the minimum, 26"), "{error}");
+        // No higher than the level the app targets, the default one too.
+        let error = min(serde_json::json!({ "android": { "minSdk": 36 } })).unwrap_err();
+        assert!(
+            error.contains("above the level the app targets, 35: set android.targetSdk to 36"),
+            "{error}"
+        );
+        assert_eq!(
+            min(serde_json::json!({ "android": { "minSdk": 36, "targetSdk": 36 } })),
+            Ok(36)
+        );
     }
 
     #[test]

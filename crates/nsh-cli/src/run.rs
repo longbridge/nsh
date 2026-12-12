@@ -956,6 +956,7 @@ fn run_android(
             libraries: &config.android.libraries,
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
+            min_sdk: config.android.min_sdk()?,
             schemes: &config.schemes,
         }),
     )?;
@@ -990,6 +991,10 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// `nsh.json` `android.targetSdk`: the host compiles against it when it
     /// is newer than its own.
     pub(crate) target_sdk: u32,
+    /// `nsh.json` `android.minSdk`: the host runs on the API levels the
+    /// app does, so the app's Java libraries that need a later Android than
+    /// the runtime's minimum go in as they do in its package.
+    pub(crate) min_sdk: u32,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
@@ -1062,6 +1067,12 @@ pub(crate) fn install_android_host(
     if target_sdk != android::DEFAULT_TARGET_SDK {
         version.push_str(&format!("\ntargetSdk {target_sdk}"));
     }
+    // The oldest API level it runs on: the app's (no higher than the level
+    // it targets, so no higher than the host's either).
+    let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
+    if min_sdk != android::MIN_SDK {
+        version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
     let placeholders = app.map(|app| app.placeholders);
     for (name, value) in placeholders.into_iter().flatten() {
         version.push_str(&format!("\n${{{name}}}={value}"));
@@ -1083,6 +1094,7 @@ pub(crate) fn install_android_host(
                 version_name: "0.1.0",
                 version_code: 1,
                 target_sdk,
+                min_sdk,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext: true,
