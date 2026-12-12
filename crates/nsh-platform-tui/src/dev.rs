@@ -429,12 +429,17 @@ impl Diagnostics {
             }
             self.lines = String::from_utf8_lossy(&bytes)
                 .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control() || *c == '\n')
                 .collect();
             for error in &self.errors {
                 self.lines.push('\n');
-                self.lines
-                    .extend(error.chars().filter(|c| !c.is_control() || *c == '\t'));
+                self.lines.extend(
+                    error
+                        .chars()
+                        .map(|c| if c == '\t' { ' ' } else { c })
+                        .filter(|c| !c.is_control()),
+                );
             }
             self.refresh = Instant::now() + Duration::from_millis(250);
         }
