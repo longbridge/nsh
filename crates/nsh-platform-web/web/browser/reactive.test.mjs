@@ -1544,7 +1544,7 @@ test("native mouse payloads preserve positions, modifiers and nullable pressed b
   try {
     assert.deepEqual(f.mouseEvents(), [null, "left", "right", "middle", "back", "forward"].map(pressedButton => ({
       position: { x: 3, y: 4 }, pagePosition: { x: 30, y: 40 },
-      modifiers: { control: false, alt: false, shift: true, platform: false }, pressedButton, button: null,
+      modifiers: { control: false, alt: false, shift: true, platform: false, altGraph: false }, pressedButton, button: null,
     })));
   } finally { f.close(); }
 });
@@ -1567,7 +1567,7 @@ test("a key's payload carries the native host's fields, its time included", { sk
     assert.deepEqual(f.keyEvent(), {
       key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
       cancelled: false, isComposing: false,
-      modifiers: { control: false, alt: false, shift: false, platform: false },
+      modifiers: { control: false, alt: false, shift: false, platform: false, altGraph: false },
     });
   } finally { f.close(); }
 });
