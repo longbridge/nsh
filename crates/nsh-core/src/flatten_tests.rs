@@ -207,6 +207,45 @@ fn a_later_style_promotes_the_flat_node_in_place() {
 }
 
 #[test]
+fn a_promotion_comes_before_the_frames_a_layout_animation_moves() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // The photo (4) grows past its row (3): the row's overflow, at the
+    // end of the batch, promotes it. Its views move first, at the frames
+    // they had, so the platform animates 4 once, in its new host.
+    let out = show(&run(
+        &mut f,
+        vec![
+            MountItem::LayoutAnimation(Default::default()),
+            MountItem::Frame {
+                id: 4,
+                frame: frame(1.0, 2.0, 40.0, 10.0),
+            },
+            MountItem::Overflow {
+                id: 3,
+                extent: None,
+            },
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "other",
+            "frame 4 1 2",
+            "other",
+        ]
+    );
+    assert!(!f.is_flat(3));
+}
+
+#[test]
 fn inserts_keep_tree_order_among_the_hosts_views() {
     // 2 (real) ← [6 (Text), 3 (flat) ← [4, 5], 7 (Text)].
     let mut f = Flattener::new();
