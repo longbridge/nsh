@@ -860,20 +860,46 @@ impl Ctl {
     }
 
     /// Tracks whether a part (a control, a pagination item) has the
-    /// keyboard focus, and gives the focus to the carousel when the part
-    /// turns `disabled` while it has it (next on the last slide): the
-    /// platform would move it out of the carousel (macOS to the window),
-    /// which would end the keys and report `onBlur`. The returned flag is
-    /// the part's to set from its focus and blur.
-    fn keep_focus(&self, disabled: Memo<bool>) -> Signal<bool> {
-        let focused = signal(false);
+    /// keyboard focus, gives the focus to the carousel when the part
+    /// turns `disabled` while it has it (next on the last slide: the
+    /// platform would move it out of the carousel, macOS to the window,
+    /// which would end the keys and report `onBlur`), and releases its
+    /// focus count if it unmounts while focused (releasing a focused
+    /// view emits no `on_blur`).
+    fn keep_focus(&self, view: View, disabled: Memo<bool>) -> View {
+        // Track per-part focus in a `Cell` rather than a `Signal`: owner
+        // disposal tears down owned signals before running cleanups, so a
+        // local signal would already be gone when the cleanup runs.
+        let focused = Rc::new(Cell::new(false));
         let root = self.0.root;
-        effect(move || {
-            if disabled.get() && untracked(|| focused.get()) {
-                root.focus();
+        {
+            let focused = focused.clone();
+            effect(move || {
+                if disabled.get() && focused.get() {
+                    root.focus();
+                }
+            });
+        }
+        {
+            let (ctl, focused) = (self.clone(), focused.clone());
+            cleanup(move || {
+                if focused.replace(false) {
+                    ctl.focus_out();
+                }
+            });
+        }
+        let (focus_ctl, blur_ctl) = (self.clone(), self.clone());
+        let (focus_flag, blur_flag) = (focused.clone(), focused);
+        view.on_focus(move || {
+            if !focus_flag.replace(true) {
+                focus_ctl.focus_in();
             }
-        });
-        focused
+        })
+        .on_blur(move || {
+            if blur_flag.replace(false) {
+                blur_ctl.focus_out();
+            }
+        })
     }
 
     /// One of its views (its own, a control, a pagination item) took the
@@ -1219,17 +1245,8 @@ fn control(props: CarouselControlProps, forward: bool) -> View {
         .disabled(move || none.get());
     match ctl {
         Some(ctl) => {
-            let focused = ctl.keep_focus(none);
-            let (press, focus, blur) = (ctl.clone(), ctl.clone(), ctl);
-            base.on_press(move || press.go_step(forward))
-                .on_focus(move || {
-                    focused.set(true);
-                    focus.focus_in();
-                })
-                .on_blur(move || {
-                    focused.set(false);
-                    blur.focus_out();
-                })
+            let press = ctl.clone();
+            ctl.keep_focus(base.on_press(move || press.go_step(forward)), none)
         }
         None => base,
     }
@@ -1391,17 +1408,11 @@ pub fn CarouselPaginationItem(
     match ctl {
         Some(ctl) => {
             // Its slide may go while it has the focus.
-            let focused = ctl.keep_focus(disabled);
-            let (press, focus, blur) = (ctl.clone(), ctl.clone(), ctl);
-            base.on_press(move || press.go(index.get_untracked() as usize))
-                .on_focus(move || {
-                    focused.set(true);
-                    focus.focus_in();
-                })
-                .on_blur(move || {
-                    focused.set(false);
-                    blur.focus_out();
-                })
+            let press = ctl.clone();
+            ctl.keep_focus(
+                base.on_press(move || press.go(index.get_untracked() as usize)),
+                disabled,
+            )
         }
         None => base,
     }
