@@ -554,6 +554,35 @@ fn on_ios_the_sink_holds_the_text_before_the_caret() {
     assert_eq!(sink(&app).as_deref(), Some("one"));
 }
 
+/// A held Delete at the end of a line longer than the sink holds (the last
+/// `SINK_CONTEXT` bytes before the caret): each deletion leaves the sink
+/// shorter than the context, which still reaches further back, and the sink
+/// is not set again until the platform deleted all it held, as setting its
+/// text ends the repeat (Gboard's on Android, UIKit's on iOS).
+#[test]
+fn a_held_delete_keeps_the_sink_of_a_long_line() {
+    let line: String = (0..200u8).map(|i| char::from(b'a' + i % 26)).collect();
+    for (os, apple_keyboard) in [(Os::Android, false), (Os::Ios, true)] {
+        let mut app = start_on(paragraphs(&[&line]), os, apple_keyboard);
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 201-201");
+        let held = line[72..].to_owned();
+        assert_eq!(sink(&app).as_deref(), Some(held.as_str()), "{os:?}");
+        // A character at a time, then a word: the platform keeps its text.
+        for cut in [199, 198, 190] {
+            sink_text(&mut app, &line[72..cut]);
+            see(&mut app, &doc(&line[..cut]));
+            assert_eq!(sink(&app).as_deref(), Some(held.as_str()), "{os:?}");
+        }
+        // Once it holds nothing, the sink is set to the text before the
+        // caret again.
+        sink_text(&mut app, "");
+        see(&mut app, &doc(&line[..72]));
+        assert_eq!(sink(&app).as_deref(), Some(&line[..72]), "{os:?}");
+    }
+}
+
 /// On iOS a transaction the app dispatches through the session (a toolbar
 /// button inserting text at the caret) refills the sink with the text
 /// before the caret: UIKit's next Delete acts on what the sink holds, so a

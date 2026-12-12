@@ -186,6 +186,10 @@ const PAN_SLOP = 6;
  * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
 const ZOOM_STEP = 1.1;
 const ZOOM_NOTCH = 48;
+/** How long an announcement stays in the live region (ms) before it is
+ * cleared, so it is not left in the accessibility tree after it is read
+ * (as React Aria's `LiveAnnouncer` does, after the same 7 s). */
+const ANNOUNCE_CLEAR = 7000;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
  * edge a press grabs (points), and how long a shown bar stays (ms). */
 const BAR_THICK = 4;
@@ -241,6 +245,55 @@ const FRAME_HELD_MS = 16;
  * (`present`): far more than two frames, so it only waits that long while
  * frames stop (a hidden tab). */
 const ENTER_LATE_MS = 250;
+/** How long a side module's download may go without progress (no response
+ * yet, or no new bytes of its body) before a load that asks for the module
+ * again gives it up and requests the module anew (`loadSide`). Progress, not
+ * age: a large module that keeps receiving bytes on a slow link is never
+ * cut, and a download nobody asks for again keeps waiting. A hung request
+ * (a connection that went dead without the browser noticing, a proxy that
+ * holds the response) would otherwise hold every later load of the module. */
+const SIDE_STALL_MS = 10_000;
+
+/** A side module download's progress (`compileSide`): when it last
+ * progressed (`at`), whether it still waits on the network (`waiting`), and
+ * what gives it up (`controller`). */
+function sideWatch() {
+  return { controller: new AbortController(), at: performance.now(), waiting: true };
+}
+
+/** Marks `watch` as progressed each time `response`'s body (a clone of the
+ * one being compiled) receives bytes, and as no longer waiting once all
+ * arrived. */
+async function watchBody(response, watch) {
+  const reader = response.body.getReader();
+  const signal = watch.controller.signal;
+  const cancel = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      const { done } = await reader.read();
+      watch.at = performance.now();
+      if (done) break;
+    }
+    watch.waiting = false;
+  } catch {
+    // Reported by the compiling read.
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+/** `promise`, or its rejection with `signal`'s reason once `signal` aborts
+ * (`promise` as it is without a signal). */
+function abortable(promise, signal) {
+  if (!signal || !promise) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 
 /** View kinds whose frames, appearing and disappearing are navigation's. */
 const NAVIGATED = new Set(["stack", "screen", "modal", "header", "accessory"]);
@@ -2057,7 +2110,9 @@ class Player {
     const names = Object.keys(table ?? {}).filter((name) => !table[name].onDemand);
     for (const name of names) {
       if (this.sideModules.has(name) || this.sideLoads.has(name)) continue;
-      const compiled = this.compileSide(table[name].url, { priority: "low" });
+      const track = { watch: sideWatch() };
+      const compiled = this.compileSide(table[name].url, { priority: "low" }, track.watch);
+      compiled.track = track;
       compiled.catch(() => {
         if (this.sideModules.get(name) === compiled) this.sideModules.delete(name);
       });
@@ -2077,17 +2132,36 @@ class Player {
     idle(() => this.loadSides(names, table).catch((err) => console.warn(`[nsh] preloading side modules: ${err?.message ?? err}`)));
   }
 
-  async compileSide(url, init) {
-    // A request the page made ahead (`prefetched`): an entry's side module.
-    const ahead = this.options.prefetched?.(url);
+  /**
+   * Downloads and compiles the side module at `url` with one request. A
+   * download that fails (the network, a server error) rejects as it is:
+   * streaming compilation rejects it with the same `TypeError` as a module
+   * served with another type, so the type is checked before, not guessed
+   * from the error. `watch` (`sideWatch`), when given, follows the
+   * download's progress, and aborting its controller gives the download up.
+   */
+  async compileSide(url, init, watch) {
+    const signal = watch?.controller.signal;
     try {
-      return await WebAssembly.compileStreaming(ahead ?? fetch(url, init));
-    } catch (err) {
-      // Served without `application/wasm`: compiled from its bytes.
-      if (!(err instanceof TypeError)) throw err;
-      const response = await fetch(url, init);
+      // A request the page made ahead (`prefetched`): an entry's side module.
+      // Made before the app started, a failed one is made again once.
+      const ahead = this.options.prefetched?.(url);
+      const response = (await abortable(ahead?.catch(() => null), signal)) ?? await fetch(url, signal ? { ...init, signal } : init);
       if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-      return WebAssembly.compile(await response.arrayBuffer());
+      if (watch) {
+        watch.at = performance.now();
+        if (response.body) watchBody(response.clone(), watch);
+        else watch.waiting = false;
+      }
+      // Streaming compilation takes exactly `application/wasm`; a module
+      // served with another type is compiled from its bytes.
+      const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+      if (type !== "application/wasm" || !WebAssembly.compileStreaming) {
+        return WebAssembly.compile(await abortable(response.arrayBuffer(), signal));
+      }
+      return await abortable(WebAssembly.compileStreaming(response), signal);
+    } finally {
+      if (watch) watch.waiting = false;
     }
   }
 
@@ -2095,30 +2169,88 @@ class Player {
    * The exports of side module `name`, once it and what it needs loaded.
    * Callers share one load; a failed one (the network, a server error) is
    * forgotten, so the next load that needs the module tries again, while
-   * the side modules it needs that did load stay loaded.
+   * the side modules it needs that did load stay loaded. A load asked for
+   * again while its download, or that of a side module it needs, has made
+   * no progress for `SIDE_STALL_MS` gives that download up and tries again
+   * (`restartStalledSides`); its callers wait for the new try.
    */
   loadSide(name, table) {
     let load = this.sideLoads.get(name);
-    if (!load) {
-      const side = table?.[name];
-      if (!side) return Promise.reject(new Error(`no side module ${name}`));
-      load = this.instantiateSide(name, side, table);
-      this.sideLoads.set(name, load);
-      load.catch(() => {
-        if (this.sideLoads.get(name) === load) this.sideLoads.delete(name);
-      });
+    if (load) {
+      this.restartStalledSides(name, table);
+      return load;
     }
+    const side = table?.[name];
+    if (!side) return Promise.reject(new Error(`no side module ${name}`));
+    const tries = { attempt: this.trySide(name, side, table) };
+    // A try given up for a new one rejects after `tries` moved on to the
+    // new one: only the latest try settles the load.
+    load = (async () => {
+      for (;;) {
+        const attempt = tries.attempt;
+        try {
+          return await attempt.done;
+        } catch (err) {
+          if (tries.attempt === attempt) throw err;
+        }
+      }
+    })();
+    load.tries = tries;
+    this.sideLoads.set(name, load);
+    load.catch(() => {
+      if (this.sideLoads.get(name) === load) this.sideLoads.delete(name);
+    });
     return load;
   }
 
-  async instantiateSide(name, { url, gate, needs }, table) {
+  /** Starts a new try at loading side module `name` (`loadSide`). */
+  trySide(name, side, table) {
+    const attempt = {
+      aborted: false,
+      track: null,
+      abort() {
+        this.aborted = true;
+        this.track?.watch?.controller.abort(new DOMException(`${side.url} made no progress`, "AbortError"));
+      },
+    };
+    attempt.done = this.instantiateSide(name, side, table, attempt);
+    // The load (`loadSide`) awaits it, unless a newer try replaced it.
+    attempt.done.catch(() => {});
+    return attempt;
+  }
+
+  /**
+   * Gives up the pending try at loading side module `name`, and those of
+   * the side modules it needs, whose download made no progress for
+   * `SIDE_STALL_MS`, and starts each again.
+   */
+  restartStalledSides(name, table) {
+    const tries = this.sideLoads.get(name)?.tries;
+    if (!tries) return;
+    const watch = tries.attempt.track?.watch;
+    if (watch?.waiting && performance.now() - watch.at > SIDE_STALL_MS) {
+      const stalled = tries.attempt;
+      tries.attempt = this.trySide(name, table[name], table);
+      stalled.abort();
+    }
+    for (const need of table?.[name]?.needs ?? []) this.restartStalledSides(need, table);
+  }
+
+  async instantiateSide(name, { url, gate, needs }, table, attempt) {
     const imports = { main: this.mainExports };
     // Compiled ahead when it was prefetched or kept by an earlier load;
     // else now, at full priority, while the side modules it needs load:
     // only its instance waits for theirs.
     const ahead = this.sideModules.get(name);
     this.sideModules.delete(name);
-    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? this.compileSide(url)) : this.compileSide(url);
+    const track = (attempt.track = ahead?.track ?? { watch: null });
+    const compile = () => {
+      // A try given up while it waited for the module compiled ahead.
+      if (attempt.aborted) throw new DOMException(`${url} made no progress`, "AbortError");
+      return this.compileSide(url, undefined, (track.watch = sideWatch()));
+    };
+    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? compile()) : compile();
+    compiled.track = track;
     // A failure is the load's, once the side modules it needs are in; until
     // then it is not unhandled.
     compiled.catch(() => {});
@@ -2764,10 +2896,12 @@ class Player {
     // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
-    // Nothing comes back on failure: the component or shader keeps showing
-    // nothing, and the next one asks again; the fonts that waited are
-    // refused, unless a font asked for the decoder again meanwhile (they
-    // then wait for that load).
+    // Nothing comes back on failure: the shader keeps showing nothing, and
+    // the next one asks again; the fonts that waited are refused, unless a
+    // font asked for the decoder again meanwhile (they then wait for that
+    // load). A component asks for its part only when it is made: the part
+    // is asked for again once the page may load it (`retryParts`), and the
+    // engine then makes the components still waiting for it.
     const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
@@ -2776,11 +2910,13 @@ class Player {
         try {
           if (this.options.sides?.[gate]) await this.loadSide(gate, this.options.sides);
           else this.wasm[gate]?.();
+          this.failedParts?.delete(name);
           after();
         } catch (err) {
           console.warn("[nsh]", `${err.message ?? err} (${gate})`);
           // The runtime asks for a feature once at a time: it may ask again.
           if (lazy[1] === "feature") after();
+          else (this.failedParts ??= new Set()).add(name);
         }
       })();
       // Fonts registered as the app starts wait for the decoder: like a
@@ -3066,6 +3202,7 @@ class Player {
     addEventListener("focus", changed);
     addEventListener("blur", changed);
     this.watchPageCache(changed);
+    this.watchPartRetries();
     visualViewport?.addEventListener("resize", changed);
     visualViewport?.addEventListener("scroll", changed);
     new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ["dir", "lang"] });
@@ -3090,6 +3227,27 @@ class Player {
     };
     window.addEventListener("pagehide", cached(true));
     window.addEventListener("pageshow", cached(false));
+  }
+
+  /** Asks again for the parts whose load failed (`retryParts`) when the
+   * browser is back online or the page is shown again. */
+  watchPartRetries() {
+    const retry = () => this.retryParts();
+    addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retry);
+  }
+
+  /**
+   * Loads again each part whose load failed (`loadData`), while the page is
+   * online and shown: the components made by name that wait for one asked
+   * for it once, when they were made, and would otherwise keep showing
+   * nothing. A load that fails again waits for the next time.
+   */
+  retryParts() {
+    if (!this.failedParts?.size || navigator.onLine === false || document.visibilityState === "hidden") return;
+    const names = [...this.failedParts];
+    this.failedParts.clear();
+    for (const name of names) this.loadData(name);
   }
 
   /** The app's state (`lifecycle()`): `background` while the page is
@@ -5556,6 +5714,120 @@ class Player {
     }
   }
 
+  /**
+   * Paints, once for several views, the backdrops due this frame
+   * (`stale & 2`): the surface is painted once over the union of their
+   * boxes and each picture is copied out of it when painting reaches its
+   * view (`paintTree` with a map of stops), the pixels painting up to that
+   * view gives there. Views close to each other share one painting
+   * (`backdropSets`); the others paint their own in `paintInputs`.
+   */
+  shareBackdrops() {
+    const ratio = devicePixelRatio || 1;
+    const due = [];
+    const others = [];
+    for (const el of this.shaderViews) {
+      const s = el._shader;
+      if (!s || !el.isConnected || !el._shaderVisible || s.nav || s.failed || s.layer.role >= 3) continue;
+      const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
+      if (!(s.dirty || runs || s.stale)) continue;
+      const box = this.shaderBox(el);
+      if (!box || !this.shaderDraws(s.layer, el)) continue;
+      if (s.stale & 2) due.push({ el, box });
+      else others.push({ el, box });
+    }
+    if (due.length < 2) return;
+    const drawn = [...due, ...others];
+    for (const d of drawn) {
+      const [w, h, m] = d.box;
+      const r = d.el.getBoundingClientRect();
+      d.x = r.left - m;
+      d.y = r.top - m;
+      d.right = r.right + m;
+      d.bottom = r.bottom + m;
+      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+    }
+    const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    if (apart.length < 2) return;
+    for (const set of this.backdropSets(apart, ratio)) {
+      const { x, y, w, h, at } = set;
+      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+      const cx = c.getContext("2d");
+      const limit = 4 * w * h;
+      if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        cx.clearRect(0, 0, w, h);
+      } else {
+        const gw = Math.max(c.width || 0, w);
+        const gh = Math.max(c.height || 0, h);
+        c.width = gw * gh <= limit ? gw : w;
+        c.height = gw * gh <= limit ? gh : h;
+      }
+      cx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      const stops = new Map();
+      for (const [d, [ox, oy]] of at) {
+        const snap = () => {
+          const picture = this.pictureCanvas(d.el, 1, d.box);
+          picture.cx.setTransform(1, 0, 0, 1, 0, 0);
+          picture.cx.drawImage(c, ox, oy, d.pw, d.ph, 0, 0, d.pw, d.ph);
+        };
+        stops.set(d.el, snap);
+        d.el._shader.stale &= ~2;
+      }
+      // The surface up to each view, as it shows without a screen effect.
+      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      // Views painting never reached (in a subtree that does not show) have
+      // the whole surface, as painting up to them gives.
+      for (const snap of stops.values()) snap();
+    }
+  }
+
+  /**
+   * The sets of backdrops (`shareBackdrops`) one painting can serve: each
+   * starts on a whole pixel of their union, which covers at most twice
+   * their pixels (painting costs about as much as the pixels it covers, so
+   * views far apart paint their own). Greedy, in order; only sets of two or
+   * more, each with its union in points and pixels and where each picture
+   * starts in it.
+   */
+  backdropSets(due, ratio) {
+    const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
+    const sets = [];
+    for (const d of due) {
+      const px = d.pw * d.ph;
+      let joined = false;
+      for (const set of sets) {
+        const dx = (d.x - set.x) * ratio;
+        const dy = (d.y - set.y) * ratio;
+        if (!whole(dx) || !whole(dy)) continue;
+        const nx = dx < 0 ? d.x : set.x;
+        const nw = dx < 0 ? Math.max(set.w + Math.round(-dx), d.pw) : Math.max(set.w, Math.round(dx) + d.pw);
+        const ny = dy < 0 ? d.y : set.y;
+        const nh = dy < 0 ? Math.max(set.h + Math.round(-dy), d.ph) : Math.max(set.h, Math.round(dy) + d.ph);
+        const nown = set.own + px;
+        if (nw * nh > 2 * nown) continue;
+        set.x = nx;
+        set.y = ny;
+        set.w = nw;
+        set.h = nh;
+        set.own = nown;
+        set.members.push(d);
+        joined = true;
+        break;
+      }
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
+    }
+    const out = [];
+    for (const set of sets) {
+      if (set.members.length < 2) continue;
+      const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+    }
+    return out;
+  }
+
   /** Paints the pictures a view's shader reads that changed: its children (content, or a running transition's `to`) and what is behind it. */
   paintInputs(el) {
     const s = el._shader;
@@ -5585,11 +5857,22 @@ class Player {
    * backgrounds, rounded corners, uniform borders, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
    * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out.
+   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
+   * each is called where painting would stop at its element, which leaves
+   * the map; painting stops once the map is empty.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+    const stops = stop instanceof Map ? stop : null;
     for (const child of node.children) {
-      if (child === stop) return true;
+      if (stops) {
+        const snap = stops.get(child);
+        if (snap) {
+          snap();
+          stops.delete(child);
+          if (stops.size === 0) return true;
+        }
+      } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
       const stamp = Math.max(touched, child._touched ?? 0);
@@ -5597,7 +5880,15 @@ class Player {
       if (!cs.shown) continue;
       const alpha = opacity * cs.opacity;
       if (alpha <= 0 || cs.hidden) {
-        if (stop && child.contains(stop)) return true;
+        if (stops) {
+          for (const [el, snap] of stops) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+          if (stops.size === 0) return true;
+        } else if (stop && child.contains(stop)) return true;
         continue;
       }
       // Boxes come from the layout the first one reads (painting writes
@@ -5733,6 +6024,7 @@ class Player {
       else this.shaderLost();
     }
     let again = false;
+    let shared = false;
     const now = performance.now();
     for (const el of [...this.shaderViews]) {
       const s = el._shader;
@@ -5752,6 +6044,10 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      if (!shared) {
+        shared = true;
+        this.shareBackdrops();
+      }
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
       if (s.failed || !this.shaderDraws(s.layer, el)) continue;
@@ -9869,6 +10165,7 @@ class Player {
   announce(text) {
     // Cleared first: the same text again is announced again.
     this.live.textContent = "";
+    clearTimeout(this.liveClear);
     if (this.announcements) {
       this.announcements.push(text);
       return;
@@ -9877,6 +10174,7 @@ class Player {
     setTimeout(() => {
       this.live.textContent = this.announcements.join("\n");
       this.announcements = null;
+      this.liveClear = setTimeout(() => (this.live.textContent = ""), ANNOUNCE_CLEAR);
     }, 50);
   }
 
@@ -11624,7 +11922,8 @@ class Player {
     if (e.isComposing || e.keyCode === 229) return false;
     const key = typeof e.key === "string" && e.key !== "" ? e.key : "Unidentified";
     const code = typeof e.code === "string" ? e.code : "";
-    const modifiers = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
+    const modifiers = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (altGraph ? 16 : 0);
     // When the browser saw the key, on `performance.now()`'s clock, as the
     // touches' time.
     const time = typeof e.timeStamp === "number" ? e.timeStamp : performance.now();

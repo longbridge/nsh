@@ -96,6 +96,7 @@ import BaseTabsOrientation from "./base-tabs-orientation";
 import BaseTextView from "./base-text-view";
 import BaseTimeField from "./base-time-field";
 import BaseToast from "./base-toast";
+import BaseTextViewSearch from "./base-text-view-search";
 import BaseToggle from "./base-toggle";
 import BaseTitleBar from "./base-title-bar";
 import BaseToolbar from "./base-toolbar";
@@ -170,6 +171,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-table-full-width": BaseRichEditorTableFullWidth,
   "base-tabs": BaseTabs,
   "base-tabs-orientation": BaseTabsOrientation,
+  "base-text-view-search": BaseTextViewSearch,
   "base-toggle": BaseToggle,
   "base-title-bar": BaseTitleBar,
   "base-toolbar": BaseToolbar,

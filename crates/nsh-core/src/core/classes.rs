@@ -2024,6 +2024,19 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|c| c.deps() & deps::POSITION != 0)
     }
 
+    /// `old`, a child of `parent`, gave its slot to `new` in place
+    /// ([`Core::replace_placeholder_node_in_place`]): no child came or went,
+    /// so the positions settled for `parent` hold, with `new` as its last
+    /// element where `old` was. Otherwise `positions_changed` would read
+    /// `old`'s key after the next append, freed by then or another node's.
+    pub(super) fn child_replaced_in_place(&mut self, parent: Key, old: Key, new: Key) {
+        if let Some(state) = self.positional_parents.get_mut(&parent)
+            && state.last_element == old
+        {
+            state.last_element = new;
+        }
+    }
+
     /// Restyles the children of `parent` that depend on their position.
     pub(super) fn positions_changed(&mut self, parent: Key) {
         if self.passes_position(parent) {

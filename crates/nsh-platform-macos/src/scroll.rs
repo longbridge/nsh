@@ -1019,6 +1019,42 @@ pub(crate) fn can_scroll(view: &NshView, dx: f32, dy: f32) -> bool {
     moves(d.x, p.x, min.x, max.x) || moves(d.y, p.y, min.y, max.y)
 }
 
+/// How far scroll view `view` can still scroll along its axis
+/// (`horizontal`) from where it is now: back towards its top or left and on towards its
+/// bottom or right, in points (`None`: it is no scroll view). A disabled
+/// one has no room: no gesture moves it. The test agent asks it before it
+/// scrolls a view near an edge into view, so it does not pull a list
+/// already at that end ([`nsh_testing::agent::Native::scroll_room`]).
+pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
+    let state = view.state();
+    let s = state.scroll.as_ref()?;
+    Some(room_in(
+        s,
+        (state.frame.size.width.0, state.frame.size.height.0),
+        horizontal,
+    ))
+}
+
+/// [`room`] for scroll state `s` in a viewport of `viewport` points.
+fn room_in(s: &ScrollState, viewport: (f32, f32), horizontal: bool) -> (f32, f32) {
+    if !s.behavior.enabled {
+        return (0.0, 0.0);
+    }
+    let (min, max) = range(s, viewport);
+    let (p, min, max) = if horizontal {
+        (s.x, min.x, max.x)
+    } else {
+        (s.y, min.y, max.y)
+    };
+    let (back, on) = ((p - min).max(0.0), (max - p).max(0.0));
+    // A mirrored view's offset counts from its right.
+    if horizontal && s.mirrored {
+        (on, back)
+    } else {
+        (back, on)
+    }
+}
+
 /// Whether `view` is a scroll view the user can move at all: it is
 /// enabled and its content is larger than its viewport along its axis
 /// (a zoomable view's along either).
@@ -4095,6 +4131,38 @@ mod tests {
             stop_at_edges(Offset::new(0.0, -30.0), Offset::new(0.0, -5.0), lims),
             Offset::new(0.0, -30.0)
         );
+    }
+
+    #[test]
+    fn room_is_what_a_gesture_can_still_move_along_the_axis() {
+        // A list of 520 points in a 300 point viewport, at its top: no
+        // room back (a gesture there pulls it past its top), 220 on.
+        let mut s = ScrollState {
+            content: (200.0, 520.0),
+            ..ScrollState::default()
+        };
+        s.behavior.enabled = true;
+        assert_eq!(room_in(&s, (200.0, 300.0), false), (0.0, 220.0));
+        s.y = 80.0;
+        assert_eq!(room_in(&s, (200.0, 300.0), false), (80.0, 140.0));
+        // Content that fits has none either way.
+        s.y = 0.0;
+        assert_eq!(room_in(&s, (200.0, 600.0), false), (0.0, 0.0));
+        // A mirrored horizontal one counts from its right.
+        let mut h = ScrollState {
+            content: (500.0, 100.0),
+            horizontal: true,
+            mirrored: true,
+            x: 50.0,
+            ..ScrollState::default()
+        };
+        h.behavior.enabled = true;
+        assert_eq!(room_in(&h, (200.0, 100.0), true), (250.0, 50.0));
+        h.mirrored = false;
+        assert_eq!(room_in(&h, (200.0, 100.0), true), (50.0, 250.0));
+        // A disabled one moves for no gesture.
+        s.behavior.enabled = false;
+        assert_eq!(room_in(&s, (200.0, 300.0), false), (0.0, 0.0));
     }
 
     #[test]

@@ -1559,6 +1559,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   distance only when it moves and ~2.99 G after (-27%), its CPU time ~2.22 → ~2.04 s; `Mounter.outputs` gets 1000+
   values a frame there (ART allocates the array as a large object), every bound value of the page, moved or not.
   RenderThread is unchanged (~18.2 G).
+- Android, canvases out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; Stocks → LUMO's
+  detail with its live ticks, a fresh process per round, three rounds of 10 s, `top -H` per thread and `gfxinfo`
+  frames; medians): a canvas whose animated values change out of sight no longer redraws (`Mounter.heldCanvases`).
+  At the top of the page (the trade tape's and depth chart's canvases below the fold) the UI thread ~25.1 → ~19.0%,
+  the process ~118 → ~112%, 121 fps both; scrolled to the bottom (the intraday chart's pulsing ring out of sight) the
+  UI thread ~24.2 → ~17.5%, RenderThread ~48.8 → ~46.3%, the process ~117 → ~107%, ~121 → ~111 fps. What still
+  draws there every frame is in sight: the trade flow's springing bars and the price flashes.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.

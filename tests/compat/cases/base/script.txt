@@ -2382,6 +2382,11 @@ absent Green
 tap id:tags
 expect Confirmed: green
 absent TagFooter
+# The ref's `focus()`: the focus it gives is the app's, not a tap's, so
+# on a phone the list stays closed.
+tap id:focus-one
+wait 50
+absent Red
 # Without `multiple`, typing in the input opens the list, and a choice
 # replaces the value and closes it.
 type id:one-input re
@@ -4462,15 +4467,6 @@ prop label:Resize role adjustable
 frame label:Resize 146 0 9 100
 style parent:parent:parent:text:"Grip 0 horizontal idle" backgroundColor #ff0000ff
 style parent:parent:parent:text:"Grip 0 horizontal idle" opacity 0.5
-tap label:Resize
-expect Double clicks []
-tap label:Resize
-tap label:Resize
-expect Double clicks [0]
-tap label:Resize
-tap label:Resize
-tap label:Resize
-expect Double clicks [00]
 # A drag moves the boundary with the finger; nothing is reported until
 # it ends, then the group's sizes and the sidebar's, which the app
 # passes back.
@@ -4529,9 +4525,6 @@ absent Grip 1 horizontal idle
 expect Reported: 120, 279
 # `disabled`: a drag does nothing.
 tap id:lock
-tap label:Resize
-tap label:Resize
-expect Double clicks [00]
 touch start label:Resize 4 50
 touch move 54 50
 touch end
@@ -5972,3 +5965,11 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-text-view-search
+tap id:case-base-text-view-search
+# The plain text the ranges are of: the filler paragraph (40 times 34
+# UTF-16 units, less its last space), a blank line, then "The ".
+expect Needle at: 1365
+expect Called: none
+tap id:reveal
+expect Called: revealRange

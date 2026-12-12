@@ -152,6 +152,10 @@ struct WindowData {
     /// ([`crate::window_state::set_mode`]): Windows changes a window's mode
     /// by showing it.
     held_mode: Cell<Option<nsh_core::desktop::WindowMode>>,
+    /// The placement a hidden window was asked for, applied again once it
+    /// shows: Windows can keep a hidden placement's visible borders out of
+    /// the rectangle it gives the window.
+    held_placement: Cell<Option<nsh_core::desktop::WindowPlacement>>,
     /// What it holds of the app's window API ([`crate::shell`]).
     shell: crate::shell::Shell,
     /// The embedding app's root window an embedded surface's window
@@ -269,6 +273,7 @@ pub(crate) fn create(
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
+        held_placement: Cell::new(None),
         shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
         root: Cell::new(None),
         window: None,
@@ -389,6 +394,7 @@ pub(crate) fn create_app_window(
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
+        held_placement: Cell::new(None),
         shell,
         root: Cell::new(None),
         window: Some(id),
@@ -531,6 +537,18 @@ pub(crate) fn hold_mode(hwnd: HWND, mode: Option<nsh_core::desktop::WindowMode>)
     if let Some(data) = data(hwnd) {
         data.held_mode.set(mode);
     }
+}
+
+/// Sets (or forgets) the placement `hwnd` takes again when it shows.
+pub(crate) fn hold_placement(hwnd: HWND, placement: Option<nsh_core::desktop::WindowPlacement>) {
+    if let Some(data) = data(hwnd) {
+        data.held_placement.set(placement);
+    }
+}
+
+/// The placement `hwnd` takes again when it shows, if one is held.
+pub(crate) fn held_placement(hwnd: HWND) -> Option<nsh_core::desktop::WindowPlacement> {
+    data(hwnd).and_then(|d| d.held_placement.get())
 }
 
 /// Reports the state of top-level window `hwnd` to its app, after a change
@@ -723,6 +741,12 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
                 SW_SHOWNOACTIVATE
             },
         );
+    }
+    if let Some(placement) = data(hwnd).and_then(|d| d.held_placement.get()) {
+        crate::window_state::set_placement(hwnd, placement);
+    }
+    // SAFETY: a plain call on a live window.
+    unsafe {
         let _ = UpdateWindow(hwnd);
     }
     crate::shell::shown(hwnd);
@@ -1441,6 +1465,42 @@ fn users_pointer(msg: u32) -> bool {
     )
 }
 
+/// Whether an attached agent's pointer holds a button down
+/// ([`crate::synth::agent_holds`]): its press must not be moved or
+/// cancelled by the user's mouse in between.
+///
+/// The user's own press ends that hold and is heard: a hold the agent never
+/// let go of must not keep the mouse from the app.
+fn agent_holds(msg: u32) -> bool {
+    #[cfg(feature = "dev")]
+    {
+        if !crate::synth::agent_holds() {
+            return false;
+        }
+        let press = matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_XBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDBLCLK
+                | WM_MBUTTONDBLCLK
+                | WM_XBUTTONDBLCLK
+                | WM_POINTERDOWN
+        );
+        if press {
+            crate::synth::release_agent();
+        }
+        !press
+    }
+    #[cfg(not(feature = "dev"))]
+    {
+        let _ = msg;
+        false
+    }
+}
+
 /// Handles `msg` for `surface`; `None` for default handling.
 fn handle(
     surface: &Rc<Surface>,
@@ -1470,7 +1530,7 @@ fn handle(
         }
         return Some(LRESULT(0));
     }
-    if surface.testing() && users_pointer(msg) {
+    if users_pointer(msg) && (surface.testing() || agent_holds(msg)) {
         return None;
     }
     // A captured key down, as the thread's hook left it: its characters
@@ -2606,7 +2666,7 @@ pub(crate) fn popup_message(
         Graphics::Gdi::MapWindowPoints,
         UI::Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
     };
-    if surface.testing() && users_pointer(msg) {
+    if users_pointer(msg) && (surface.testing() || agent_holds(msg)) {
         return None;
     }
     let PopupInput {

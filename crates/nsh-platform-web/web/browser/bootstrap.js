@@ -5377,6 +5377,7 @@
 				const entry = untracked(read);
 				const rendered = untracked(() => props.children(entry.route, index));
 				const screenFor = (rendered) => {
+					if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
 					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
 					return page;

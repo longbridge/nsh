@@ -396,6 +396,15 @@ impl Native for MacNative {
         .flatten()
     }
 
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            crate::scroll::room(mounter.views.get(&id)?, horizontal)
+        })
+        .flatten()
+        .map(|(back, on)| (Points(back), Points(on)))
+    }
+
     fn text_bounds(&self, text: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();

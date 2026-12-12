@@ -95,9 +95,10 @@ pub(crate) enum Class {
     DateTimeFormat,
     ListFormat,
     RelativeTimeFormat,
+    Collator,
 }
 
-const CLASS_COUNT: usize = Class::RelativeTimeFormat as usize + 1;
+const CLASS_COUNT: usize = Class::Collator as usize + 1;
 
 /// A method key: a name or a well-known symbol.
 pub(crate) enum Key {

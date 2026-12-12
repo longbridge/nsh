@@ -6637,7 +6637,7 @@ impl<M: TextEngine> Core<M> {
             self.repass(key);
         }
         if flipped {
-            self.update_children_direction(key);
+            self.direction_changed(key);
             // Its own `direction` turned it: classes resolved for the other
             // direction (`pl-*`, `rtl:`) resolve again.
             if self.reads_direction(key) {
@@ -6754,10 +6754,15 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.flip_direction(key, rtl);
-        self.update_children_direction(key);
+        self.direction_changed(key);
     }
 
-    fn update_children_direction(&mut self, key: Key) {
+    fn direction_changed(&mut self, key: Key) {
+        self.components
+            .executor
+            .watches
+            .borrow_mut()
+            .directions_dirty = true;
         let children = self.nodes[key as usize].children.clone();
         for child in children {
             // Not one released, still listed after a deferred detach.
@@ -8816,11 +8821,11 @@ impl<M: TextEngine> Core<M> {
                 self.set_overlay_trigger(key, trigger);
                 return Ok(());
             }
-            Prop::Overlay(crate::OverlayProp::StaysOpen(stays)) => {
+            Prop::Overlay(crate::OverlayProp::PassSecondaryPress(pass)) => {
                 if let Some(state) = self.overlay_mut(key)
-                    && state.stays_open != stays
+                    && state.pass_secondary_press != pass
                 {
-                    state.stays_open = stays;
+                    state.pass_secondary_press = pass;
                     self.dirty_overlay_watch();
                 }
                 return Ok(());
@@ -8874,7 +8879,7 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
-                    | OverlayProp::StaysOpen(_)
+                    | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
                     | OverlayProp::EscapeOnly(_) => {
                         unreachable!()
@@ -9488,6 +9493,9 @@ impl<M: TextEngine> Core<M> {
         self.cull_epoch += 1;
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
+        // The placeholder's key is freed below: what the parent settled of
+        // its children's positions names the row now.
+        self.child_replaced_in_place(parent, old_key, new_key);
         self.group_readers_linked(new_key, true);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
