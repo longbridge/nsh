@@ -17,7 +17,10 @@
 //! the window's focus, so the keyboard stayed with the main window and
 //! typing reached nothing, and `dismiss_keyboard()` found no field editing
 //! (#5397). The field keeps the focus, its caret and the keyboard in the
-//! panel. A process started from a terminal may never be the active app
+//! panel. With `auto_focus` the panel can already have a field editor by
+//! the first draw, but still needs to take the keyboard from its owner.
+//!
+//! A process started from a terminal may never be the active app
 //! (activation is cooperative), so the key window is checked only when it
 //! is; the focus the panel holds shows in `dismiss_keyboard()` either way.
 
@@ -100,9 +103,18 @@ static DISMISS: AtomicBool = AtomicBool::new(false);
 /// The blurs the focused popover's field reported.
 static FIND_BLURS: AtomicUsize = AtomicUsize::new(0);
 
-/// A popover the test opens, whose field the app focuses as it opens.
+/// Focus the field in the opening batch or on the first draw in its panel.
 #[component]
 fn Focused() -> impl IntoElement {
+    focused_page(false)
+}
+
+#[component]
+fn AutoFocused() -> impl IntoElement {
+    focused_page(true)
+}
+
+fn focused_page(auto: bool) -> impl IntoElement {
     let open = signal(false);
     let find = element_ref();
     set_interval(Duration::from_millis(5), move || {
@@ -118,12 +130,13 @@ fn Focused() -> impl IntoElement {
         popover()
             .open(move || Some(open.get()))
             .placement(Placement::Bottom)
-            .on_open(move || find.focus())
+            .when(!auto, |pop| pop.on_open(move || find.focus()))
             .trigger(view().w(px(80.0)).h(px(24.0)).child(text("Find")))
             .child(
                 view().p(px(12.0)).bg(rgb(0xffffff)).child(
                     input()
                         .element_ref(&find)
+                        .auto_focus(auto)
                         .test_id("find")
                         .default_value("Find")
                         .w(px(200.0))
@@ -340,8 +353,8 @@ fn within(mut done: impl FnMut() -> bool) -> bool {
 /// at the end, the panel holds the window's focus (the keyboard, when the
 /// app is active), a typed key reaches the field and `dismiss_keyboard()`
 /// ends its editing.
-fn check_focused(round: u32, main: &NSWindow, failures: &mut Vec<String>) {
-    let case = format!("focused popup, opening {round}");
+fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<String>) {
+    let case = format!("{mode} popup, opening {round}");
     FIND_TEXT.lock().unwrap().clear();
     FIND_BLURS.store(0, Ordering::SeqCst);
     FIND_OPEN.store(true, Ordering::SeqCst);
@@ -446,10 +459,15 @@ pub(super) fn run() {
     pump(100);
     check("entering popup", &mut failures);
 
-    surface.load(platform::App::Rust(platform::Root::of::<Focused>()));
-    pump(100);
-    for round in 1..=2 {
-        check_focused(round, &window, &mut failures);
+    for (mode, root) in [
+        ("onOpen", platform::Root::of::<Focused>()),
+        ("autoFocus", platform::Root::of::<AutoFocused>()),
+    ] {
+        surface.load(platform::App::Rust(root));
+        pump(100);
+        for round in 1..=2 {
+            check_focused(mode, round, &window, &mut failures);
+        }
     }
 
     surface.stop();
