@@ -59,12 +59,13 @@ mod example {
                     .collect::<Vec<_>>()
             }))
         };
-        // Advance the lifecycle while toasts are mounted, paused while expanded.
-        set_interval(Duration::from_millis(50), move || {
-            if manager.with(|m| m.advance(now(), state.is_expanded()).changed) {
-                sync();
-            }
-        });
+        // Wait for the next phase change on one timer, paused while expanded. The
+        // effect runs again when the pause changes or `epoch` is bumped (after a
+        // `dismiss`, or when the timer fires): it advances under the pause it last
+        // saw, then re-arms.
+        let epoch = signal(0u32);
+        let timer = stored(None::<Spawned<()>>);
+        let was_paused = stored(false);
         manager.with(|m| {
             m.push(
                 1,
@@ -72,6 +73,20 @@ mod example {
                 ToastOptions::timeout(Some(Duration::from_secs(5))),
                 now(),
             )
+        });
+        effect(move || {
+            epoch.get();
+            let paused = state.is_expanded();
+            let before = was_paused.with(|p| std::mem::replace(p, paused));
+            if manager.with(|m| m.advance(now(), before).changed) {
+                sync();
+            }
+            if let Some(previous) = timer.with(Option::take) {
+                previous.cancel();
+            }
+            if let Some(wait) = manager.with(|m| m.next_deadline(now(), paused)) {
+                timer.with(|t| *t = Some(set_timeout(wait, move || epoch.update(|e| *e += 1))));
+            }
         });
         sync();
         toast_stack()
@@ -87,6 +102,7 @@ mod example {
                         .accessibility_label(move || Some(item.get().1))
                         .on_dismiss_request(move || {
                             manager.with(|m| m.dismiss(&item.get().0, now()));
+                            epoch.update(|e| *e += 1);
                         })
                         .rounded_xl()
                         .px_4()
