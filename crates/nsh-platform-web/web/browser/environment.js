@@ -58,11 +58,13 @@ export function createEnvironment(reactive, invoke, dom) {
   // nsh-js's `setFontScale` (`env.rs`), checked as the f32 the core keeps:
   // shown at once; the engine keeps it over what it reports, and reports
   // the system's again for "system".
+  let requestedFontScale = null;
   const setFontScale = scale => {
     const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
     if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError('setFontScale: expected a finite number above 0 or "system"');
-    if (scale !== "system" && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
-    invoke(410, [scale === "system" ? null : scale]);
+    requestedFontScale = scale === "system" ? null : scale;
+    if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+    invoke(410, [requestedFontScale]);
   };
   // The exports nsh-js's `env.rs` declares for `nsh/device` and
   // `nsh/accessibility` (`DEVICE_EXPORTS`, `ACCESSIBILITY_EXPORTS`), which
@@ -116,7 +118,13 @@ export function createEnvironment(reactive, invoke, dom) {
       Object.assign(platform, { ...next.platform, version: "0.0", catalyst: false });
       reactive.batch(() => {
         for (const [name, signal] of Object.entries(fields)) {
-          const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+          let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+          // Keep the exact JS preset when the engine echoes its f32.
+          // A different scale (for instance from Rust) still wins.
+          if (name === "fontScale" && requestedFontScale !== null) {
+            if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
+            else requestedFontScale = null;
+          }
           const previous = reactive.untracked(signal);
           // A part is written when it changed: a value, or an object's
           // member (the locale settings' languages: one of them, or their

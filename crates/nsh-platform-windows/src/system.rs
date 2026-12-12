@@ -2137,7 +2137,7 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
     let buttons = &dialog.buttons[..];
     let styles: Vec<DialogButtonStyle> = buttons.iter().map(|b| b.style).collect();
     let cancel = styles.iter().position(|s| *s == DialogButtonStyle::Cancel);
-    let fs = surface.environment.get().font_scale;
+    let fs = surface.font_scale();
     let sheet = dialog.sheet;
     let (title_size, title_weight, text_align) = if sheet {
         (13.0, 400, DWRITE_TEXT_ALIGNMENT_CENTER)
@@ -2906,6 +2906,70 @@ mod tests {
         assert!(g.buttons[0].origin.y.0 < g.buttons[2].origin.y.0);
         assert!(g.buttons[1].origin.y.0 > cancel.origin.y.0);
         assert!(g.separator.is_some());
+    }
+
+    #[nsh_core::prelude::component]
+    fn ScaledDialogs() -> impl nsh_core::prelude::IntoElement {
+        // The commands and the scale request reach the engine in one turn.
+        nsh_core::element::set_font_scale(Some(1.5));
+        for sheet in [false, true] {
+            drop(nsh_core::element::dialog(AlertDialogRequest {
+                id: 0,
+                title: Some("Title".into()),
+                message: Some("Message".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            }));
+        }
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn alerts_and_sheets_use_the_apps_font_scale() {
+        let surface = Surface::new(Environment {
+            window: nsh_core::Size::new(px(640.0), px(480.0)),
+            font_scale: 1.25,
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<ScaledDialogs>(|| ()),
+        ));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        surface.control(|control| control.flush(move |_| tx.send(()).unwrap()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        surface.drain();
+        assert_eq!(surface.environment.get().font_scale, 1.25);
+        let size = |label: &Label| {
+            let mut points = 0.0;
+            // SAFETY: each label has a live layout and nonempty text.
+            unsafe { label.layout.GetFontSize(0, &mut points, None).unwrap() };
+            points
+        };
+        OVERLAYS.with(|overlays| {
+            let overlays = overlays.borrow();
+            let mut seen = Vec::new();
+            for overlay in overlays.iter().filter(|o| o.key == surface.key()) {
+                let OverlayKind::Dialog(dialog) = &overlay.kind;
+                let texts = &dialog.texts;
+                let (title, message) = if dialog.sheet {
+                    (13.0, 13.0)
+                } else {
+                    (20.0, 14.0)
+                };
+                assert_eq!(size(texts.title.as_ref().unwrap()), title * 1.5);
+                assert_eq!(size(texts.message.as_ref().unwrap()), message * 1.5);
+                assert_eq!(size(&texts.buttons[0]), 14.0 * 1.5);
+                seen.push(dialog.sheet);
+            }
+            assert_eq!(seen, [false, true]);
+        });
+        surface.stop();
     }
 
     #[test]

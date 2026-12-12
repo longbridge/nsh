@@ -437,13 +437,6 @@ impl ModuleCx {
         self.actions.push(Action::Locale(locale));
     }
 
-    /// Shows the app's text at `scale` whatever the user's text size
-    /// (`None`: the user's again), as [`crate::element::set_font_scale`]
-    /// does.
-    pub fn set_font_scale(&mut self, scale: Option<f32>) {
-        self.actions.push(Action::FontScale(scale));
-    }
-
     /// Gives the core the app's translations (`nsh-js`: the bundle's).
     #[doc(hidden)]
     pub fn set_translations(&mut self, translations: crate::i18n::Translations) {

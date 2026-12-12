@@ -675,8 +675,8 @@ unsafe extern "C" fn set_font_scale(
     // core and JS the system's again for `"system"`.
     let op = nsh_core::Op::Rust(nsh_core::element::RustOp {
         call: 0,
-        run: nsh_core::element::RustCall::Op(Box::new(move |module| {
-            module.set_font_scale(scale);
+        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+            nsh_core::element::set_font_scale(scale);
             Ok(Box::new(()))
         })),
     });

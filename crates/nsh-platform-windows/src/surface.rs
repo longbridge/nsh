@@ -41,7 +41,9 @@ use crate::{
 
 /// What the engine thread sends the main thread.
 enum Message {
-    Batch(MountBatch),
+    // The app's text size travels with the batch that uses it. Never
+    // write it into the environment reported back to the engine.
+    Batch(MountBatch, Option<f32>),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -105,7 +107,16 @@ impl Sink {
 
 impl MountSink for Sink {
     fn submit(&self, batch: MountBatch) {
-        self.send(Message::Batch(batch));
+        self.send(Message::Batch(batch, None));
+    }
+
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        app: &nsh_engine::HostEnvironment,
+        _height: Option<Option<Points>>,
+    ) {
+        self.send(Message::Batch(batch, app.font_scale));
     }
 
     fn report_error(&self, message: &str) {
@@ -382,6 +393,8 @@ pub(crate) struct Surface {
     whole_change: Cell<u64>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
+    /// The app's override for platform-drawn labels in this batch.
+    app_font_scale: Cell<Option<f32>>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
@@ -541,6 +554,7 @@ impl Surface {
             damage: Damage::new_full(ROOT_ID),
             whole_change: Cell::new(0),
             environment: Cell::new(environment),
+            app_font_scale: Cell::default(),
             appearance: Cell::default(),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -1077,6 +1091,13 @@ impl Surface {
     #[cfg(feature = "dev")]
     pub(crate) fn set_hot_update_failed(&self, f: impl Fn() + 'static) {
         *self.on_hot_update_failed.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// The text size the app is showing, including its own override.
+    pub(crate) fn font_scale(&self) -> f32 {
+        self.app_font_scale
+            .get()
+            .unwrap_or_else(|| self.environment.get().font_scale)
     }
 
     /// Updates the environment and tells the engine.
@@ -1622,7 +1643,8 @@ impl Surface {
     /// Handles what the engine sent; true when it applied a batch.
     fn handle(self: &Rc<Self>, message: Message) -> bool {
         match message {
-            Message::Batch(batch) => {
+            Message::Batch(batch, scale) => {
+                self.app_font_scale.set(scale);
                 self.apply(&batch);
                 return true;
             }

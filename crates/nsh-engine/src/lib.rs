@@ -957,6 +957,23 @@ pub trait MountSink: Send + 'static {
     /// Called once per commit, in order.
     fn submit(&self, batch: MountBatch);
 
+    /// Platforms drawing their own text need the app's overrides from
+    /// this batch, including changes requested in the same turn. Only
+    /// sinks that requested content height receive it (`Some(None)` when
+    /// the root has left the flow).
+    #[doc(hidden)]
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        _app: &HostEnvironment,
+        height: Option<Option<Points>>,
+    ) {
+        match height {
+            Some(height) => self.submit_with_content_height(batch, height),
+            None => self.submit(batch),
+        }
+    }
+
     /// Include the settled logical in-flow content height with mount batches.
     fn needs_content_height(&self) -> bool {
         false
@@ -5139,15 +5156,9 @@ impl<M: TextEngine> State<M> {
             };
             // A language or a text size the app asked for reaches the core
             // and JS, whose views follow it in another round.
-            let locale = self.core.take_locale_request();
-            let font_scale = self.core.take_font_scale_request();
-            if let Some(locale) = locale {
-                self.app_environment.locale = locale;
-            }
-            if let Some(scale) = font_scale {
-                self.app_environment.font_scale = scale;
-            }
-            let reapplied = locale.is_some() || font_scale.is_some();
+            let reapplied = self
+                .core
+                .apply_environment_requests(&mut self.app_environment);
             if reapplied {
                 apply_environment(script, self, self.environment);
             }
@@ -5229,12 +5240,16 @@ impl<M: TextEngine> State<M> {
         if sink.needs_content_height() {
             let height = self.core.content_height();
             if batch.is_some() || height != self.published_content_height {
-                sink.submit_with_content_height(batch.unwrap_or_default(), height);
+                sink.submit_with_app_environment(
+                    batch.unwrap_or_default(),
+                    &self.app_environment,
+                    Some(height),
+                );
                 self.published_content_height = height;
                 return true;
             }
         } else if let Some(batch) = batch {
-            sink.submit(batch);
+            sink.submit_with_app_environment(batch, &self.app_environment, None);
             return true;
         }
         false

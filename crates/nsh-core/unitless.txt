@@ -120,7 +120,6 @@ ops::CoalescedSample.timestamp                                   # time
 ops::Command::RenderCanvas.scale                                 # pixels per point, a ratio
 core::Core::scroll_listener ->                                   # time and a zoom scale factor (the sizes it gives are typed)
 core::Core::set_font_scale(scale)                                # a font scale factor
-core::components::Core::take_font_scale_request ->               # a font scale factor
 core::Core::set_zoom(scale)                                      # a zoom scale factor
 css::Color::with_alpha(factor)                                   # an opacity factor
 desktop::menu_icon::fade(opacity)                                # an opacity factor
@@ -463,7 +462,6 @@ element::js::JsPrimitive::Date.0                                      # time (a 
 element::js::JsPrimitive::Number.0                                    # a generic number (a JS value, a recorded slot)
 element::js::RowField::Number.0                                       # the app's data: numbers of any unit, which a component scales
 element::module::ConstantValue::Number.0                              # a generic number (a module constant's JS value)
-element::module::ModuleCx::set_font_scale(scale)                      # a font scale factor
 element::responder::PanGesture.vx                                     # a velocity, points per second
 element::responder::PanGesture.vy                                     # a velocity, points per second
 element::responder::ResponderEvent.timestamp                          # time

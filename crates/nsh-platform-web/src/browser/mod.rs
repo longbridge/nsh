@@ -299,8 +299,8 @@ impl Runtime {
                 self.bindings.ops.borrow_mut().push(nsh_core::Op::Rust(
                     nsh_core::element::RustOp {
                         call: 0,
-                        run: nsh_core::element::RustCall::Op(Box::new(move |module| {
-                            module.set_font_scale(scale);
+                        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+                            nsh_core::element::set_font_scale(scale);
                             Ok(Box::new(()))
                         })),
                     },
