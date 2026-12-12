@@ -61243,6 +61243,143 @@ fn styled_words(text: &str) -> TextContext<String> {
     TextContext::new(Arc::new(styled))
 }
 
+/// Characters half their font size wide, on one line: a word's width
+/// follows its spans' styles.
+#[derive(Default)]
+struct HalfEmEngine {
+    measures: Cell<u32>,
+}
+
+impl TextEngine for HalfEmEngine {
+    type Prepared = f32;
+
+    fn prepare(&self, text: &AttributedText) -> f32 {
+        text.spans
+            .iter()
+            .map(|s| (s.end - s.start) as f32 * s.style.font_size.0 * 0.5)
+            .sum()
+    }
+
+    fn measure(&self, width: &f32, _: Option<Points>) -> Size<Points> {
+        self.measures.set(self.measures.get() + 1);
+        size_pt(*width, 16.0)
+    }
+
+    fn layout(&self, _: &f32, _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+/// Runs of text in font sizes.
+fn sized_runs(runs: &[(&str, f32)]) -> Arc<AttributedText> {
+    let mut text = AttributedText::default();
+    for &(run, size) in runs {
+        text.push(
+            run,
+            ResolvedTextStyle {
+                font_size: Points(size),
+                ..ResolvedTextStyle::default()
+            },
+        );
+    }
+    Arc::new(text)
+}
+
+/// The longest word of `text` walked from its start.
+fn fresh_min_content(text: &Arc<AttributedText>, indent: Points) -> Points {
+    let mut cx = TextContext::new(text.clone());
+    cx.options = crate::TextOptions::default().indent(indent);
+    min_content_width(
+        &HalfEmEngine::default(),
+        &mut MeasureCache::default(),
+        &mut cx,
+    )
+}
+
+/// A text that grows (streamed in), or changes otherwise, has the longest
+/// word it would have walked from its start: words cut by a chunk, new
+/// paragraphs, scripts without spaces, runs restyled or edited.
+#[test]
+fn a_growing_text_finds_the_longest_word_a_fresh_one_does() {
+    let indent = Points(16.0);
+    let steps: &[&[&[(&str, f32)]]] = &[
+        &[
+            &[("the quick ", 10.0)],
+            &[("the quick brown fox jum", 10.0)],
+            &[("the quick brown fox jumped over\n", 10.0)],
+            &[("the quick brown fox jumped over\na lazy", 10.0)],
+            &[("the quick brown fox jumped over\na lazy dog", 10.0)],
+        ],
+        &[
+            &[("你好", 16.0)],
+            &[("你好世界和平", 16.0)],
+            &[("你好世界和平。再见", 16.0)],
+        ],
+        &[
+            &[("He said \"", 10.0)],
+            &[("He said \"wait\" (", 10.0)],
+            &[("He said \"wait\" (no) — x)", 10.0)],
+        ],
+        &[
+            &[("small words ", 10.0)],
+            &[("small words ", 10.0), ("BIG", 40.0)],
+            &[("small words ", 10.0), ("BIGGER", 40.0)],
+            &[("small words ", 10.0), ("BIGGER", 40.0), (" tail", 10.0)],
+        ],
+        // Not extensions: restyled, edited, cut.
+        &[
+            &[("abc defgh ij", 10.0)],
+            &[("abc defgh ij", 30.0)],
+            &[("abc xy ij kl", 30.0)],
+            &[("abc", 30.0)],
+            &[("abc defghijkl", 30.0)],
+        ],
+    ];
+    for sequence in steps {
+        let mut cx = TextContext::new(sized_runs(sequence[0]));
+        cx.options = crate::TextOptions::default().indent(indent);
+        let engine = HalfEmEngine::default();
+        let mut cache = MeasureCache::default();
+        for runs in *sequence {
+            // As the core changes a text's content (`min_content` dropped).
+            cx.text = sized_runs(runs);
+            cx.min_content = None;
+            let text = cx.text.clone();
+            assert_eq!(
+                min_content_width(&engine, &mut cache, &mut cx),
+                fresh_min_content(&text, indent),
+                "{runs:?}"
+            );
+        }
+    }
+}
+
+/// A streamed text measures only the words a chunk brings (and the one it
+/// may have cut), not every word again: even with no measure kept from
+/// before, each chunk costs as much as it is long.
+#[test]
+fn a_streamed_text_walks_only_its_new_words() {
+    let engine = HalfEmEngine::default();
+    let mut text = String::new();
+    let mut cx = TextContext::new(sized_runs(&[("", 10.0)]));
+    for chunk in 0..50 {
+        for word in 0..6 {
+            text.push_str(&format!("w{chunk}x{word} "));
+        }
+        cx.text = sized_runs(&[(&text, 10.0)]);
+        cx.min_content = None;
+        let before = engine.measures.get();
+        // A fresh cache: a walk from the start would measure every word.
+        let width = min_content_width(&engine, &mut MeasureCache::default(), &mut cx);
+        assert!(
+            engine.measures.get() - before <= 7,
+            "chunk {chunk}: {} measures",
+            engine.measures.get() - before
+        );
+        assert_eq!(width, fresh_min_content(&cx.text.clone(), Points::ZERO));
+    }
+}
+
 /// The longest word is only measured for a text that does not fit its
 /// room unbroken, and once per content.
 #[test]

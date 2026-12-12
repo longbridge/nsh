@@ -1408,6 +1408,9 @@ struct TextContext<P> {
     prepared: Option<Rc<P>>,
     /// Natural width of the widest UAX #14 unbreakable segment.
     min_content: Option<Points>,
+    /// Where the walk that found [`Self::min_content`] may go on when the
+    /// text grows ([`min_content_width`]).
+    min_content_walk: Option<Box<MinContentWalk>>,
     /// An input's [`FIELD_SAMPLE`] in its style: what its width comes from
     /// when nothing else gives it one.
     field: Option<Box<TextContext<P>>>,
@@ -1587,6 +1590,7 @@ impl<P> TextContext<P> {
             deferred: false,
             estimated: false,
             min_content: None,
+            min_content_walk: None,
             field: None,
             cache: None,
             baseline: None,
@@ -3584,6 +3588,7 @@ impl<M: TextEngine> Core<M> {
             let cx = self.text_cx(layout);
             cx.prepared = None;
             cx.min_content = None;
+            cx.min_content_walk = None;
             cx.cache = None;
             cx.baseline = None;
             cx.same_lines = None;
@@ -16479,30 +16484,30 @@ fn min_content_width<M: TextEngine>(
     // that much more room to stay whole.
     let indent = cx.options.indent.unwrap_or(Points::ZERO);
     let text = &cx.text;
-    let mut offsets = Vec::with_capacity(text.text.chars().count() + 1);
-    let mut utf16 = 0u32;
-    for (byte, ch) in text.text.char_indices() {
-        offsets.push((utf16, byte));
-        utf16 += ch.len_utf16() as u32;
-    }
-    offsets.push((utf16, text.text.len()));
-    let byte_at = |offset: u32| {
-        offsets[offsets
-            .binary_search_by_key(&offset, |&(at, _)| at)
-            .unwrap()]
-        .1
+    // A text that extends the one walked last (a reply streamed in) goes on
+    // from where that walk could stop, its earlier words unchanged.
+    let from = match cx.min_content_walk.as_deref() {
+        Some(walk) if walk.extended_by(text, indent) => walk.at,
+        _ => WalkPoint {
+            starts_paragraph: true,
+            ..WalkPoint::default()
+        },
     };
-    let mut start = 0usize;
-    let mut width = Points::ZERO;
-    let mut starts_paragraph = true;
-    for (end, opportunity) in unicode_linebreak::linebreaks(&text.text) {
+    // The opportunities after `safe` do not depend on the text before it,
+    // whatever follows: the next walk may go on from the last word that
+    // starts there or before.
+    let safe = unicode_linebreak::split_at_safe(&text.text).0.len();
+    let mut resume = from;
+    let mut at = from;
+    let mut utf16 = (from.byte, from.utf16);
+    let mut span = 0;
+    for (end, opportunity) in unicode_linebreak::linebreaks(&text.text[from.scan..]) {
+        let end = from.scan + end;
+        let start = at.byte;
         let word = text.text[start..end].trim_end_matches([' ', '\t', '\n', '\r', '\u{000c}']);
-        let from = offsets[offsets
-            .binary_search_by_key(&start, |&(_, byte)| byte)
-            .unwrap()]
-        .0;
-        let to = from + word.encode_utf16().count() as u32;
-        if from < to {
+        let from_utf16 = advance_utf16(&text.text, &mut utf16, start);
+        let to = from_utf16 + word.encode_utf16().count() as u32;
+        if from_utf16 < to {
             let mut part = AttributedText {
                 no_wrap: true,
                 rtl: text.rtl,
@@ -16510,16 +16515,32 @@ fn min_content_width<M: TextEngine>(
                 writing_direction: text.writing_direction,
                 ..Default::default()
             };
-            for span in &text.spans {
-                let (lo, hi) = (from.max(span.start), to.min(span.end));
+            // The byte offset in `word` of a UTF-16 offset within it.
+            let byte_at = |offset: u32| {
+                let mut at16 = from_utf16;
+                for (byte, ch) in word.char_indices() {
+                    if at16 >= offset {
+                        return byte;
+                    }
+                    at16 += ch.len_utf16() as u32;
+                }
+                word.len()
+            };
+            // Spans are sorted and do not overlap: those that end before
+            // this word end before the next one too.
+            while text.spans.get(span).is_some_and(|s| s.end <= from_utf16) {
+                span += 1;
+            }
+            for run in text.spans[span..].iter().take_while(|s| s.start < to) {
+                let (lo, hi) = (from_utf16.max(run.start), to.min(run.end));
                 if lo < hi {
-                    part.push(&text.text[byte_at(lo)..byte_at(hi)], span.style);
+                    part.push(&word[byte_at(lo)..byte_at(hi)], run.style);
                 }
             }
             for attachment in &text.attachments {
-                if (from..to).contains(&attachment.index) {
+                if (from_utf16..to).contains(&attachment.index) {
                     let mut attachment = *attachment;
-                    attachment.index -= from;
+                    attachment.index -= from_utf16;
                     part.attachments.push(attachment);
                 }
             }
@@ -16529,18 +16550,95 @@ fn min_content_width<M: TextEngine>(
                 cache.insert(hash, None, measured);
                 measured
             });
-            let lead = if starts_paragraph {
+            let lead = if at.starts_paragraph {
                 indent
             } else {
                 Points::ZERO
             };
-            width = width.max(measured.width + lead);
+            at.width = at.width.max(measured.width + lead);
         }
-        starts_paragraph = opportunity == unicode_linebreak::BreakOpportunity::Mandatory;
-        start = end;
+        at.starts_paragraph = opportunity == unicode_linebreak::BreakOpportunity::Mandatory;
+        at.byte = end;
+        // Not the text's end, which a text extending it does not break at.
+        if end <= safe && end < text.text.len() {
+            at.utf16 = advance_utf16(&text.text, &mut utf16, end);
+            resume = WalkPoint { scan: safe, ..at };
+        }
     }
+    let width = at.width;
+    cx.min_content_walk = Some(Box::new(MinContentWalk {
+        text: cx.text.clone(),
+        indent,
+        at: resume,
+    }));
     cx.min_content = Some(width);
     width
+}
+
+/// The UTF-16 offset of `byte` in `text`, counted on from `cursor` (a byte
+/// offset and its UTF-16 offset at or before it), which it moves there.
+fn advance_utf16(text: &str, cursor: &mut (usize, u32), byte: usize) -> u32 {
+    cursor.1 += text[cursor.0..byte]
+        .chars()
+        .map(|ch| ch.len_utf16() as u32)
+        .sum::<u32>();
+    cursor.0 = byte;
+    cursor.1
+}
+
+/// Where [`min_content_width`] may go on in a text that extends the one it
+/// walked: a streamed reply then measures its new words alone.
+struct MinContentWalk {
+    /// The text walked.
+    text: Arc<AttributedText>,
+    /// Its paragraphs' first-line indent.
+    indent: Points,
+    at: WalkPoint,
+}
+
+/// A break opportunity of a text and the widest word before it.
+#[derive(Clone, Copy, Default)]
+struct WalkPoint {
+    /// Where its line breaks are found from: an offset after which they do
+    /// not depend on the text before it (`unicode_linebreak::split_at_safe`),
+    /// with no opportunity between `byte` and it.
+    scan: usize,
+    /// The opportunity's byte and UTF-16 offsets.
+    byte: usize,
+    utf16: u32,
+    /// The widest word (with its paragraph's indent) before it.
+    width: Points,
+    /// A paragraph starts there.
+    starts_paragraph: bool,
+}
+
+impl MinContentWalk {
+    /// `text` begins with the text walked, styled as it was up to where
+    /// the walk goes on: every word before that measures as it did.
+    fn extended_by(&self, text: &AttributedText, indent: Points) -> bool {
+        let old = &*self.text;
+        let upto = self.at.utf16;
+        fn before(
+            spans: &[crate::TextSpan],
+            upto: u32,
+        ) -> impl Iterator<Item = (u32, u32, &crate::ResolvedTextStyle)> {
+            spans
+                .iter()
+                .take_while(move |s| s.start < upto)
+                .map(move |s| (s.start, s.end.min(upto), &s.style))
+        }
+        self.indent == indent
+            && text.rtl == old.rtl
+            && text.locale == old.locale
+            && text.writing_direction == old.writing_direction
+            && text.text.starts_with(old.text.as_str())
+            && before(&text.spans, upto).eq(before(&old.spans, upto))
+            && text
+                .attachments
+                .iter()
+                .filter(|a| a.index < upto)
+                .eq(old.attachments.iter().filter(|a| a.index < upto))
+    }
 }
 
 /// The space an attachment of a text is laid out in, as CSS lays out an

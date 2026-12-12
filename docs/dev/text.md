@@ -116,7 +116,8 @@
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
   characters. A box given its width (a size, a maximum width, a stretched or flexed item) keeps it, and a word wider
   than that breaks between characters, as each platform's engine breaks it. A terminal gives each text the Cells it
-  has room for (`terminal_layout`).
+  has room for (`terminal_layout`). A text that grows at its end (a streamed reply) looks only at its new words for
+  its longest one (`MinContentWalk`), so each chunk costs what it brings.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover
