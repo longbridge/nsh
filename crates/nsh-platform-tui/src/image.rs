@@ -630,7 +630,7 @@ pub(crate) fn deliver(views: &mut crate::mount::Views, loaded: Loaded, loader: &
     let events = &mut loader.events;
     fn image(views: &mut crate::mount::Views, id: NodeId) -> Option<&mut ImageView> {
         views
-            .get_mut(&id)
+            .get_mut(id as usize)
             .and_then(|view| view.image.as_deref_mut())
     }
     match loaded {

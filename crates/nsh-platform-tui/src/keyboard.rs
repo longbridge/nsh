@@ -488,7 +488,8 @@ impl Keyboard {
         self.focus_path.clear();
         self.focus_path
             .extend(std::iter::successors(self.focused, |&id| parent(tree, id)));
-        for (&id, view) in &mut tree.views {
+        for (index, view) in tree.views.iter_mut() {
+            let id = index as NodeId;
             // FOCUSED is reported whatever the view tracks (`next_states`):
             // the painter draws every focused control, styled or not.
             let mut states = view.states;
