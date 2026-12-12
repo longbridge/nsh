@@ -957,6 +957,7 @@ fn run_android(
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
             min_sdk: config.android.min_sdk()?,
+            extract_native_libs: config.android.extract_native_libs,
             schemes: &config.schemes,
         }),
     )?;
@@ -995,6 +996,11 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// app does, so the app's Java libraries that need a later Android than
     /// the runtime's minimum go in as they do in its package.
     pub(crate) min_sdk: u32,
+    /// `nsh.json` `android.extractNativeLibs`: when set, the development host
+    /// follows the app's native-library extraction setting (so apps that run
+    /// bundled native executables from `nativeLibraryDir` work under `nsh run`
+    /// too).
+    pub(crate) extract_native_libs: Option<bool>,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
@@ -1030,19 +1036,6 @@ pub(crate) fn install_android_host(
         "aarch64-linux-android",
         crate::module_meta::Platform::Android,
     );
-    let mut version = runtime_version(runtime, abis)?;
-    if package != BUNDLE_ID {
-        version.push_str(&format!("\npackage {package}"));
-    }
-    for line in meta
-        .android_permissions
-        .iter()
-        .chain(&meta.android_queries)
-        .chain(&meta.android_application)
-    {
-        version.push('\n');
-        version.push_str(line);
-    }
     // A library's contents, not its time: a rebuilt jar that is the same
     // keeps the host. Their order and crates settle which of two AARs'
     // resources of one name the host takes.
@@ -1052,36 +1045,25 @@ pub(crate) fn install_android_host(
             libraries.push(library.clone());
         }
     }
-    for library in &libraries {
-        let sha256 = android::file_sha256(&library.path).unwrap_or_default();
-        version.push_str(&format!("\n{} {sha256}", library.path.display()));
-        if let Some(owner) = &library.owner {
-            version.push_str(&format!(" ({owner})"));
-        }
-    }
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
     let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
         app.target_sdk.max(android::DEFAULT_TARGET_SDK)
     });
-    if target_sdk != android::DEFAULT_TARGET_SDK {
-        version.push_str(&format!("\ntargetSdk {target_sdk}"));
-    }
     // The oldest API level it runs on: the app's (no higher than the level
     // it targets, so no higher than the host's either).
     let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
-    if min_sdk != android::MIN_SDK {
-        version.push_str(&format!("\nminSdk {min_sdk}"));
-    }
+    let extract_native_libs = app.and_then(|app| app.extract_native_libs);
     let placeholders = app.map(|app| app.placeholders);
-    for (name, value) in placeholders.into_iter().flatten() {
-        version.push_str(&format!("\n${{{name}}}={value}"));
-    }
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
-    if !schemes.is_empty() {
-        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
-    }
+    let version = android_host_stamp(
+        runtime_version(runtime, abis)?,
+        package,
+        &meta,
+        &libraries,
+        app,
+    );
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1099,6 +1081,7 @@ pub(crate) fn install_android_host(
                 dev: true,
                 cleartext: true,
                 backup: true,
+                extract_native_libs,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
                 microphone: true,
@@ -1155,6 +1138,59 @@ pub(crate) fn install_android_host(
         }
     }
     Ok(())
+}
+
+/// The stamp that decides whether the cached Android development host APK
+/// matches the current runtime, crate metadata and app settings.
+fn android_host_stamp(
+    mut version: String,
+    package: &str,
+    meta: &crate::module_meta::ModuleMeta,
+    libraries: &[crate::android::Library],
+    app: Option<&AndroidHostConfig<'_>>,
+) -> String {
+    use crate::android;
+    if package != BUNDLE_ID {
+        version.push_str(&format!("\npackage {package}"));
+    }
+    for line in meta
+        .android_permissions
+        .iter()
+        .chain(&meta.android_queries)
+        .chain(&meta.android_application)
+    {
+        version.push('\n');
+        version.push_str(line);
+    }
+    for library in libraries {
+        let sha256 = android::file_sha256(&library.path).unwrap_or_default();
+        version.push_str(&format!("\n{} {sha256}", library.path.display()));
+        if let Some(owner) = &library.owner {
+            version.push_str(&format!(" ({owner})"));
+        }
+    }
+    let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
+        app.target_sdk.max(android::DEFAULT_TARGET_SDK)
+    });
+    if target_sdk != android::DEFAULT_TARGET_SDK {
+        version.push_str(&format!("\ntargetSdk {target_sdk}"));
+    }
+    let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
+    if min_sdk != android::MIN_SDK {
+        version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
+    if let Some(extract) = app.and_then(|app| app.extract_native_libs) {
+        version.push_str(&format!("\nextractNativeLibs {extract}"));
+    }
+    let placeholders = app.map(|app| app.placeholders);
+    for (name, value) in placeholders.into_iter().flatten() {
+        version.push_str(&format!("\n${{{name}}}={value}"));
+    }
+    let schemes = app.map_or(&[][..], |app| app.schemes);
+    if !schemes.is_empty() {
+        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
+    }
+    version
 }
 
 /// When the development host on device `serial` was installed or last
@@ -2765,5 +2801,44 @@ mod tests {
         assert!(!saw_entitlements_after.get());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn android_host_stamp_records_extract_native_libs_only_when_set() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let host = |extract_native_libs| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            extract_native_libs,
+            schemes: &[],
+        };
+        let base = "runtime-v1".to_owned();
+        let shared = super::android_host_stamp(base.clone(), super::BUNDLE_ID, &meta, &[], None);
+        let unset = super::android_host_stamp(
+            base.clone(),
+            super::BUNDLE_ID,
+            &meta,
+            &[],
+            Some(&host(None)),
+        );
+        let enabled = super::android_host_stamp(
+            base.clone(),
+            super::BUNDLE_ID,
+            &meta,
+            &[],
+            Some(&host(Some(true))),
+        );
+        let disabled =
+            super::android_host_stamp(base, super::BUNDLE_ID, &meta, &[], Some(&host(Some(false))));
+        assert_eq!(unset, shared);
+        assert!(!unset.contains("extractNativeLibs"), "{unset}");
+        assert_eq!(enabled, format!("{unset}\nextractNativeLibs true"));
+        assert_eq!(disabled, format!("{unset}\nextractNativeLibs false"));
+        assert_ne!(enabled, unset);
+        assert_ne!(enabled, disabled);
     }
 }
