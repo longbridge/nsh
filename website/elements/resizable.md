@@ -86,10 +86,12 @@ While the user drags a handle, the group moves the room between the panels in th
 - No panel grows beyond its `maxSize`, and the panels never add up to more than the group.
 
 When a drag ends having changed the sizes, the group reports every visible panel's size, in the order they are laid
-out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). The panels
-a drag moved keep the user's sizes until the app passes a new `size`; the app keeps them beyond the group's life by
-passing the reported sizes back as `size`, so a layout it restores from [storage](../modules/nsh.md#storage) opens at
-the sizes the user left. Drags, keyboard steps and screen reader steps report. A window resized or a panel shown or hidden
+out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). Double-click
+a handle to return the two panels beside it to their current `size` props. A panel without a `size` shares the remaining
+space again. If the app passes a reported size back as `size`, that becomes the new default. The app can save those
+sizes in [storage](../modules/nsh.md#storage) to restore the layout when it opens again.
+
+Drags, keyboard steps and screen reader steps report. A window resized or a panel shown or hidden
 reports nothing on its own (if a main-axis resize interrupts an active drag, the drag ends and reports its last
 applied sizes).
 
