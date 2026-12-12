@@ -165,7 +165,7 @@ describe("the cart", () => {
 | `width`、`height` | 390、844 | 视口大小，单位为点：headless、桌面平台的窗口、web 的页面。在 iOS 和 Android 上应用占满设备屏幕。 |
 | `safeArea` | 0 | 安全区域内边距，单位为点：`{ top: 47, bottom: 34 }`。 |
 | `reservedRegions` | 无 | 设备保留的区域（`reservedRegions()`），比如布局要避开的折痕：`[{ kind: "division", bounds: { origin: { x: 460, y: 0 }, size: { width: 31, height: 669 } } }]`。只用于无头运行：加 `--target` 时由设备报告自己的，给出它会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。 |
-| `keyboardHeight` | 0 | 软键盘覆盖在视口上的高度，单位为点，就像手机上输入框获得焦点时那样（`keyboardFrame().height`、`env(keyboard-inset-height)`、`pb-[env(keyboard-inset-height)]`，以及避开键盘的浮层）。只用于无头运行：加 `--target` 时键盘是设备自己的，给出高度会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。 |
+| `keyboardHeight` | 0 | 软键盘覆盖在视口上的高度，单位为点，就像手机上输入框获得焦点时那样（`keyboardFrame().height`、`env(keyboard-inset-height)`、`pb-[env(keyboard-inset-height)]`，以及避开键盘的浮层）。只用于无头运行：加 `--target` 时键盘是设备自己的，给出高度会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。 高度大于 0 时，`type`、`clear` 和 `submit` 保留当前的 `inputModality()`。`keyboard.press` 始终模拟实体键盘。 |
 | `clipboard` | 空 | 剪贴板初始的文字。 |
 | `colorScheme` | `"light"` | 系统外观：`"light"` 或 `"dark"`（`colorScheme()`、`dark:` 类）。 |
 | `locale` | `"en-US"` | 设备的区域设置，BCP 47 标签（`locale()`、`Intl` 的默认值）。 |
@@ -462,7 +462,7 @@ fn autosaves() {
 | `await app.setLifecycle(state)` | 把应用移到 `"background"`、`"inactive"` 或 `"active"`，就像用户离开应用、切换到另一个应用或窗口、再回来时系统所做的那样（`lifecycle()`）。仅限 headless 运行。 |
 | `await app.wake()` | 让系统从睡眠中唤醒，就像用户打开笔记本的盖子：`wakeCount()` 加一，`lifecycle()` 保持不变。仅限 headless 运行。 |
 | `await app.setReservedRegions(regions)` | 把设备保留的区域（`reservedRegions()`）整个换成 `regions`，每项是 `kind` 和 `bounds`，格式同 `open` 的 `reservedRegions`（`[]` 表示没有），就像显示屏折叠或展开时系统报告的那样。仅限 headless 运行。 |
-| `await app.setKeyboardHeight(height)` | 让覆盖在视口上的软键盘高 `height` 点，传 `0` 表示收起，就像手机上输入框获得焦点时那样：`keyboardFrame()` 和读取 `env(keyboard-inset-height)` 的样式随之变化，避开键盘的浮层也一样。高度为负数或非有限数时拒绝。仅限 headless 运行。 |
+| `await app.setKeyboardHeight(height)` | 让覆盖在视口上的软键盘高 `height` 点，传 `0` 表示收起，就像手机上输入框获得焦点时那样：`keyboardFrame()` 和读取 `env(keyboard-inset-height)` 的样式随之变化，避开键盘的浮层也一样。高度为负数或非有限数时拒绝。仅限 headless 运行。 与 `keyboardHeight` 一样，正值让文本操作使用软键盘，传 `0` 恢复实体键盘输入。 |
 | `await app.setNetworkState(state)` | 按 `state` 修改设备连到网络的方式（`{ kind: "none" }` 离线、`{ kind: "cellular", expensive: true }`、`{ cellularData: "restricted" }`；还有 `constrained`），就像路由或用户设置变化时系统报告的那样；没列出的保持不变（`network()`）。headless 应用启动时 kind 为 `"unknown"`，按在线处理。请求仍按路由应答（`open` 的 `network`）。仅限 headless 运行。 |
 | `await app.setLocaleSettings(settings)` | 修改 `settings` 中列出的语言与地区设置（`{ hourCycle: "h23", timeZone: "Asia/Tokyo" }`；还有 `languages`、`firstDayOfWeek`、`measurementSystem` 和 `temperatureUnit`，与 `open` 的 `localeSettings` 相同），就像用户修改系统设置或出行时那样；其余不变（`localeSettings()`）。仅限 headless 运行。 |
 | `await app.screenshot(path?)` | 应用截图（`Uint8Array`）：图形平台返回应用窗口的 PNG，`tui` 返回 UTF-8 Cell JSON；给出 `path` 时同时保存到本机的这个路径（相对当前目录）。只有真实平台会绘制应用：见[在真实平台上运行](#在真实平台上运行)。 |

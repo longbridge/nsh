@@ -445,7 +445,8 @@ pub struct OpenOptions {
     /// The height of the software keyboard over the viewport in points (0:
     /// none), as a phone shows it while an input has the focus
     /// (`keyboardFrame().height`, `env(keyboard-inset-height)`, the overlays
-    /// that stay clear of it). Headless only: on a device the keyboard is
+    /// that stay clear of it). With a positive height, `type`, `clear` and
+    /// `submit` preserve `inputModality()`. Headless only: the keyboard is
     /// the system's own, so with `--target` giving it rejects with
     /// `ERR_NSH_TEST_UNSUPPORTED`.
     pub keyboard_height: Option<Points>,
@@ -3215,7 +3216,9 @@ impl App {
     /// Makes the software keyboard over the viewport `height` points tall,
     /// or puts it away with `0`, as a phone does while an input takes the
     /// focus: `keyboardFrame()`, `env(keyboard-inset-height)` and the
-    /// overlays that stay clear of it follow. Headless only: on a device the
+    /// overlays that stay clear of it follow. As with `keyboardHeight`, a
+    /// positive height makes text steps use the software keyboard while
+    /// `keyboard.press` still sends hardware keys. Headless only: on a device the
     /// keyboard is the system's own. Rejects a negative or a non-finite
     /// height.
     pub async fn set_keyboard_height(this: Instance<Self>, height: f64) -> Result<(), JsError> {
