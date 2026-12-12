@@ -29779,8 +29779,9 @@ fn scroll_around_view(top: f32, height: f32) -> Core<FakeEngine> {
     c
 }
 
-/// The offsets the commit's `ScrollTo` commands send scroll view 2 to.
-fn scrolls_of_scroll_view(c: &mut Core<FakeEngine>) -> Vec<f32> {
+/// The offsets the commit's `ScrollTo` commands send scroll view 2 to,
+/// on both axes.
+fn scroll_offsets_of_scroll_view(c: &mut Core<FakeEngine>) -> Vec<(f32, f32)> {
     c.commit().map_or(Vec::new(), |batch| {
         batch
             .items
@@ -29788,12 +29789,21 @@ fn scrolls_of_scroll_view(c: &mut Core<FakeEngine>) -> Vec<f32> {
             .filter_map(|item| match item {
                 MountItem::Command {
                     id: 2,
-                    command: Command::ScrollTo { y, .. },
-                } => Some(y.0),
+                    command: Command::ScrollTo { x, y, .. },
+                } => Some((x.0, y.0)),
                 _ => None,
             })
             .collect()
     })
+}
+
+/// The main-axis offsets the commit's `ScrollTo` commands send scroll
+/// view 2 to.
+fn scrolls_of_scroll_view(c: &mut Core<FakeEngine>) -> Vec<f32> {
+    scroll_offsets_of_scroll_view(c)
+        .into_iter()
+        .map(|(_, y)| y)
+        .collect()
 }
 
 fn nearest_into_view() -> Op {
@@ -29944,6 +29954,144 @@ fn reveal_scrolls_a_zoomed_view_over_its_zoomed_content() {
     // The view starts at 1840 zoomed; the content ends at 2000, 1700 above
     // the viewport's 300.
     assert_eq!(scrolls_of_scroll_view(&mut c), vec![1700.0]);
+}
+
+/// `scrollToEnd` goes to the end of the zoomed content and its trailing
+/// inset, keeping the cross-axis pan a zoomed scroll view can have.
+#[test]
+fn scroll_to_end_uses_zoom_and_insets_and_keeps_the_cross_axis() {
+    let mut c = scroll_around_view(900.0, 60.0);
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::ContentInset(EdgeInsets {
+            bottom: px(50.0),
+            ..EdgeInsets::default()
+        })),
+    })
+    .unwrap();
+    c.commit().unwrap();
+    c.set_zoom(2, 2.0);
+    c.set_scroll_offset(2, point(px(40.0), px(0.0)), u32::MAX);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    // 1000 at scale 2, the bottom inset of 50, less the viewport's 300.
+    assert_eq!(scroll_offsets_of_scroll_view(&mut c), vec![(40.0, 1750.0)]);
+}
+
+/// An unlaid-out scroll view (`Bounds::UNSET` after a remount) has no
+/// viewport to project an end from yet.
+#[test]
+fn scroll_to_end_waits_for_an_unlaid_out_scroll_view() {
+    use std::rc::Rc;
+
+    let inherited = Rc::new(Inherited::default());
+    let mut node = Node::new(2, Kind::Scroll, &inherited);
+    node.frame = Bounds::UNSET;
+    let scroll = node.scroll.as_mut().expect("a scroll view");
+    scroll.content = Some(size_pt(320.0, 1000.0));
+    scroll.behavior.content_inset.top = px(50.0);
+    scroll.behavior.content_inset.bottom = px(25.0);
+
+    assert_eq!(scroll_end_offset(&node), None);
+    node.frame = rect(0.0, 0.0, 300.0, 300.0);
+    assert_eq!(scroll_end_offset(&node), Some((0.0, 725.0)));
+}
+
+/// A horizontal `scrollToEnd` uses the zoomed content too: zoomed out far
+/// enough, its end clamps at the negative leading inset, not past it.
+#[test]
+fn horizontal_scroll_to_end_uses_zoom_and_clamps_at_the_leading_inset() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Horizontal(true),
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(100.0)),
+                ],
+            ),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("width", StyleValue::Number(1000.0)),
+                    ("height", StyleValue::Number(100.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(ScrollProp::ContentInset(EdgeInsets {
+                    left: px(50.0),
+                    right: px(10.0),
+                    ..EdgeInsets::default()
+                })),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_zoom(2, 0.2);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    // 1000 at scale 0.2 plus the trailing 10 is narrower than the viewport:
+    // the end is the leading inset's -50, not -90.
+    assert_eq!(scroll_offsets_of_scroll_view(&mut c), vec![(-50.0, 0.0)]);
+}
+
+/// `reveal` starts from where the same commit's `scrollToEnd` goes, with
+/// zoom and the insets counted there too: the end it projects is the end
+/// the command is lowered to.
+#[test]
+fn reveal_follows_scroll_to_end_projected_with_zoom_and_insets() {
+    let mut c = scroll_around_view(900.0, 60.0);
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::ContentInset(EdgeInsets {
+            bottom: px(50.0),
+            ..EdgeInsets::default()
+        })),
+    })
+    .unwrap();
+    c.commit().unwrap();
+    c.set_zoom(2, 2.0);
+    c.set_scroll_offset(2, point(px(40.0), px(0.0)), u32::MAX);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    c.apply(nearest_into_view()).unwrap();
+    // Zoomed, the view covers 1840..1960, inside the viewport's 1750..2050
+    // at the end: no second scroll follows the one to the end.
+    assert_eq!(scroll_offsets_of_scroll_view(&mut c), vec![(40.0, 1750.0)]);
 }
 
 /// `desktop={{ windowDrag }}` reaches the platform in the view's props, and

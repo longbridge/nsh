@@ -514,6 +514,54 @@ impl Default for ScrollState {
     }
 }
 
+/// The range one axis of a scroll view scrolls over, in the offsets platforms
+/// report: the zoomed content and its trailing inset, starting before the
+/// content by its leading inset. `None` content is not measured yet, so
+/// its end is unbounded.
+fn scroll_axis_range(
+    content: Option<Points>,
+    viewport: Points,
+    lead: Points,
+    trail: Points,
+    zoom: f32,
+) -> (f32, f32) {
+    let min = -lead.0;
+    let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
+    (min, most.max(min))
+}
+
+/// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
+/// end of its zoomed content and trailing inset along its axis.
+fn scroll_end_offset(node: &Node) -> Option<(f32, f32)> {
+    let scroll = node.scroll.as_ref()?;
+    let content = scroll.content?;
+    let inset = scroll.behavior.content_inset;
+    let (lead, trail, viewport, content) = if scroll.horizontal {
+        (
+            inset.left,
+            inset.right,
+            node.frame.size.width,
+            content.width,
+        )
+    } else {
+        (
+            inset.top,
+            inset.bottom,
+            node.frame.size.height,
+            content.height,
+        )
+    };
+    if viewport.0.is_nan() {
+        return None;
+    }
+    let (_, end) = scroll_axis_range(Some(content), viewport, lead, trail, scroll.zoom);
+    Some(if scroll.horizontal {
+        (end, scroll.offset.1)
+    } else {
+        (scroll.offset.0, end)
+    })
+}
+
 #[derive(Debug, Default)]
 struct InputState {
     value: String,
@@ -5331,23 +5379,14 @@ impl<M: TextEngine> Core<M> {
             let id = node.id;
             match command {
                 Command::ScrollToEnd { animated } => {
-                    let Some(content) = node.scroll.as_ref().and_then(|s| s.content) else {
+                    let Some((x, y)) = scroll_end_offset(node) else {
                         continue;
                     };
-                    let horizontal = node.scroll.as_ref().is_some_and(|s| s.horizontal);
-                    let frame = node.frame;
-                    let (x, y) = if horizontal {
-                        (
-                            (content.width - frame.size.width).max(Points::ZERO),
-                            Points::ZERO,
-                        )
-                    } else {
-                        (
-                            Points::ZERO,
-                            (content.height - frame.size.height).max(Points::ZERO),
-                        )
+                    command = Command::ScrollTo {
+                        x: Points(x),
+                        y: Points(y),
+                        animated,
                     };
-                    command = Command::ScrollTo { x, y, animated };
                 }
                 Command::ScrollToIndex { .. } => continue,
                 _ => {}
