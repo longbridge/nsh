@@ -503,14 +503,9 @@ impl<M: TextEngine> Core<M> {
             }
             k = parent;
         }
-        let ms = settle_ms(transition);
+        let delay = settle_duration(transition);
         let executor = self.components.executor.clone();
-        let settled = act_after(
-            &executor,
-            id,
-            std::time::Duration::from_secs_f32(ms / 1000.0),
-            Action::SharedSettled(id),
-        );
+        let settled = act_after(&executor, id, delay, Action::SharedSettled(id));
         self.shared.moving.insert(
             id,
             Move {
@@ -903,10 +898,12 @@ fn style_transition(t: &LayoutTransition) -> Transition {
     }
 }
 
-/// How long a move with `transition` lasts, in milliseconds, delay
-/// included. A spring that never settles, or a curve timed by the
-/// platform, lifts for its duration or a second.
-fn settle_ms(transition: &LayoutTransition) -> f32 {
+/// How long a move with `transition` lasts, delay included. A spring that
+/// never settles, or a curve timed by the platform, lifts for its duration
+/// or a second. NaN, infinite and negative delays count as none, as a
+/// style transition's do; a finite one keeps its exact length, saturating
+/// only where no `Duration` can hold it (a deadline that never comes).
+fn settle_duration(transition: &LayoutTransition) -> std::time::Duration {
     let run = match transition.curve {
         LayoutCurve::Spring(spring) => spring.settle_ms(),
         _ => transition.duration_ms,
@@ -916,7 +913,13 @@ fn settle_ms(transition: &LayoutTransition) -> f32 {
     } else {
         1000.0
     };
-    transition.delay_ms.max(0.0) + run.min(10_000.0)
+    let delay = if transition.delay_ms.is_finite() {
+        transition.delay_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let ms = f64::from(delay) + f64::from(run.min(10_000.0));
+    std::time::Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(std::time::Duration::MAX)
 }
 
 /// The smallest bounds holding `a` and `b`.

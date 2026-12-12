@@ -81564,3 +81564,113 @@ fn document_keys_leave_a_later_relative_key_in_place_on_a_short_scroll() {
         assert!(page_scrolls(&batch).is_empty());
     }
 }
+
+fn scroll_throttle_after_prop(ms: f32) -> f32 {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::Scroll,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(crate::ScrollProp::EventThrottle(ms)),
+            },
+        ],
+    );
+    c.commit();
+    c.scroll_listener(2).expect("the scroll view listens").0
+}
+
+#[test]
+fn scroll_event_throttle_sanitizes_non_finite_and_non_positive_values() {
+    for ms in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, -50.0, 0.0] {
+        assert_eq!(scroll_throttle_after_prop(ms), 0.0, "ms={ms}");
+    }
+    // Finite positive values keep their exact length: how far one reaches
+    // is the engine's clock's to decide, not a cap of the prop's.
+    for ms in [16.0, 1e22, 3.4e38] {
+        assert_eq!(scroll_throttle_after_prop(ms), ms, "ms={ms}");
+    }
+}
+
+/// Moves the shared `photo` with a 100 ms transition delayed by `ms`.
+fn shared_move_with_delay(ms: f32) -> (Core<FakeEngine>, MountBatch) {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let mut transition = crate::LayoutTransition::new(crate::LayoutCurve::EaseInEaseOut, 100.0);
+    transition.delay_ms = ms;
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedTransition(Some(transition)),
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    (c, batch)
+}
+
+#[test]
+fn shared_element_negative_nan_and_normal_delays_schedule_their_settling() {
+    for ms in [f32::NAN, -50.0, 0.0, 20.0] {
+        let (mut c, batch) = shared_move_with_delay(ms);
+        assert!(
+            animated_frames(&batch).iter().any(|(id, _)| *id == 10),
+            "ms={ms}"
+        );
+        c.run_component_tasks();
+        assert!(c.next_task_timer().is_some(), "ms={ms}");
+    }
+}
+
+#[test]
+fn shared_element_infinite_delay_does_not_panic() {
+    let (_c, batch) = shared_move_with_delay(f32::INFINITY);
+    assert!(animated_frames(&batch).iter().any(|(id, _)| *id == 10));
+}
+
+#[test]
+fn shared_element_duration_overflowing_delay_does_not_panic() {
+    let (_c, batch) = shared_move_with_delay(3.4e38);
+    assert!(animated_frames(&batch).iter().any(|(id, _)| *id == 10));
+}
+
+#[test]
+fn shared_element_instant_overflowing_delay_does_not_panic() {
+    let (_c, batch) = shared_move_with_delay(1e22);
+    assert!(animated_frames(&batch).iter().any(|(id, _)| *id == 10));
+}
