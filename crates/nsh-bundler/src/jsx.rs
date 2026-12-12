@@ -34,7 +34,9 @@
 //!
 //! **Components** are called (untracked) with a props object: static props
 //! are values, the others getters (`get title() { return … }`), children
-//! the `children` getter; spreads keep getters (`merge`).
+//! the `children` getter; spreads keep getters (`merge`). A spread whose
+//! value changes (`{...props()}`) is passed as a function, which `merge`
+//! (and a host element's `spread`) reads through on every access.
 //!
 //! The code is generated as JS text with holes, parsed, and the app's own
 //! expressions are moved into the holes: they keep their spans (the source
@@ -457,6 +459,21 @@ fn is_dynamic(e: &Expression<'_>) -> bool {
     let mut f = Find::default();
     f.visit_expression(e);
     f.0
+}
+
+/// What a spread (`{...e}`) passes to `merge` or `spread`: `e`, or
+/// `() => e` when it may change (`{...props()}`, `{...p.inner}`), which
+/// the runtime calls on every read, as Solid's compiler and `mergeProps`
+/// do. Read once, its value would be what the props were when the
+/// element was made.
+fn spread_source<'a>(e: Expression<'a>, g: &mut Gen<'a>) -> String {
+    let dynamic = is_dynamic(&e);
+    let hole = g.hole(e);
+    if dynamic {
+        format!("() => {hole}")
+    } else {
+        hole
+    }
 }
 
 fn is_function(e: &Expression<'_>) -> bool {
@@ -1038,7 +1055,8 @@ impl<'a> Compiler<'a, '_> {
                     let mut e = s.unbox().argument;
                     self.visit_expression(&mut e);
                     let spread = self.use_helper("spread");
-                    body.push_str(&format!("{spread}({v}, {});", g.hole(e)));
+                    let source = spread_source(e, g);
+                    body.push_str(&format!("{spread}({v}, {source});"));
                 }
             }
         }
@@ -1329,6 +1347,8 @@ impl<'a> Compiler<'a, '_> {
     fn component(&mut self, el: JSXElement<'a>, callee: &str, g: &mut Gen<'a>) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut props: Vec<String> = Vec::new();
+        // A spread that is a function: even alone, it goes through `merge`.
+        let mut function_source = false;
         let opening = el.opening_element.unbox();
         for attr in opening.attributes {
             match attr {
@@ -1381,7 +1401,8 @@ impl<'a> Compiler<'a, '_> {
                         parts.push(format!("{{ {} }}", props.join(", ")));
                         props.clear();
                     }
-                    parts.push(g.hole(e));
+                    function_source |= is_dynamic(&e);
+                    parts.push(spread_source(e, g));
                 }
             }
         }
@@ -1406,7 +1427,7 @@ impl<'a> Compiler<'a, '_> {
         if !props.is_empty() || parts.is_empty() {
             parts.push(format!("{{ {} }}", props.join(", ")));
         }
-        let props = if parts.len() == 1 {
+        let props = if parts.len() == 1 && !function_source {
             parts.pop().expect("one")
         } else {
             let merge = self.use_helper("merge");
@@ -1926,6 +1947,55 @@ mod tests {
             .unwrap(),
         );
         assert!(code.contains("get children() { return s(); }"), "{code}");
+    }
+
+    /// A spread that may change (a call, a member) is a function `merge`
+    /// reads through, alone too; a name or a literal is passed as it is.
+    #[test]
+    fn spreads_that_change_are_functions() {
+        let code = flat(&compile(
+            r#"declare const Card: any, props: () => object, p: { inner: object }, rest: object, s: () => number;
+            export const a = <Card {...props()} />;
+            export const b = <Card {...p.inner} />;
+            export const c = <Card n={1} {...props()} {...rest} />;
+            export const d = <Card {...rest} />;
+            export const e = <Card {...{ n: s() }} />;
+            export const f = <Card {...{ n: 1 }} />;"#,
+        )
+        .unwrap());
+        for expected in [
+            "const a = _$component(Card, _$merge(() => props()));",
+            "const b = _$component(Card, _$merge(() => p.inner));",
+            "const c = _$component(Card, _$merge({ n: 1 }, () => props(), rest));",
+            "const d = _$component(Card, rest);",
+            "const e = _$component(Card, _$merge(() => ({ n: s() })));",
+            "const f = _$component(Card, { n: 1 });",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
+    }
+
+    /// The same on a host element: `spread` calls the function in its
+    /// effect, so what it reads is followed.
+    #[test]
+    fn host_spreads_that_change_are_functions() {
+        let code = flat(
+            &compile(
+                r#"import { View } from "nsh";
+            declare const props: () => object, p: { inner: object }, rest: object;
+            export const a = <View {...props()} />;
+            export const b = <View {...p.inner} />;
+            export const c = <View {...rest} />;"#,
+            )
+            .unwrap(),
+        );
+        for expected in [
+            "_$spread(__nsh_hv0, () => props());",
+            "_$spread(__nsh_hv1, () => p.inner);",
+            "_$spread(__nsh_hv2, rest);",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
     }
 
     #[test]

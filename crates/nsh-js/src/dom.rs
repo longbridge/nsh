@@ -111,6 +111,9 @@ pub(crate) struct Dom {
     /// The node data of a template's instance being made, by template
     /// index (empty between instances; kept for its capacity).
     template_nodes: Cell<Vec<*mut NodeData>>,
+    /// `(...sources) => props` for a [`merge`] with function sources, made
+    /// the first time one is merged (owned).
+    merge_live: Cell<Option<JsValue>>,
 }
 
 #[derive(Clone, Copy)]
@@ -406,6 +409,7 @@ impl Dom {
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
+            merge_live: Cell::new(None),
         }
     }
 
@@ -413,6 +417,10 @@ impl Dom {
     pub(crate) fn free_all(&mut self, raw: *mut JsContext) {
         // SAFETY: the renderer's own value; no JS runs from here on.
         unsafe { qjs::JS_FreeValue(raw, self.root.replace(UNDEFINED)) };
+        if let Some(f) = self.merge_live.take() {
+            // SAFETY: as above.
+            unsafe { qjs::JS_FreeValue(raw, f) };
+        }
         for (_, v) in self.dismissed.take() {
             // SAFETY: values the renderer owned.
             unsafe { qjs::JS_FreeValue(raw, v) };
@@ -1011,10 +1019,10 @@ pub(crate) fn shared(cx: *mut JsContext) -> Rc<Shared> {
     dom(cx).shared.clone()
 }
 
-/// `merge(...values)` (borrowed): a new object (owned).
+/// A copy of the own enumerable properties of `values` (borrowed), later
+/// ones winning, getters kept: a new object (owned).
 pub(crate) fn merge_values(cx: *mut JsContext, values: &mut [JsValue]) -> JsValue {
-    // SAFETY: borrowed arguments, as `merge` takes them.
-    unsafe { merge(cx, UNDEFINED, values.len() as c_int, values.as_mut_ptr()) }
+    merge_copy(cx, values.len() as c_int, values.as_mut_ptr())
 }
 
 /// The surface's root node (borrowed).
@@ -2778,12 +2786,55 @@ unsafe extern "C" fn spread_run(
     // SAFETY: two data values (`spread`), three with magic 1
     // (`spread_except`); every value got is freed.
     unsafe {
-        let (node, props) = (*data, *data.add(1));
+        let (node, source) = (*data, *data.add(1));
+        // A spread that changes (`{...props()}`) is a function returning
+        // the props: called here, so the run follows what it reads.
+        let called = qjs::JS_IsFunction(cx, source);
+        let props = if called {
+            let props = qjs::JS_Call(cx, source, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(props) {
+                return props;
+            }
+            props
+        } else {
+            source
+        };
         // A third value: the keys to leave out ([`skip_set`]).
         let skip = if magic == 1 { Some(*data.add(2)) } else { None };
-        let prev = arg(argc, argv, 0);
+        let next = spread_props(cx, node, props, called, skip, arg(argc, argv, 0));
+        if called {
+            qjs::JS_FreeValue(cx, props);
+        }
+        next
+    }
+}
+
+/// Sets `props`' (borrowed; what a function gave when `called`) values on
+/// `node` that differ from `prev`'s, and unsets those `prev` had that the
+/// props no longer have; returns the new values (an object).
+///
+/// # Safety
+///
+/// Live values.
+unsafe fn spread_props(
+    cx: *mut JsContext,
+    node: JsValue,
+    props: JsValue,
+    called: bool,
+    skip: Option<JsValue>,
+    prev: JsValue,
+) -> JsValue {
+    // SAFETY: per the contract; every value got is freed.
+    unsafe {
         let next = qjs::JS_NewObject(cx);
-        if qjs::JS_IsException(next) || !qjs::JS_IsObject(props) {
+        if qjs::JS_IsException(next) {
+            return next;
+        }
+        if !qjs::JS_IsObject(props) {
+            if called && let Err(e) = unset_gone(cx, node, prev, next) {
+                qjs::JS_FreeValue(cx, next);
+                return e;
+            }
             return next;
         }
         let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
@@ -2859,6 +2910,14 @@ unsafe extern "C" fn spread_run(
             }
         }
         qjs::JS_FreePropertyEnum(cx, tab, len);
+        // What a function or a Proxy gives can lose keys between runs (an
+        // object's keys stay): those it no longer has are unset.
+        if failed.is_none()
+            && (called || qjs::JS_IsProxy(props))
+            && let Err(e) = unset_gone(cx, node, prev, next)
+        {
+            failed = Some(e);
+        }
         match failed {
             Some(e) => {
                 qjs::JS_FreeValue(cx, next);
@@ -2866,6 +2925,57 @@ unsafe extern "C" fn spread_run(
             }
             None => next,
         }
+    }
+}
+
+/// Unsets on `node` the props a spread's previous run set (`prev`, an
+/// object of ours, or nothing) that its new run (`next`, ours) did not.
+///
+/// # Safety
+///
+/// Live values.
+unsafe fn unset_gone(
+    cx: *mut JsContext,
+    node: JsValue,
+    prev: JsValue,
+    next: JsValue,
+) -> Result<(), JsValue> {
+    // SAFETY: per the contract; `prev` and `next` hold plain values, so
+    // listing and reading them cannot throw; what is read is freed.
+    unsafe {
+        if !qjs::JS_IsObject(prev) {
+            return Ok(());
+        }
+        let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
+        let mut len: u32 = 0;
+        if qjs::JS_GetOwnPropertyNames(
+            cx,
+            &mut tab,
+            &mut len,
+            prev,
+            qjs::JS_GPN_STRING_MASK as c_int,
+        ) < 0
+        {
+            return Err(qjs::JS_EXCEPTION);
+        }
+        let mut r = Ok(());
+        for i in 0..len as usize {
+            let atom = (*tab.add(i)).atom;
+            if qjs::JS_GetOwnProperty(cx, ptr::null_mut(), next, atom) > 0 {
+                continue;
+            }
+            let old = qjs::JS_GetProperty(cx, prev, atom);
+            if !qjs::JS_IsUndefined(old) {
+                r = with_atom_str(cx, atom, |name| set_prop(cx, node, name, UNDEFINED, old))
+                    .unwrap_or(Err(qjs::JS_EXCEPTION));
+            }
+            qjs::JS_FreeValue(cx, old);
+            if r.is_err() {
+                break;
+            }
+        }
+        qjs::JS_FreePropertyEnum(cx, tab, len);
+        r
     }
 }
 
@@ -3898,13 +4008,25 @@ fn reconcile(
 
 /// `merge(...sources)`: a new object with the own enumerable properties of
 /// each source, later ones winning; getters stay getters (props spread
-/// into a component stay live).
+/// into a component stay live). A source may be a function returning the
+/// object (a spread that changes, `{...props()}`): the props are then
+/// [`merge_live`]'s.
 unsafe extern "C" fn merge(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
+    // SAFETY: inline tag checks of borrowed arguments.
+    if (0..argc.max(0) as usize).any(|i| unsafe { qjs::JS_IsFunction(cx, *argv.add(i)) }) {
+        return merge_live(cx, argc, argv);
+    }
+    merge_copy(cx, argc, argv)
+}
+
+/// [`merge`] of objects (borrowed arguments): a copy of their own
+/// enumerable properties, getters kept.
+fn merge_copy(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     // SAFETY: property reads and definitions on live objects; descriptor
     // values are freed after use.
     unsafe {
@@ -3940,6 +4062,54 @@ unsafe extern "C" fn merge(
     }
 }
 
+/// [`merge`] of sources some of which are functions returning an object
+/// (borrowed arguments): props that call those functions on every read, so
+/// a spread that changes (`{...props()}`, `{...p.inner}`) is followed as
+/// Solid's `mergeProps` follows it. The props have the own enumerable
+/// properties of the sources, the last that has one winning, as `merge`'s
+/// copy has; which properties there are is read on every access too. An
+/// own property is a getter reading through, so a `merge` or `split` of
+/// these props keeps them live.
+fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
+    let state = dom(cx);
+    let make = match state.merge_live.get() {
+        Some(made) => made,
+        None => {
+            const SOURCE: &str = "(...sources) => {\n\
+                const own = Object.prototype.propertyIsEnumerable;\n\
+                const read = (source) => { const value = typeof source === \"function\" ? source() : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
+                const find = (key) => { for (let i = sources.length - 1; i >= 0; i--) { const value = read(sources[i]); if (value !== undefined && own.call(value, key)) return value; } };\n\
+                const get = (key) => { const value = find(key); return value === undefined ? undefined : value[key]; };\n\
+                return new Proxy(Object.create(null), {\n\
+                  get: (_, key) => get(key),\n\
+                  has: (_, key) => find(key) !== undefined,\n\
+                  ownKeys() { const keys = new Set(); for (const source of sources) { const value = read(source); if (value !== undefined) for (const key of Reflect.ownKeys(value)) if (own.call(value, key)) keys.add(key); } return [...keys]; },\n\
+                  getOwnPropertyDescriptor: (_, key) => find(key) === undefined ? undefined : { get: () => get(key), enumerable: true, configurable: true },\n\
+                });\n\
+              }\0";
+            // SAFETY: a NUL-terminated script evaluated in the context.
+            let f = unsafe {
+                qjs::JS_Eval(
+                    cx,
+                    SOURCE.as_ptr().cast(),
+                    (SOURCE.len() - 1) as _,
+                    c"<nsh:merge>".as_ptr(),
+                    qjs::JS_EVAL_TYPE_GLOBAL as c_int,
+                )
+            };
+            // SAFETY: an inline tag check.
+            if unsafe { qjs::JS_IsException(f) } {
+                return f;
+            }
+            state.merge_live.set(Some(f));
+            f
+        }
+    };
+    // SAFETY: borrowed arguments, passed on as they are; the result is
+    // owned.
+    unsafe { qjs::JS_Call(cx, make, UNDEFINED, argc, argv) }
+}
+
 /// Defines `source`'s own property `atom` on `target` as it is: a getter
 /// stays a getter (props keep following what they read). A property gone
 /// since it was listed is skipped; `Err` (an exception pending) when
@@ -3968,7 +4138,11 @@ unsafe fn copy_property(
             0 => return Ok(()),
             _ => {}
         }
-        let flags = if desc.flags & qjs::JS_PROP_GETSET as c_int != 0 {
+        // A Proxy's descriptor (its `getOwnPropertyDescriptor` trap's, as
+        // `merge_live`'s props give) marks an accessor with the `HAS_GET` /
+        // `HAS_SET` flags of a definition, not `GETSET`.
+        let accessor = (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int;
+        let flags = if desc.flags & accessor != 0 {
             qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET
         } else {
             qjs::JS_PROP_HAS_VALUE | qjs::JS_PROP_HAS_WRITABLE | qjs::JS_PROP_WRITABLE
@@ -7726,6 +7900,84 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("c")"#]);
+    }
+
+    /// A function source of `merge` (a spread that changes, `{...props()}`)
+    /// is read on every access, its keys too, and what reads the props
+    /// follows what it reads; a `merge` or `split` of those props reads
+    /// through them.
+    #[test]
+    fn merge_reads_function_sources_on_every_access() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { computed, signal, split } from "nsh";
+            import { merge } from "nsh:rt";
+            const log = [];
+            const items = signal(0);
+            const extra = signal(false);
+            const props = merge(
+                { label: "base", n: -1 },
+                () => (extra() ? { n: items(), more: 1 } : { n: items() }),
+                { get last() { return items() * 10; } },
+            );
+            const n = computed(() => props.n);
+            log.push(n(), props.label, props.last, "more" in props, Object.keys(props).join());
+            items.set(2);
+            extra.set(true);
+            log.push(n(), props.last, "more" in props, Object.keys(props).join());
+            const again = merge(props, { x: 1 });
+            const [picked, rest] = split(props, ["n"]);
+            items.set(3);
+            log.push(again.n, again.x, picked.n, rest.more, Object.keys(rest).join());
+            // A function giving no object adds nothing.
+            log.push(merge(() => null, { a: 1 }).a, "a" in merge(() => 5));
+            report(log);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#"[0,"base",0,false,"label,n,last",2,20,true,"label,n,more,last",3,1,3,1,"label,more,last",1,false]"#
+            ]
+        );
+    }
+
+    /// A host element's spread of a function follows what the function
+    /// reads, and unsets the props it no longer gives.
+    #[test]
+    fn spread_of_a_function_follows_it() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { element, spread } from "nsh:rt";
+            const id = signal("a");
+            const shown = signal(true);
+            spread(element("view"), () => (shown() ? { testID: id() } : {}));
+            id.set("b");
+            shown.set(false);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let ids: Vec<String> = ops
+            .into_iter()
+            .filter_map(|o| match o {
+                Op::SetProp {
+                    prop: nsh_core::Prop::TestId(id),
+                    ..
+                } => Some(format!("{id:?}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [r#"Some("a")"#, r#"Some("b")"#, "None"]);
     }
 
     /// A bound prop reads its name once in a run that sets the value (an
