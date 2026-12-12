@@ -191,6 +191,7 @@ pub fn ResizablePanelGroup(
                     }
                 };
                 let (dragged, stepped, read) = (group.clone(), group.clone(), group.clone());
+                let reset = group.clone();
                 let step = move |by| {
                     if !props.disabled.get_untracked() {
                         report(stepped.edit(|m| m.step(index, by)));
@@ -200,6 +201,14 @@ pub fn ResizablePanelGroup(
                     Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
                     Drag::Move(by) => dragged.edit(|m| m.drag(by)),
                     Drag::End(_) => report(dragged.edit(Model::end_drag)),
+                })
+                // A press listener would otherwise add a Tab stop on macOS.
+                // The terminal band and desktop key bindings set their own.
+                .when(!terminal && !desktop_keys, |band| band.focusable(false))
+                .on_press(move |press: &PressEvent| {
+                    if press.clicks == 2 && !props.disabled.get_untracked() {
+                        reset.edit(|model| model.reset_at(index));
+                    }
                 })
                 .when(desktop_keys, |band| {
                     let focused = signal(false);
@@ -298,8 +307,9 @@ pub struct ResizablePanelProps {
     /// shrinks while the group is too small, and comes back to it when
     /// there is room. Without one, it takes its share of the space the
     /// panels with a size leave. A drag gives it the size the user chose
-    /// until the app passes a new value; pass back what `onResize`
-    /// reports to keep it when the group is made again.
+    /// until a double-click on its handle or a new value from the app.
+    /// Pass back what `onResize` reports to keep it when the group is
+    /// made again.
     pub size: Prop<Option<Points>>,
     /// The smallest it gets (default 100). In a group too short for its
     /// panels' minimums together, they share it in proportion to them.
@@ -795,6 +805,20 @@ impl Model {
             text: None,
             ..Default::default()
         })
+    }
+
+    /// Forget the two neighboring panels' overrides. Flex lays them out
+    /// from their declared sizes, including the case where both share space.
+    fn reset_at(&mut self, ix: usize) {
+        let Some(&[before, after]) = self.ids.get(ix..=ix + 1) else {
+            return;
+        };
+        for id in [before, after] {
+            if let Some(entry) = self.entry_mut(id) {
+                entry.dragged = None;
+            }
+        }
+        self.expected = None;
     }
 
     /// The handle after panel `ix` moved by `by` at once, as a whole drag
