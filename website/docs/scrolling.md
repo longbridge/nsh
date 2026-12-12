@@ -16,6 +16,8 @@ Use a scroll view for content of a known, moderate size: a settings page, a form
 
 A scroll view is the viewport; its children are the content. The viewport needs a size from its parent (usually `flex: 1`, `.flex_1()`), and the content is laid out at the viewport's width (vertical) or height (horizontal) and as long as it needs to be.
 
+On native desktops, Home and End jump directly to the top or bottom of a vertical document when the destination is more than three viewports away. Shorter moves animate when motion is enabled.
+
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
 import { Window } from "nsh/desktop";

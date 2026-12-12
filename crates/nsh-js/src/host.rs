@@ -14,7 +14,8 @@ use nsh_core::{
     platform::Environment, selection::ListItemKey, time::Instant,
 };
 use rquickjs::{
-    AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value, function::Opt,
+    AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value,
+    function::{Args, Opt, Rest},
     qjs,
 };
 
@@ -96,6 +97,9 @@ pub(crate) struct Shared {
     pub(crate) fonts: RefCell<Vec<String>>,
     /// `requestAnimationFrame` callbacks waiting for the next frame.
     frames: RefCell<Vec<(u32, Persistent<Function<'static>>)>>,
+    /// The callbacks of the frame being run that have not run yet, so that a
+    /// callback of this frame can still cancel a later one.
+    running_frames: RefCell<std::collections::VecDeque<(u32, Persistent<Function<'static>>)>>,
     next_frame_id: std::cell::Cell<u32>,
     /// Measures one line of text for `measureText` (the engine's text
     /// engine).
@@ -336,6 +340,7 @@ impl Host {
         self.evaluations.borrow_mut().clear();
         self.shared.timers.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
+        self.shared.running_frames.borrow_mut().clear();
         if self.cx.is_live() {
             if let Some(sink) = self.coverage.borrow_mut().take() {
                 let _running = self.budget.run(Phase::Load);
@@ -983,7 +988,16 @@ impl Host {
             // Each callback, with the microtasks it queues, has a budget of its own.
             let ran = self.guarded(Phase::Call, || {
                 self.cx.with(|cx| {
-                    let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>(()));
+                    let result = (|| {
+                        let args = callback
+                            .args
+                            .into_iter()
+                            .map(|a| a.restore(&cx))
+                            .collect::<rquickjs::Result<Vec<_>>>()?;
+                        let mut call = Args::new(cx.clone(), args.len());
+                        call.push_args(args)?;
+                        call.apply::<()>(&callback.function.restore(&cx)?)
+                    })();
                     self.report(&cx, result);
                 });
                 self.run_jobs();
@@ -1311,6 +1325,7 @@ impl Host {
             if callbacks.is_empty() {
                 return;
             }
+            *self.shared.running_frames.borrow_mut() = callbacks.into();
             self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
@@ -1321,7 +1336,13 @@ impl Host {
                 // back by how long ago the frame began.
                 let late = nsh_core::time::now().saturating_duration_since(at);
                 let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
-                for (_, callback) in callbacks {
+                // Popped one at a time, with the borrow released before the
+                // call: a callback may cancel the ones after it.
+                loop {
+                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                    else {
+                        break;
+                    };
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
                 }
@@ -2036,7 +2057,30 @@ fn timer_delay(ms: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(ms / 1000.0).ok()
 }
 
-fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+/// `setTimeout` / `setInterval`: queues `callback`, which is later called
+/// with the extra arguments (`args`) the app gave.
+fn add_timer<'js>(
+    shared: &Shared,
+    callback: Function<'js>,
+    delay: Option<f64>,
+    args: Vec<Value<'js>>,
+    repeat: bool,
+) -> u32 {
+    let Some(delay) = timer_delay(delay.unwrap_or(0.0)) else {
+        return shared.timers.borrow_mut().next_id();
+    };
+    let ctx = callback.ctx().clone();
+    let callback = crate::timers::Callback {
+        args: args
+            .into_iter()
+            .map(|a| Persistent::save(&ctx, a))
+            .collect(),
+        function: Persistent::save(&ctx, callback),
+    };
+    shared.timers.borrow_mut().add(callback, delay, repeat)
+}
+
+fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
     web::install(cx.as_raw().as_ptr())?;
@@ -2049,14 +2093,8 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             name,
             Function::new(
                 cx.clone(),
-                move |callback: Function<'_>, delay: Opt<f64>| -> u32 {
-                    match timer_delay(delay.0.unwrap_or(0.0)) {
-                        Some(delay) => {
-                            let callback = Persistent::save(&callback.ctx().clone(), callback);
-                            s.timers.borrow_mut().add(callback, delay, repeat)
-                        }
-                        None => s.timers.borrow_mut().next_id(),
-                    }
+                move |callback: Function<'js>, delay: Opt<f64>, args: Rest<Value<'js>>| -> u32 {
+                    add_timer(&s, callback, delay.0, args.0, repeat)
                 },
             )?,
         )?;
@@ -2078,6 +2116,7 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
         Function::new(cx.clone(), move |id: Opt<Value<'_>>| {
             if let Some(id) = handle_id(id) {
                 s.frames.borrow_mut().retain(|(i, _)| *i != id);
+                s.running_frames.borrow_mut().retain(|(i, _)| *i != id);
             }
         })?,
     )?;
@@ -3248,6 +3287,63 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.Collator` and `localeCompare` sort as the language does: accents
+    /// with their letter, the language's own letters, numbers by value,
+    /// and only the levels `sensitivity` asks for (#5729).
+    #[test]
+    fn collates_strings() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "sv"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(typeof Intl.Collator);
+            report(["z", "ä", "a"].sort(new Intl.Collator("de").compare).join(" "));
+            report(["z", "ä", "a"].sort((a, b) => a.localeCompare(b, "de")).join(" "));
+            report(["ö", "z", "å", "ä"].sort(new Intl.Collator("sv").compare).join(" "));
+            report(["b", "B", "a", "A"].sort(new Intl.Collator("de").compare).join(" "));
+            report(["b", "B", "a", "A"].sort(new Intl.Collator("de", {{ caseFirst: "upper" }}).compare).join(" "));
+            report(["Datei 10", "Datei 2", "Datei 1"].sort(new Intl.Collator("de", {{ numeric: true }}).compare).join(" | "));
+            report(["Datei 10", "Datei 2"].sort((a, b) => a.localeCompare(b, "de-u-kn")).join(" | "));
+            report("a".localeCompare("ä", "de", {{ sensitivity: "base" }}));
+            report("a".localeCompare("A", "de", {{ sensitivity: "accent" }}));
+            report("a".localeCompare("ä", "de", {{ sensitivity: "accent" }}));
+            report("a".localeCompare("b"));
+            report(JSON.stringify(new Intl.Collator("de", {{ numeric: true, sensitivity: "base" }}).resolvedOptions()));
+            report(Intl.Collator.supportedLocalesOf(["sv", "xx"]).join());
+            try {{ new Intl.Collator("de", {{ sensitivity: "all" }}); }} catch (e) {{ report(e.name); }}
+            try {{ String.prototype.localeCompare.call(null, "a"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "function",
+                "a ä z",
+                "a ä z",
+                "z å ä ö",
+                "a A b B",
+                "A a B b",
+                "Datei 1 | Datei 2 | Datei 10",
+                "Datei 2 | Datei 10",
+                "0",
+                "0",
+                "-1",
+                "-1",
+                r#"{"locale":"de","usage":"sort","sensitivity":"base","ignorePunctuation":false,"collation":"default","numeric":true,"caseFirst":"false"}"#,
+                "sv",
+                "RangeError",
+                "TypeError",
+            ]
+        );
+    }
+
     /// `Intl.ListFormat` reads any iterable (or `undefined` as empty),
     /// rejects non-iterables, and closes the iterator when an element is
     /// not a string primitive (ECMA-402 `StringListFromIterable`).
@@ -3961,6 +4057,27 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
     }
 
+    /// A frame callback cancels a later callback of the same frame: it does
+    /// not run, as when the cancel comes between frames.
+    #[test]
+    fn a_frame_callback_cancels_a_later_one_of_the_same_frame() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            let later;
+            requestAnimationFrame(() => { log.push("first"); cancelAnimationFrame(later); });
+            later = requestAnimationFrame(() => log.push("cancelled"));
+            requestAnimationFrame(() => log.push("third"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["first,third"]);
+    }
+
     #[test]
     fn large_and_non_finite_timer_delays_do_not_panic() {
         let host = Host::new().unwrap();
@@ -4004,6 +4121,34 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["nan,inf,ninf,neg"]);
+    }
+
+    #[test]
+    fn timers_pass_their_extra_arguments_to_the_callback() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            setTimeout((...a) => log.push("timeout:" + a.join("/")), 0, 1, "two", 3);
+            setTimeout((...a) => log.push("none:" + a.length), 0);
+            let n = 0;
+            const i = setInterval((...a) => {
+                log.push("interval:" + a.join("/"));
+                if (++n == 2) clearInterval(i);
+            }, 1, "x", "y");
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["timeout:1/two/3,none:0,interval:x/y,interval:x/y"]
+        );
     }
 
     fn sandboxed(limits: Limits) -> Host {

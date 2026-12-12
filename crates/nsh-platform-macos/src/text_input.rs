@@ -349,9 +349,19 @@ impl Editor {
             return;
         };
         if self.focused() {
-            return;
+            // AppKit can start editing in a new panel before autoFocus runs.
+            // Give the panel the keyboard through its current editor: asking
+            // the field to edit again would report a spurious blur.
+            let owner = crate::popup::key_window(window.clone());
+            if crate::popup::focus_window(&owner) == window {
+                return;
+            }
+            if let Some(editor) = self.editing() {
+                crate::popup::make_first_responder(&owner, Some(&editor));
+            }
+        } else {
+            crate::popup::make_first_responder(&window, Some(&responder));
         }
-        crate::popup::make_first_responder(&window, Some(&responder));
         if !keep_selection
             && let Editor::Line { field, .. } = self
             && let Some(editor) = field.currentEditor()
@@ -2097,6 +2107,9 @@ define_text_view!(
         /// ([`set_marked`]).
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
+            if !self.hasMarkedText() {
+                commit_for_input_method(self);
+            }
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             set_marked(input.as_deref(), || {
                 // SAFETY: NSTextView's own method (NSTextInputClient), with
@@ -2113,6 +2126,7 @@ define_text_view!(
         /// such text): the visible part, not the screen's corner.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            commit_for_input_method(self);
             // SAFETY: NSTextView's own method (NSTextInputClient); `actual`
             // is the caller's.
             let rect: NSRect = unsafe {
@@ -5592,22 +5606,66 @@ pub(crate) fn editing(surface: &Surface) -> bool {
 /// window follow AppKit's geometry, or a pad is hosted above transforms
 /// ([`lifted`]), possibly outside `view`, where the layer does not carry
 /// it.
+///
+/// A keyboard sink ([`is_idle_sink`]: the hidden text view a RichEditor or
+/// an Editor types through) is the exception while it composes nothing:
+/// it draws no caret and nothing reads its geometry until an input method
+/// does, so it rides the transform like an input at rest (nsh#5621, where
+/// a focused editor in an outer scroll view walked the whole document's
+/// views per step). An input method's first query commits the offset
+/// ([`commit_for_input_method`]) and its composition scrolls live.
 pub(crate) fn needs_live_bounds(surface: &Surface, view: &NshView) -> bool {
-    surface.inputs_lifted.get() || editing_in(view)
+    surface.inputs_lifted.get() || edited_in(view).is_some_and(|text| !is_idle_sink(&text))
 }
 
 /// Whether an input under `root` has its window's keyboard focus.
 pub(crate) fn editing_in(root: &NshView) -> bool {
+    edited_in(root).is_some()
+}
+
+/// The text view under `root` that has its window's keyboard focus.
+fn edited_in(root: &NshView) -> Option<Retained<NSTextView>> {
     let root = root.ns();
-    let Some(responder) = root
+    let responder = root
         .window()
-        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
-    else {
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())?;
+    let text = responder.downcast::<NSTextView>().ok()?;
+    crate::view::is_descendant(&text, root).then_some(text)
+}
+
+/// Whether `text` is a multiline input with no caret (`caret={false}`, the
+/// keyboard sink of a RichEditor or an Editor, which draw their own) that
+/// composes nothing: what it shows does not depend on AppKit's geometry
+/// being current.
+fn is_idle_sink(text: &NSTextView) -> bool {
+    let Some(area) = text.downcast_ref::<TextArea>() else {
         return false;
     };
-    responder
-        .downcast_ref::<NSTextView>()
-        .is_some_and(|text| crate::view::is_descendant(text, root))
+    !text.hasMarkedText()
+        && area
+            .ivars()
+            .get()
+            .and_then(|cx| cx.input.upgrade())
+            .is_some_and(|input| input.config.borrow().caret_hidden)
+}
+
+/// Puts the scroll offsets around `area` into AppKit's geometry before an
+/// input method reads it (the rect it opens its candidates at, a
+/// composition starting): a keyboard sink scrolled by layer transforms
+/// alone ([`needs_live_bounds`]) is not where AppKit has it meanwhile.
+/// Nothing to do for the views that scroll live. The other geometry
+/// queries (`characterIndexForPoint:`, the visible-rect ones of the input
+/// source indicator) still read the uncommitted bounds until the trailing
+/// commit: the sink is invisible and has no caret to point at.
+fn commit_for_input_method(area: &TextArea) {
+    if let Some(view) = area
+        .ivars()
+        .get()
+        .and_then(|cx| cx.view.load())
+        .and_then(|v| NshView::from_ns(&v))
+    {
+        crate::scroll::commit_ancestors(&view);
+    }
 }
 
 /// Clips a replacement to the characters left by the selected range.

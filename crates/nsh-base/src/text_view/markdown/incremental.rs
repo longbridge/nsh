@@ -118,7 +118,7 @@ use crate::text_view::{
 pub(crate) struct SharedBlock(Rc<Block>);
 
 impl SharedBlock {
-    fn new(block: Block) -> Self {
+    pub(crate) fn new(block: Block) -> Self {
         Self(Rc::new(block))
     }
 

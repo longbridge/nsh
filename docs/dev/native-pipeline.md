@@ -100,6 +100,9 @@ module:
 - **Host elements and components**: static props and children are set once, changing ones are followed natively
   (Solid's rule: an expression changes when it calls something or reads a member outside nested functions).
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
+  A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
+  `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
+  `mergeProps` does; a name or a literal is passed as it is.
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
 - **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and
@@ -175,7 +178,8 @@ module:
 `createNavStack`, `NavStack`, `NavPage` and `Dialog` are natives (`navigation.rs`), which `nsh/base` exports
 (`Registry::native_values`). A stack renders each route (each push its own entry, the same route pushed twice
 included) with the app's function into a page, the app's `<NavPage>` or one around what it rendered (also when a hot
-component returns an accessor); a page the user pops natively removes its route and calls `onDismiss`; pages and dialogs
+component returns an accessor, and when a context provider or a fragment around the `<NavPage>` renders a list of
+it alone); a page the user pops natively removes its route and calls `onDismiss`; pages and dialogs
 provide the insets they report to what they render (`safeAreaInsets`). The handlers of a page's and a dialog's native
 events are the runtime's: they keep the stack in step and call the app's props (`onDismiss`, `onBackPress`, `onOpen`,
 `onClose`, `onCancel`, `onOpenChange`), so the app's names are not the core's events' (`onDismiss`,

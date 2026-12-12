@@ -18025,6 +18025,7 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
             icon: icon(uri),
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let items = || -> Arc<[MenuItem]> {
@@ -44478,7 +44479,7 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
                 4,
                 crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
             ),
-            overlay_prop(4, crate::OverlayProp::StaysOpen(true)),
+            overlay_prop(4, crate::OverlayProp::PassSecondaryPress(true)),
             Op::Listen {
                 id: 4,
                 event: EventKind::PressOutside,
@@ -44497,7 +44498,10 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
 
     apply(
         &mut c,
-        vec![overlay_prop(4, crate::OverlayProp::StaysOpen(false))],
+        vec![overlay_prop(
+            4,
+            crate::OverlayProp::PassSecondaryPress(false),
+        )],
     );
     let batch = c.commit().unwrap();
     assert!(c.closes_on_press_outside(4));
@@ -61253,6 +61257,84 @@ fn far_text_catches_up_when_a_resize_ends() {
         frame_of(&batch, 6).unwrap().size.height,
         Points(64.0),
         "caught up"
+    );
+}
+
+#[test]
+fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(120.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("height", StyleValue::Number(1000.0)),
+                    ("visibility", StyleValue::Str("hidden")),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 6,
+                text: "Offscreen row".into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(Points::ZERO, Points(240.0)), 0);
+    c.set_resizing(true);
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(420.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ScrollBy { id: 2, .. }))
     );
 }
 
@@ -80730,4 +80812,304 @@ fn a_settled_edge_pin_does_not_follow_later_growth() {
             .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
         "growth after the pin settled is not followed"
     );
+}
+
+mod lazy_rows_reading_their_position {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{element::Root, prelude::*};
+
+    thread_local! {
+        static ITEMS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+        static EXTRA: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    /// 33 rows 20 wide, each `mr-1 last:mr-0`, in a row of a horizontal
+    /// scroll view 100 wide: an `each` that culls, so row 32 (past
+    /// `EAGER_ROWS`) waits as a placeholder. Beside the scroll view, two
+    /// views shown while `EXTRA` holds.
+    #[component]
+    fn StripOfRows() -> impl IntoElement {
+        let items = signal((0..33u32).collect::<Vec<_>>());
+        let extra = signal(true);
+        ITEMS.with(|i| i.set(Some(items)));
+        EXTRA.with(|e| e.set(Some(extra)));
+        view()
+            .child(
+                scroll()
+                    .horizontal()
+                    .scrollbar(false)
+                    .w(px(100.0))
+                    .h(px(20.0))
+                    .child(view().flex_row().child(each(
+                        items,
+                        |n| *n,
+                        |_, _| {
+                            view()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .app_class(Some(SharedString::from("mr-1 last:mr-0")))
+                        },
+                    ))),
+            )
+            .child(dynamic(move || {
+                extra
+                    .get()
+                    .then(|| view().child(view().h(px(1.0))).child(view().h(px(1.0))))
+            }))
+    }
+
+    /// The width of the row holding the strip's rows: 20 each, and 4
+    /// between two of them when only the last one reads `last:`.
+    fn strip_width(c: &Core<FakeEngine>, scroller: NodeId) -> f32 {
+        let content = c.nodes[c.key(scroller).unwrap() as usize].children[0];
+        c.measure(c.nodes[content as usize].id)
+            .unwrap()
+            .frame
+            .size
+            .width
+            .0
+    }
+
+    /// A placeholder replaced in place by its row (`replace_placeholder_node_in_place`)
+    /// as its parent's last element: the parent's settled positions name the
+    /// row now, not the placeholder's key, which is free (here, and not
+    /// handed out again before the next row comes).
+    #[test]
+    fn a_last_row_made_in_its_placeholders_place_then_a_row_after_it() {
+        let mut c = core();
+        c.mount_root(&Root::new::<StripOfRows>(|| ()));
+        let mut scroller = None;
+        for _ in 0..3 {
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Create { id, kind } = item
+                        && *kind == ViewKind::Scroll
+                    {
+                        scroller = Some(*id);
+                    }
+                }
+            }
+        }
+        let scroller = scroller.unwrap();
+        // Scrolled to its end: row 32 is made in its placeholder's place.
+        c.set_scroll_offset(scroller, point(Points(560.0), Points::ZERO), 0);
+        for _ in 0..4 {
+            c.commit();
+            if !c.has_due_answers() {
+                break;
+            }
+        }
+        assert_eq!(strip_width(&c, scroller), 33.0 * 20.0 + 32.0 * 4.0);
+        // Views elsewhere go: their keys are the next handed out.
+        let extra = EXTRA.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            extra.set(false);
+        }
+        c.commit();
+        // A row after the last: the old last row takes its margin.
+        let items = ITEMS.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            items.set((0..34u32).collect());
+        }
+        for _ in 0..4 {
+            c.commit();
+            if !c.has_due_answers() {
+                break;
+            }
+        }
+        assert_eq!(strip_width(&c, scroller), 34.0 * 20.0 + 33.0 * 4.0);
+    }
+}
+
+fn desktop_keys(c: &mut Core<FakeEngine>, reduce_motion: bool) {
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        reduce_motion,
+        ..c.components.environment
+    });
+}
+
+#[test]
+fn document_keys_mount_the_measured_destination_before_the_jump() {
+    use crate::scroll::KeyMove;
+    for reduce_motion in [false, true] {
+        let mut c = long_document(400);
+        desktop_keys(&mut c, reduce_motion);
+        let initial = c.commit().unwrap();
+        let mut content = scroll_content_size(&initial, 2).unwrap().height.0;
+        let mut applied = 0;
+        for (key, row) in [(KeyMove::End, 10 + 2 * 399), (KeyMove::Start, 10)] {
+            c.key_scrolled(2, key);
+            let batch = c.commit().expect("the key initiates a commit");
+            let made = batch
+                .items
+                .iter()
+                .position(|i| {
+                    matches!(i,
+                MountItem::Create { id, .. } if *id == row)
+                })
+                .expect("destination row");
+            let jump = batch
+                .items
+                .iter()
+                .position(|i| {
+                    matches!(
+                        i,
+                        MountItem::Command {
+                            id: 2,
+                            command: Command::ScrollTo {
+                                animated: false,
+                                ..
+                            }
+                        }
+                    )
+                })
+                .expect("one instantaneous jump");
+            assert!(made < jump);
+            content = scroll_content_size(&batch, 2).map_or(content, |s| s.height.0);
+            let y = scrolled_from(&batch, 0.0);
+            let edge = if key == KeyMove::End {
+                content - 100.0
+            } else {
+                0.0
+            };
+            assert!((y - edge).abs() < 0.5, "landed at {y}, edge {edge}");
+            applied += batch
+                .items
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        MountItem::ScrollBy { id: 2, .. }
+                            | MountItem::Command {
+                                id: 2,
+                                command: Command::ScrollTo { .. }
+                            }
+                    )
+                })
+                .count() as u32;
+            c.set_scroll_offset(2, point(Points::ZERO, px(y)), applied);
+        }
+    }
+}
+
+#[test]
+fn document_keys_leave_a_later_app_scroll_in_place() {
+    use crate::scroll::KeyMove;
+    let mut c = long_document(400);
+    desktop_keys(&mut c, false);
+    c.commit();
+    c.key_scrolled(2, KeyMove::End);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: px(37.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(scrolled_from(&batch, 0.0), 37.0);
+}
+
+#[test]
+fn document_keys_bind_the_end_of_a_parent_list_and_release_it_on_wheel() {
+    use crate::scroll::KeyMove;
+    let mut c = core();
+    desktop_keys(&mut c, false);
+    page(&mut c, 100.0, &[100]);
+    let initial = scroll_content(&c.commit().unwrap(), 2).unwrap();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.key_scrolled(2, KeyMove::End);
+    let batch = c.commit().unwrap();
+    let at = scrolled_from(&batch, 0.0);
+    assert_eq!(scroll_content(&batch, 2).unwrap_or(initial), initial);
+    assert_eq!(at, initial - 400.0);
+    assert!(bound_items(&c, 4).contains(&99));
+    c.set_scroll_offset(2, point(Points::ZERO, px(at)), 1);
+    assert!(render_binds(&mut c, &mut next_id, &mut cells, 80.0) > 0);
+    let measured = c.commit().unwrap();
+    let end = scroll_content(&measured, 2).expect("measured rows grew") - 400.0;
+    assert!(end > at);
+    assert_eq!(scrolled_from(&measured, at), end);
+    let applied = 1 + page_scrolls(&measured).len() as u32;
+    c.set_scroll_offset(2, point(Points::ZERO, px(end)), applied);
+    c.set_scroll_offset(2, point(Points::ZERO, px(end - 90.0)), applied);
+    c.commit();
+    c.apply(style_op(9, &[("height", StyleValue::Number(300.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        page_scrolls(&batch).is_empty(),
+        "wheel input released the edge"
+    );
+}
+
+#[test]
+fn document_keys_and_commands_on_a_parent_list_follow_input_order() {
+    use crate::scroll::KeyMove;
+    for key_last in [false, true] {
+        let mut c = core();
+        desktop_keys(&mut c, false);
+        page(&mut c, 100.0, &[100]);
+        c.commit();
+        if !key_last {
+            c.key_scrolled(2, KeyMove::End);
+        }
+        c.apply(Op::Command {
+            id: 4,
+            command: Command::ScrollToIndex {
+                index: 10,
+                animated: false,
+                view_position: crate::geometry::Percentage(0.0),
+                view_offset: px(0.0),
+            },
+        })
+        .unwrap();
+        if key_last {
+            c.key_scrolled(2, KeyMove::End);
+        }
+        let target = if key_last { 4710.0 } else { 600.0 };
+        assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, target)]);
+        let view = &c.nodes[c.key(2).unwrap() as usize];
+        assert_eq!(
+            view.scroll.as_ref().unwrap().key_target(),
+            key_last.then_some(target)
+        );
+    }
+}
+
+#[test]
+fn document_keys_do_not_replay_a_list_jump_after_a_relative_key() {
+    use crate::scroll::KeyMove;
+    let mut c = core();
+    desktop_keys(&mut c, false);
+    estimated_list(&mut c);
+    c.commit();
+    for key in [KeyMove::End, KeyMove::Start] {
+        c.key_scrolled(2, key);
+        c.key_scrolled(2, key);
+        assert_eq!(c.commands.iter().filter(|(id, _)| *id == 2).count(), 1);
+        c.key_scrolled(2, KeyMove::Pages(-1.0));
+        assert!(!c.commands.iter().any(|(id, _)| *id == 2));
+    }
+}
+
+#[test]
+fn document_keys_leave_a_later_relative_key_in_place_on_a_short_scroll() {
+    use crate::scroll::KeyMove;
+    let mut c = culled_rows(4, 50.0);
+    desktop_keys(&mut c, false);
+    c.key_scrolled(2, KeyMove::End);
+    c.key_scrolled(2, KeyMove::Pages(-1.0));
+    if let Some(batch) = c.commit() {
+        assert!(page_scrolls(&batch).is_empty());
+    }
 }

@@ -2110,10 +2110,9 @@ impl EngineControl {
         let _ = self.tx.send(Message::Scroll(id, offset, applied));
     }
 
-    /// Reports that a scroll key moved scroll view `id` by `key_move`. Sent
-    /// after the platform started its own key scroll, for every key move
-    /// and not End alone: the core takes a list on to its real end from
-    /// End and lets go of it on the others (`Core::key_scrolled`).
+    /// A scroll key for `id`. Native desktops delegate vertical Home and
+    /// End before moving, so the destination mounts with the offset. Other
+    /// keys report the host's move (`Core::key_scrolled`).
     pub fn key_scrolled(&self, id: NodeId, key_move: nsh_core::scroll::KeyMove) {
         let _ = self.tx.send(Message::KeyScrolled(id, key_move));
     }
@@ -3039,7 +3038,7 @@ struct Driver<M: TextEngine + 'static> {
     clock_held: Option<bool>,
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
-    _host: host_channel::HostAttachment,
+    host_attachment: host_channel::HostAttachment,
     /// [`Bundle::trial`], told the app is healthy when the engine stops
     /// after its first frame. Only the native engine thread ([`run`]) stops
     /// that way; WebAssembly has no such stop.
@@ -3389,7 +3388,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             context: config.context.clone(),
             last_frame: None,
             clock_held: None,
-            _host: config.host.attach(host_tx, rx.clone()),
+            host_attachment: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             trial: trial.clone(),
             quit_listeners: Arc::default(),
@@ -3975,9 +3974,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                 break;
             }
         }
-        for message in kept {
-            let _ = self.state.net.tx.send(message);
-        }
+        // Older than anything that reached the queue since: they go first.
+        self.host_attachment.keep(kept);
     }
 
     /// When the next idle collection may run: a second after the last, once

@@ -1095,6 +1095,14 @@ mod native {
                 libc::SIGABRT => "SIGABRT",
                 libc::SIGSEGV => "SIGSEGV",
                 libc::SIGPIPE => "SIGPIPE",
+                libc::SIGILL => "SIGILL",
+                libc::SIGTRAP => "SIGTRAP",
+                libc::SIGBUS => "SIGBUS",
+                libc::SIGFPE => "SIGFPE",
+                libc::SIGUSR1 => "SIGUSR1",
+                libc::SIGUSR2 => "SIGUSR2",
+                libc::SIGALRM => "SIGALRM",
+                libc::SIGSYS => "SIGSYS",
                 _ => return format!("signal {signal}"),
             }
             .to_owned()

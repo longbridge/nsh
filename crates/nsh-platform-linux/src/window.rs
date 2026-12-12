@@ -600,6 +600,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let window = gtk::Window::new();
     window.add_css_class("nsh-window");
     crate::surface::reveal_on_frames(window.upcast_ref());
+    crate::gpu::reveal_on_frames(window.upcast_ref(), surface);
     let main = main_window(surface);
     if let Some(app) = main.as_ref().and_then(|w| w.application()) {
         window.set_application(Some(&app));
@@ -1986,7 +1987,20 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
     // once it hides. Reuse the last reported state with `visible` and `focused`
     // cleared only after the window has reported once, keeping `WindowRef.state()`
     // `null` before its first show.
-    let next = next.or_else(|| w.tracker.last.and_then(|seen| hidden(&window, Some(seen))));
+    // A window shown again has no allocation until GTK lays it out (and one
+    // shown at its old size may get no resize): it is back where it was left.
+    let next = next.or_else(|| {
+        w.tracker.last.and_then(|seen| {
+            hidden(&window, Some(seen)).or_else(|| {
+                window.is_mapped().then(|| {
+                    let mut state = seen;
+                    state.visible = !state.minimized;
+                    state.focused = is_focused(&window);
+                    state
+                })
+            })
+        })
+    });
     let Some(next) = next else {
         return;
     };

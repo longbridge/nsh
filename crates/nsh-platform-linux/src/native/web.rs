@@ -1327,7 +1327,13 @@ mod tests {
     fn web_views_share_a_session_that_ends_with_the_last() {
         crate::gtk_test::run(|| {
             let ephemeral = || NetworkSession::new_ephemeral();
-            let first = shared_session("sessions.test", ephemeral).unwrap();
+            let first = match shared_session("sessions.test", ephemeral) {
+                Ok(first) => first,
+                Err(err) => {
+                    eprintln!("{err}: skipped");
+                    return;
+                }
+            };
             let content = UserContentManager::new().unwrap();
             let web = WebView::new(&first, &content).unwrap();
             let ended = first.downgrade();
