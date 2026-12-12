@@ -804,6 +804,11 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
+        // Frames asked for while no window showed wait on a clock that does
+        // not tick: move them to this window's (`tick_root`).
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
@@ -812,7 +817,14 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             }
         });
     });
-    window.connect_unmap(|_| crate::system::lifecycle_changed());
+    let weak = Rc::downgrade(surface);
+    window.connect_unmap(move |_| {
+        crate::system::lifecycle_changed();
+        // Its clock stops: frames move to a window that still shows.
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
+    });
     let weak = Rc::downgrade(surface);
     window.connect_close_request(move |_| {
         let Some(surface) = weak.upgrade() else {
@@ -3483,6 +3495,98 @@ mod tests {
             // Closing the last one leaves the app in the background.
             assert!(removed(&surface, &view));
             assert_eq!(reported(), Lifecycle::Background);
+        });
+    }
+
+    /// A frame JS asks for while no window shows waits on the hidden host's
+    /// clock, which never ticks: it runs once a window of the app's own
+    /// shows.
+    #[test]
+    fn a_frame_asked_for_before_a_window_shows_runs_when_it_does() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            assert!(!surface.root.is_mapped(), "the host never shows");
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&40].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the host's clock"
+            );
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    /// The window whose clock a frame waits on hides: the frame runs on the
+    /// clock of the one that still shows. Hidden and shown again before it
+    /// ticks, a window runs one tick callback, not two.
+    #[test]
+    fn a_frame_moves_to_a_window_that_still_shows() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let first = NshView::new(40, nsh_core::ViewKind::View);
+            let second = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &first, &OpenWindow::default());
+            open(&surface, &second, &OpenWindow::default());
+            let window = |id| surface.windows.borrow()[&id].window.clone();
+            let (first_window, second_window) = (window(40), window(41));
+            first_window.present();
+            second_window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                first_window.is_mapped() && second_window.is_mapped()
+            }));
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            let (hidden, shown, view) = if surface.ticking_or_root() == first {
+                (&first_window, &second_window, &second)
+            } else {
+                assert_eq!(surface.ticking_or_root(), second);
+                (&second_window, &first_window, &first)
+            };
+            hidden.set_visible(false);
+            assert!(!hidden.is_mapped());
+            assert_eq!(&surface.ticking_or_root(), view);
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the hidden window's clock"
+            );
+            // Only `shown` shows: frames tick on its clock. It hides (they
+            // move to the host's, which never ticks) and shows again.
+            let counters = Rc::new(RefCell::new(Vec::new()));
+            surface.add_frame_callback({
+                let counters = counters.clone();
+                let (shown, view) = (shown.clone(), view.clone());
+                move |_, _| {
+                    if shown.is_mapped() {
+                        let clock = view.frame_clock().expect("a shown view has a clock");
+                        counters.borrow_mut().push(clock.frame_counter());
+                    }
+                    if counters.borrow().len() < 12 {
+                        crate::surface::Next::Frame
+                    } else {
+                        crate::surface::Next::Done
+                    }
+                }
+            });
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 2));
+            shown.set_visible(false);
+            assert!(!shown.is_mapped());
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            shown.present();
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 12));
+            let counters = counters.borrow();
+            assert!(
+                counters.windows(2).all(|pair| pair[0] < pair[1]),
+                "a frame ran twice on one tick: {counters:?}"
+            );
+            drop(counters);
+            assert!(removed(&surface, &first));
+            assert!(removed(&surface, &second));
         });
     }
 
