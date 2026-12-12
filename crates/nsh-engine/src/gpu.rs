@@ -1263,9 +1263,10 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(
-            views.with_surface(1, |_| ()).is_none(),
-            "the new pool has no collected frame"
+        assert_eq!(
+            views.with_surface(1, |s| (s.width(), s.height())),
+            Some((2, 2)),
+            "the previous size's surface stays shown while the resized frame is pending"
         );
 
         views.set_size(1, size(px(0.0), px(0.0)), 1.0);

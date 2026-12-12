@@ -177,8 +177,10 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts
-  over a running one). Where the device is not Metal's, frames are read back.
+  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
+  `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
+  running one). Where the device is not Metal's, frames are read back.
 - **Frames on shared textures (Windows).** Where the renderer is on Direct3D 12, the backend calls `show_on_surfaces(true)`: a view renders into one of
   three Direct3D 12 textures of its frame's size (`shader_surfaces_windows.rs`, in a shared heap, simultaneous access,
   wrapped for wgpu with `wgpu-hal`'s `texture_from_raw`) instead of reading pixels back. `surface()` gives the
