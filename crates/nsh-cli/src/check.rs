@@ -9,6 +9,14 @@
 //! ([`cargo_check`]): a Rust app (`"root"`) only that, unless it has a
 //! `tsconfig.json` (for its TypeScript tests), a mixed app both.
 //!
+//! The check is incremental: `tsc` keeps what it learned in
+//! `.nsh/tsc.tsbuildinfo` ([`INCREMENTAL`]) and the next check re-checks
+//! only the files that changed and those whose imports' types changed.
+//! The file records the compiler's version and options, so another `tsc`
+//! or a changed `tsconfig.json` starts over. This overrides the
+//! `tsconfig.json`'s own `incremental` and `tsBuildInfoFile`; arguments
+//! after `--` that set either (`-- --incremental false`) take precedence.
+//!
 //! `--format json` collects what the check finds instead of printing it
 //! ([`collect`]): the type errors `tsc` reports, the warnings of the
 //! source checks (unknown classes, locales, `capabilities.fs` roots, the
@@ -74,6 +82,27 @@ const BUILDS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Where an incremental check keeps `tsc`'s build info, in the app
+/// directory (`.nsh/` is git-ignored and nsh's own).
+const INCREMENTAL: &str = ".nsh/tsc.tsbuildinfo";
+
+/// The `tsc` arguments that make a check incremental, unless the
+/// arguments after `--` already decide it.
+fn incremental(dir: &Path, args: &[String]) -> Vec<std::ffi::OsString> {
+    let decided = args.iter().any(|arg| {
+        let name = arg.split('=').next().unwrap_or(arg).to_ascii_lowercase();
+        matches!(name.as_str(), "-i" | "--incremental" | "--tsbuildinfofile")
+    });
+    if decided {
+        return Vec::new();
+    }
+    vec![
+        "--incremental".into(),
+        "--tsBuildInfoFile".into(),
+        dir.join(INCREMENTAL).into_os_string(),
+    ]
+}
+
 /// The compiler's file in the package (`tsc.exe` on Windows).
 const TSC: &str = if cfg!(windows) {
     "package/lib/tsc.exe"
@@ -120,6 +149,7 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
         let output = Command::new(&tsc)
             .current_dir(&dir)
             .args(["-p", ".", "--noEmit", "--pretty", "false"])
+            .args(incremental(&dir, args))
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -143,6 +173,7 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
         .arg("-p")
         .arg(&dir)
         .arg("--noEmit")
+        .args(incremental(&dir, args))
         .args(args)
         .status()
         .with_context(|| format!("run {}", tsc.display()))?;
@@ -601,6 +632,27 @@ pub(crate) fn cache() -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checks_are_incremental_unless_the_arguments_decide() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let dir = std::path::Path::new("app");
+        let flags = super::incremental(dir, &[]);
+        assert_eq!(flags[0], "--incremental");
+        assert_eq!(flags[2], dir.join(super::INCREMENTAL).into_os_string());
+        assert_eq!(super::incremental(dir, &args(&["--strict"])).len(), 3);
+        for decided in [
+            &["--incremental", "false"][..],
+            &["-i"],
+            &["--tsBuildInfoFile=x.tsbuildinfo"],
+            &["--Incremental", "false"],
+        ] {
+            assert!(
+                super::incremental(dir, &args(decided)).is_empty(),
+                "{decided:?}"
+            );
+        }
+    }
+
     #[test]
     fn integrity_is_checked() {
         // `printf hello | openssl dgst -sha512 -binary | base64`
