@@ -64,8 +64,6 @@ struct Device {
     /// Set by wgpu's device-lost callback so idle completion polling stops
     /// instead of polling a dead device forever.
     lost: Arc<AtomicBool>,
-    /// DIAGNOSTIC (temporary): the adapter.
-    info: wgpu::AdapterInfo,
     /// Android: the instance and adapter the device came from, which make
     /// and configure the surfaces of the views' windows.
     #[cfg(target_os = "android")]
@@ -124,12 +122,10 @@ fn open_device() -> Option<Device> {
                     log::warn!("GPU views: device lost ({reason:?}): {msg}");
                 });
                 log::debug!("GPU views: {:?}", adapter.get_info());
-                eprintln!("DIAG GPU views device: {:?}", adapter.get_info());
                 return Some(Device {
                     device,
                     queue,
                     lost,
-                    info: adapter.get_info(),
                     #[cfg(target_os = "android")]
                     instance,
                     #[cfg(target_os = "android")]
@@ -138,7 +134,6 @@ fn open_device() -> Option<Device> {
             }
             Err(e) => {
                 let backend = adapter.get_info().backend;
-                eprintln!("DIAG GPU views: no device on {:?}: {e}", adapter.get_info());
                 last = Some(format!("no GPU device on {backend} ({e})"));
             }
         }
@@ -338,100 +333,6 @@ impl GpuViews {
             outbox: Default::default(),
             wake: Default::default(),
         }
-    }
-
-    /// DIAGNOSTIC (temporary): the state of view `id` and of the device.
-    #[cfg(windows)]
-    #[doc(hidden)]
-    pub fn debug_state(&self, id: NodeId) -> String {
-        let device = match self.worker.as_ref().map(|w| w.device.get()) {
-            None => "no worker".to_owned(),
-            Some(None) => "opening".to_owned(),
-            Some(Some(None)) => "no device".to_owned(),
-            Some(Some(Some(d))) => format!(
-                "{} {:?} {:?} luid={:?} lost={}",
-                d.info.name,
-                d.info.backend,
-                d.info.device_type,
-                crate::shader_surfaces::debug_luid(&d.device),
-                d.lost.load(Ordering::Acquire)
-            ),
-        };
-        let Some(view) = self.views.get(&id) else {
-            return format!("device=[{device}] no view {id}");
-        };
-        let frames = match view.shared.try_frames() {
-            Some(f) => format!(
-                "presentation={} {}",
-                match f.presentation {
-                    Presentation::Empty => "empty",
-                    Presentation::Frame => "frame",
-                    Presentation::ClearPending => "clear-pending",
-                },
-                f.target.debug_state()
-            ),
-            None => "frames held".to_owned(),
-        };
-        format!(
-            "device=[{device}] pixels={:?} due={} external={} hidden={} {frames}",
-            view.pixels,
-            view.shared.due.load(Ordering::Acquire),
-            view.shared.external_dirty.load(Ordering::Acquire),
-            view.shared.hidden.load(Ordering::Acquire),
-        )
-    }
-
-    /// DIAGNOSTIC (temporary): the center pixel of the shared texture
-    /// shown, read back through wgpu.
-    #[cfg(windows)]
-    #[doc(hidden)]
-    pub fn debug_shown_pixel(&self, id: NodeId) -> Option<[u8; 4]> {
-        let device = self.worker.as_ref()?.device.get()?.as_ref()?;
-        let view = self.views.get(&id)?;
-        let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("diag"),
-            size: 256,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        {
-            let frames = view.shared.frames();
-            let texture = frames.target.shown_texture()?;
-            let (w, h) = (texture.width(), texture.height());
-            let mut encoder = device
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: w / 2,
-                        y: h / 2,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(256),
-                        rows_per_image: Some(1),
-                    },
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-            device.queue.submit([encoder.finish()]);
-        }
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.device.poll(wgpu::PollType::wait_indefinitely());
-        let data = buffer.slice(..).get_mapped_range().ok()?;
-        Some([data[0], data[1], data[2], data[3]])
     }
 
     /// Calls `f`, on the render thread, when it has something for the main
@@ -1131,23 +1032,11 @@ fn render(
         let frames = &mut shared.target;
         let Some(target_format) = frames.surface_format(&device.device, format, width, height)
         else {
-            eprintln!("DIAG render: no surface format (all busy)");
             return false;
         };
         let Some(destination) = frames.destination(&device.device, format, width, height) else {
-            eprintln!("DIAG render: no destination");
             return false;
         };
-        eprintln!(
-            "DIAG render: {width}x{height} into {} ({target_format:?})",
-            match destination {
-                crate::frames::Destination::Readback(i) => format!("readback {i}"),
-                #[cfg(any(target_vendor = "apple", windows))]
-                crate::frames::Destination::Surface(i) => format!("surface {i}"),
-                #[cfg(target_os = "android")]
-                crate::frames::Destination::Window => "window".to_owned(),
-            }
-        );
         (destination, frames.view(destination).clone(), target_format)
     };
     let mut encoder = device

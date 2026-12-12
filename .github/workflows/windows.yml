@@ -109,7 +109,6 @@ jobs:
           "RUSTC=$rustc" >> $env:GITHUB_ENV
 
       - name: Clippy
-        if: false
         run: >
           cargo clippy --all-targets
           -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app
@@ -119,20 +118,15 @@ jobs:
       # Without the optional features: no naga, wgpu, syntect, RaTeX, ropey,
       # imara-diff; no `zlib` or `crypto` module.
       - name: Check without optional features
-        if: false
         run: cargo clippy -p nsh-windows-app --no-default-features --features js -- -D warnings
 
       # Tests need no display: they open no window.
       - name: Test
-        shell: bash
-        run: |
-          cargo test -p nsh-platform-windows --lib gpu_view -- --nocapture || true
-          cargo test -p nsh-engine --features shader --lib gpu:: -- --nocapture
+        run: cargo test -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app -p nsh-cli -p nsh-dev -p xtask
 
       # The apps with Rust crates build a host of their own from the
       # workspace the steps above built, so they stay in this job.
       - name: Run the Rust examples' tests in Win32 windows
-        if: false
         shell: bash
         run: |
           cargo build -p nsh-cli
@@ -148,7 +142,7 @@ jobs:
     needs: changed
     # Nothing for drafts or a pull request being closed, nor for a scheduled
     # run when main has not changed since the last one.
-    if: ${{ false && !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
     # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
     # push cancels this run before it takes one.
     environment:
@@ -200,7 +194,7 @@ jobs:
   # runs `nsh/base`'s tests there, and packages the counter from the kit.
   gnullvm:
     needs: changed
-    if: ${{ false && !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
     environment:
       name: ci-debounce
       deployment: false
