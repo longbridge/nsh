@@ -111,6 +111,13 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
+  not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
+  (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
+  characters. A box given its width (a size, a maximum width, a stretched or flexed item) keeps it, and a word wider
+  than that breaks between characters, as each platform's engine breaks it. A terminal gives each text the Cells it
+  has room for (`terminal_layout`). A text that grows at its end (a streamed reply) looks only at its new words for
+  its longest one (`MinContentWalk`), so each chunk costs what it brings.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover
