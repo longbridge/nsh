@@ -286,6 +286,7 @@ pub(crate) struct ImageLoader {
     notify: Notify,
     /// What the app may load, checked at every redirect.
     access: std::sync::Arc<nsh_engine::Access>,
+    files: std::sync::Arc<nsh_core::access::MediaFiles>,
     /// The disk cache remote images go through.
     disk: Option<DiskCache>,
 }
@@ -300,6 +301,8 @@ impl ImageLoader {
         asset_base: Option<AssetBase>,
         notify: Notify,
         access: std::sync::Arc<nsh_engine::Access>,
+        files: std::sync::Arc<nsh_core::access::MediaFiles>,
+        disk: Option<DiskCache>,
     ) -> Self {
         // SAFETY: fresh caches with NSString keys and the declared values;
         // plain setters.
@@ -319,13 +322,9 @@ impl ImageLoader {
             asset_base,
             notify,
             access,
-            disk: None,
+            files,
+            disk,
         }
-    }
-
-    /// The disk cache remote images go through.
-    pub(crate) fn set_disk_cache(&mut self, disk: Option<DiskCache>) {
-        self.disk = disk;
     }
 
     /// What it keeps only to show images faster ([`ImageCaches::trim`]).
@@ -509,13 +508,21 @@ impl ImageLoader {
                 self.access.clone(),
             )),
             Some(Source::File(path)) => {
+                // The engine checks asset: paths stay inside the app's bundle.
+                // Other local images must still be opened under their read root.
+                let files = if uri.starts_with("asset:/") && nsh_core::access::is_inside_assets(uri)
+                {
+                    Default::default()
+                } else {
+                    self.files.clone()
+                };
                 let uri = uri.to_owned();
                 DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
                     DispatchQueueGlobalPriority::Default,
                 ))
                 .exec_async(move || {
-                    let result = std::fs::read(&path)
-                        .map(|bytes| NSData::with_bytes(&bytes))
+                    let result = nsh_core::image::loader::read_file(&path, &files)
+                        .map(|bytes| ns_data(&bytes))
                         .map_err(|e| format!("{}: {e}", path.display()));
                     on_main(&notify, LoadEvent::Bytes { id, uri, result });
                 });
@@ -748,7 +755,9 @@ impl ImageLoader {
         if let Some(path) = uri.strip_prefix("asset:/") {
             return match self.asset_base.as_ref()? {
                 AssetBase::Http(base) => url(&format!("{base}{path}")).map(Source::Url),
-                AssetBase::Directory(dir) => Some(Source::File(dir.join(path))),
+                AssetBase::Directory(dir) => {
+                    Some(Source::File(dir.join(path.trim_start_matches('/'))))
+                }
             };
         }
         if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -1962,6 +1971,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
 
@@ -2023,6 +2034,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let src = mount_image_source(nsh_core::element::ImageSrc::svg_markup(
             std::str::from_utf8(ICON).unwrap(),
@@ -2125,6 +2138,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let uri = "https://127.0.0.1:1/slow.png";
         let key1 = ImageLoader::key(uri, 64, None, Look::default());
@@ -2164,6 +2179,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
         let uri = "https://127.0.0.1:1/same-key.png";
