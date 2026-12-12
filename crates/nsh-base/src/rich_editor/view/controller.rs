@@ -2597,7 +2597,7 @@ impl Rv {
     /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
     /// copied along with them, which the app inserts if it wants; otherwise
     /// text and HTML go into the document.
-    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
+    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) -> Option<RichEditorEvent> {
         if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
         {
             let files = p
@@ -2609,25 +2609,24 @@ impl Rv {
                     data: f.data.clone(),
                 })
                 .collect();
-            self.cx
-                .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
-                    files,
-                    too_large: p
-                        .too_large
-                        .iter()
-                        .map(|file| RichEditorUnreadFile {
-                            name: file.name.clone(),
-                            mime: file.mime.clone(),
-                            size: file.len,
-                        })
-                        .collect(),
-                    uris: p.uris.clone(),
-                    text: p.text.clone(),
-                    html: p.html.clone(),
-                }));
-            return;
+            return Some(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
+                files,
+                too_large: p
+                    .too_large
+                    .iter()
+                    .map(|file| RichEditorUnreadFile {
+                        name: file.name.clone(),
+                        mime: file.mime.clone(),
+                        size: file.len,
+                    })
+                    .collect(),
+                uris: p.uris.clone(),
+                text: p.text.clone(),
+                html: p.html.clone(),
+            }));
         }
         self.paste(&p.text, &p.html);
+        None
     }
 
     pub(crate) fn paste(&self, text: &str, html: &str) {
