@@ -2407,7 +2407,7 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
 }
 
 #[derive(Clone, Copy)]
-struct MousePress {
+pub(crate) struct MousePress {
     button: u8,
     time: u32,
     point: (i32, i32),
@@ -2439,6 +2439,13 @@ fn next_press(
 }
 
 fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
+    count_clicks_in(&data.last_press, button, (lo(lparam.0), hi(lparam.0)))
+}
+
+/// Counts a press of `button` at `p`, in device pixels of the window whose
+/// presses `last` follows, as the system counts a double click: same button,
+/// within the double-click time and box of the last press.
+fn count_clicks_in(last: &Cell<Option<MousePress>>, button: u8, p: (i32, i32)) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2448,16 +2455,8 @@ fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
             GetSystemMetrics(SM_CYDOUBLECLK),
         )
     };
-    let p = (lo(lparam.0), hi(lparam.0));
-    let press = next_press(
-        data.last_press.get(),
-        button,
-        time,
-        p,
-        max_ms,
-        (max_x / 2, max_y / 2),
-    );
-    data.last_press.set(Some(press));
+    let press = next_press(last.get(), button, time, p, max_ms, (max_x / 2, max_y / 2));
+    last.set(Some(press));
     press.count
 }
 
@@ -2648,6 +2647,9 @@ pub(crate) struct PopupInput<'a> {
     /// A mouse button went down in the popup and has not come up: losing
     /// the capture cancels the press.
     pub(crate) pressed: &'a Cell<bool>,
+    /// The popup's last press, counting its clicks when its window keeps
+    /// none of its own (not one of this thread's NSH windows).
+    pub(crate) last_press: &'a Cell<Option<MousePress>>,
 }
 
 /// Mouse, touch and pen input of the popup window of an overlay shown beyond its window
@@ -2674,6 +2676,7 @@ pub(crate) fn popup_message(
         owner: main,
         root,
         pressed,
+        last_press,
     } = float;
     // A window of the app's own: its input is picked in its root view.
     let _root = (root != ROOT_ID)
@@ -2683,14 +2686,19 @@ pub(crate) fn popup_message(
         ROOT_ID => surface.scale(),
         _ => dpi(main) as f32 / 96.0,
     };
-    let at = |l: LPARAM| {
+    // The point in its window's device pixels.
+    let at_px = |l: LPARAM| {
         let mut p = [POINT {
             x: lo(l.0),
             y: hi(l.0),
         }];
         // SAFETY: a plain call with a local buffer.
         unsafe { MapWindowPoints(Some(hwnd), Some(main), &mut p) };
-        (p[0].x as f32 / scale, p[0].y as f32 / scale)
+        (p[0].x, p[0].y)
+    };
+    let at = |l: LPARAM| {
+        let (x, y) = at_px(l);
+        (x as f32 / scale, y as f32 / scale)
     };
     // SAFETY: a plain query.
     let captured = || unsafe { GetCapture() } == hwnd;
@@ -2750,15 +2758,24 @@ pub(crate) fn popup_message(
             }
             pressed.set(true);
             let (x, y) = at(lparam);
+            let button = button_of(msg, wparam);
+            // Counted with its window's presses, in its window's pixels: a
+            // double click that starts on the window and ends over the
+            // overlay is one double click, as the user sees it.
+            let px = at_px(lparam);
+            let clicks = match data(main) {
+                Some(owner) => count_clicks_in(&owner.last_press, button, px),
+                None => count_clicks_in(last_press, button, px),
+            };
             crate::input::pointer(
                 surface,
                 mouse_event(
                     PointerKind::Down,
                     x,
                     y,
-                    button_of(msg, wparam),
+                    button,
                     held_buttons(wparam),
-                    1,
+                    clicks,
                     surface,
                 ),
             );
