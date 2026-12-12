@@ -1243,6 +1243,82 @@ impl Ctx {
     }
 }
 
+/// AppKit has a separate key view loop for each window. Join a popover's
+/// panel to its owner's loop for this Tab only, leaving AppKit's links
+/// alone. Each pair replaces one forward link and its reverse.
+#[derive(Default)]
+struct KeyLoop {
+    links: Vec<(Retained<NSView>, Retained<NSView>)>,
+}
+
+impl KeyLoop {
+    fn new(surface: &Surface, window: &objc2_app_kit::NSWindow) -> Self {
+        // A window that recalculates its loop does so only in its own
+        // `selectNextKeyView:`: the views' links are empty until then.
+        window.recalculateKeyViewLoop();
+        let mut order = Self::default();
+        if !crate::popup::any_open() {
+            return order;
+        }
+        let root = crate::input::event_root(surface);
+        let panels = crate::popup::overlays_of(&root);
+        // A nested panel can follow a view in another panel. All their
+        // loops need to be current before we read the first link.
+        for view in std::iter::once(&root).chain(&panels) {
+            if let Some(other) = view.ns().window()
+                && &*other != window
+            {
+                other.recalculateKeyViewLoop();
+            }
+        }
+        // Insert from the last back so panels with the same predecessor
+        // keep their order.
+        for overlay in panels.into_iter().rev() {
+            let first = overlay.ns();
+            if let Some(after) = tab_predecessor(surface, &overlay)
+                && let Some(next) = order.next(&after, false)
+                && let Some(last) = order.next(first, true)
+            {
+                order.links.push((after, Retained::from(first)));
+                order.links.push((last, next));
+            }
+        }
+        order
+    }
+
+    fn next(&self, at: &NSView, backward: bool) -> Option<Retained<NSView>> {
+        for (prev, next) in self.links.iter().rev() {
+            let (from, to) = if backward { (next, prev) } else { (prev, next) };
+            if &**from == at {
+                return Some(to.clone());
+            }
+        }
+        // SAFETY: plain getters of the key view loop, on the main thread.
+        unsafe {
+            if backward {
+                at.previousKeyView()
+            } else {
+                at.nextKeyView()
+            }
+        }
+    }
+}
+
+/// The last view before the overlay in the app's tree can be just a
+/// layer (often the trigger's text). Its parent is in the key view loop.
+fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
+    let id = overlay.state().props().tab_after?;
+    let mut view = surface.mounter.try_borrow().ok()?.views.get(&id)?.clone();
+    while view.is_leaf_layer() {
+        view = view.parent_view()?;
+    }
+    // A field's editor follows its input in the loop unless raised.
+    if view.kind() == ViewKind::Input && raised_editor(view.ns()).is_none() {
+        return Some(accessibility_element(&view));
+    }
+    Some(Retained::from(view.ns()))
+}
+
 /// Moves the keyboard focus from `from` to the next (or previous) view of
 /// the window's key view loop inside the focus scope
 /// ([`crate::navigation::focus_scope`]): the window's loop holds every
@@ -1253,9 +1329,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
         return false;
     };
     let scope = crate::navigation::focus_scope(surface);
-    // A window that recalculates its loop does so only in its own
-    // `selectNextKeyView:`: the views' links are empty until then.
-    window.recalculateKeyViewLoop();
+    let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
     // the loop is walked from the input's place, and a raised editor is
@@ -1270,18 +1344,12 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
-        // SAFETY: plain getters of the key view loop, on the main thread.
-        let next = unsafe {
-            if backward {
-                at.previousKeyView()
-            } else {
-                at.nextKeyView()
-            }
-        };
-        let Some(next) = next else {
+        let Some(next) = order.next(&at, backward) else {
             return false;
         };
-        if next == start || &*next == from {
+        // A raised field can come between its input and the end of the
+        // panel. Pass over it until we return to the input's own place.
+        if next == start {
             return false;
         }
         if raised_input(&next).is_some() {
@@ -1307,7 +1375,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
         // A text view's clip view comes right before it in the loop and
         // gives the focus back to it: skip the views around `from`.
         if stop
-            && next.isDescendantOf(&scope)
+            && crate::view::is_descendant(&next, &scope)
             && !from.isDescendantOf(&next)
             && !start.isDescendantOf(&next)
         {

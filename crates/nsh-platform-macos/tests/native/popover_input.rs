@@ -7,7 +7,8 @@
 //! overlay is no longer among. The field showed neither its text nor its
 //! caret and took no press. The pad belongs next to the overlay in the
 //! panel (or back in its input once the entrance ends), where it draws in
-//! the box and takes presses there.
+//! the box and takes presses there. Tab reaches that editor between the
+//! trigger and the next control in the main window, in both directions.
 //!
 //! A field the app focuses as the popover opens (`on_open`) is edited in
 //! the main window's field editor until its overlay moves to the panel.
@@ -70,18 +71,28 @@ fn page(entering: bool) -> impl IntoElement {
     } else {
         pop.popup_style(|s| s.translate_y(px(SHIFT)))
     };
-    view().size_full().p(px(20.0)).items_end().child(
-        pop.child(
-            view().p(px(12.0)).bg(rgb(0xffffff)).child(
-                input()
-                    .test_id("field")
-                    .default_value("Prefilled")
-                    .w(px(200.0))
-                    .h(px(30.0))
-                    .p(px(6.0)),
-            ),
+    let popup = pop.child(
+        view().p(px(12.0)).bg(rgb(0xffffff)).child(
+            input()
+                .test_id("field")
+                .default_value("Prefilled")
+                .w(px(200.0))
+                .h(px(30.0))
+                .p(px(6.0)),
         ),
-    )
+    );
+    view()
+        .size_full()
+        .p(px(20.0))
+        .items_end()
+        .child(popup)
+        .child(
+            view()
+                .test_id("after")
+                .focusable(true)
+                .w(px(80.0))
+                .h(px(24.0)),
+        )
 }
 
 #[component]
@@ -307,25 +318,47 @@ fn check(case: &str, failures: &mut Vec<String>) {
     if field.stringValue().to_string() != "Prefilled" {
         failures.push(format!("{case}: the field holds `{}`", field.stringValue()));
     }
+
+    // The field is in another window, with its own key view loop. Go
+    // back to the trigger, then through the panel and back into it.
+    let trigger = view_with_id("trigger").expect("the trigger");
+    let after = view_with_id("after").expect("the next stop");
+    let main = trigger.window().unwrap();
+    let focused = |view: &NSView| {
+        main.firstResponder()
+            .is_some_and(|r| r.downcast_ref::<NSView>() == Some(view))
+    };
+    let tab = |window: &NSWindow| send_key(window, "\t", 48, NSEventModifierFlags::empty());
+    let backtab = |window: &NSWindow| send_key(window, "\u{19}", 48, NSEventModifierFlags::Shift);
+    backtab(&window);
+    until("Shift+Tab to the trigger", || focused(&trigger));
+    tab(&main);
+    until("Tab into the popup", || field.currentEditor().is_some());
+    tab(&window);
+    until("Tab past the popup", || focused(&after));
+    backtab(&main);
+    until("Shift+Tab into the popup", || {
+        field.currentEditor().is_some()
+    });
 }
 
-/// Types `g` into `window`: through the application while it is the key
+/// Sends a key to `window` through the application while it is the key
 /// window (as the keyboard does), else to the window itself.
-fn type_g(window: &NSWindow) {
+fn send_key(window: &NSWindow, chars: &str, code: u16, flags: NSEventModifierFlags) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let s = NSString::from_str("g");
+    let s = NSString::from_str(chars);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             kind,
             NSPoint::new(0.0, 0.0),
-            NSEventModifierFlags::empty(),
+            flags,
             objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
             window.windowNumber(),
             None,
             &s,
             &s,
             false,
-            5,
+            code,
         )
         .expect("a key event");
         if window.isKeyWindow() {
@@ -398,7 +431,7 @@ fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<Str
         ));
     }
     // Typed at the end of the text, not over a selection of all of it.
-    type_g(&panel);
+    send_key(&panel, "g", 5, NSEventModifierFlags::empty());
     if !within(|| FIND_TEXT.lock().unwrap().as_str() == "Findg") {
         failures.push(format!(
             "{case}: typing `g` made `{}` (the field holds `{}`), not `Findg`",
