@@ -628,7 +628,10 @@ impl Renderer {
                 mapped_at_creation: true,
             });
             {
-                let mut mapped = buffer.slice(..).get_mapped_range_mut();
+                let mut mapped = buffer
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .expect("a buffer mapped at creation maps its whole range");
                 let start = y as usize * stride as usize;
                 if stride == pitch {
                     mapped.copy_from_slice(&pixels[start..start + bytes as usize]);
@@ -2736,7 +2739,8 @@ mod tests {
             backend,
             subgroup_min_size: wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
             subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
         }
     }
 
@@ -2813,7 +2817,10 @@ mod tests {
                 renderer.queue.submit([encoder.finish()]);
                 buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
                 let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
-                let data = buffer.slice(..).get_mapped_range();
+                let data = buffer
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped readback");
                 return (0..height as usize)
                     .map(|y| {
                         (0..width as usize)

@@ -143,7 +143,11 @@ impl Target {
         let chosen_serial = selected.serial;
         let changed = chosen_serial > frame.serial;
         if changed {
-            let data = selected.buffer.slice(..).get_mapped_range();
+            let data = selected
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .expect("a mapped readback buffer maps its whole range");
             frame.pixels.clear();
             frame.pixels.extend_from_slice(&data);
             frame.width = self.width;
@@ -227,6 +231,7 @@ pub(crate) fn window_config(
     Some(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
         width,
         height,
         present_mode,
@@ -569,7 +574,7 @@ impl FrameTarget {
                 drop(view);
                 write(queue, writes);
                 queue.submit([encoder.finish()]);
-                texture.present();
+                queue.present(texture);
                 window.presented = true;
                 self.frame.serial = self.serial;
                 return;
