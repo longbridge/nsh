@@ -81,6 +81,11 @@ fn open_device() -> Option<Device> {
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
+            // Release-build flags in every build: keep indirect-call
+            // validation (renderers are app code), but never enable backend
+            // validation layers; D3D12's debug layer is process-wide and
+            // removes the shaders' existing device.
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter =

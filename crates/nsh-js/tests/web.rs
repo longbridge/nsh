@@ -1131,6 +1131,73 @@ fn bodies_extract_and_consume_as_in_fetch() {
 }
 
 #[test]
+fn response_json_reads_init_headers_once() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        // Single-pass iterators must not be exhausted by a second probe.
+        const fromMap = Response.json(
+            { ok: 1 },
+            { headers: new Map([["content-type", "application/problem+json"]]).entries() },
+        );
+        log.push(fromMap.headers.get("content-type"));
+
+        const fromHeadersIter = Response.json(
+            { ok: 1 },
+            { headers: new Headers({ "Content-Type": "application/vnd.api+json" }).entries() },
+        );
+        log.push(fromHeadersIter.headers.get("content-type"));
+
+        let genCalls = 0;
+        function* headerGen() {
+            genCalls++;
+            yield ["CONTENT-TYPE", "application/ld+json"];
+            yield ["X-Gen", "yes"];
+        }
+        const fromGen = Response.json({ ok: 1 }, { headers: headerGen() });
+        log.push(genCalls, fromGen.headers.get("content-type"), fromGen.headers.get("x-gen"));
+
+        // An init.headers getter must be invoked exactly once.
+        let reads = 0;
+        const fromGetter = Response.json({ ok: 1 }, {
+            get headers() {
+                reads++;
+                return { "x-a": "1" };
+            },
+        });
+        log.push(reads, fromGetter.headers.get("content-type"), fromGetter.headers.get("x-a"));
+
+        // Regression guards: omitted/undefined/null init, explicit plain object, and non-object init.
+        log.push(Response.json({ ok: 1 }).headers.get("content-type"));
+        log.push(Response.json({ ok: 1 }, undefined).headers.get("content-type"));
+        log.push(Response.json({ ok: 1 }, null).headers.get("content-type"));
+        log.push(
+            Response.json({ ok: 1 }, { headers: { "Content-Type": "application/problem+json" } })
+                .headers.get("content-type"),
+        );
+        try {
+            Response.json({ ok: 1 }, 42);
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["application/problem+json","application/vnd.api+json","#,
+            r#"1,"application/ld+json","yes","#,
+            r#"1,"application/json","1","#,
+            r#""application/json","application/json","application/json","application/problem+json",true]"#,
+        )
+    );
+}
+
+#[test]
 fn abandoned_responses_cancel_their_requests() {
     let host = Host::new().unwrap();
     host.eval_source(r#"fetch("https://example.com/ignored").then((r) => r.status);"#)

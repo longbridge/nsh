@@ -474,6 +474,14 @@ pub struct Environment {
     /// nothing more; without it, they announce the row or move the screen
     /// reader's focus to it.
     pub reads_active_descendants: bool,
+    /// The system's setting for showing keyboard cues, where it has one
+    /// (Windows' "Underline access keys", `SPI_GETKEYBOARDCUES`):
+    /// `Some(true)` shows the keyboard focus (`focus-visible:`) whatever
+    /// moved it, `Some(false)` shows none until a key is typed (an
+    /// `autoFocus` at launch shows none). `None` where the system has no
+    /// such setting: the focus before any input shows, as a browser's
+    /// `autofocus` does.
+    pub keyboard_cues: Option<bool>,
     /// The operating system.
     pub os: Os,
     /// The platform's name where it is not the OS's: a platform built
@@ -674,6 +682,7 @@ impl Default for Environment {
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             os: Os::default(),
             platform: None,
             os_version: (0, 0),
