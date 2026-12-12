@@ -903,13 +903,28 @@ pub struct ColorFieldProps {
 #[component]
 pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let picker = Picker::find("ColorField");
+    let disabled = move || props.disabled.get() || picker.disabled();
     // What the user is typing, until the field is left.
     let draft = signal(None::<String>);
     let take = move || {
         let text = draft.get_untracked();
-        draft.set(None);
+        if text.is_some() {
+            draft.set(None);
+        }
         text
     };
+    let field = element_ref();
+    let focused = stored(false);
+    // Drop any pending draft and keyboard focus when disabled so a subsequent
+    // blur/submit cannot commit stale text and re-enabling shows the real color.
+    effect(move || {
+        if disabled() {
+            let _ = take();
+            if focused.replace(false) {
+                field.blur();
+            }
+        }
+    });
     let pair = move || {
         props
             .channel
@@ -927,6 +942,9 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         let Some(text) = take() else {
             return;
         };
+        if untracked(disabled) {
+            return;
+        }
         if untracked(pair).is_none()
             && let Some(color) = parse(&text)
         {
@@ -935,6 +953,7 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         picker.end();
     };
     input()
+        .element_ref(&field)
         .value(move || draft.get().unwrap_or_else(written))
         .placeholder(move || {
             props
@@ -949,11 +968,21 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         })
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
-        .readonly(move || props.disabled.get() || picker.disabled())
-        .disabled(move || props.disabled.get() || picker.disabled())
+        .readonly(disabled)
+        .disabled(disabled)
         .optional_label(props.accessibility_label)
         .accessibility_described_by_target(props.accessibility_described_by)
+        .on_focus(move || {
+            if untracked(disabled) {
+                field.blur();
+                return;
+            }
+            focused.replace(true);
+        })
         .on_change(move |text: &str| {
+            if untracked(disabled) {
+                return;
+            }
             draft.set(Some(text.to_owned()));
             if let Some((space, channel)) = untracked(pair)
                 && let Ok(v) = text.trim().parse::<f64>()
@@ -962,7 +991,10 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
                 picker.set(picker.now().with_channel(space, channel, v));
             }
         })
-        .on_blur(commit)
+        .on_blur(move || {
+            focused.replace(false);
+            commit();
+        })
         .on_submit(move |_: &str| commit())
 }
 
