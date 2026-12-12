@@ -2759,7 +2759,7 @@ fn break_len(string: &CFAttributedString, range: CFRange) -> CFIndex {
         // SAFETY: an index within the string.
         Some(unsafe { chars.character_at_index(i) })
     };
-    let is_break = |c: u16| matches!(c, 0x0a | 0x0d | 0x85 | 0x2028 | 0x2029);
+    let is_break = |c: u16| matches!(c, 0x0a..=0x0d | 0x85 | 0x2028 | 0x2029);
     match at(end - 1) {
         Some(c) if is_break(c) => {
             if c == 0x0a && at(end - 2) == Some(0x0d) {
@@ -5488,6 +5488,25 @@ mod hit_regressions {
         };
         let laid = engine.layout(&prepared, size);
         (engine, laid)
+    }
+
+    #[test]
+    fn a_blank_line_hits_before_its_hard_break() {
+        for separator in [
+            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let (engine, layout) = layout(&format!("xy{separator}{separator}b"), None);
+            let start = TextPosition::new(
+                2 + separator.encode_utf16().count() as u32,
+                Affinity::Downstream,
+            );
+            let caret = engine.caret_rect(&layout, start).unwrap();
+            assert_eq!(
+                engine.hit_test(&layout, caret.center()),
+                start,
+                "{separator:?}"
+            );
+        }
     }
 
     #[test]
