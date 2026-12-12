@@ -27,7 +27,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   `on<Name>`). Its declaration is generated with the module's.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
   view starts a render thread that opens the device (high-performance adapter, the shaders' backend order, all of the
-  adapter's features except the experimental ones, its limits) and owns the renderers. The main thread sends it
+  adapter's features except the experimental ones, its limits; no backend validation layer, in debug builds too: Direct3D
+  12's is process-wide and would take the shaders' device away) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due
   (`tick`): a view whose renderer animates, or that changed. An animated value's command names its prop with the
   string the view made the first time (`Names`, at most 64, gone with the view), not one made per frame. Each view
