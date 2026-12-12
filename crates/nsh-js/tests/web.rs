@@ -785,6 +785,37 @@ fn blobs_files_and_form_data() {
 }
 
 #[test]
+fn blob_text_strips_leading_utf8_bom() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const bom = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])]);
+        const doubleBom = await new Blob(["\uFEFF\uFEFFhi"]).text();
+        const file = new File([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])], "bom.txt");
+        const sliced = new Blob(["xx\uFEFFhi"]).slice(2);
+        return [
+            await bom.text(),
+            doubleBom === "\uFEFFhi",
+            Array.from(doubleBom, (c) => c.codePointAt(0)),
+            await new Blob([new Uint8Array([0xEF, 0xBB, 0xBF])]).text(),
+            await new Blob(["a\uFEFFb"]).text() === "a\uFEFFb",
+            JSON.parse(await new Blob(['\uFEFF{"a":1}']).text()).a,
+            await file.text(),
+            await sliced.text(),
+            bom.size,
+            Array.from(await bom.bytes()),
+            (await bom.arrayBuffer()).byteLength,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["hi",true,[65279,104,105],"",true,1,"hi","hi",5,[239,187,191,104,105],5]"#
+    );
+}
+
+#[test]
 fn queuing_strategies_size_chunks() {
     let host = Host::new().unwrap();
     let out = run(
