@@ -8455,6 +8455,17 @@ impl<M: TextEngine> Core<M> {
                     );
                     return;
                 }
+                // iOS's and Android's pickers give no folder's files (TS:
+                // `pickFolder` rejects there first); Rust's picks answer a
+                // pick that cannot be made as a cancel.
+                let os = self.components.environment.os;
+                if request.folder
+                    && matches!(os, crate::platform::Os::Ios | crate::platform::Os::Android)
+                {
+                    log::warn!("a folder cannot be picked on {}", os.name());
+                    answer.borrow_mut().deliver(Vec::new());
+                    return;
+                }
                 let id = self.components.next_pick;
                 self.components.next_pick += 1;
                 self.components

@@ -2067,7 +2067,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         }
         // `nsh.js` `pickFiles`: the request, the limit, the extensions
         // offered as an input's `accept` (empty: any file), the largest file
-        // read (a larger one answers with its name and size only).
+        // read (a larger one answers with its name and size only), whether a
+        // folder is picked (`webkitdirectory`).
         Command::PickFiles {
             id: request,
             request: asked,
@@ -2084,6 +2085,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .num(asked.limit)
                 .str(&accept)
                 .num(asked.size_limit() as f64)
+                .bool(asked.folder)
                 .end();
         }
         // The id is written whole (`num` rounds); the page answers with

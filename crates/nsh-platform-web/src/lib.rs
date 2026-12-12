@@ -1915,6 +1915,24 @@ pub unsafe extern "C" fn nsh_picked_too_large(
     PICKED.with_borrow_mut(|files| files.push(file));
 }
 
+/// The path in the folder picked (`Picker.pickFolder`: the input's
+/// `File.webkitRelativePath`) of the file [`nsh_picked_file`] or
+/// [`nsh_picked_too_large`] gave last.
+///
+/// # Safety
+///
+/// The range is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_picked_relative_path(path: *const u8, path_len: usize) {
+    // SAFETY: guaranteed by the caller.
+    let path = unsafe { string(path, path_len) };
+    PICKED.with_borrow_mut(|files| {
+        if let Some(file) = files.last_mut() {
+            file.relative_path = path;
+        }
+    });
+}
+
 /// Answers pick `request` with the files [`nsh_picked_file`] and
 /// [`nsh_picked_too_large`] gave (none: cancelled).
 #[unsafe(no_mangle)]

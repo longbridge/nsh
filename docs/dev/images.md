@@ -241,6 +241,15 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
+- **Picked folders** (`Picker.pickFolder`, `FilePickRequest::folder`): the same `Command::PickFiles`, `folder` set. The
+  desktops show `OpenDialog::folders()` (`FilePickRequest::dialog`) and `read_picked_files` walks the folder
+  (`folder_files`: depth first, each folder's entries in name order, links to folders not followed, at most the limit
+  plus one to tell a cut) and sets each file's `relative_path` from the folder's own name, `/`-separated as the web's
+  `webkitRelativePath`; GPUI asks `prompt_for_paths` for directories. Web: the input with `webkitdirectory`, each
+  file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
+  core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
+  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the
