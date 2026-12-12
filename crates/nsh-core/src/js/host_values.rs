@@ -78,7 +78,9 @@ impl HostValue for ImageSource {
             .as_ref()
             .map(|e| (number(e, "width"), number(e, "height")))
         {
-            Some((Some(w), Some(h))) => Some(size(Points(w), Points(h))),
+            Some((Some(w), Some(h))) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+                Some(size(Points(w), Points(h)))
+            }
             _ => None,
         };
         Some(ImageSource {

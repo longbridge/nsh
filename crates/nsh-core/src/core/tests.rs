@@ -2857,6 +2857,57 @@ fn image_uses_natural_size_and_aspect_ratio() {
     );
 }
 
+/// A declared image size that is no size has no intrinsic aspect ratio:
+/// the image measures as empty where its style sets no size rather than
+/// feeding NaN or infinite dimensions into layout.
+#[test]
+fn invalid_declared_image_sizes_have_no_intrinsic_size() {
+    for (width, height) in [
+        (0.0, 10.0),
+        (10.0, 0.0),
+        (-1.0, 10.0),
+        (10.0, -1.0),
+        (f32::NAN, 10.0),
+        (10.0, f32::NAN),
+        (f32::INFINITY, 10.0),
+        (10.0, f32::NEG_INFINITY),
+        (1e38, 1e-38),
+        (1e-38, 1e38),
+    ] {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Image,
+                },
+                style_op(2, &[("alignSelf", StyleValue::Str("flex-start"))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Source(Some(ImageSource {
+                        uri: "asset:/logo.png".into(),
+                        size: Some(size_pt(width, height)),
+                        scales: ImageScales::NONE,
+                        data: None,
+                    })),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 2).map(|f| (f.size.width.0, f.size.height.0)),
+            Some((0.0, 0.0)),
+            "{width}x{height}"
+        );
+    }
+}
+
 mod rgba_image_sizes {
     use super::*;
     use crate::{
@@ -46894,6 +46945,124 @@ impl crate::js::host::HostInput for J {
 }
 
 /// The JS shapes, through the host decoding.
+#[derive(Clone)]
+enum TestJs {
+    Number(f64),
+    String(&'static str),
+    Object(Vec<(&'static str, TestJs)>),
+}
+
+struct EmptyList;
+
+impl crate::js::host::HostList for EmptyList {
+    type Item = TestJs;
+
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn item(&self, _: usize) -> Option<TestJs> {
+        None
+    }
+}
+
+impl crate::js::host::HostInput for TestJs {
+    type List = EmptyList;
+
+    fn is_nullish(&self) -> bool {
+        false
+    }
+
+    fn is_object(&self) -> bool {
+        matches!(self, TestJs::Object(_))
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        None
+    }
+
+    fn as_number(&self) -> Option<f64> {
+        match self {
+            TestJs::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_string(&self) -> Option<String> {
+        match self {
+            TestJs::String(s) => Some((*s).to_owned()),
+            _ => None,
+        }
+    }
+
+    fn field(&self, key: &str) -> Option<Self> {
+        match self {
+            TestJs::Object(fields) => fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone()),
+            _ => None,
+        }
+    }
+
+    fn as_list(&self) -> Option<Self::List> {
+        None
+    }
+
+    fn entries(&self) -> Vec<(String, Self)> {
+        match self {
+            TestJs::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn truthy(&self) -> bool {
+        true
+    }
+}
+
+/// An asset's dimensions are its intrinsic size only when they are usable
+/// sizes; a bad `size` object does not keep the image itself from decoding.
+#[test]
+fn image_asset_sizes_decode_only_when_finite_and_positive() {
+    use crate::js::host::{HostCx, HostValue};
+
+    let asset = |width, height| {
+        TestJs::Object(vec![
+            ("url", TestJs::String("asset:/a.png")),
+            (
+                "size",
+                TestJs::Object(vec![
+                    ("width", TestJs::Number(width)),
+                    ("height", TestJs::Number(height)),
+                ]),
+            ),
+        ])
+    };
+    let decode =
+        |width, height| ImageSource::decode(&asset(width, height), &mut HostCx::default()).unwrap();
+    assert_eq!(
+        decode(0.5, 0.25).size,
+        Some(crate::geometry::size_pt(0.5, 0.25))
+    );
+    for (width, height) in [
+        (0.0, 10.0),
+        (10.0, 0.0),
+        (-1.0, 10.0),
+        (10.0, -1.0),
+        (f64::NAN, 10.0),
+        (10.0, f64::NAN),
+        (f64::INFINITY, 10.0),
+        (10.0, f64::NEG_INFINITY),
+        (1e300, 10.0),
+    ] {
+        assert_eq!(decode(width, height).size, None, "{width}x{height}");
+    }
+}
+
 #[test]
 fn image_scales_decode_from_js() {
     use crate::js::host::{HostCx, HostValue};

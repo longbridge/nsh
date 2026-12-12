@@ -322,8 +322,11 @@ function sameOrigin(src) {
   }
 }
 
+/** The largest bitmap dimension, as the core's f32 density check reads it. */
+const MAX_IMAGE_PIXELS = Math.fround(4294967295);
+
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
- * (`nsh_core::image::loader::density`). */
+ * (`nsh_core::image::density`). */
 function imageDensity(uri) {
   let s = String(uri);
   if (s.startsWith("http://") || s.startsWith("https://")) {
@@ -335,8 +338,12 @@ function imageDensity(uri) {
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
   if (at < 0 || !stem.endsWith("x")) return 1;
-  const n = Number(stem.slice(at + 1, -1));
-  return Number.isFinite(n) && n > 0 ? n : 1;
+  const text = stem.slice(at + 1, -1);
+  if (!/^\d+(\.\d+)?$/.test(text)) return 1;
+  // The native core parses the suffix as an f32; the largest bitmap's
+  // dimension must stay finite when divided by it.
+  const n = Math.fround(Number(text));
+  return Number.isFinite(n) && n > 0 && Number.isFinite(Math.fround(MAX_IMAGE_PIXELS / n)) ? n : 1;
 }
 
 function originOf(src) {

@@ -7006,6 +7006,34 @@ test("imageDensity ignores query and fragment on remote URLs only", () => {
   assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
 });
 
+test("imageDensity accepts only strict positive finite decimal suffixes", () => {
+  for (const [suffix, want] of [["0.5", 0.5], ["1.5", 1.5], ["2", 2], ["2.5", 2.5], ["3", 3]]) {
+    assert.equal(imageDensity(`asset:/logo@${suffix}x.png`), want);
+  }
+  for (const suffix of [
+    "",
+    ".",
+    ".5",
+    "2.",
+    "0",
+    "-2",
+    "+2",
+    "nan",
+    "inf",
+    "infinity",
+    "1e40",
+    "1e-45",
+    "1e-308",
+    "0x10",
+    " 2 ",
+    "1..2",
+    "999999999999999999999999999999999999999999",
+    "0.000000000000000000000000000001",
+  ]) {
+    assert.equal(imageDensity(`asset:/logo@${suffix}x.png`), 1, `@${suffix}x`);
+  }
+});
+
 test("an SVG whose text failed to load gets its color when it is shown again", async (t) => {
   const { player } = fakePlayer();
   player.svgTexts = new Map();
