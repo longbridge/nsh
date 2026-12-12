@@ -34,13 +34,15 @@
   cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
-  Windows: a directory `<name>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
-  as `<name>.exe` (characters Windows forbids in file names dropped), the icon embedded as its icon group 1 (which the
-  window class loads, and Explorer and the taskbar show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`:
-  16 to 64 pixels as DIBs plus a 256-pixel PNG; packaging off Windows keeps the runner's icon, with a warning), and
-  `nsh\bundle.nshc`, `nsh\assets\` and `nsh\app.json` (the window title, the app id, which groups the app's windows in
-  the taskbar, the version, the appearance, which the window opens in, and nsh.json `window`, the main window's
-  options); plus the same as `<name>.zip`. No tools are needed; `--run` launches the executable.
+  Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
+  as `<stem>.exe`, where `<stem>` is the app's name without what Windows forbids in file names (trailing dots and
+  spaces dropped, a device name such as `NUL` prefixed with `_`; display metadata keeps the name), the icon embedded
+  as its icon group 1 (which the window class loads, and Explorer and the taskbar show) with Windows' resource update
+  API (`crates/nsh-cli/src/windows.rs`: 16 to 64 pixels as DIBs plus a 256-pixel PNG; packaging off Windows keeps the
+  runner's icon, with a warning), and `nsh\bundle.nshc`, `nsh\assets\` and `nsh\app.json` (the window title, the app
+  id, which groups the app's windows in the taskbar, the version, the appearance, which the window opens in, and
+  nsh.json `window`, the main window's options); plus the same as `<stem>.zip`. No tools are needed; `--run` launches
+  the executable.
   GPUI is the backend for embedding in GPUI and GPUI Kit apps (below), which ship it in their own executable: `nsh
   package` refuses `--target gpui` and names this OS's target, the one backend each desktop packages apps with.
 - iOS device packages check that the runner contains an `arm64` slice and default

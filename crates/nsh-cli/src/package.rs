@@ -378,11 +378,12 @@ pub(crate) fn executable_name(name: &str) -> String {
 }
 
 /// Whether `text` is one component of a path, as the name of a file or
-/// directory to create: not empty, `.` or `..`, and no separator of either
-/// system or control character.
+/// directory to create: not empty, `.` or `..`, no separator of either
+/// system or control character, and no `:` (a drive or stream separator on
+/// Windows).
 fn is_file_name(text: &str) -> bool {
     !matches!(text, "" | "." | "..")
-        && !text.contains(['/', '\\'])
+        && !text.contains(['/', '\\', ':'])
         && !text.chars().any(char::is_control)
 }
 
@@ -1236,7 +1237,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
             && !is_file_name(text)
         {
             ignored.push(format!(
-                "{key}: `{text}` is part of the packages' file names, so it is not empty, `.` or `..` and has no `/`, `\\` or control character"
+                "{key}: `{text}` is part of the packages' file names, so it is not empty, `.` or `..` and has no `/`, `\\`, `:` or control character"
             ));
             *value = None;
         }
@@ -5821,6 +5822,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn file_names_reject_colons() {
+        for bad in ["C:escape", "foo:bar"] {
+            assert!(!is_file_name(bad), "{bad}");
+        }
+    }
+
     /// `name` and `id` name the package's files and the directory a package
     /// replaces: one that is no file name is left out, as any value
     /// `nsh.json` cannot use, and the name and id the app has without them
@@ -5838,15 +5846,38 @@ mod tests {
             .unwrap();
             read_config(&entry).unwrap()
         };
-        for bad in ["", ".", "..", "A/B", "A\\B", "../out", "A\nB"] {
+        for bad in [
+            "", ".", "..", "A/B", "A\\B", "../out", "A\nB", "C:escape", "foo:bar",
+        ] {
             let config = read(bad, bad);
             assert_eq!(config.name, None, "{bad:?}");
             assert_eq!(config.id, None, "{bad:?}");
         }
-        let config = read("AC DC: Live..", "com.acme.live");
-        assert_eq!(config.name.as_deref(), Some("AC DC: Live.."));
+        let config = read("AC DC Live..", "com.acme.live");
+        assert_eq!(config.name.as_deref(), Some("AC DC Live.."));
         assert_eq!(config.id.as_deref(), Some("com.acme.live"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_or_id_with_a_colon_falls_back() {
+        let root = std::env::temp_dir().join(format!("nsh-colon-names-{}", std::process::id()));
+        let dir = root.join("Fallback");
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(
+            dir.join("nsh.json"),
+            serde_json::json!({ "name": "C:escape", "id": "foo:bar" }).to_string(),
+        )
+        .unwrap();
+        let config = read_config(&entry).unwrap();
+        assert_eq!(config.name, None);
+        assert_eq!(config.id, None);
+        assert_eq!(
+            name_and_id(&entry, &config),
+            ("Fallback".to_owned(), "com.example.fallback".to_owned())
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
