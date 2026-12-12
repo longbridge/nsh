@@ -1987,7 +1987,20 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
     // once it hides. Reuse the last reported state with `visible` and `focused`
     // cleared only after the window has reported once, keeping `WindowRef.state()`
     // `null` before its first show.
-    let next = next.or_else(|| w.tracker.last.and_then(|seen| hidden(&window, Some(seen))));
+    // A window shown again has no allocation until GTK lays it out (and one
+    // shown at its old size may get no resize): it is back where it was left.
+    let next = next.or_else(|| {
+        w.tracker.last.and_then(|seen| {
+            hidden(&window, Some(seen)).or_else(|| {
+                window.is_mapped().then(|| {
+                    let mut state = seen;
+                    state.visible = !state.minimized;
+                    state.focused = is_focused(&window);
+                    state
+                })
+            })
+        })
+    });
     let Some(next) = next else {
         return;
     };
