@@ -369,11 +369,15 @@ pub(super) fn dex(
     let android_jar = sdk.android_jar(apk.target_sdk)?;
     // Each intermediate dex, with the library it is made of.
     let mut intermediate: Vec<(PathBuf, &Checked)> = Vec::new();
+    // The global synthetics `d8` made for the jars (`java.lang.Record`
+    // for a library with a record, say), which only the merge may define.
+    let mut globals: Vec<PathBuf> = Vec::new();
     for jar in &jars {
         let dir = intermediate_dex(sdk, jar, &android_jar, apk)?;
         for dex in dex_files(&dir)? {
             intermediate.push((dex, jar));
         }
+        globals.extend(globals_files(&dir.join(GLOBALS))?);
     }
     let merged = work.join("libraries-dex");
     if merged.exists() {
@@ -381,7 +385,7 @@ pub(super) fn dex(
     }
     fs::create_dir_all(&merged)?;
     let inputs: Vec<PathBuf> = intermediate.iter().map(|(dex, _)| dex.clone()).collect();
-    let output = merge_command(sdk, &inputs, apk.min_sdk, apk.dev, &merged)
+    let output = merge_command(sdk, &inputs, &globals, apk.min_sdk, apk.dev, &merged)
         .output()
         .context("run the SDK's d8 (is a JDK installed?)")?;
     if !output.status.success() {
@@ -707,10 +711,11 @@ fn intermediate_dex(
     android_jar: &Path,
     apk: &Apk<'_>,
 ) -> anyhow::Result<PathBuf> {
-    // `dex-v1`: what this makes; a change to the `d8` command takes a new
-    // version, which leaves the entries of the old one unused.
+    // `dex-v2`: what this makes (v2 keeps the global synthetics); a change
+    // to the `d8` command takes a new version, which leaves the entries of
+    // the old one unused.
     let key = format!(
-        "dex-v1\0{}\0{}\0{}\0{}\0{}",
+        "dex-v2\0{}\0{}\0{}\0{}\0{}",
         jar.sha256,
         build_tools_version(sdk),
         apk.min_sdk,
@@ -718,6 +723,7 @@ fn intermediate_dex(
         apk.target_sdk
     );
     cached(apk, &key, &format!("the dex of {}", jar.shown), |out| {
+        fs::create_dir_all(out.join(GLOBALS))?;
         let output = intermediate_command(sdk, &jar.path, android_jar, apk.min_sdk, apk.dev, out)
             .output()
             .context("run the SDK's d8 (is a JDK installed?)")?;
@@ -1007,9 +1013,15 @@ fn mode(dev: bool) -> &'static str {
     if dev { "--debug" } else { "--release" }
 }
 
+/// The directory in a jar's intermediate dex where `d8` writes the global
+/// synthetics, the classes its desugaring adds once per app (such as
+/// `java.lang.Record`), which the merge takes with `--globals`.
+const GLOBALS: &str = "globals";
+
 /// `d8` on one jar: dex that a later run merges, desugared for the app's
 /// minimum API level (`min_api`, [`Apk::min_sdk`]) against the platform's
-/// `android.jar`.
+/// `android.jar`, with its global synthetics in `out/globals` (an
+/// existing directory).
 fn intermediate_command(
     sdk: &Sdk,
     jar: &Path,
@@ -1026,21 +1038,51 @@ fn intermediate_command(
         .arg(android_jar)
         .arg("--output")
         .arg(out)
+        .arg("--globals-output")
+        .arg(out.join(GLOBALS))
         .arg(jar);
     cmd
 }
 
 /// `d8` merging the intermediate dex of every jar into `out`
 /// (`classes.dex`, and more files when the methods do not fit one), for
-/// the same minimum API level as the intermediate dex.
-fn merge_command(sdk: &Sdk, inputs: &[PathBuf], min_api: u32, dev: bool, out: &Path) -> Command {
+/// the same minimum API level as the intermediate dex, defining the global
+/// synthetics they share once.
+fn merge_command(
+    sdk: &Sdk,
+    inputs: &[PathBuf],
+    globals: &[PathBuf],
+    min_api: u32,
+    dev: bool,
+    out: &Path,
+) -> Command {
     let mut cmd = Command::new(sdk.tool("d8"));
     cmd.arg(mode(dev))
         .args(["--min-api", &min_api.to_string()])
         .arg("--output")
-        .arg(out)
-        .args(inputs);
+        .arg(out);
+    for file in globals {
+        cmd.arg("--globals").arg(file);
+    }
+    cmd.args(inputs);
     cmd
+}
+
+/// The global synthetics files `d8 --globals-output` wrote to `dir`, by
+/// name; none when the jar needed none or `dir` is missing.
+fn globals_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// The dex files `d8` wrote to `dir`, in their order: `classes.dex`,
@@ -1380,6 +1422,8 @@ mod tests {
                 "/sdk/platforms/android-35/android.jar",
                 "--output",
                 "/cache/key",
+                "--globals-output",
+                &*Path::new("/cache/key").join("globals").to_string_lossy(),
                 "/app/libs/sdk.jar",
             ]
         );
@@ -1389,6 +1433,7 @@ mod tests {
                 PathBuf::from("/cache/a/classes.dex"),
                 PathBuf::from("/cache/b/classes.dex"),
             ],
+            &[PathBuf::from("/cache/a/globals/classes.globals")],
             26,
             true,
             Path::new("/work/libraries-dex"),
@@ -1401,6 +1446,8 @@ mod tests {
                 "26",
                 "--output",
                 "/work/libraries-dex",
+                "--globals",
+                "/cache/a/globals/classes.globals",
                 "/cache/a/classes.dex",
                 "/cache/b/classes.dex",
             ]
@@ -1419,6 +1466,7 @@ mod tests {
         assert!(raised(&merge_command(
             &sdk,
             &[PathBuf::from("/cache/a/classes.dex")],
+            &[],
             28,
             false,
             Path::new("/work/libraries-dex"),
@@ -1461,6 +1509,22 @@ mod tests {
             !error.contains("Exception") && !error.contains("/cache/"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn globals_files_are_the_files_d8_wrote() {
+        let dir = dir("globals");
+        assert!(globals_files(&dir.join("missing")).unwrap().is_empty());
+        fs::write(dir.join("b.globals"), b"").unwrap();
+        fs::write(dir.join("a.globals"), b"").unwrap();
+        fs::create_dir(dir.join("nested")).unwrap();
+        let names: Vec<String> = globals_files(&dir)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.globals", "b.globals"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
