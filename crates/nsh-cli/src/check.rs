@@ -17,6 +17,10 @@
 //! `tsconfig.json`'s own `incremental` and `tsBuildInfoFile`; arguments
 //! after `--` that set either (`-- --incremental false`) take precedence.
 //!
+//! `nsh build` and `nsh package` run the same incremental check first
+//! ([`advise`]), but only warn on type errors; `nsh run` and `nsh dev`
+//! do not check.
+//!
 //! `--format json` collects what the check finds instead of printing it
 //! ([`collect`]): the type errors `tsc` reports, the warnings of the
 //! source checks (unknown classes, locales, `capabilities.fs` roots, the
@@ -182,6 +186,52 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
     }
     log::info!("no type errors in {}", dir.display());
     Ok(())
+}
+
+/// The type check `nsh build` and `nsh package` run before they build:
+/// the same incremental `tsc` as [`check`] (sharing its build info, so an
+/// unchanged app costs only a few tens of milliseconds), but advisory.
+/// Type errors are printed and end in a warning, never failing the build,
+/// and an app without TypeScript, or a `tsc` that cannot be had (offline
+/// on first use, a host without a build), skips it with a note.
+/// `NSH_TSC` picks another `tsc`, as for `nsh check`.
+pub(crate) fn advise(entry: &Path) {
+    if !has_typescript(entry) {
+        return;
+    }
+    let Some(dir) = dunce::canonicalize(entry)
+        .ok()
+        .and_then(|entry| entry.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    if !dir.join("tsconfig.json").exists() {
+        return;
+    }
+    let tsc = match env::var_os("NSH_TSC") {
+        Some(tsc) if !tsc.is_empty() => PathBuf::from(tsc),
+        _ => match typescript() {
+            Ok(tsc) => tsc,
+            Err(e) => {
+                log::warn!("skipped the type check: {e:#}");
+                return;
+            }
+        },
+    };
+    match Command::new(&tsc)
+        .arg("-p")
+        .arg(&dir)
+        .arg("--noEmit")
+        .args(incremental(&dir, &[]))
+        .stdin(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            log::warn!("type errors above ({status}); building anyway: `nsh check` fails on them")
+        }
+        Err(e) => log::warn!("skipped the type check: run {}: {e}", tsc.display()),
+    }
 }
 
 /// Warns when the app's `locales/` directory has missing keys or mismatched
