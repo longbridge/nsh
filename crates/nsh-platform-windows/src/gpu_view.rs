@@ -370,6 +370,22 @@ pub(crate) fn reveal() {
     }
 }
 
+thread_local! {
+    /// DIAGNOSTIC (temporary): the last line [`diag`] printed.
+    static DIAG_LAST: RefCell<String> = RefCell::default();
+}
+
+/// DIAGNOSTIC (temporary): prints `line` when it differs from the last.
+pub(crate) fn diag(line: String) {
+    DIAG_LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        if *l != line {
+            eprintln!("DIAG {line}");
+            *l = line;
+        }
+    });
+}
+
 impl GpuState {
     /// The bitmap of view `id`'s last frame on `dc`'s device. A shared
     /// texture that cannot be opened sends the view back to reading its
@@ -382,8 +398,15 @@ impl GpuState {
         // this frame is submitted.
         if let Some(shared) = views.surface(id) {
             match crate::shader::open(dc, &mut self.opened.borrow_mut(), &shared) {
-                Ok(bitmap) => return Some(bitmap),
+                Ok(bitmap) => {
+                    diag(format!(
+                        "bitmap: opened shared set {} {}x{}",
+                        shared.set, shared.width, shared.height
+                    ));
+                    return Some(bitmap);
+                }
                 Err(e) => {
+                    diag(format!("bitmap: cannot open the shared frame: {e}"));
                     log::debug!("GPU view: cannot open a shared frame ({e}); reading frames back");
                     UNSHARED.with(|u| u.borrow_mut().push((self.surface.clone(), id)));
                     // The switch happens before the next frame: ask for it.
@@ -396,6 +419,14 @@ impl GpuState {
         *self.opened.borrow_mut() = None;
         views
             .with_frame(id, |f| {
+                diag(format!(
+                    "bitmap: read back {}x{} stride {} #{} ({} bytes)",
+                    f.width,
+                    f.height,
+                    f.stride,
+                    f.serial,
+                    f.pixels.len()
+                ));
                 crate::shader::upload(
                     dc,
                     &mut self.drawn.borrow_mut(),
@@ -482,10 +513,46 @@ mod tests {
     /// its renderer's events reach the app. Skipped where no GPU answers.
     #[test]
     fn a_gpu_view_shows_its_renderers_frame() {
-        if crate::gfx::get().is_err() {
-            // No Direct3D device, not even WARP.
-            return;
+        struct DiagLog;
+        impl log::Log for DiagLog {
+            fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+                m.level() <= log::Level::Warn || m.target().starts_with("nsh")
+            }
+            fn log(&self, r: &log::Record<'_>) {
+                if self.enabled(r.metadata()) {
+                    eprintln!("LOG {} {}: {}", r.level(), r.target(), r.args());
+                }
+            }
+            fn flush(&self) {}
         }
+        static DIAG_LOG: DiagLog = DiagLog;
+        let _ = log::set_logger(&DIAG_LOG);
+        log::set_max_level(log::LevelFilter::Debug);
+        let gfx = match crate::gfx::get() {
+            Ok(gfx) => gfx,
+            Err(e) => {
+                eprintln!("DIAG no gfx: {e}");
+                return;
+            }
+        };
+        {
+            use windows::{Win32::Graphics::Dxgi::IDXGIDevice, core::Interface};
+            let dxgi: IDXGIDevice = gfx.d3d.cast().expect("a DXGI device");
+            // SAFETY: plain queries on live objects.
+            let desc = unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }.expect("a desc");
+            let name = String::from_utf16_lossy(&desc.Description);
+            eprintln!(
+                "DIAG D3D11 adapter: {} vendor {:#x} device {:#x} luid ({}, {}) level {:#x}",
+                name.trim_end_matches('\0'),
+                desc.VendorId,
+                desc.DeviceId,
+                desc.AdapterLuid.LowPart,
+                desc.AdapterLuid.HighPart,
+                // SAFETY: a plain query on the live device.
+                unsafe { gfx.d3d.GetFeatureLevel() }.0,
+            );
+        }
+        drop(gfx);
         let surface = Surface::new(Default::default());
         // The shaders open a device as GPU views do: without one, GPU views
         // draw nothing of their own.
@@ -532,6 +599,28 @@ mod tests {
         let start = Instant::now();
         let mut t = 1.0;
         let mut emitted = false;
+        let state = |surface: &Rc<Surface>| {
+            let gpu = surface.gpu.borrow();
+            format!(
+                "ticking={} wants={} hidden_list={} unshared={} {}",
+                gpu.ticking,
+                gpu.views.as_ref().is_some_and(GpuViews::wants_frame),
+                HIDDEN.with(|h| h.borrow().len()),
+                UNSHARED.with(|u| u.borrow().len()),
+                gpu.views
+                    .as_ref()
+                    .map_or_else(|| "no views".to_owned(), |v| v.debug_state(id)),
+            )
+        };
+        let shown_pixel = |surface: &Rc<Surface>| {
+            surface
+                .gpu
+                .borrow()
+                .views
+                .as_ref()
+                .and_then(|v| v.debug_shown_pixel(id))
+        };
+        let mut i = 0u32;
         let center = loop {
             reveal();
             surface.step_frame_clients_at(t);
@@ -541,11 +630,63 @@ mod tests {
             ready(&surface);
             emitted |= drawn(&surface.take_events());
             let center = pixel(&surface, (30, 25));
+            diag(format!(
+                "test: center={center:?} emitted={emitted} {}",
+                state(&surface)
+            ));
+            if i % 200 == 0 {
+                eprintln!(
+                    "DIAG test @{:?}: shared texture center through wgpu = {:?}",
+                    start.elapsed(),
+                    shown_pixel(&surface)
+                );
+            }
+            i += 1;
             if (center == red && emitted) || start.elapsed() > Duration::from_secs(10) {
                 break center;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        eprintln!(
+            "DIAG test end: center={center:?} emitted={emitted} iterations={i} shared center={:?}",
+            shown_pixel(&surface)
+        );
+        if center != red {
+            // Phase two: the same view sent to reading its frames back.
+            {
+                let mut gpu = surface.gpu.borrow_mut();
+                if let Some(views) = gpu.views.as_mut() {
+                    views.show_on_surfaces(id, false);
+                }
+            }
+            if let Some(gpu) = view.state_mut().gpu.as_mut() {
+                *gpu.opened.get_mut() = None;
+            }
+            super::start(&surface);
+            let again = Instant::now();
+            let readback = loop {
+                reveal();
+                surface.step_frame_clients_at(t);
+                t += 1.0 / 60.0;
+                ready(&surface);
+                let center = pixel(&surface, (30, 25));
+                let frame = surface.gpu.borrow().views.as_ref().and_then(|v| {
+                    v.with_frame(id, |f| {
+                        let at = ((f.height / 2) * f.stride + (f.width / 2) * 4) as usize;
+                        (f.width, f.height, f.serial, f.pixels.get(at..at + 4).map(<[u8]>::to_vec))
+                    })
+                });
+                diag(format!(
+                    "test read back: center={center:?} frame={frame:?} {}",
+                    state(&surface)
+                ));
+                if center == red || again.elapsed() > Duration::from_secs(5) {
+                    break center;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            eprintln!("DIAG test read back end: center={readback:?}");
+        }
         assert_eq!(center, red, "the renderer's red frame shows");
         assert!(emitted, "the renderer's event reaches the app");
         assert_ne!(

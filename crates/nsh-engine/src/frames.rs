@@ -399,6 +399,30 @@ impl FrameTarget {
 }
 
 impl FrameTarget {
+    /// DIAGNOSTIC (temporary): what the target holds.
+    #[cfg(windows)]
+    pub(crate) fn debug_state(&self) -> String {
+        let readbacks = self.target.as_ref().map(|t| {
+            t.readbacks
+                .iter()
+                .map(|r| (r.state.load(Ordering::Acquire), r.serial))
+                .collect::<Vec<_>>()
+        });
+        format!(
+            "on_surfaces={} surfaces=[{}] previous={} readbacks={:?} frame={}x{}#{} serial={}",
+            self.on_surfaces,
+            self.surfaces
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), crate::shader_surfaces::Surfaces::debug_state),
+            self.previous.is_some(),
+            readbacks,
+            self.frame.width,
+            self.frame.height,
+            self.frame.serial,
+            self.serial,
+        )
+    }
+
     /// Renders frames into surfaces (`on`) or reads them back; `true` when
     /// it stopped using surfaces, which drops them (the next frame is read
     /// back, so the caller renders one).

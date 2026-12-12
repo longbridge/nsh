@@ -114,6 +114,14 @@ pub(crate) fn adapter_luid(device: &wgpu::Device) -> Option<windows_sys::Win32::
     })
 }
 
+/// DIAGNOSTIC (temporary): the LUID of `device`'s Direct3D 12 adapter.
+pub(crate) fn debug_luid(device: &wgpu::Device) -> Option<(u32, i32)> {
+    let raw = raw_device(device)?;
+    // SAFETY: a plain query on the live device.
+    let luid = unsafe { raw.GetAdapterLuid() };
+    Some((luid.LowPart, luid.HighPart))
+}
+
 fn raw_device(device: &wgpu::Device) -> Option<ID3D12Device> {
     // SAFETY: the raw device is only used to make objects of its own, which
     // wgpu does not track, and textures handed to wgpu.
@@ -203,6 +211,31 @@ impl Surfaces {
         self.slots
             .push(slot(device, &raw, self.width, self.height).ok_or(Unavailable)?);
         Ok(Some(self.slots.len() - 1))
+    }
+
+    /// DIAGNOSTIC (temporary): the slots' states.
+    pub(crate) fn debug_state(&self) -> String {
+        // SAFETY: a plain query on the live fence.
+        let completed = (self.fence.as_ref()).map(|f| unsafe { f.fence.GetCompletedValue() });
+        let slots: Vec<_> = (self.slots.iter())
+            .map(|s| {
+                (
+                    s.state.load(Ordering::Acquire),
+                    s.serial,
+                    s.released.load(Ordering::Acquire),
+                )
+            })
+            .collect();
+        format!(
+            "{}x{} set={} shown={:?} fence_completed={:?} next={:?} slots(state,serial,released)={:?}",
+            self.width,
+            self.height,
+            self.set,
+            self.shown,
+            completed,
+            self.fence.as_ref().map(|f| f.next.load(Ordering::Acquire)),
+            slots
+        )
     }
 
     /// The view of slot `i`'s texture.
