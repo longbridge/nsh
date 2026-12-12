@@ -2,13 +2,14 @@
 //! `plot::scale` (d3-scale's): the app names the kind and the domain, the
 //! plot's size is the range.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use nsh_core::{
     Color, Hsla,
     element::{JsHost, JsIn, JsOwned, JsValue, PropError, SharedString, TsTypes},
     geometry::{Percentage, Points},
 };
+use rustc_hash::FxHashMap;
 
 /// How an axis of a [`Plot`](super::Plot) places values (TS `Scale`), as
 /// `gpui-base`'s scales: `{ type: "point" }` places the rows in order,
@@ -719,23 +720,42 @@ impl OrdinalScale {
 /// come first, followed by implicit ones in the order the marks met them.
 #[derive(Default)]
 pub(super) struct OrdinalColors {
+    /// Set only once the plot needs an index.
     scale: Option<OrdinalScale>,
-    index: HashMap<SharedString, usize>,
+    index: FxHashMap<SharedString, usize>,
 }
 
 impl OrdinalColors {
+    // On a small, distinct domain (such as up/down), the raw positions
+    // are the color indices. A duplicate would shift every later index.
+    fn can_scan(domain: &[SharedString]) -> bool {
+        domain.len() <= 4
+            && domain
+                .iter()
+                .enumerate()
+                .all(|(i, c)| !domain[..i].contains(c))
+    }
+
+    fn build_index(&mut self, scale: &OrdinalScale) {
+        self.scale = Some(scale.clone());
+        self.index.reserve(scale.domain.len());
+        for category in &scale.domain {
+            let next = self.index.len();
+            self.index.entry(category.clone()).or_insert(next);
+        }
+    }
+
     pub(super) fn colors(
         &mut self,
         scale: &OrdinalScale,
         categories: &[SharedString],
     ) -> Arc<[Option<Hsla>]> {
-        if self.scale.as_ref() != Some(scale) {
-            self.scale = Some(scale.clone());
-            self.index = HashMap::with_capacity(scale.domain.len());
-            for category in &scale.domain {
-                let next = self.index.len();
-                self.index.entry(category.clone()).or_insert(next);
-            }
+        if self.scale.as_ref().is_some_and(|old| old != scale) {
+            *self = Self::default();
+        }
+        let domain = &scale.domain;
+        if self.scale.is_none() && !Self::can_scan(domain) {
+            self.build_index(scale);
         }
         categories
             .iter()
@@ -743,10 +763,18 @@ impl OrdinalColors {
                 if category.is_empty() || scale.range.is_empty() {
                     return None;
                 }
-                let at = match self.index.get(category) {
-                    Some(&at) => at,
+                let known = if self.scale.is_some() {
+                    self.index.get(category.as_str()).copied()
+                } else {
+                    domain.iter().position(|c| c == category.as_str())
+                };
+                let at = match known {
+                    Some(at) => at,
                     None if scale.unknown.is_some() => return scale.unknown,
                     None => {
+                        if self.scale.is_none() {
+                            self.build_index(scale);
+                        }
                         let at = self.index.len();
                         self.index.insert(category.clone(), at);
                         at
@@ -1291,17 +1319,60 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn bench_ordinal_colors() {
-        let domain: Vec<SharedString> = (0..128).map(|i| format!("group-{i}").into()).collect();
-        let rows: Vec<_> = domain.iter().cycle().take(10_000).cloned().collect();
-        let scale = OrdinalScale::new(domain, [Color(0xff0000ff), Color(0x00ff00ff)]);
+    fn a_small_distinct_domain_gets_an_index_on_the_first_implicit_category() {
+        let [red, green, blue] = [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color(c)));
+        let scale = OrdinalScale::new(["a", "b", "c", "d"], [red, green, blue]);
         let mut met = OrdinalColors::default();
-        let start = std::time::Instant::now();
-        let colors = met.colors(&scale, &rows);
-        eprintln!("color 10000: {:?}", start.elapsed());
-        assert_eq!(colors[0], colors[128]);
-        assert_ne!(colors[0], colors[1]);
+        assert_eq!(
+            colors(&scale, &mut met, &["d", "b", ""]),
+            [Some(red), Some(green), None]
+        );
+        assert!(met.index.is_empty());
+        assert_eq!(
+            colors(&scale, &mut met, &["b", "x", "d", "y", "x"]),
+            [Some(green), Some(green), Some(red), Some(blue), Some(green)]
+        );
+        assert_eq!(met.index["x"], 4);
+        assert_eq!(
+            colors(&scale, &mut met, &["y", "x"]),
+            [Some(blue), Some(green)]
+        );
+        let next = OrdinalScale::new(["d", "c"], [red, green, blue]);
+        assert_eq!(
+            colors(&next, &mut met, &["c", "d"]),
+            [Some(green), Some(red)]
+        );
+        assert!(met.index.is_empty());
+    }
+
+    /// Measure the first mark, including index setup, and a later mark on the same scale.
+    #[test]
+    #[ignore = "a micro-benchmark; run it in release with --ignored --nocapture"]
+    fn bench_ordinal_colors() {
+        use std::{hint::black_box, time::Instant};
+
+        for (groups, len, runs) in [(3, 24, 20_000), (8, 512, 2_000), (128, 10_000, 100)] {
+            let domain: Vec<SharedString> =
+                (0..groups).map(|i| format!("group-{i}").into()).collect();
+            let rows: Vec<_> = domain.iter().cycle().take(len).cloned().collect();
+            let scale = OrdinalScale::new(domain, [Color(0xff0000ff), Color(0x00ff00ff)]);
+            let mut met = OrdinalColors::default();
+            let colors = met.colors(&scale, &rows);
+            assert_eq!(colors[0], colors[groups]);
+            assert_ne!(colors[0], colors[1]);
+
+            let start = Instant::now();
+            for _ in 0..runs {
+                black_box(OrdinalColors::default().colors(&scale, &rows));
+            }
+            let first = start.elapsed() / runs;
+            let start = Instant::now();
+            for _ in 0..runs {
+                black_box(met.colors(&scale, &rows));
+            }
+            let next = start.elapsed() / runs;
+            println!("{groups} categories, {len} rows: {first:?} first mark, {next:?} next mark");
+        }
     }
 
     /// d3's `scaleOrdinal` (and `gpui-base`'s `ScaleOrdinal` tests,
@@ -1329,7 +1400,7 @@ mod tests {
         assert_eq!(colors(&scale, &mut met, &[""]), [None]);
         let empty = OrdinalScale::new(["a"], Vec::<Hsla>::new());
         assert_eq!(colors(&empty, &mut met, &["a", "z"]), [None, None]);
-        assert_eq!(met.index.len(), empty.domain.len());
+        assert!(met.index.is_empty());
     }
 
     /// A category outside the domain: `unknown` where it is set
@@ -1346,7 +1417,7 @@ mod tests {
             colors(&fixed, &mut met, &["z", "a", "y"]),
             [Some(gray), Some(red), Some(gray)]
         );
-        assert_eq!(met.index.len(), fixed.domain.len());
+        assert!(met.index.is_empty());
 
         let implicit = OrdinalScale::new(["a"], [red, green, blue]);
         assert_eq!(
