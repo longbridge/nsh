@@ -588,8 +588,8 @@ fn is_reserved_device(stem: &str) -> bool {
 /// (`--name`) and its icon (`--icon`), `nsh.json` `"icon"` made an `.ico`
 /// in `work` (`.nsh`). A broken icon
 /// warns and leaves the host's.
-pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
-    let config = crate::package::read_config(entry).unwrap_or_default();
+pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsString>> {
+    let config = crate::package::read_config(entry)?;
     let (name, _) = crate::package::name_and_id(entry, &config);
     let mut args = vec!["--name".into(), name.into()];
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
@@ -599,7 +599,7 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
             Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
     }
-    args
+    Ok(args)
 }
 
 /// Writes the currently selected `icon` as the `.ico` file `ico`.

@@ -117,10 +117,8 @@ impl DevSession {
         // entry (`"entry"`); its assets are named from it.
         let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
         // What its `"watch"` leaves out of the watcher.
-        let watch_ignored = crate::package::read_config(&entry)
-            .ok()
-            .map(|config| ignored_dirs(&config.watch.ignore, &app_dir))
-            .unwrap_or_default();
+        let config = crate::package::read_config(&entry)?;
+        let watch_ignored = ignored_dirs(&config.watch.ignore, &app_dir);
         let server = start_server(listen, &app_dir, devices.clone())?;
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
         server.install_commands(install_commands(&app_dir));
@@ -412,6 +410,8 @@ impl DevSession {
         // Another extension build: the app starts again with it.
         let extensions_changed = *self.published_extensions.borrow() != extensions;
         let id = || {
+            // The build has already read the manifest; this id is for the
+            // app info the server carries, so a race here stays best-effort.
             self.app_id
                 .clone()
                 .or_else(|| crate::package::app_id(&self.entry).ok())
@@ -556,6 +556,8 @@ impl DevSession {
     /// `webview` ([`crate::rust_app::set_dev_bundle_web_view`]).
     fn note_web_view(&self, bundle: bool) {
         let kept = || {
+            // The build has already read the manifest; this only keeps the
+            // host's earlier webview decision in step with it when it can.
             crate::package::read_config(&self.entry)
                 .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
         };

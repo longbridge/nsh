@@ -286,7 +286,9 @@ pub(crate) fn warn_classes(entry: &Path) {
 /// one has (#4851).
 pub(crate) fn warn_fs_roots(entry: &Path) {
     let app = nsh_bundler::app_dir::app_dir_of(entry);
-    let Ok(text) = std::fs::read_to_string(app.join("nsh.json")) else {
+    // `nsh check` reads the manifest before this warning, so an unreadable
+    // one has already stopped the command; this warning is best-effort.
+    let Ok(Some(text)) = nsh_bundler::app_dir::read_optional(&app.join("nsh.json")) else {
         return;
     };
     for text in fs_root_warnings(&text) {

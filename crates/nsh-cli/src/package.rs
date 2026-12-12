@@ -826,6 +826,8 @@ pub(crate) fn set_window_size(size: &str) {
 pub(crate) fn window_json(entry: &Path) -> Option<String> {
     let entry = dunce::canonicalize(entry).ok()?;
     let size = *WINDOW_SIZE.lock().unwrap_or_else(|e| e.into_inner());
+    // The build whose app info this is read and checked the manifest; a
+    // race here only leaves the host's own window behavior in place.
     let window = read_config(&entry).ok()?.window?;
     Some(sized_window(window, size).to_string())
 }
@@ -848,6 +850,8 @@ fn sized_window(mut window: serde_json::Value, size: Option<(f64, f64)>) -> serd
 /// dev server's app info carries it.
 pub(crate) fn application_json(entry: &Path) -> Option<String> {
     let entry = dunce::canonicalize(entry).ok()?;
+    // Best-effort as above: the build has already reported a manifest it
+    // cannot read.
     read_config(&entry).ok()?.application.map(|a| a.to_string())
 }
 
@@ -859,6 +863,7 @@ pub(crate) fn note_hidden_main_window(entry: &Path) {
     let Ok(entry) = dunce::canonicalize(entry) else {
         return;
     };
+    // Advisory only; the command's build or manifest read reports the file.
     let hidden = read_config(&entry)
         .ok()
         .and_then(|config| config.window)
@@ -1128,10 +1133,11 @@ impl AppConfig {
 /// both, before a build fails on what the other version lacks.
 pub(crate) fn check_nsh_version(entry: &Path) -> anyhow::Result<()> {
     let path = nsh_bundler::app_dir::config_dir_of(entry).join("nsh.json");
-    let Ok(text) = nsh_bundler::app_dir::read(&path) else {
-        return Ok(());
+    let text = match nsh_bundler::app_dir::read_optional(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    // A file that does not read is reported by the command itself.
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Ok(());
     };
@@ -1169,10 +1175,10 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     let config_dir = nsh_bundler::app_dir::config_dir_of(entry);
     let dir = config_dir.as_path();
     let path = dir.join("nsh.json");
-    let text = match nsh_bundler::app_dir::read(&path) {
-        Ok(text) => text,
+    let text = match nsh_bundler::app_dir::read_optional(&path) {
+        Ok(Some(text)) => text,
         // An app without an `nsh.json` has the defaults.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Ok(None) => {
             return Ok(AppConfig {
                 localizations: app_localizations(dir, None),
                 ..AppConfig::default()
@@ -1560,7 +1566,7 @@ pub(crate) fn configured_id(
 /// server's messages) and names where the app keeps its data.
 pub(crate) fn app_id(entry: &Path) -> anyhow::Result<String> {
     let entry = dunce::canonicalize(entry)?;
-    let config = read_config(&entry).unwrap_or_default();
+    let config = read_config(&entry)?;
     Ok(name_and_id(&entry, &config).1)
 }
 
@@ -3918,6 +3924,23 @@ mod tests {
         fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
         let error = read_config(&entry).unwrap_err();
         assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_nsh_json_is_an_error_to_config_readers() {
+        let dir = std::env::temp_dir().join(format!("nsh-config-readers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        for error in [
+            check_nsh_version(&entry).unwrap_err(),
+            app_id(&entry).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
