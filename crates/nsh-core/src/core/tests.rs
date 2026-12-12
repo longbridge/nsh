@@ -73092,6 +73092,88 @@ fn locale_change_rebuilds_and_remeasures_existing_text_and_inputs() {
     );
 }
 
+/// Asserts that two frames are the same within the rounding a zoomed
+/// coordinate round trip can carry.
+fn assert_frame_close(actual: Bounds<Points>, expected: Bounds<Points>) {
+    const EPSILON: f32 = 0.001;
+    for (actual, expected, part) in [
+        (actual.origin.x.0, expected.origin.x.0, "x"),
+        (actual.origin.y.0, expected.origin.y.0, "y"),
+        (actual.size.width.0, expected.size.width.0, "width"),
+        (actual.size.height.0, expected.size.height.0, "height"),
+    ] {
+        assert!(
+            (actual - expected).abs() <= EPSILON,
+            "{part}: actual {actual}, expected {expected}"
+        );
+    }
+}
+
+fn assert_frames_close(actual: &[Bounds<Points>], expected: &[Bounds<Points>]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (&actual, &expected) in actual.iter().zip(expected) {
+        assert_frame_close(actual, expected);
+    }
+}
+
+type StyleProps<'a> = &'a [(&'a str, StyleValue<'a>)];
+
+/// Create, style and insert one element.
+fn tagged(id: NodeId, parent: NodeId, tag: Tag, props: StyleProps) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag },
+        style_op(id, props),
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// A shared view (`sharedBounds` when `bounds`) in `parent`.
+fn shared_view(id: NodeId, parent: NodeId, props: StyleProps, key: &str, bounds: bool) -> Vec<Op> {
+    let prop = if bounds {
+        Prop::SharedBounds(Some(key.into()))
+    } else {
+        Prop::SharedElement(Some(key.into()))
+    };
+    let mut ops = tagged(id, parent, Tag::View, props);
+    ops.push(prop_op(id, prop));
+    ops
+}
+
+fn apply_parts(c: &mut Core<FakeEngine>, parts: impl IntoIterator<Item = Vec<Op>>) {
+    apply(c, parts.into_iter().flatten().collect());
+}
+
+fn prop_op(id: NodeId, prop: Prop) -> Op {
+    Op::SetProp { id, prop }
+}
+
+/// Absolute position and size style properties.
+fn at(x: f32, y: f32, width: f32, height: f32) -> [(&'static str, StyleValue<'static>); 5] {
+    use StyleValue::{Number, Str};
+    [
+        ("position", Str("absolute")),
+        ("left", Number(x)),
+        ("top", Number(y)),
+        ("width", Number(width)),
+        ("height", Number(height)),
+    ]
+}
+
+/// In-flow margins and size style properties.
+fn placed(x: f32, y: f32, width: f32, height: f32) -> [(&'static str, StyleValue<'static>); 4] {
+    use StyleValue::Number;
+    [
+        ("marginLeft", Number(x)),
+        ("marginTop", Number(y)),
+        ("width", Number(width)),
+        ("height", Number(height)),
+    ]
+}
+
 /// A row of two cells (50 wide each) with an image-like box (20×20) in the
 /// first, keyed `photo`.
 fn shared_scene(c: &mut Core<FakeEngine>) {
@@ -73923,6 +74005,332 @@ fn frames_of(batch: &MountBatch, of: NodeId) -> Vec<Bounds<Points>> {
             _ => None,
         })
         .collect()
+}
+
+/// `in_parent` is the inverse of the window projection for `child`'s
+/// laid-out frame.
+fn assert_window_inverse_round_trip(c: &Core<FakeEngine>, child: NodeId) {
+    let key = c.key(child).unwrap();
+    let parent = c.nodes[key as usize].parent;
+    let local = c.nodes[key as usize].frame;
+    let window = c.window_frame_unclipped(key).unwrap();
+    let back = c.in_parent(parent, window).unwrap();
+    assert_frame_close(back, local);
+}
+
+/// Independent overlapping containers at (50, 60), so their expected frames
+/// isolate the scroll/zoom transform rather than layout placement:
+///
+/// - 2: direct destination scroll, zoom 2;
+/// - 4 → 6: plain wrapper in a zoomed scroll;
+/// - 8 → 10: nested zoomed scrolls;
+/// - 12: horizontal RTL scroll, zoomed out;
+/// - 14: scroll with content insets and a negative offset;
+/// - 16 → 18: modal below a zoomed-out scroll.
+fn zoom_coordinate_scene(c: &mut Core<FakeEngine>) {
+    let mut rtl = at(50.0, 60.0, 200.0, 100.0).to_vec();
+    rtl.push(("direction", StyleValue::Str("rtl")));
+    let middle = placed(5.0, 7.0, 160.0, 300.0);
+    // Probes are absolute so they do not move the in-flow pair targets.
+    let probe = at(11.0, 13.0, 24.0, 18.0);
+    let source = at(7.0, 11.0, 20.0, 20.0);
+    apply_parts(
+        c,
+        [
+            tagged(2, ROOT_ID, Tag::Scroll, &at(50.0, 60.0, 200.0, 150.0)),
+            tagged(4, ROOT_ID, Tag::Scroll, &at(50.0, 60.0, 220.0, 180.0)),
+            tagged(6, 4, Tag::View, &middle),
+            tagged(8, ROOT_ID, Tag::Scroll, &at(50.0, 60.0, 220.0, 180.0)),
+            tagged(10, 8, Tag::Scroll, &middle),
+            tagged(12, ROOT_ID, Tag::Scroll, &rtl),
+            tagged(14, ROOT_ID, Tag::Scroll, &at(50.0, 60.0, 200.0, 150.0)),
+            tagged(16, ROOT_ID, Tag::Scroll, &at(50.0, 60.0, 220.0, 180.0)),
+            tagged(18, 16, Tag::Modal, &middle),
+            tagged(101, 2, Tag::View, &probe),
+            tagged(102, 6, Tag::View, &probe),
+            tagged(103, 10, Tag::View, &probe),
+            tagged(104, 12, Tag::View, &probe),
+            tagged(105, 14, Tag::View, &probe),
+            tagged(106, 18, Tag::View, &probe),
+            shared_view(20, ROOT_ID, &source, "direct", false),
+            shared_view(22, ROOT_ID, &source, "wrapped", false),
+            shared_view(24, ROOT_ID, &source, "nested", false),
+            shared_view(40, 6, &at(20.0, 30.0, 20.0, 20.0), "card", true),
+            vec![
+                prop_op(12, Prop::Horizontal(true)),
+                prop_op(
+                    14,
+                    Prop::Scroll(ScrollProp::ContentInset(crate::props::EdgeInsets {
+                        left: px(3.0),
+                        top: px(20.0),
+                        ..Default::default()
+                    })),
+                ),
+            ],
+        ],
+    );
+    c.commit().unwrap();
+    for (id, offset, zoom) in [
+        (2, point(px(30.0), px(40.0)), 2.0),
+        (4, point(px(30.0), px(40.0)), 2.0),
+        (8, point(px(10.0), px(20.0)), 2.0),
+        (10, point(px(30.0), px(40.0)), 2.0),
+        (12, point(px(33.25), px(0.0)), 0.75),
+        (14, point(px(-3.0), px(-20.0)), 1.3),
+        (16, point(px(10.0), px(20.0)), 0.75),
+    ] {
+        c.set_scroll_offset(id, offset, u32::MAX);
+        c.set_zoom(id, zoom);
+    }
+}
+
+#[test]
+fn shared_coordinates_round_trip_through_scrolls_zooms_lists_and_layout_roots() {
+    let mut c = core();
+    zoom_coordinate_scene(&mut c);
+    for child in [101, 102, 103, 104, 105, 106] {
+        assert_window_inverse_round_trip(&c, child);
+    }
+}
+
+/// Ops replacing `old` with a shared view in the same commit.
+fn replacement_ops(
+    old: NodeId,
+    old_parent: NodeId,
+    new: NodeId,
+    new_parent: NodeId,
+    props: StyleProps,
+    key: &str,
+    bounds: bool,
+) -> Vec<Op> {
+    let mut ops = vec![
+        Op::Remove {
+            parent: old_parent,
+            child: old,
+        },
+        Op::Release { id: old },
+    ];
+    ops.extend(shared_view(new, new_parent, props, key, bounds));
+    ops
+}
+
+fn replace_shared(
+    c: &mut Core<FakeEngine>,
+    old: NodeId,
+    old_parent: NodeId,
+    new: NodeId,
+    new_parent: NodeId,
+    props: StyleProps,
+    key: &str,
+) -> MountBatch {
+    apply(
+        c,
+        replacement_ops(old, old_parent, new, new_parent, props, key, false),
+    );
+    c.commit().unwrap()
+}
+
+#[test]
+fn shared_elements_entering_zoomed_containers_start_where_their_pairs_showed() {
+    let mut c = core();
+    zoom_coordinate_scene(&mut c);
+    let target = placed(20.0, 30.0, 40.0, 40.0);
+    apply_parts(
+        &mut c,
+        [
+            replacement_ops(20, ROOT_ID, 30, 2, &target, "direct", false),
+            replacement_ops(22, ROOT_ID, 32, 6, &target, "wrapped", false),
+            replacement_ops(24, ROOT_ID, 34, 10, &target, "nested", false),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let target = rect(20.0, 30.0, 40.0, 40.0);
+    for (id, start) in [
+        (30, rect(-6.5, -4.5, 10.0, 10.0)),
+        (32, rect(-11.5, -11.5, 10.0, 10.0)),
+        (34, rect(4.25, 9.25, 5.0, 5.0)),
+    ] {
+        assert_frames_close(&frames_of(&batch, id), &[start, target]);
+    }
+}
+
+#[test]
+fn a_shared_element_replaced_at_the_same_zoomed_frame_does_not_move() {
+    let mut c = core();
+    zoom_coordinate_scene(&mut c);
+    // Non-binary scale and offsets make the window round trip carry float
+    // rounding rather than cancel exactly.
+    c.set_scroll_offset(2, point(px(37.25), px(41.5)), u32::MAX);
+    c.set_zoom(2, 1.3);
+    let target = placed(20.0, 30.0, 40.0, 40.0);
+    let batch = replace_shared(&mut c, 20, ROOT_ID, 30, 2, &target, "direct");
+    assert_frames_close(
+        &frames_of(&batch, 30),
+        &[
+            rect(-4.423077, -5.769231, 15.384615, 15.384615),
+            rect(20.0, 30.0, 40.0, 40.0),
+        ],
+    );
+
+    let batch = replace_shared(&mut c, 30, 2, 32, 2, &target, "direct");
+    assert_frames_close(&frames_of(&batch, 32), &[rect(20.0, 30.0, 40.0, 40.0)]);
+    assert!(
+        !animated_frames(&batch)
+            .iter()
+            .any(|&(id, transition)| id == 32 && transition.is_some()),
+        "{:?}",
+        batch.items
+    );
+}
+
+/// Lays out the first cell of a list, with view 200 in it.
+fn bind_cell_with_child(c: &mut Core<FakeEngine>) -> NodeId {
+    let (mut next_id, mut cells) = (100, Vec::new());
+    assert!(render_binds(c, &mut next_id, &mut cells, 50.0) > 0);
+    let cell = cells[0];
+    apply(
+        c,
+        tagged(200, cell, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+    );
+    c.commit().unwrap();
+    cell
+}
+
+/// The round trip of a cell and its child in a list. In parent-viewport
+/// mode the list's own scroll state is present but must stay unused.
+fn list_round_trip(parent_viewport: bool) {
+    use StyleValue::Number;
+    let mut c = core();
+    let list = if parent_viewport { 4 } else { 2 };
+    if parent_viewport {
+        apply_parts(
+            &mut c,
+            [
+                tagged(2, ROOT_ID, Tag::Scroll, &[("height", Number(150.0))]),
+                tagged(list, 2, Tag::List, &[]),
+                vec![
+                    prop_op(list, Prop::ListViewport(crate::ListViewport::Parent)),
+                    prop_op(list, Prop::EstimatedItemSize(px(50.0))),
+                    prop_op(list, Prop::Count(20)),
+                ],
+            ],
+        );
+    } else {
+        thousand_rows(&mut c);
+    }
+    c.commit().unwrap();
+    let cell = bind_cell_with_child(&mut c);
+    if parent_viewport {
+        c.set_scroll_offset(2, point(px(0.0), px(73.5)), u32::MAX);
+        c.set_zoom(2, 1.4);
+        c.set_scroll_offset(list, point(px(500.0), px(600.0)), u32::MAX);
+        c.set_zoom(list, 8.0);
+    } else {
+        c.set_scroll_offset(list, point(px(0.0), px(73.5)), u32::MAX);
+        c.set_zoom(list, 1.25);
+    }
+    assert_window_inverse_round_trip(&c, cell);
+    assert_window_inverse_round_trip(&c, 200);
+}
+
+#[test]
+fn shared_coordinates_round_trip_in_own_and_parent_viewport_lists() {
+    list_round_trip(false);
+    list_round_trip(true);
+}
+
+#[test]
+fn a_shared_bounds_fade_out_unscales_between_two_zoomed_scroll_views() {
+    // Old is in wrapper 6 below zoom-2 scroll 4; new is in zoom-1.3
+    // scroll 14. The fade moves in wrapper 6's coordinates.
+    let mut c = core();
+    zoom_coordinate_scene(&mut c);
+    apply(
+        &mut c,
+        replacement_ops(40, 6, 41, 14, &placed(30.0, 20.0, 40.0, 40.0), "card", true),
+    );
+    let batch = c.commit().unwrap();
+    assert_frames_close(
+        &frames_of(&batch, 40),
+        &[rect(20.0, 30.0, 20.0, 20.0), rect(31.0, 36.0, 26.0, 26.0)],
+    );
+}
+
+#[test]
+fn a_hero_popped_back_into_a_scrolled_zoomed_scroll_view_starts_where_it_showed() {
+    use StyleValue::Number;
+    let mut c = core();
+    apply_parts(
+        &mut c,
+        [
+            tagged(2, 1, Tag::Stack, &[("flex", Number(1.0))]),
+            tagged(3, 2, Tag::Screen, &[]),
+            tagged(10, 3, Tag::Scroll, &placed(30.0, 10.0, 200.0, 200.0)),
+            shared_view(4, 10, &placed(10.0, 20.0, 40.0, 40.0), "photo", false),
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(10, point(px(15.0), px(25.0)), u32::MAX);
+    c.set_zoom(10, 2.0);
+
+    let batch = push_hero(&mut c, crate::ScreenAnimation::Shared);
+    assert_frames_close(
+        &frames_of(&batch, 6),
+        &[rect(35.0, 69.0, 80.0, 80.0), rect(0.0, 44.0, 200.0, 200.0)],
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_frames_close(
+        &frames_of(&batch, 4),
+        &[rect(-7.5, 7.5, 100.0, 100.0), rect(10.0, 20.0, 40.0, 40.0)],
+    );
+}
+
+#[test]
+fn reduced_motion_places_a_shared_element_in_a_zoomed_scroll_view_at_once() {
+    let mut c = core();
+    zoom_coordinate_scene(&mut c);
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        reduce_motion: true,
+        ..Default::default()
+    });
+    let target = placed(20.0, 30.0, 40.0, 40.0);
+    let batch = replace_shared(&mut c, 20, ROOT_ID, 30, 2, &target, "direct");
+    assert_frames_close(&frames_of(&batch, 30), &[rect(20.0, 30.0, 40.0, 40.0)]);
+    assert!(
+        !animated_frames(&batch)
+            .iter()
+            .any(|&(id, transition)| id == 30 && transition.is_some()),
+        "{:?}",
+        batch.items
+    );
+}
+
+#[test]
+fn non_positive_or_non_finite_zoom_reports_are_rejected() {
+    let mut c = core();
+    apply(&mut c, tagged(2, ROOT_ID, Tag::Scroll, &[]));
+    c.commit().unwrap();
+    let key = c.key(2).unwrap();
+    let zoom = |c: &Core<FakeEngine>| c.nodes[key as usize].scroll.as_deref().unwrap().zoom;
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        c.set_zoom(2, scale);
+        assert_eq!(zoom(&c), 1.0);
+    }
+    c.set_zoom(2, 1.5);
+    assert_eq!(zoom(&c), 1.5);
+    c.set_zoom(2, 0.0);
+    assert_eq!(zoom(&c), 1.5);
 }
 
 #[test]
