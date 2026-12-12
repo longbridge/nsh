@@ -13811,6 +13811,8 @@ class Player {
       return;
     }
     if (cancelled && p.scrolls?.length) this.touchScroll(p, this.point(e, p.layer));
+    // A release is where the pointer lifted; a cancel has no position of its own.
+    if (!cancelled) [p.x, p.y] = this.point(e, p.layer);
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
@@ -13837,7 +13839,6 @@ class Player {
       }
       this.glide(p.scroll, glide[0], glide[1]);
     } else if (p.press) {
-      if (!cancelled) [p.x, p.y] = this.point(e, p.layer);
       const rect = p.press.getBoundingClientRect();
       // A release counts 8 points past the view's hit slop, which a press may have gone down in.
       const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
