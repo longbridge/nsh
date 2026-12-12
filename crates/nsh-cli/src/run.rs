@@ -957,6 +957,7 @@ fn run_android(
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
             min_sdk: config.android.min_sdk()?,
+            screen_orientation: config.android.screen_orientation()?,
             schemes: &config.schemes,
         }),
     )?;
@@ -995,6 +996,9 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// app does, so the app's Java libraries that need a later Android than
     /// the runtime's minimum go in as they do in its package.
     pub(crate) min_sdk: u32,
+    /// `nsh.json` `android.screenOrientation`: the orientation declared on
+    /// the host's `<activity>` (`android:screenOrientation`).
+    pub(crate) screen_orientation: Option<&'a str>,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
@@ -1030,19 +1034,7 @@ pub(crate) fn install_android_host(
         "aarch64-linux-android",
         crate::module_meta::Platform::Android,
     );
-    let mut version = runtime_version(runtime, abis)?;
-    if package != BUNDLE_ID {
-        version.push_str(&format!("\npackage {package}"));
-    }
-    for line in meta
-        .android_permissions
-        .iter()
-        .chain(&meta.android_queries)
-        .chain(&meta.android_application)
-    {
-        version.push('\n');
-        version.push_str(line);
-    }
+    let base_version = runtime_version(runtime, abis)?;
     // A library's contents, not its time: a rebuilt jar that is the same
     // keeps the host. Their order and crates settle which of two AARs'
     // resources of one name the host takes.
@@ -1052,36 +1044,18 @@ pub(crate) fn install_android_host(
             libraries.push(library.clone());
         }
     }
-    for library in &libraries {
-        let sha256 = android::file_sha256(&library.path).unwrap_or_default();
-        version.push_str(&format!("\n{} {sha256}", library.path.display()));
-        if let Some(owner) = &library.owner {
-            version.push_str(&format!(" ({owner})"));
-        }
-    }
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
     let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
         app.target_sdk.max(android::DEFAULT_TARGET_SDK)
     });
-    if target_sdk != android::DEFAULT_TARGET_SDK {
-        version.push_str(&format!("\ntargetSdk {target_sdk}"));
-    }
     // The oldest API level it runs on: the app's (no higher than the level
     // it targets, so no higher than the host's either).
     let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
-    if min_sdk != android::MIN_SDK {
-        version.push_str(&format!("\nminSdk {min_sdk}"));
-    }
+    let screen_orientation = app.and_then(|app| app.screen_orientation);
     let placeholders = app.map(|app| app.placeholders);
-    for (name, value) in placeholders.into_iter().flatten() {
-        version.push_str(&format!("\n${{{name}}}={value}"));
-    }
-    // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
-    if !schemes.is_empty() {
-        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
-    }
+    let version = android_host_stamp(&base_version, &meta, &libraries, app);
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1095,6 +1069,7 @@ pub(crate) fn install_android_host(
                 version_code: 1,
                 target_sdk,
                 min_sdk,
+                screen_orientation,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext: true,
@@ -1155,6 +1130,62 @@ pub(crate) fn install_android_host(
         }
     }
     Ok(())
+}
+
+/// The build stamp (`runtime.stamp`) of an Android development host: records
+/// everything from the runtime, crate metadata, libraries and `app` that
+/// changes the host APK's contents.
+fn android_host_stamp(
+    runtime_version: &str,
+    meta: &crate::module_meta::ModuleMeta,
+    libraries: &[crate::android::Library],
+    app: Option<&AndroidHostConfig<'_>>,
+) -> String {
+    use crate::android;
+    let mut version = runtime_version.to_owned();
+    let package = app.map_or(BUNDLE_ID, |app| app.package);
+    if package != BUNDLE_ID {
+        version.push_str(&format!("\npackage {package}"));
+    }
+    for line in meta
+        .android_permissions
+        .iter()
+        .chain(&meta.android_queries)
+        .chain(&meta.android_application)
+    {
+        version.push('\n');
+        version.push_str(line);
+    }
+    for library in libraries {
+        let sha256 = android::file_sha256(&library.path).unwrap_or_default();
+        version.push_str(&format!("\n{} {sha256}", library.path.display()));
+        if let Some(owner) = &library.owner {
+            version.push_str(&format!(" ({owner})"));
+        }
+    }
+    let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
+        app.target_sdk.max(android::DEFAULT_TARGET_SDK)
+    });
+    if target_sdk != android::DEFAULT_TARGET_SDK {
+        version.push_str(&format!("\ntargetSdk {target_sdk}"));
+    }
+    let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
+    if min_sdk != android::MIN_SDK {
+        version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
+    if let Some(orientation) = app.and_then(|app| app.screen_orientation) {
+        version.push_str(&format!("\nscreenOrientation {orientation}"));
+    }
+    let placeholders = app.map(|app| app.placeholders);
+    for (name, value) in placeholders.into_iter().flatten() {
+        version.push_str(&format!("\n${{{name}}}={value}"));
+    }
+    // The manifest's intent filters: another app's schemes need a new host.
+    let schemes = app.map_or(&[][..], |app| app.schemes);
+    if !schemes.is_empty() {
+        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
+    }
+    version
 }
 
 /// When the development host on device `serial` was installed or last
@@ -2765,5 +2796,43 @@ mod tests {
         assert!(!saw_entitlements_after.get());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn android_host_stamp_changes_with_screen_orientation() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let host = |screen_orientation| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            screen_orientation,
+            schemes: &[],
+        };
+        let shared = super::android_host_stamp("runtime-v1", &meta, &[], None);
+        let unset = super::android_host_stamp("runtime-v1", &meta, &[], Some(&host(None)));
+        assert_eq!(unset, shared);
+        assert!(!unset.contains("screenOrientation"), "{unset}");
+
+        let landscape =
+            super::android_host_stamp("runtime-v1", &meta, &[], Some(&host(Some("landscape"))));
+        let sensor_landscape = super::android_host_stamp(
+            "runtime-v1",
+            &meta,
+            &[],
+            Some(&host(Some("sensorLandscape"))),
+        );
+        assert_ne!(landscape, unset);
+        assert_ne!(landscape, sensor_landscape);
+        assert!(
+            landscape.ends_with("\nscreenOrientation landscape"),
+            "{landscape}"
+        );
+        assert!(
+            sensor_landscape.ends_with("\nscreenOrientation sensorLandscape"),
+            "{sensor_landscape}"
+        );
     }
 }

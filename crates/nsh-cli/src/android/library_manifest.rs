@@ -1188,6 +1188,7 @@ mod tests {
             version_code: 1,
             target_sdk: super::super::DEFAULT_TARGET_SDK,
             min_sdk: MIN_SDK,
+            screen_orientation: None,
             activity: "com.example.Main",
             dev: false,
             cleartext: false,
