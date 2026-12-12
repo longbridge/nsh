@@ -2542,10 +2542,17 @@ mod tests {
             assert_eq!(inline_due(ms), None, "ms={ms}");
         }
 
-        // `1e22` ms = `1e19` s fits in `Duration` (< `u64::MAX` s) yet
-        // overflows `Instant::checked_add` on macOS, Linux (`i64` s), and Windows.
+        // `1e22` ms = `1e19` s fits in `Duration` (< `u64::MAX` s). It
+        // overflows `Instant::checked_add` on macOS and Linux (`i64` s), so no
+        // completion is scheduled; Windows' `Instant` holds a `Duration` and
+        // takes it, a time that never comes.
         assert!(Duration::try_from_secs_f64(1e22 / 1000.0).is_ok());
-        assert_eq!(inline_due(1e22), None);
+        let due = inline_due(1e22);
+        if cfg!(windows) {
+            assert!(due.is_some_and(|due| due > now()));
+        } else {
+            assert_eq!(due, None);
+        }
         // `1e18` ms = `1e15` s fits in `Duration` and never panics regardless
         // of the platform's `Instant` range.
         let _ = inline_due(1e18);
