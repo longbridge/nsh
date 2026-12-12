@@ -3611,6 +3611,16 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
+            // A flush or clock move inside `quit` drains the same queue;
+            // what it takes belongs to the next app exactly as what `quit`
+            // takes itself.
+            message @ Message::HostEvent(..) if self.quitting => {
+                self.host_attachment.keep(message);
+                true
+            }
+            // The quit is already a shutdown's doing; one repeated while it
+            // runs (the dropping engine's final interrupt) is not a new one.
+            Message::Shutdown if self.quitting => true,
             Message::ShaderPipelineRefused(id, revision)
             | Message::ShaderFirstFrame(id, revision) => {
                 let ready = matches!(message, Message::ShaderFirstFrame(..));
@@ -3962,7 +3972,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         let deadline = Instant::now() + QUIT_TIMEOUT;
         self.quitting = true;
         with_autorelease_pool(|| self.state.core.start_quit());
-        let mut kept = Vec::new();
         loop {
             let done = with_autorelease_pool(|| {
                 self.turn();
@@ -3974,7 +3983,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             let wake = self.deadline().map_or(deadline, |at| at.min(deadline));
             match rx.recv_deadline(wake) {
                 Ok(Message::Shutdown) => {}
-                Ok(message @ Message::HostEvent(..)) => kept.push(message),
+                Ok(message @ Message::HostEvent(..)) => self.host_attachment.keep(message),
                 Ok(message) => {
                     with_autorelease_pool(|| {
                         self.handle(message, rx);
@@ -3991,8 +4000,6 @@ impl<M: TextEngine + 'static> Driver<M> {
                 break;
             }
         }
-        // Older than anything that reached the queue since: they go first.
-        self.host_attachment.keep(kept);
     }
 
     /// When the next idle collection may run: a second after the last, once
