@@ -60,7 +60,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 | `id` | string | required | The bundle identifier / Android package name, in reverse-DNS form under a domain you own. It also names where the app keeps its [storage](../modules/nsh.md#storage), so each app has its own. `nsh package` and `nsh publish` warn about the `com.example.` placeholder. |
 | `version` | string | `"1.0.0"` | The user-visible version (`CFBundleShortVersionString`, `versionName`). |
 | `build` | number | `1` | The build number (`CFBundleVersion`, `versionCode`). Raise it for every release you upload. |
-| `icon` | string \| object | none | A square PNG, ideally 1024×1024, relative to `nsh.json`, or one per platform ([Icons](#icons)). |
+| `icon` | string \| object | none | An SVG or square PNG (ideally 1024×1024), relative to `nsh.json`, or one per platform ([Icons](#icons)). |
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
@@ -86,7 +86,7 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--id <id>` | Bundle identifier, such as `com.example.app`. |
 | `--app-version <version>` | Version, such as `1.2.0`. |
 | `--build <n>` | Build number. |
-| `--icon <png>` | App icon: a square PNG, ideally 1024×1024. |
+| `--icon <icon>` | App icon: an SVG or a square PNG, ideally 1024×1024. |
 | `--sign <identity>` | iOS and macOS: the code signing identity (for iOS devices, or macOS packages with Hardened Runtime and a secure timestamp). |
 | `--profile <file>` | iOS: the provisioning profile for devices (`.mobileprovision`). Repeat it to give each [app extension](#app-extensions) its own. macOS: the app's profile (`.provisionprofile`), embedded and granting the entitlements only a profile can; a Mac App Store profile for `--format pkg`. |
 | `--installer-sign <identity>` | macOS `--format pkg`: the identity that signs the installer package (`3rd Party Mac Developer Installer: …`), see [The Mac App Store](#the-mac-app-store). |
@@ -1288,7 +1288,9 @@ form, is an error that names NSH's minimum, reported as soon as `nsh.json` is re
 
 ## Icons
 
-Give one square PNG, ideally 1024×1024, in `nsh.json` (`"icon": "icon.png"`) or with `--icon`:
+Give one square PNG (ideally 1024×1024) or SVG in `nsh.json` (`"icon": "icon.png"`) or with `--icon`.
+When packaging an SVG, NSH keeps its aspect ratio and centers it on a 1024×1024 PNG canvas before
+generating the platform assets:
 
 - **iOS:** compiled by Xcode's `actool` into the app's asset catalog (`Assets.car`), which derives every size iOS
   needs.
@@ -1303,7 +1305,7 @@ Give one square PNG, ideally 1024×1024, in `nsh.json` (`"icon": "icon.png"`) or
 - **Web:** resized to 32 pixels (the favicon), 180 (`apple-touch-icon`), 192 and 512 (the web app manifest).
 
 Platforms draw icons differently: macOS artwork sits inset on a transparent canvas (824 of 1024 pixels), while
-Windows, Linux and Android fill it. Give `icon` an object to use a PNG per platform; its keys are `macos`, `windows`,
+Windows, Linux and Android fill it. Give `icon` an object to use a different image per platform; its keys are `macos`, `windows`,
 `linux`, `ios`, `android` and `web`, and a platform left out gets the system's default:
 
 ```json

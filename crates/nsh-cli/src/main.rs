@@ -812,7 +812,7 @@ struct PackageArgs {
     /// Build number.
     #[arg(long)]
     build: Option<u32>,
-    /// App icon: a square PNG, ideally 1024×1024.
+    /// App icon: an SVG or a square PNG, ideally 1024×1024.
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.
