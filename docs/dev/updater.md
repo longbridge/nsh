@@ -109,7 +109,10 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   absolute URLs under the release's own `releases/download/<tag>/` (`nsh update-manifest --base-url`, which warns
   without it). The runtime does not chase redirects to find that base itself: it would need the host to report them,
   a second transport contract next to `UpdaterHost::get` and `set_updater_transport`.
-- **Swapping.** Linux and macOS rename the whole directory or `.app`, which keeps a user's own name for it. Windows
+- **Swapping.** Linux renames the whole directory, which keeps a user's own name for it. macOS keeps the `.app`
+  directory and swaps its `Contents` (`swap_entries` at the bundle's top level), so the bundle stays the same file: a
+  new directory at the same path left a pinned Dock tile bound to the old one, and the restarted app showed as a second
+  Dock icon until it was quit. Only a bundle the update renames moves as a whole. Windows
   cannot rename a directory holding the running executable, but can rename the executable: `swap_entries` swaps entry
   by entry, undoes on failure, and the next check removes what was still in use.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
