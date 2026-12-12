@@ -478,16 +478,26 @@ pub(crate) fn put(
     let end = x.saturating_add(room).min(buffer.area.right());
     let mut at = x;
     for grapheme in text.graphemes(true) {
-        let w = grapheme.width() as u16;
+        let text = crate::control::cell_text(grapheme);
+        let w = text.width() as u16;
         if w == 0 {
             continue;
         }
         if at + w > end {
             break;
         }
-        put_one(buffer, at, y, grapheme, color, modifier);
-        for after in 1..w {
-            put_one(buffer, at + after, y, " ", color, modifier);
+        if grapheme.chars().any(char::is_control) || text.bytes().all(|b| b == b' ') {
+            // Continuation Cells of a wide glyph are single spaces; keep
+            // a blank run in that form rather than storing several spaces
+            // as one position's symbol.
+            for cell in at..at + w {
+                put_one(buffer, cell, y, " ", color, modifier);
+            }
+        } else {
+            put_one(buffer, at, y, &text, color, modifier);
+            for after in 1..w {
+                put_one(buffer, at + after, y, " ", color, modifier);
+            }
         }
         at += w;
     }
