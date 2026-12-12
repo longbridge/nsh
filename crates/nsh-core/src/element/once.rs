@@ -53,20 +53,6 @@ impl<E: Event> Scope<E> {
         super::reactive::emit(self.host, Box::new(event));
     }
 
-    /// Forwards a native paste as a component event. When a JS listener
-    /// receives it, its runtime may read the exact local files in the paste.
-    pub fn emit_file_paste(&self, event: E, paste: &crate::PasteEvent) {
-        if paste.uris.is_empty() {
-            self.emit(event);
-        } else {
-            let event = FilePasteEvent {
-                event,
-                uris: paste.uris.clone(),
-            };
-            super::reactive::emit(self.host, Box::new(event));
-        }
-    }
-
     /// Makes `api` what the component's ref does in JS (its methods) for as
     /// long as the view lives; the component names it in its spec
     /// (`#[component(methods = StepperApi)]`).
@@ -79,6 +65,30 @@ impl<E: Event> Scope<E> {
     /// `safeAreaInsets()`). Reading subscribes.
     pub fn insets(&self) -> crate::EdgeInsets {
         super::insets_of(self.host)
+    }
+}
+
+impl super::Input {
+    /// The rich editor's input sink handles text itself and forwards files
+    /// to the app. Only the native input supplies the URLs for a grant.
+    #[doc(hidden)]
+    pub fn __forward_paste<E: Event>(
+        self,
+        scope: Scope<E>,
+        handle: impl Fn(&crate::PasteEvent) -> Option<E> + 'static,
+    ) -> Self {
+        self.on_paste(move |paste: &crate::PasteEvent| {
+            let Some(event) = handle(paste) else { return };
+            if paste.uris.is_empty() {
+                scope.emit(event);
+            } else {
+                let event = FilePasteEvent {
+                    event,
+                    uris: paste.uris.clone(),
+                };
+                super::reactive::emit(scope.host, Box::new(event));
+            }
+        })
     }
 }
 
@@ -95,6 +105,7 @@ impl<E: Event> super::EventToJs for FilePasteEvent<E> {
     }
 
     fn data_js<'a>(&self, host: &'a dyn super::JsHost) -> Result<super::JsOwned<'a>, PropError> {
+        // A failed conversion leaves the listener without a payload or a grant.
         let data = self.event.data_js(host)?;
         crate::runtime::grant_user_files(&host.system().locals, &self.uris);
         Ok(data)

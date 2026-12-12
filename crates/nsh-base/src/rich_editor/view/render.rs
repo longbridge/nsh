@@ -2851,7 +2851,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         .on(EventKind::KeyPress, move |p: &EventPayload| {
             key.sink_key_event(p)
         })
-        .on_paste(move |p: &PasteEvent| paste.paste_event(p))
+        .__forward_paste(rv.cx, move |p| paste.paste_event(p))
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
             menu.edit_action(p)
