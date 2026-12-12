@@ -41,7 +41,7 @@ use crate::{
 
 /// What the engine thread sends the main thread.
 enum Message {
-    Batch(MountBatch, Option<Points>),
+    Batch(MountBatch, Option<Points>, Option<f32>),
     Error(AppError),
     Frame,
     HotUpdateFailed,
@@ -91,7 +91,16 @@ impl MountSink for Sink {
     }
 
     fn submit_with_content_height(&self, batch: MountBatch, content_height: Option<Points>) {
-        self.send(Message::Batch(batch, content_height));
+        self.send(Message::Batch(batch, content_height, None));
+    }
+
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        app: &nsh_engine::HostEnvironment,
+        height: Option<Option<Points>>,
+    ) {
+        self.send(Message::Batch(batch, height.flatten(), app.font_scale));
     }
 
     fn report(&self, error: &AppError) {
@@ -216,6 +225,8 @@ pub(crate) struct Surface {
     pub(crate) window_hidden: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
+    /// Kept out of the environment reported back to the engine.
+    app_font_scale: Cell<Option<f32>>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
@@ -338,6 +349,7 @@ impl Surface {
             window_focus_requested: Cell::new(false),
             window_hidden: Cell::new(false),
             environment: Cell::new(environment),
+            app_font_scale: Cell::default(),
             appearance: Cell::default(),
             js_frame: Cell::new(false),
             frame_clients: RefCell::default(),
@@ -598,6 +610,13 @@ impl Surface {
         *self.on_hot_update_failed.borrow_mut() = Some(Rc::new(f));
     }
 
+    /// The text size the app is showing, including its own override.
+    pub(crate) fn font_scale(&self) -> f32 {
+        self.app_font_scale
+            .get()
+            .unwrap_or_else(|| self.environment.get().font_scale)
+    }
+
     /// Updates the environment and tells the engine, with the embedding
     /// app's settings over the system's.
     pub(crate) fn set_environment(&self, mut environment: Environment) {
@@ -702,7 +721,8 @@ impl Surface {
                 return;
             }
             match message {
-                Message::Batch(batch, content_height) => {
+                Message::Batch(batch, content_height, scale) => {
+                    self.app_font_scale.set(scale);
                     self.apply(&batch);
                     if self.content_height.replace(content_height) != content_height {
                         self.invalidate();
@@ -1202,6 +1222,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_dialog_scale_follows_the_batch_without_replacing_the_hosts() {
+        let surface = Surface::new(nsh_engine::Environment {
+            font_scale: 1.25,
+            ..Default::default()
+        });
+        for (scale, expected) in [(Some(1.5), 1.5), (None, 1.25)] {
+            let height = Some(Points(100.0));
+            sent(
+                &surface,
+                vec![Message::Batch(MountBatch::default(), height, scale)],
+            );
+            surface.drain();
+            assert_eq!(surface.font_scale(), expected);
+            assert_eq!(surface.environment.get().font_scale, 1.25);
+            assert_eq!(surface.content_height.get(), height);
+        }
+    }
+
+    #[test]
     fn an_error_handler_restarting_the_app_drops_the_old_engines_messages() {
         let surface = Surface::new(nsh_engine::Environment::default());
         let weak = Rc::downgrade(&surface);
@@ -1216,7 +1255,7 @@ pub(crate) mod tests {
             &surface,
             vec![
                 Message::Error(error("boom")),
-                Message::Batch(MountBatch::default(), None),
+                Message::Batch(MountBatch::default(), None, None),
             ],
         );
         surface.drain();
@@ -1233,7 +1272,7 @@ pub(crate) mod tests {
             &surface,
             vec![
                 Message::Error(error("first")),
-                Message::Batch(MountBatch::default(), None),
+                Message::Batch(MountBatch::default(), None, None),
                 Message::Error(error("second")),
             ],
         );

@@ -1470,6 +1470,9 @@ pub(super) struct Components {
     /// The language the app asked to show in (`Some(None)`: the user's
     /// again), for the engine ([`Core::take_locale_request`]).
     pub(super) locale_request: Option<Option<crate::platform::Locale>>,
+    /// The text size the app asked for (`Some(None)`: the user's again),
+    /// for the engine ([`Core::apply_environment_requests`]).
+    pub(super) font_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1662,6 +1665,7 @@ impl Default for Components {
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
             locale_request: None,
+            font_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -2085,6 +2089,25 @@ impl<M: TextEngine> Core<M> {
     /// environment it gives the core and JS.
     pub fn take_locale_request(&mut self) -> Option<Option<crate::platform::Locale>> {
         self.components.locale_request.take()
+    }
+
+    /// Drains both app overrides together. Even a reset to the previous
+    /// value needs a report: JS may have shown another value this turn.
+    #[doc(hidden)]
+    pub fn apply_environment_requests(
+        &mut self,
+        app: &mut crate::platform::HostEnvironment,
+    ) -> bool {
+        let mut requested = false;
+        if let Some(locale) = self.take_locale_request() {
+            app.locale = locale;
+            requested = true;
+        }
+        if let Some(scale) = self.components.font_scale_request.take() {
+            app.font_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+            requested = true;
+        }
+        requested
     }
 
     /// The functions components, tasks and module functions asked to run
@@ -8332,6 +8355,7 @@ impl<M: TextEngine> Core<M> {
             Action::AddTranslations(map) => self.add_translations(map),
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
+            Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))

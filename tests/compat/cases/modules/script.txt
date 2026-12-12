@@ -276,6 +276,12 @@ expect Scheme: dark
 absent Scheme: light
 tap id:system
 expect Scheme: light
+# The app's own text size, then the system's again.
+tap id:larger-text
+expect Font scale: 1.3
+tap id:system-text
+expect Font scale: 1
+absent Font scale: 1.3
 # openUrl: a promise for a web page, rejected with a TypeError for a
 # `javascript:` URL.
 expect Open: not opened
@@ -288,6 +294,7 @@ covers [nsh] colorScheme
 covers [nsh] setColorScheme
 covers [nsh] accentColor
 covers [nsh] fontScale
+covers [nsh] setFontScale
 covers [nsh] windowSize
 covers [nsh] horizontalSizeClass
 covers [nsh] verticalSizeClass

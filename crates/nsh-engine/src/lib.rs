@@ -957,6 +957,23 @@ pub trait MountSink: Send + 'static {
     /// Called once per commit, in order.
     fn submit(&self, batch: MountBatch);
 
+    /// Platforms drawing their own text need the app's overrides from
+    /// this batch, including changes requested in the same turn. Only
+    /// sinks that requested content height receive it (`Some(None)` when
+    /// the root has left the flow).
+    #[doc(hidden)]
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        _app: &HostEnvironment,
+        height: Option<Option<Points>>,
+    ) {
+        match height {
+            Some(height) => self.submit_with_content_height(batch, height),
+            None => self.submit(batch),
+        }
+    }
+
     /// Include the settled logical in-flow content height with mount batches.
     fn needs_content_height(&self) -> bool {
         false
@@ -3350,7 +3367,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             pinned: config.pinned,
             environment: config.environment,
             shaders_unavailable: false,
-            app_locale: None,
+            app_environment: HostEnvironment::default(),
             host: config.host.clone(),
             url_opens: Vec::new(),
             host_requests: Vec::new(),
@@ -4125,13 +4142,16 @@ struct State<M: TextEngine> {
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
-    /// The environment given last, before the app's language is applied.
+    /// The environment given last, before the app's language and text size
+    /// are applied.
     environment: Environment,
     /// The platform found no GPU for shader views
     /// ([`EngineControl::shaders_unavailable`]).
     shaders_unavailable: bool,
-    /// The language the app shows in whatever the user's (`setLocale`).
-    app_locale: Option<nsh_core::platform::Locale>,
+    /// The language and the text size the app shows in whatever the
+    /// user's (`setLocale`, `setFontScale`), written over the platform's
+    /// as an embedding app's own are.
+    app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
     /// Commits in a row that ended with work left over
@@ -5132,16 +5152,14 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
-            // A language the app asked for reaches the core and JS, whose
-            // views follow it in another round.
-            let relocale = match self.core.take_locale_request() {
-                Some(locale) => {
-                    self.app_locale = locale;
-                    apply_environment(script, self, self.environment);
-                    true
-                }
-                None => false,
-            };
+            // A language or a text size the app asked for reaches the core
+            // and JS, whose views follow it in another round.
+            let reapplied = self
+                .core
+                .apply_environment_requests(&mut self.app_environment);
+            if reapplied {
+                apply_environment(script, self, self.environment);
+            }
             // Only a display frame binds overscan (the loop above), so a
             // turn between frames does not go round for it.
             let more_paced =
@@ -5154,7 +5172,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
-                && !relocale
+                && !reapplied
                 && !more_paced
                 && !urls
                 && !host
@@ -5220,12 +5238,16 @@ impl<M: TextEngine> State<M> {
         if sink.needs_content_height() {
             let height = self.core.content_height();
             if batch.is_some() || height != self.published_content_height {
-                sink.submit_with_content_height(batch.unwrap_or_default(), height);
+                sink.submit_with_app_environment(
+                    batch.unwrap_or_default(),
+                    &self.app_environment,
+                    Some(height),
+                );
                 self.published_content_height = height;
                 return true;
             }
         } else if let Some(batch) = batch {
-            sink.submit(batch);
+            sink.submit_with_app_environment(batch, &self.app_environment, None);
             return true;
         }
         false
@@ -5382,12 +5404,9 @@ fn apply_environment<M: TextEngine>(
 ) {
     state.environment = env;
     let mut env = env;
-    // The app's language (`set_locale`) over the platform's, as an
-    // embedding app's own is.
-    if let Some(locale) = state.app_locale {
-        env.locale = locale;
-        env.locale_settings.languages = env.locale_settings.languages.preferring(locale);
-    }
+    // The app's language and text size (`set_locale`, `set_font_scale`)
+    // over the platform's, an embedding app's included.
+    state.app_environment.apply(&mut env);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
