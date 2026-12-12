@@ -2579,7 +2579,8 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
             return;
         };
         s.content = (size.width.0, size.height.0);
-        (past_end(&state), s.behavior.zooms())
+        let zooms = s.behavior.zooms();
+        (past_end(&state), zooms)
     };
     if zooms {
         // Centered content moves with its size.
