@@ -70,6 +70,23 @@ test("the reserved regions change while the app runs", async () => {
   expect(app.shows("Reserved: none")).toBe(true);
 });
 
+test("the software keyboard is what open asks for, and what the test raises", async () => {
+  const app = await open("./App.tsx", { keyboardHeight: 336 });
+  expect(app.shows("Keyboard: 336")).toBe(true);
+  // A style that reads `env(keyboard-inset-height)` follows it: the composer
+  // at the page's bottom is a keyboard's height taller with the keyboard up.
+  const raised = app.layout("id:composer")!.height;
+  // Put away, then up again: what a field taking the focus and leaving it
+  // looks like on a phone.
+  await app.setKeyboardHeight(0);
+  expect(app.shows("Keyboard: 0")).toBe(true);
+  const put = app.layout("id:composer")!.height;
+  expect(raised - put).toBe(336);
+  await app.setKeyboardHeight(250);
+  expect(app.shows("Keyboard: 250")).toBe(true);
+  expect(app.layout("id:composer")!.height - put).toBe(250);
+});
+
 test("the regional preferences follow the system's", async () => {
   const app = await open("./App.tsx", { locale: "en_GB", localeSettings: { firstDayOfWeek: 7 } });
   expect(app.shows("Regional: h23 7 uk celsius")).toBe(true);
