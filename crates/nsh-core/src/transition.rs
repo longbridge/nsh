@@ -439,17 +439,26 @@ impl Live {
     }
 }
 
+fn ms_to_duration(ms: f64) -> std::time::Duration {
+    if !ms.is_finite() || ms <= 0.0 {
+        return std::time::Duration::ZERO;
+    }
+    // `ms` is finite and positive, so `try_from_secs_f64` only fails when
+    // the duration exceeds `Duration::MAX`.
+    std::time::Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(std::time::Duration::MAX)
+}
+
 pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
     let transition = style
         .transition
         .filter(|t| t.properties.0 != 0)
-        .map_or(0.0, |t| t.run_ms() + t.delay.max(0.0));
+        .map_or(0.0, |t| f64::from(t.run_ms()) + f64::from(t.delay.max(0.0)));
     let keyframes = style.animation.as_ref().map_or(0.0, |a| {
-        a.iterations
-            .map_or(0.0, |n| a.delay.max(0.0) + n as f32 * a.duration.max(0.0))
+        a.iterations.map_or(0.0, |n| {
+            f64::from(a.delay.max(0.0)) + f64::from(n) * f64::from(a.duration.max(0.0))
+        })
     });
-    let ms = transition.max(keyframes);
-    std::time::Duration::from_secs_f32(if ms.is_finite() { ms / 1000.0 } else { 0.0 })
+    ms_to_duration(transition).max(ms_to_duration(keyframes))
 }
 
 /// What a style change starts, from [`restyle`] for [`Live::restyle`].
@@ -2393,5 +2402,159 @@ mod tests {
         live.step_frame(0.0, &mut frame, &mut style);
         assert!(live.step(201.0, &mut frame, &mut style).finished);
         assert_eq!(frame.origin.x.0, 100.0);
+    }
+
+    fn style_with_transition(duration: f32, delay: f32, spring: Option<Spring>) -> ViewStyle {
+        ViewStyle {
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::ALL),
+                duration,
+                delay,
+                easing: Transition::EASE,
+                spring,
+            }),
+            ..ViewStyle::default()
+        }
+    }
+
+    fn style_with_animation(duration: f32, delay: f32, iterations: Option<u32>) -> ViewStyle {
+        ViewStyle {
+            animation: Some(KeyframeAnimation {
+                keyframes: Keyframes::Spin,
+                duration,
+                delay,
+                easing: Transition::EASE,
+                iterations,
+                frame_rate: None,
+            }),
+            ..ViewStyle::default()
+        }
+    }
+
+    #[test]
+    fn settle_time_saturates_oversized_finite_durations() {
+        assert_eq!(
+            settle_time(&style_with_transition(1e25, 0.0, None)),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 1e25, None)),
+            std::time::Duration::MAX
+        );
+        // Finite `f32` terms whose `f32` sum overflows still saturate rather
+        // than collapsing to zero.
+        assert_eq!(
+            settle_time(&style_with_transition(3e38, 3e38, None)),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(1e25, 0.0, Some(1))),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(1e35, 0.0, Some(100_000))),
+            std::time::Duration::MAX
+        );
+
+        let huge_spring = physics(1e-36, 1e-16, 1.0);
+        assert!(huge_spring.settle_ms().is_finite() && huge_spring.settle_ms() > 1e22);
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(huge_spring))),
+            std::time::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn settle_time_returns_zero_for_non_finite_zero_or_negative_durations() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -200.0] {
+            assert_eq!(
+                settle_time(&style_with_transition(bad, 0.0, None)),
+                std::time::Duration::ZERO,
+                "transition duration {bad}"
+            );
+            assert_eq!(
+                settle_time(&style_with_animation(bad, 0.0, Some(1))),
+                std::time::Duration::ZERO,
+                "animation duration {bad}"
+            );
+        }
+
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, -100.0, None)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            settle_time(&style_with_transition(200.0, f32::INFINITY, None)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(f32::INFINITY, 0.0, Some(0))),
+            std::time::Duration::ZERO
+        );
+
+        let nan_spring = physics(1e-20, 1e10, 1.0);
+        assert!(nan_spring.settle_ms().is_nan());
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(nan_spring))),
+            std::time::Duration::ZERO
+        );
+
+        let inf_spring = physics(1e-35, 1e-35, 1.0);
+        assert!(inf_spring.settle_ms().is_infinite());
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(inf_spring))),
+            std::time::Duration::ZERO
+        );
+
+        // A non-finite transition does not erase a finite keyframe animation.
+        let mut mixed = style_with_transition(f32::INFINITY, 0.0, None);
+        mixed.animation = style_with_animation(200.0, 0.0, Some(1)).animation;
+        assert_eq!(settle_time(&mixed), std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn settle_time_returns_normal_transition_and_animation_durations() {
+        assert_eq!(
+            settle_time(&ViewStyle::default()),
+            std::time::Duration::ZERO
+        );
+
+        // A transition with no properties selected does not count.
+        let mut no_props = style_with_transition(300.0, 50.0, None);
+        no_props.transition.as_mut().unwrap().properties = TransitionProps(0);
+        assert_eq!(settle_time(&no_props), std::time::Duration::ZERO);
+
+        let transition_only = style_with_transition(250.0, 50.0, None);
+        assert_eq!(
+            settle_time(&transition_only),
+            std::time::Duration::from_millis(300)
+        );
+
+        // Endless keyframes count none.
+        assert_eq!(
+            settle_time(&style_with_animation(1000.0, 100.0, None)),
+            std::time::Duration::ZERO
+        );
+
+        let animation_only = style_with_animation(200.0, 50.0, Some(2));
+        assert_eq!(
+            settle_time(&animation_only),
+            std::time::Duration::from_millis(450)
+        );
+
+        // When both are present, the longer one wins.
+        let mut animation_longer = transition_only.clone();
+        animation_longer.animation = animation_only.animation;
+        assert_eq!(
+            settle_time(&animation_longer),
+            std::time::Duration::from_millis(450)
+        );
+
+        let mut transition_longer = style_with_transition(500.0, 100.0, None);
+        transition_longer.animation = animation_only.animation;
+        assert_eq!(
+            settle_time(&transition_longer),
+            std::time::Duration::from_millis(600)
+        );
     }
 }
