@@ -1102,7 +1102,9 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
 /// line break iterator (`ubrk_open`) for every line it breaks in attributed
 /// characters, where unattributed ones share a cached iterator, which made
 /// re-wrapping 40 paragraphs 5 times slower. So the characters of the CJK
-/// scripts get it, with the punctuation, symbols and spaces next to them;
+/// scripts get it, with the punctuation, symbols and spaces next to them.
+/// These ranges stop at hard breaks: CoreText can otherwise put several
+/// consecutive breaks on one line.
 /// Latin and the other scripts are left without it in English, Chinese,
 /// Japanese and Korean, whose rules for them are the default ones. Other
 /// languages tag the whole text: their Latin, Cyrillic and other letters
@@ -1137,7 +1139,13 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
             Class::Cjk
         } else if is_mark(c) {
             runs.last().map_or(Class::Neutral, |r| r.2)
-        } else if c.is_alphabetic() || c.is_ascii_digit() {
+        } else if c.is_alphabetic()
+            || c.is_ascii_digit()
+            || matches!(
+                c,
+                '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+        {
             Class::Other
         } else {
             Class::Neutral
@@ -2757,6 +2765,20 @@ mod language_ranges_tests {
         // Without CJK, the quotes are Latin ones.
         assert!(tagged("“NSH” — ½", "zh").is_empty());
         assert_eq!(tagged("한국어 text", "ko"), ["한국어 "]);
+    }
+
+    #[test]
+    fn hard_breaks_separate_cjk_language_ranges() {
+        for language in ["en", "zh", "ja", "ko"] {
+            assert_eq!(tagged("a中\n\n\n\u{200b}", language), ["中"]);
+            assert_eq!(tagged("a中\n\n\n文。", language), ["中", "文。"]);
+            for separator in [
+                "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+            ] {
+                let text = format!("a𠀀{separator}中");
+                assert_eq!(tagged(&text, language), ["𠀀", "中"]);
+            }
+        }
     }
 
     #[test]
