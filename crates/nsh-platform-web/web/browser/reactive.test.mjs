@@ -55,6 +55,26 @@ test("platform props set the props of the web's and the desktop's objects and ig
   assert.deepEqual(props(), []);
 });
 
+test("a spread of a function sets what it gives on each run and unsets what it no longer gives", () => {
+  const values = new Values();
+  const calls = [];
+  const runs = [];
+  const reactive = { getOwner: () => null, renderEffect: fn => { runs.push(fn); fn(); } };
+  const dom = createDom((op, args) => calls.push([op, args]), values, reactive, () => true, () => {});
+  const view = values.makeNode(2);
+  let given = { class: "p-2", cursor: "pointer" };
+  dom.rt.spread(view, () => given);
+  given = { class: "p-4" };
+  runs[0]();
+  given = null;
+  runs[0]();
+  assert.deepEqual(calls.filter(([op]) => op === 303).map(([, [, name, value]]) => [name, value]), [
+    ["class", "p-2"], ["cursor", "pointer"],
+    ["cursor", undefined], ["class", "p-4"],
+    ["class", undefined],
+  ]);
+});
+
 test("platform backdrops set, update and clear with the matching decoder key", () => {
   const mac = { blending: "behindWindow" };
   const macUpdated = { material: "sidebar" };
