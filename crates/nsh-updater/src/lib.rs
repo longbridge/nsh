@@ -678,16 +678,9 @@ impl Config {
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`, as packages
 /// compare their minimum runtime: missing parts count as 0, pre-release
 /// and build suffixes are ignored.
+/// Returns `false` if either version cannot be read as one to three `u64` parts.
 pub fn version_at_least(have: &str, needs: &str) -> bool {
-    let parse = |v: &str| -> [u64; 3] {
-        let mut parts = [0; 3];
-        let core = v.split(['-', '+']).next().unwrap_or_default();
-        for (part, text) in parts.iter_mut().zip(core.split('.')) {
-            *part = text.parse().unwrap_or(0);
-        }
-        parts
-    };
-    parse(have) >= parse(needs)
+    nsh_package::version_at_least(have, needs)
 }
 
 /// `latest.json`.
@@ -1065,6 +1058,17 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    const UNREADABLE_VERSIONS: [&str; 9] = [
+        "abc",
+        "",
+        "v2.0.0",
+        "99999999999999999999.0.0",
+        "0.5.0.1",
+        "-1.0.0",
+        "0.5.",
+        ".5.0",
+        "+1.0.0",
+    ];
 
     fn public() -> String {
         let seed = decode32(SECRET, "").unwrap();
@@ -1555,6 +1559,62 @@ mod tests {
     }
 
     #[test]
+    fn versions_compare_by_their_numbers_or_are_not_met() {
+        assert!(version_at_least("0.2.0", "0.2.0"));
+        assert!(version_at_least("0.10.0", "0.9.9"));
+        assert!(!version_at_least("0.1.9", "0.2.0"));
+        assert!(version_at_least("1", "0.9.9"));
+        assert!(version_at_least("1.2", "1.2.0"));
+        assert!(version_at_least("0.2.0-beta.1", "0.2.0"));
+        assert!(version_at_least("0.2.0", "0.2.0+abc"));
+        assert!(version_at_least("0.2.0-beta.1+abc", "0.2.0"));
+        for needs in UNREADABLE_VERSIONS {
+            assert!(!version_at_least("999.0.0", needs), "needs {needs:?}");
+        }
+        for have in UNREADABLE_VERSIONS {
+            assert!(!version_at_least(have, "0.0.0"), "have {have:?}");
+        }
+    }
+
+    #[test]
+    fn a_minimum_runtime_the_runtime_cannot_read_is_not_offered() {
+        for min in UNREADABLE_VERSIONS {
+            assert!(
+                takes_packages()
+                    .check_package(&package_manifest(5, min), None, 3, "0.5.0")
+                    .unwrap()
+                    .is_none(),
+                "{min:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_minimum_runtime_forms_compare_as_before() {
+        for (base, offered) in [
+            ("0", true),
+            ("0.4", true),
+            ("0.5", true),
+            ("0.5.0", true),
+            ("0.5.1", false),
+            ("0.6", false),
+            ("1", false),
+        ] {
+            for suffix in ["", "-beta.1", "+build.1", "-beta.1+build.1"] {
+                let min = format!("{base}{suffix}");
+                assert_eq!(
+                    takes_packages()
+                        .check_package(&package_manifest(5, &min), None, 3, "0.5.0")
+                        .unwrap()
+                        .is_some(),
+                    offered,
+                    "{min:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn package_manifests_are_checked_as_others() {
         let signed = Config {
             public_key: Some(public()),
@@ -1690,6 +1750,33 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn an_extension_minimum_runtime_the_runtime_cannot_read_is_not_offered() {
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        for min in UNREADABLE_VERSIONS {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&extension_at("com.example.tools", 5, "tools-5.nshpkg"))
+                    .unwrap();
+            manifest["package"]["minRuntime"] = min.into();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let signature = signed(&bytes);
+            assert!(
+                feed.check_extension(
+                    "com.example.tools",
+                    &bytes,
+                    Some(signature.as_bytes()),
+                    3,
+                    "0.5.0",
+                )
+                .unwrap()
+                .is_none(),
+                "{min:?}"
+            );
+        }
     }
 
     #[test]
