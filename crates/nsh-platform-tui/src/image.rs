@@ -626,16 +626,11 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 
 /// Hands a finished load or encode to its view in `views`, or answers the
 /// root's `ImageInfo`; the events it reports go to `loader`'s.
-pub(crate) fn deliver(
-    views: &mut [Option<crate::view::NshView>],
-    loaded: Loaded,
-    loader: &mut Loader,
-) {
+pub(crate) fn deliver(views: &mut crate::mount::Views, loaded: Loaded, loader: &mut Loader) {
     let events = &mut loader.events;
-    fn image(views: &mut [Option<crate::view::NshView>], id: NodeId) -> Option<&mut ImageView> {
+    fn image(views: &mut crate::mount::Views, id: NodeId) -> Option<&mut ImageView> {
         views
-            .get_mut(id as usize)
-            .and_then(Option::as_mut)
+            .get_mut(&id)
             .and_then(|view| view.image.as_deref_mut())
     }
     match loaded {

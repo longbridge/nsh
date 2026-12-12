@@ -109,10 +109,7 @@ pub(crate) fn back(tree: &mut Mounter, control: &EngineControl, app_first: bool)
         let stacks: Vec<_> = tree
             .views
             .iter()
-            .enumerate()
-            .filter_map(|(index, view)| {
-                let id = index as NodeId;
-                let view = view.as_ref()?;
+            .filter_map(|(&id, view)| {
                 let stack = view.stack.as_ref()?;
                 (visible(tree, id)
                     && nsh_core::navigation::shown_in_layout(
