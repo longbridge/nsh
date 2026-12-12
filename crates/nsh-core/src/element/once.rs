@@ -68,6 +68,56 @@ impl<E: Event> Scope<E> {
     }
 }
 
+impl super::Input {
+    /// The rich editor's input sink handles text itself and forwards files
+    /// to the app. Only the native input supplies the URLs for a grant.
+    #[doc(hidden)]
+    pub fn __forward_paste<E: Event>(
+        self,
+        scope: Scope<E>,
+        handle: impl Fn(&crate::PasteEvent) -> Option<E> + 'static,
+    ) -> Self {
+        self.on_paste(move |paste: &crate::PasteEvent| {
+            let Some(event) = handle(paste) else { return };
+            if paste.uris.is_empty() {
+                scope.emit(event);
+            } else {
+                let event = FilePasteEvent {
+                    event,
+                    uris: paste.uris.clone(),
+                };
+                super::reactive::emit(scope.host, Box::new(event));
+            }
+        })
+    }
+}
+
+/// Rust listeners receive the original typed event. Only conversion for a
+/// listening JS runtime records the native paste there.
+struct FilePasteEvent<E> {
+    event: E,
+    uris: Vec<String>,
+}
+
+impl<E: Event> super::EventToJs for FilePasteEvent<E> {
+    fn name(&self) -> &'static str {
+        self.event.name()
+    }
+
+    fn data_js<'a>(&self, host: &'a dyn super::JsHost) -> Result<super::JsOwned<'a>, PropError> {
+        // A failed conversion leaves the listener without a payload or a grant.
+        let data = self.event.data_js(host)?;
+        crate::runtime::grant_user_files(&host.system().locals, &self.uris);
+        Ok(data)
+    }
+}
+
+impl<E: Event> AnyEvent for FilePasteEvent<E> {
+    fn as_any(&self) -> &dyn Any {
+        &self.event
+    }
+}
+
 /// The instance of a component that runs once.
 pub(crate) struct OnceInstance<C: Component> {
     /// The props: as set before the view is made, held afterwards.
