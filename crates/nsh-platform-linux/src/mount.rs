@@ -154,6 +154,7 @@ impl Mounter {
                     child.insert_before(parent, before);
                     if same_parent {
                         parent.queue_draw();
+                        crate::backdrop::changed(parent.upcast_ref());
                     } else {
                         parent.queue_allocate();
                     }
@@ -499,6 +500,8 @@ impl Mounter {
             view.unparent();
         }
         if let Some(parent) = parent {
+            // What it drew behind a reader is gone.
+            crate::backdrop::changed(parent.upcast_ref());
             if parent_draw_extra != parent.uses_draw_extra() {
                 parent.sync_overflow();
                 parent.moved();

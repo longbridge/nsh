@@ -403,8 +403,12 @@ memory (~28 MB for the Rust app) at a much higher CPU cost for animated content.
   Freeing a stream on Wayland under GTK before 4.24.2 would terminate GTK's own EGL display and stop the window
   drawing, so there a closed video's stream stays paused until the process exits (`closing_ends_gtk_egl`).
 - **Zooming scroll views**: `zoomTo` and the zoom props are ignored.
-- **`mixBlendMode` and `backdropFilter`** are not drawn: they need what lies behind the view, which a widget's snapshot
-  does not have (the background color still draws). `borderCurve: "continuous"` draws circular corners.
+- **`mixBlendMode` and `backdropFilter`** are drawn from a picture of what lies behind the view (`backdrop.rs`): the
+  window's views traced again up to it, kept per view and dropped when something behind it changes. A reader over
+  content that scrolls or animates redraws that picture on each such frame (see performance.md). `plus-darker` and
+  `plus-lighter` draw normally, video and web views behind it show the frame they had when the picture was drawn, a
+  reader inside another reader's picture draws without its effect, and over a translucent window the area's alpha
+  counts twice. `borderCurve: "continuous"` draws circular corners.
 - **Input accessory views** belong over a software keyboard: never shown.
 - **`keyboardShouldPersistTaps`** is ignored: it decides what a tap does while the software keyboard is up, and there is
   none (the keyboard height is 0). iOS ignores it with a hardware keyboard too (Mac Catalyst always): taps outside the
@@ -493,12 +497,12 @@ capture. The remaining one-level channel differences are consistent with render-
 versus presentation rounding; this comparison does not identify their exact cause.
 No screenshot-path change is warranted by these measurements.
 
-**Progressive blur is absent in both images.** This is a backend limitation,
-not an offscreen-capture difference: `decor.rs` does not draw `backdropFilter`
-or `mixBlendMode`. A widget snapshot does not expose the already-painted backdrop.
-GTK 4.22's copy/paste nodes could support another drawing path, but NSH targets
-GTK 4.14 and has no such path. Changing screenshot capture cannot supply a missing
-backdrop in the real window. `maskImage` is supported independently; a mask over an
+**Progressive blur was absent in both images.** At the time this was a backend
+limitation, not an offscreen-capture difference: `decor.rs` did not draw
+`backdropFilter` or `mixBlendMode`, because a widget snapshot does not expose the
+already-painted backdrop. `backdrop.rs` now draws both from a re-traced picture
+of what lies behind the view (GTK 4.22's copy/paste nodes are not used, as NSH
+targets GTK 4.14). `maskImage` is supported independently; a mask over an
 otherwise empty backdrop-filter layer cannot create the missing blur.
 
 ### Repeating the comparison

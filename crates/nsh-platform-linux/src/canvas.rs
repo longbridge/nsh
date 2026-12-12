@@ -943,6 +943,7 @@ fn draw_panned(
                     glib::MainContext::default().invoke(move || {
                         if let Some(view) = weak.upgrade() {
                             view.queue_draw();
+                            crate::backdrop::changed(view.upcast_ref());
                         }
                     });
                 }
