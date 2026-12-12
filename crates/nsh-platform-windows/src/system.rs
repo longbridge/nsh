@@ -42,6 +42,9 @@
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
 //!   it);
+//! - the focus rectangles: hidden until a key is typed in the window, which
+//!   the core does on Windows, unless `SPI_GETKEYBOARDCUES` ("Underline
+//!   access keys") is on, which the surface reports as keyboard input;
 //! - the pixel ratio: the window's DPI over 96;
 //! - the OS version: `RtlGetVersion`'s major and minor version (10.0 on
 //!   Windows 10 and 11 alike: Windows 11 kept the version number);
@@ -128,9 +131,9 @@ use windows::{
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLOSE,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
             },
         },
     },
@@ -184,6 +187,8 @@ struct Settings {
     reduce_motion: bool,
     rtl: bool,
     screen_reader: bool,
+    /// "Underline access keys": Windows draws focus rectangles at all times.
+    keyboard_cues: bool,
     locale: Locale,
     /// All but the time zone, which [`update`] reads ([`time_zone`]).
     locale_settings: LocaleSettings,
@@ -299,6 +304,7 @@ fn settings() -> Settings {
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
+        keyboard_cues: spi_bool(SPI_GETKEYBOARDCUES) == Some(true),
         locale,
         locale_settings: locale_settings(locale, name.as_deref()),
     }
@@ -501,6 +507,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
+    surface.keyboard_cues_read(settings.keyboard_cues);
     if !surface.hwnd().is_invalid() {
         env.pixel_ratio = surface.scale();
     }

@@ -15749,6 +15749,87 @@ fn focus_shows_before_any_input() {
 }
 
 #[test]
+fn windows_shows_the_first_focus_once_a_key_is_typed() {
+    use crate::{
+        platform::{InputModality, Os},
+        tailwind::state::FOCUSED,
+    };
+    // An app's first focus is placed unseen, as Windows hides focus
+    // rectangles until the keyboard is used; a key shows it.
+    let mut c = core_on(Os::Windows);
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!focus_visible(&c, 2));
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+}
+
+#[test]
+fn a_windows_focus_before_any_input_shows_no_tooltip() {
+    use crate::{
+        platform::{InputModality, Os},
+        tailwind::state::FOCUSED,
+    };
+    let mut c = core_on(Os::Windows);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!tooltip_shown(&c, 2));
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+    assert!(!tooltip_shown(&c, 2));
+}
+
+#[test]
+fn windows_shows_no_focus_a_press_moved() {
+    use crate::{
+        platform::{InputModality, Os},
+        tailwind::state::FOCUSED,
+    };
+    let mut c = core_on(Os::Windows);
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!focus_visible(&c, 2));
+}
+
+#[test]
+fn the_other_platforms_show_the_first_focus_before_any_input() {
+    use crate::{
+        platform::{InputModality, Os},
+        tailwind::state::FOCUSED,
+    };
+    for os in [Os::MacOs, Os::Ios, Os::Android, Os::Linux, Os::Web] {
+        let mut c = core_on(os);
+        views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.commit();
+        assert!(focus_visible(&c, 2), "{os:?}");
+        c.set_input_modality(InputModality::Pointer);
+        c.set_states(2, 0);
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.commit();
+        assert!(!focus_visible(&c, 2), "{os:?}");
+    }
+}
+
+#[test]
 fn an_input_that_edits_shows_its_focus_whatever_gave_it() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let mut c = core();
@@ -45656,22 +45737,23 @@ fn a_focus_before_any_input_shows_its_ring_but_no_tooltip() {
     // The app's first focus (an `autoFocus` at launch) comes after no
     // input: it shows `focus-visible:`, as a browser's `autofocus` does,
     // but no hint, as WinUI shows none for a focus the user did not move.
-    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
-        let mut c = core_on(os);
-        add(
-            &mut c,
-            2,
-            Tag::View,
-            ROOT_ID,
-            &[("height", StyleValue::Number(40.0))],
-        );
-        give_tooltip(&mut c, 2, 4, "Saves it");
-        c.commit();
-        c.set_states(2, FOCUSED);
-        c.commit();
-        assert!(focus_visible(&c, 2), "{os:?}");
-        assert!(!tooltip_shown(&c, 2), "{os:?}");
-    }
+    // Windows keeps the ring hidden until a key is typed
+    // (`windows_shows_the_first_focus_once_a_key_is_typed`).
+    let os = crate::platform::Os::Linux;
+    let mut c = core_on(os);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(focus_visible(&c, 2), "{os:?}");
+    assert!(!tooltip_shown(&c, 2), "{os:?}");
 }
 
 #[test]

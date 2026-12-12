@@ -189,7 +189,10 @@
   Tab and a group's arrows show it, a press or a tap does not, a shortcut (a key held with Command, Control or Alt,
   `Modifiers::holds_shortcut`) is not reported and leaves the last input as it was, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
-  shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
+  shows it. On Windows a focus placed before any input is the exception: it shows only once a key is typed, as
+  Windows keeps a window's focus rectangles hidden until the keyboard is used in it; "Underline access keys"
+  (`SPI_GETKEYBOARDCUES`) is reported as keyboard input, so it shows them (a focus a press moves stays hidden).
+  Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part
   `focus:` is the cursor and `focus-visible:` the cursor the keyboard is on.
 - **Layout values**: `box-content` / `box-border` select Taffy's content-box / border-box sizing. Width and
