@@ -81,13 +81,10 @@ fn open_device() -> Option<Device> {
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            // A release build's flags in debug builds too (wgpu's `WGPU_*`
-            // variables still turn the others on): indirect calls are
-            // validated, as the renderers are the app's, but no backend
-            // validation layer is turned on. Direct3D 12's is the process's:
-            // turned on after the shaders opened their device on the same
-            // adapter (whose instance leaves it off), it removes that device
-            // and no Direct3D 12 adapter opens here: the views drew nothing.
+            // Release-build flags in every build: keep indirect-call
+            // validation (renderers are app code), but never enable backend
+            // validation layers; D3D12's debug layer is process-wide and
+            // removes the shaders' existing device.
             flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
