@@ -64,7 +64,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
-[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
+[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
 of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
@@ -208,7 +208,8 @@ without Gradle. Requirements:
   `libnsh.so`.
 
 The app targets API 35 (`targetSdkVersion`, what Google Play requires) unless `nsh.json` names another level, and
-needs API 26 (Android 8) or newer. It contains native code for the ABIs of phones,
+needs API 26 (Android 8) or newer, or the later level it names ([Minimum API level](#minimum-api-level)). It contains
+native code for the ABIs of phones,
 `arm64-v8a` and `armeabi-v7a`; with `--run`, also the device's, such as an emulator's `x86_64`. `--abi` picks them
 yourself, for example `--abi arm64-v8a` for 64-bit phones only, the smallest APK:
 
@@ -246,6 +247,22 @@ against that level, so the SDK needs its platform (`sdkmanager "platforms;androi
   "android": { "targetSdk": 36 }
 }
 ```
+
+### Minimum API level
+
+Android packages run on API 26 (Android 8) or later, the level NSH's runtime runs on. An app whose
+[Java libraries](#java-code) need a later Android raises its minimum with `android.minSdk` (`minSdkVersion`):
+
+```json
+{
+  "android": { "minSdk": 28 }
+}
+```
+
+The value is an API level from 26 up to the level the app targets (`android.targetSdk`); a lower or a higher one is an
+error that names the bounds. The package declares it, so the app does not install on older devices, and its Java
+libraries may need up to that level: their dex is built for it. `nsh run --target android` installs the development
+host with the same minimum. The runtime and the app's Rust code are built for API 26, which runs on every later level.
 
 ### Plain HTTP
 
@@ -348,7 +365,7 @@ placeholders in its manifest, or in a crate's `android.application`, take their 
 Each library goes in once, as its manifest's package names it: the same file from two crates goes in once, two
 versions of one library stop the build naming both, and the version the app lists in its own `nsh.json` is the one the
 package takes. The package also stops, naming the library, when it needs what an NSH app does not have: a minimum API
-level above 26, a newer platform than `android.targetSdk`, an `Application` class of its own, a manifest merge rule
+level above `android.minSdk` (26 unless the app raises it), a newer platform than `android.targetSdk`, an `Application` class of its own, a manifest merge rule
 (`tools:node="remove"`, `tools:replace`), native libraries that leave out an ABI the package has, or resources
 without the `R.txt` Android's build writes next to them.
 
@@ -1266,7 +1283,8 @@ The value is a string of one to three numbers joined by dots (`"15"`, `"15.2"`, 
 `"15.0"` on iOS, `"14.0"` on macOS. The package declares it as written, the app's Rust code (Rust and C alike) is
 built for it, and the iOS app icon is compiled for it. A deployment target set in the environment
 (`IPHONEOS_DEPLOYMENT_TARGET`, `MACOSX_DEPLOYMENT_TARGET`) is used as it is. A lower version, or a value of another
-form, is an error that names NSH's minimum, reported as soon as `nsh.json` is read.
+form, is an error that names NSH's minimum, reported as soon as `nsh.json` is read. Android apps raise theirs with
+`android.minSdk` ([Minimum API level](#minimum-api-level)).
 
 ## Icons
 
