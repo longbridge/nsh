@@ -87,7 +87,11 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
-    element::{Renderer, Style, watch_measure},
+    element::{
+        Renderer, Style,
+        desktop::{WindowRef, current_window},
+        watch_measure,
+    },
     geometry::{Axis, Bounds, Edges, Point, Points, Size},
     prelude::*,
 };
@@ -404,6 +408,16 @@ pub enum DockAreaEvent {
     /// event alone.
     #[args(placement, open)]
     DockOpenChange(DockPlacement, bool),
+    /// Desktop only (macOS, Windows, Linux): a tab was dragged out of the
+    /// area's window and released there, outside it. The layout does not
+    /// change: to tear the panel off, open a window (`Window.open`, placed
+    /// at `screen_point` when there is one) and move the panel into an
+    /// area there. `screen_point` is where the pointer lifted, in screen
+    /// coordinates (`Window.open`'s `defaultPosition`); `None` where the platform
+    /// does not tell a window where it is on screen (Linux). An area in a
+    /// modal (a `Dialog`) reports nothing.
+    #[args(panel, screen_point)]
+    PanelDropOutside(PanelId, Option<Point<Points>>),
 }
 
 /// The methods of a [`DockArea`]'s ref.
@@ -583,6 +597,7 @@ pub(crate) fn area_view(a: AreaCx) -> View {
     watch_measure(
         move || me.node(),
         move |m: &Measurement, root: Size<Points>| {
+            a.root.replace(root);
             // A terminal sizes the area by its content (a row or two), not
             // its parent: the drawers keep the window's edges there, or the
             // sheet would sit above the area's top, off the screen.
@@ -743,6 +758,13 @@ pub(crate) struct AreaCx {
     pub(crate) indicator_shown: Signal<u32>,
     /// The last edit of a controlled area, until the app passes a layout.
     pending: Stored<Option<Area>>,
+    /// The size of the area's root view (the window's content, a modal),
+    /// whose coordinates a drag's pointer is in: a release past it is
+    /// outside the window. Zero until it is laid out.
+    pub(crate) root: Stored<Size<Points>>,
+    /// The window the area renders in, kept while rendering: where a tab
+    /// released outside it lands on screen.
+    window: Stored<WindowRef>,
     /// Optional per-column min/max bounds (`SplitView`).
     bounds: Option<Memo<AreaBounds>>,
 }
@@ -825,8 +847,33 @@ impl AreaCx {
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
+            root: stored(Size::default()),
+            window: stored(current_window()),
             bounds,
         }
+    }
+
+    /// Where `pointer` (in the root view's coordinates) is on screen: the
+    /// window's content origin plus it. `None` where the platform does not
+    /// tell a window its position (Linux: GTK on Wayland, and GTK 4 on X11
+    /// too, reports its content at the origin) or the window has not
+    /// reported its state yet.
+    pub(crate) fn screen_point(self, pointer: Point<Points>) -> Option<Point<Points>> {
+        if !matches!(
+            os(),
+            nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Windows
+        ) {
+            return None;
+        }
+        let state = self.window.with(|w| untracked(|| w.state()))?;
+        Some(state.content_bounds.origin + pointer)
+    }
+
+    /// The size of the area's window's content, as the window last
+    /// reported it; `None` before it has.
+    pub(crate) fn window_content_size(self) -> Option<Size<Points>> {
+        let state = self.window.with(|w| untracked(|| w.state()))?;
+        Some(state.content_bounds.size)
     }
 
     fn dock_bounds(self, placement: DockPlacement) -> SizeBounds {
@@ -841,7 +888,7 @@ impl AreaCx {
     }
 
     /// Reports `event` to whoever renders the area.
-    fn emit(self, event: DockAreaEvent) {
+    pub(crate) fn emit(self, event: DockAreaEvent) {
         // Called outside the stored value's borrow: a listener may reach the
         // area again.
         let emit = self.emit.get();
