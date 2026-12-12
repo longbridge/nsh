@@ -2601,6 +2601,94 @@ test("an autoFocus input is focused as the batch that shows it is applied, not a
   assert.equal(player.autoFocusing.size, 0);
 });
 
+test("an autoFocus input that cannot take the keyboard focus is not focused as it appears", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    views: new Map(),
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const focused = [];
+  const input = (id) => {
+    const field = {
+      tagName: "INPUT",
+      classList: { toggle() {} },
+      getAttribute: () => null,
+      setAttribute() {},
+      removeAttribute() {},
+      focus: () => focused.push(id),
+    };
+    const el = {
+      _id: id,
+      _field: field,
+      _props: {},
+      parentElement: null,
+      isConnected: false,
+      getAttribute: () => null,
+    };
+    player.views.set(id, el);
+    return el;
+  };
+  // The input asks before it is in the page, then appears disabled itself
+  // or in a disabled view, or no keyboard stop: appearing does not focus it
+  // (a one-shot autoFocus is forgotten, not deferred).
+  for (const [id, props, parent] of [
+    [1, { disabled: true }, null],
+    [2, {}, { _props: { disabled: true } }],
+    [3, { focusable: false }, null],
+  ]) {
+    const el = input(id);
+    player.apply([["in", id, { multiline: false, autoFocus: true }, null]]);
+    el._props = props;
+    el.parentElement = parent;
+    el.isConnected = true;
+    player.apply([]);
+  }
+  assert.deepEqual(focused, []);
+  assert.equal(player.autoFocusing.size, 0);
+  // Enabled and focusable, it focuses as before.
+  const enabled = input(4);
+  enabled.isConnected = true;
+  player.apply([["in", 4, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, [4]);
+  // Inert content cannot take the browser's focus; its no-op call is not
+  // remembered as the press's focus.
+  const inert = input(5);
+  inert.isConnected = true;
+  inert.closest = (selector) => (selector === "[inert]" ? inert : null);
+  player.apply([["in", 5, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, [4]);
+  assert.equal(player.pressFocus, enabled._field);
+});
+
+test("autoFocus is read only from an input's first configuration", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    views: new Map(),
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const focused = [];
+  const field = {
+    tagName: "INPUT",
+    classList: { toggle() {} },
+    getAttribute: () => null,
+    setAttribute() {},
+    removeAttribute() {},
+    focus: () => focused.push(1),
+  };
+  const el = { _id: 1, _field: field, isConnected: true, getAttribute: () => null };
+  player.views.set(1, el);
+  // Masked as the input mounted (disabled then), the prop's later true
+  // value is no new autoFocus: only the first configuration is one.
+  player.apply([["in", 1, { multiline: false, autoFocus: false }, null]]);
+  player.apply([["in", 1, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, []);
+  assert.equal(player.autoFocusing?.size ?? 0, 0);
+});
+
 test("Return presses a focused pressable, not a focused stop that takes no presses", () => {
   const { player } = fakePlayer();
   player.wasm.nsh_key = () => -1;
