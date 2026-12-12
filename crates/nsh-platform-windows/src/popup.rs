@@ -260,6 +260,7 @@ struct PopupData {
     owner: HWND,
     /// A mouse button went down in it and has not come up.
     pressed: Cell<bool>,
+    last_press: Cell<Option<crate::window::MousePress>>,
 }
 
 /// Whether window `hwnd` shows now: its overlays have somewhere to be.
@@ -828,6 +829,7 @@ fn open(
         root: host.root,
         owner: host.hwnd,
         pressed: Cell::new(false),
+        last_press: Cell::new(None),
     });
     // SAFETY: the window made above, of this thread; `WM_NCDESTROY` frees
     // the box.
@@ -972,6 +974,7 @@ unsafe extern "system" fn popup_proc(
                 owner: data.owner,
                 root: data.root,
                 pressed: &data.pressed,
+                last_press: &data.last_press,
             },
             msg,
             wparam,
