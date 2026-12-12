@@ -117,7 +117,7 @@ impl DevSession {
         // entry (`"entry"`); its assets are named from it.
         let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
         // What its `"watch"` leaves out of the watcher.
-        let config = crate::package::read_config(&entry)?;
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
         let watch_ignored = ignored_dirs(&config.watch.ignore, &app_dir);
         let server = start_server(listen, &app_dir, devices.clone())?;
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
@@ -1093,6 +1093,36 @@ mod tests {
         let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
         let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
         assert_eq!(session.loopback_url(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_json_syntax_starts_a_session_but_unreadable_config_does_not() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-bad-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount, Text } from 'nsh'; mount(() => <Text />);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
+        assert!(session.build_failed.get());
+        drop(session);
+
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = super::DevSession::start(&entry, on_network(0), false, None, None)
+            .err()
+            .expect("an unreadable config fails");
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_file(dir.join("nsh.json")).unwrap();
+        std::fs::create_dir(dir.join("nsh.json")).unwrap();
+        let error = super::DevSession::start(&entry, on_network(0), false, None, None)
+            .err()
+            .expect("an unreadable config fails");
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

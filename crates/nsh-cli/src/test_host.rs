@@ -245,7 +245,8 @@ fn start(
         // As the app runs (`--background` takes precedence): a menu bar app
         // run `--foreground` has no Dock icon either. As `nsh run` does (the
         // keys only packages use are checked there too).
-        let config = crate::package::read_config(&entry).map_err(|e| format!("{e:#}"))?;
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)
+            .map_err(|e| format!("{e:#}"))?;
         command.args(config.macos_host_args());
     }
     if opens_on_a_display(target) {

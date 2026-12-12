@@ -342,7 +342,7 @@ pub(crate) fn run(
             // overrides it (a host run for one of the app's windows can
             // name itself).
             let entry = entry.canonicalize()?;
-            let config = crate::package::read_config(&entry)?;
+            let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
             let (app_name, id) = crate::package::name_and_id(&entry, &config);
             let name = window.name.unwrap_or(&app_name);
             let host = match &sign {

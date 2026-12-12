@@ -1545,6 +1545,24 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
     (name, id)
 }
 
+/// Reads `nsh.json` for development-host startup. A file that cannot be
+/// read is still an error, but invalid JSON syntax is the default
+/// configuration: the dev server must start so the build can publish that
+/// parse error and the session can recover when the file is fixed.
+pub(crate) fn read_config_or_default_on_parse_error(entry: &Path) -> anyhow::Result<AppConfig> {
+    match read_config(entry) {
+        Ok(config) => Ok(config),
+        Err(error)
+            if error
+                .chain()
+                .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some()) =>
+        {
+            Ok(AppConfig::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The ID for `target`, using `--id` verbatim or adapting the app ID for Android.
 pub(crate) fn configured_id(
     config_id: Option<&str>,
@@ -1566,7 +1584,7 @@ pub(crate) fn configured_id(
 /// server's messages) and names where the app keeps its data.
 pub(crate) fn app_id(entry: &Path) -> anyhow::Result<String> {
     let entry = dunce::canonicalize(entry)?;
-    let config = read_config(&entry)?;
+    let config = read_config_or_default_on_parse_error(&entry)?;
     Ok(name_and_id(&entry, &config).1)
 }
 
@@ -3941,6 +3959,24 @@ mod tests {
         ] {
             assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_json_syntax_is_default_only_at_dev_startup() {
+        let dir = std::env::temp_dir().join(format!("nsh-config-syntax-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        assert!(read_config(&entry).is_err());
+        let config = read_config_or_default_on_parse_error(&entry).unwrap();
+        assert!(config.name.is_none());
+        assert!(app_id(&entry).unwrap().starts_with("com.example."));
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = read_config_or_default_on_parse_error(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
