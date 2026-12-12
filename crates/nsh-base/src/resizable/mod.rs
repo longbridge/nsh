@@ -82,8 +82,9 @@
 //!   until the drag ends: then the group reports every visible panel's
 //!   size (`onResize({ sizes })`), and each panel whose size changed its own
 //!   (`onResize({ size })`), which the app passes back as `size` to keep (a
-//!   group made again starts from it). Without that, the group keeps the
-//!   sizes the user gave the panels while it lives.
+//!   group made again starts from it). Double-clicking the band clears
+//!   the user sizes of the panels on its two sides, so each takes its
+//!   declared `size` or its share of the room again.
 //! - **[`ResizeHandle`]** is the same band on its own, for a container's
 //!   edge ([`HandleEdge`]: hugging it from inside, as a clipping dock frame
 //!   needs) or straddling its leading edge. It reports the drag
