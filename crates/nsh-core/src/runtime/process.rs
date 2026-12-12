@@ -1174,6 +1174,7 @@ mod native {
     }
 
     /// How long a blocked pipe waits before its thread checks `stop` again.
+    #[cfg(unix)]
     const PIPE_WAIT: Duration = Duration::from_millis(50);
 
     /// Waits until the non-blocking pipe can be read (or written), it closes,
