@@ -17,7 +17,7 @@
   `--profile` per bundle, chosen by bundle identifier (`crates/nsh-cli/src/provisioning.rs`). `nsh run --target ios`
   copies them into the simulator's development host as well (`run.rs` `dev_host_extensions`), each identifier's app
   prefix replaced by the host's, since iOS installs an extension only under its containing bundle's. NSH builds no Swift.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles unless `android.extractNativeLibs` overrides it — in App Bundles, `true` also disables `uncompress_native_libraries` in `BundleConfig.pb`, `apksigner`;
   the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<name>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`

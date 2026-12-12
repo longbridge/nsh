@@ -442,6 +442,15 @@ pub(crate) struct AndroidConfig {
     /// out everything (see [`crate::android::Apk::backup`]). Read through
     /// [`AndroidConfig::allow_backup`].
     allow_backup: Option<bool>,
+    /// Whether Android extracts native libraries to disk on install
+    /// (`android:extractNativeLibs`): `None` keeps the package format's
+    /// default (compressed in release APKs, stored uncompressed in
+    /// development APKs and App Bundles); `Some(true)` compresses and
+    /// extracts them in development builds, release APKs and App Bundles
+    /// (for apps that run bundled executables from `nativeLibraryDir`);
+    /// `Some(false)` stores them uncompressed with 16 KB alignment in
+    /// release APKs too.
+    pub(crate) extract_native_libs: Option<bool>,
     /// Java libraries the app ships (`"libraries"`: jar, AAR and dex files,
     /// relative to `nsh.json`), before the ones its crates list
     /// ([`crate::module_meta`]): packaged after the runtime's
@@ -2234,6 +2243,7 @@ fn package_android(
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
             backup: config.android.allow_backup(),
+            extract_native_libs: config.android.extract_native_libs,
             notifications: config.notifications(),
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
@@ -4652,6 +4662,38 @@ mod tests {
         assert!(!backup(
             serde_json::json!({ "android": { "allowBackup": false } })
         ));
+    }
+
+    #[test]
+    fn android_extract_native_libs_defaults_to_none_and_parses_bool() {
+        let extract = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .extract_native_libs
+        };
+        assert_eq!(AppConfig::default().android.extract_native_libs, None);
+        assert_eq!(extract(serde_json::json!({})), None);
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "targetSdk": 36 } })),
+            None
+        );
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "extractNativeLibs": true } })),
+            Some(true)
+        );
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "extractNativeLibs": false } })),
+            Some(false)
+        );
+        // Non-boolean values are left out with a warning, like other nsh.json keys.
+        let (config, ignored) =
+            parse_config(r#"{ "android": { "extractNativeLibs": "true" } }"#).unwrap();
+        assert_eq!(config.android.extract_native_libs, None);
+        assert!(
+            ignored.len() == 1 && ignored[0].starts_with("android.extractNativeLibs"),
+            "{ignored:?}"
+        );
     }
 
     #[test]

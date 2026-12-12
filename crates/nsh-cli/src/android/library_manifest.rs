@@ -1192,6 +1192,7 @@ mod tests {
             dev: false,
             cleartext: false,
             backup: true,
+            extract_native_libs: None,
             notifications: false,
             microphone: false,
             camera: false,
