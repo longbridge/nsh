@@ -68,10 +68,6 @@ pub(crate) fn runner_registry() -> Registry {
 /// How long a test or a hook may take unless it says (Jest's `timeout`).
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The longest a wait step may last: ten years. A longer one is no wait a
-/// test means, and the platforms differ in how far off a clock can be set.
-const LONGEST_WAIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
-
 /// A `describe` block, or the file: its tests and blocks in order, and the
 /// hooks that run around them.
 #[derive(Default)]
@@ -199,10 +195,8 @@ fn declare_hook(
 fn milliseconds(ms: Option<f64>) -> Result<Duration, String> {
     match ms {
         None => Ok(TIMEOUT),
-        Some(ms) if ms.is_finite() && ms > 0.0 => Ok(Duration::from_secs_f64(ms / 1000.0)),
-        Some(ms) => Err(format!(
-            "a timeout is a positive number of milliseconds, not {ms}"
-        )),
+        Some(ms) => crate::duration::positive_milliseconds(ms)
+            .ok_or_else(|| format!("a timeout is a positive number of milliseconds, not {ms}")),
     }
 }
 
@@ -927,12 +921,7 @@ impl JsValue for Time {
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         let ms = value.as_date().or_else(|| value.as_number());
-        let since = |ms: f64| Duration::from_secs_f64(ms.abs() / 1000.0);
-        let time = match ms {
-            Some(ms) if ms.is_finite() && ms >= 0.0 => std::time::UNIX_EPOCH.checked_add(since(ms)),
-            Some(ms) if ms.is_finite() => std::time::UNIX_EPOCH.checked_sub(since(ms)),
-            _ => None,
-        };
+        let time = ms.and_then(crate::duration::system_time);
         time.map(Time)
             .ok_or_else(|| value.expected("a Date or milliseconds since the Unix epoch"))
     }
@@ -1690,15 +1679,13 @@ impl WaitOptions {
     }
 }
 
-/// How long a wait lasts when a test gives `ms` milliseconds: a negative
-/// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
+/// How long a wait lasts when a test gives `ms` milliseconds: a finite
+/// negative number is no time, and one longer than [`crate::duration::LONGEST_WAIT`] (`Infinity`)
 /// rejects, as it would panic or never end where the wait sets a deadline.
 /// `NaN` is no number of milliseconds either: `f64::max` would turn it into
 /// zero, a wait that ends at once.
 fn wait_time(ms: f64) -> Result<Duration, JsError> {
-    Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
-        .ok()
-        .filter(|time| !ms.is_nan() && *time <= LONGEST_WAIT)
+    crate::duration::milliseconds_or_zero(ms)
         .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
@@ -2222,9 +2209,11 @@ fn stub_part(i: usize, value: &JsonValue) -> Result<(Duration, Vec<u8>), PropErr
 fn stub_delay(value: Option<&JsonValue>) -> Result<Duration, PropError> {
     match value {
         None | Some(JsonValue::Null) => Ok(Duration::ZERO),
-        Some(JsonValue::Number(ms)) => Ok(Duration::from_secs_f64(
-            ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0,
-        )),
+        Some(JsonValue::Number(ms)) => {
+            let ms = ms.as_f64().unwrap_or(f64::NAN);
+            crate::duration::milliseconds_or_zero(ms)
+                .ok_or_else(|| PropError(format!("a delay is milliseconds, not {ms}")))
+        }
         Some(other) => Err(PropError::expected("a number of milliseconds", other)),
     }
 }
@@ -2472,11 +2461,8 @@ impl Keyboard {
 
 /// `ms` milliseconds, which a test gives as a number.
 fn duration(ms: f64) -> Result<Duration, String> {
-    if ms.is_finite() && ms >= 0.0 {
-        Ok(Duration::from_secs_f64(ms / 1000.0))
-    } else {
-        Err(format!("a time is milliseconds, zero or more, not {ms}"))
-    }
+    crate::duration::milliseconds(ms)
+        .ok_or_else(|| format!("a time is milliseconds, zero or more, not {ms}"))
 }
 
 /// What a step on an app that was closed says.
@@ -2709,7 +2695,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let timeout = options.unwrap_or_default().timeout()?;
-        let deadline = std::time::Instant::now() + timeout;
+        let started = std::time::Instant::now();
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());
         // On a manual clock: how far the wait moved it, which the timeout
@@ -2729,7 +2715,7 @@ impl App {
             // for what comes from outside the app, until as much real time
             // passed.
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
                 let texts = on_app(&app, |a| a.texts()).await.map_err(step_error)?;
                 let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
