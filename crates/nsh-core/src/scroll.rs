@@ -1631,11 +1631,7 @@ pub fn config(
 pub fn content(host: &impl ScrollHost, content: Size<Points>) {
     let Some((past, zooms)) = host.scroll_mut(|s, size| {
         s.content = content;
-        let (p, (min, max)) = (s.pos(), s.range(size));
-        (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
-            s.zooms(),
-        )
+        (past_end(s, size), s.zooms())
     }) else {
         return;
     };
@@ -1647,6 +1643,25 @@ pub fn content(host: &impl ScrollHost, content: Size<Points>) {
         ensure_ticking(host);
     }
     host.redraw();
+}
+
+/// Whether the offset of `s` in a viewport of `size` lies past the far end
+/// of its content.
+fn past_end(s: &ScrollState, size: Size<Points>) -> bool {
+    let (p, (min, max)) = (s.pos(), s.range(size));
+    p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5
+}
+
+/// The scroll view's frame changed size. A viewport that grew past the
+/// end of the content (scrolled to the bottom, then the window made
+/// taller) pulls the offset back on the next frame, as content that
+/// shrank does ([`content`]); otherwise the space below the content stays
+/// empty until the next scroll. Waits for the frame rather than clamping
+/// now: a `ScrollContent` later in the batch may grow the content with it.
+pub fn resized(host: &impl ScrollHost) {
+    if host.scroll(past_end) == Some(true) {
+        ensure_ticking(host);
+    }
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above
@@ -3343,6 +3358,7 @@ mod tests {
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
         settles: std::cell::Cell<u32>,
+        viewport: std::cell::Cell<Size<Points>>,
     }
 
     impl TestHost {
@@ -3359,6 +3375,7 @@ mod tests {
                 key_moves: Default::default(),
                 events: Default::default(),
                 settles: std::cell::Cell::new(0),
+                viewport: std::cell::Cell::new(sz(300.0, 500.0)),
             }
         }
 
@@ -3370,10 +3387,10 @@ mod tests {
 
     impl ScrollHost for TestHost {
         fn scroll<R>(&self, f: impl FnOnce(&ScrollState, Size<Points>) -> R) -> Option<R> {
-            Some(f(&self.state.borrow(), sz(300.0, 500.0)))
+            Some(f(&self.state.borrow(), self.viewport.get()))
         }
         fn scroll_mut<R>(&self, f: impl FnOnce(&mut ScrollState, Size<Points>) -> R) -> Option<R> {
-            Some(f(&mut self.state.borrow_mut(), sz(300.0, 500.0)))
+            Some(f(&mut self.state.borrow_mut(), self.viewport.get()))
         }
         fn now(&self) -> f64 {
             self.clock.get()
@@ -3416,6 +3433,24 @@ mod tests {
             self.wakes.borrow_mut().push(ms);
             true
         }
+    }
+
+    #[test]
+    fn a_viewport_that_grew_past_the_end_pulls_the_offset_back() {
+        // Scrolled to the bottom of 2000 points in a 500 point viewport.
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.y = Points(1500.0);
+        let host = TestHost::new(s);
+        // A shrinking or same-size viewport leaves it where it is.
+        resized(&host);
+        assert_eq!(host.ticks_started.get(), 0);
+        // The window grows 300 points taller: the bottom is now at 1200.
+        host.viewport.set(sz(300.0, 800.0));
+        resized(&host);
+        assert_eq!(host.ticks_started.get(), 1);
+        host.tick(16.0);
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 1200.0));
+        assert_eq!(host.reports.borrow().last().unwrap(), "scroll 0 1200");
     }
 
     #[test]
