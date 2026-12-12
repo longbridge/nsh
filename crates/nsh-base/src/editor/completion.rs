@@ -1383,7 +1383,12 @@ impl Ed {
     /// Asks for an inline completion once typing pauses: one task waits,
     /// whatever the number of keystrokes.
     fn schedule_inline_completion(&self) {
-        let delay = self.props.inline_completion_delay.get_untracked().max(0.0);
+        let Some(due) = inline_due(self.props.inline_completion_delay.get_untracked()) else {
+            let mut inner = self.completion.inner.borrow_mut();
+            inner.inline = None;
+            inner.inline_due = None;
+            return;
+        };
         {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1396,7 +1401,7 @@ impl Ed {
                 version: st.buffer.version(),
                 text: None,
             });
-            inner.inline_due = Some(now() + Duration::from_secs_f64(delay / 1000.0));
+            inner.inline_due = Some(due);
             if inner.inline_waiting {
                 return;
             }
@@ -1501,6 +1506,20 @@ impl Ed {
         self.end_snippet();
         self.insert_completion(vec![(at..at, text)]);
     }
+}
+
+/// Converts `inline_completion_delay` (milliseconds) into the instant the
+/// typing pause ends; returns `None` when the delay is `+Infinity` or
+/// overflows `Duration` or `Instant`, so no inline completion is scheduled.
+fn inline_due(ms: f64) -> Option<Instant> {
+    // Preserve clamping of `NaN` and non-positive delays to an immediate
+    // request, and reject values that overflow `Duration` or `Instant`.
+    if ms.is_nan() || ms <= 0.0 {
+        return Some(now());
+    }
+    Duration::try_from_secs_f64(ms / 1000.0)
+        .ok()
+        .and_then(|delay| now().checked_add(delay))
 }
 
 /// The edits accepting an item makes: `range` (around the primary caret)
@@ -2501,5 +2520,34 @@ mod tests {
         assert_eq!(w.selected_ranges(), vec![5..8]);
         w.tab(false);
         assert_eq!(w.selected_ranges(), vec![8..8]);
+    }
+
+    #[test]
+    fn inline_due_handles_immediate_finite_and_unrepresentable_delays() {
+        for ms in [f64::NAN, 0.0, -0.0, -50.0, f64::NEG_INFINITY] {
+            let before = now();
+            let due = inline_due(ms).expect("non-positive or NaN delay resolves immediately");
+            let after = now();
+            assert!((before..=after).contains(&due), "ms={ms}");
+        }
+
+        // `250.0 / 1000.0 == 0.25` is exact in binary floating point.
+        let before = now();
+        let due = inline_due(250.0).expect("finite delay resolves");
+        let after = now();
+        let delay = Duration::from_millis(250);
+        assert!((before + delay..=after + delay).contains(&due));
+
+        for ms in [f64::INFINITY, 1e30, f64::MAX] {
+            assert_eq!(inline_due(ms), None, "ms={ms}");
+        }
+
+        // `1e22` ms = `1e19` s fits in `Duration` (< `u64::MAX` s) yet
+        // overflows `Instant::checked_add` on macOS, Linux (`i64` s), and Windows.
+        assert!(Duration::try_from_secs_f64(1e22 / 1000.0).is_ok());
+        assert_eq!(inline_due(1e22), None);
+        // `1e18` ms = `1e15` s fits in `Duration` and never panics regardless
+        // of the platform's `Instant` range.
+        let _ = inline_due(1e18);
     }
 }
