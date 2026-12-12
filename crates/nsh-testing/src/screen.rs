@@ -412,6 +412,7 @@ struct View {
     border_widths: [Points; 4],
     /// Its border colors, `0xRRGGBBAA` (top, right, bottom, left).
     border_colors: [u32; 4],
+    effects: Option<Arc<nsh_core::Effects>>,
     /// A span of a text that takes presses (a nested `<Text onPress>`):
     /// not a view of its own, its parent is the text view showing it, or
     /// the span around it.
@@ -851,6 +852,7 @@ impl Screen {
                 view.background = style.background_color.0;
                 view.border_widths = style.borders.widths.to_array();
                 view.border_colors = style.borders.colors.map(|c| c.0);
+                view.effects = style.effects.clone();
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -1290,6 +1292,17 @@ impl Screen {
     /// app set last, an animation's end value while it runs. `None` when no
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        Ok(self
+            .view_style_with_shadows(selector)?
+            .map(|(style, _)| style))
+    }
+
+    /// The same style as [`Screen::view_style`], together with its resolved
+    /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    pub(crate) fn view_style_with_shadows(
+        &self,
+        selector: &str,
+    ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
             [id] => id,
@@ -1305,14 +1318,18 @@ impl Screen {
             effective *= v.opacity.unwrap_or(1.0);
             parent = v.parent;
         }
-        Ok(Some(ViewStyle {
+        let style = ViewStyle {
             background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
             border_colors: view.map_or([0; 4], |v| v.border_colors),
-        }))
+        };
+        let shadows = view
+            .and_then(|v| v.effects.as_ref())
+            .map_or(&[][..], |effects| effects.box_shadows.as_slice());
+        Ok(Some((style, shadows)))
     }
 
     /// The registered native component the view `selector` names hosts:

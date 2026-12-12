@@ -498,7 +498,9 @@ resolve 之后才到，用 `waitFor` 等待它显示的内容。无限循环的�
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
 ```
 
-`app.viewStyle("id:card")` 可以不截图就检查视图是否变暗或高亮。它读取的是应用设置的值：动画进行中返回动画的终值，而不是屏幕上的当前帧。原生控件自己绘制的默认背景不在结果里，需要用 `app.screenshot` 检查。
+`app.viewStyle("id:card")` 可以不截图就检查视图是否变暗或高亮。`boxShadow` 按 CSS 顺序列出视图解析后的阴影层，没有阴影层时省略。每层包含以点为单位的 `x`、`y`、`blur` 和 `spread`，格式为 `#rrggbbaa` 的解析后颜色 `color`，以及 `inset`。
+
+它读取的是应用设置的值：动画进行中返回动画的终值，而不是屏幕上的当前帧。原生控件自己绘制的默认背景不在结果里，需要用 `app.screenshot` 检查。
 
 无界面运行不绘制原生组件，但会保留它注册的名称和最后的属性，因此用到原生组件的界面不需要设备也能测试：
 

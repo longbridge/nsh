@@ -845,6 +845,17 @@ fn view_styles_read_corner_radii_and_borders() {
 }
 
 #[test]
+fn view_styles_read_box_shadows() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ViewStyleShadow.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
 fn native_components_are_read_and_emit_events() {
     let file = todo()
         .parent()
