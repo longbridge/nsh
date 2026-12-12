@@ -100,6 +100,9 @@ module:
 - **Host elements and components**: static props and children are set once, changing ones are followed natively
   (Solid's rule: an expression changes when it calls something or reads a member outside nested functions).
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
+  A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
+  `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
+  `mergeProps` does; a name or a literal is passed as it is.
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
 - **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and

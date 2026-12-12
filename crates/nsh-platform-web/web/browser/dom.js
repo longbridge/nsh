@@ -220,9 +220,12 @@ export function createDom(invoke, values, reactive, live, wake) {
     ownKeys() { return [...new Set(sources.flatMap(source => Reflect.ownKeys((typeof source === "function" ? source() : source) ?? {})))]; },
     getOwnPropertyDescriptor(_, name) { return { enumerable: true, configurable: true }; },
   });
-  const spread = (node, props) => {
+  // A spread that changes (`{...props()}`) is a function returning the
+  // props: called in the effect, which follows what it reads.
+  const spread = (node, source) => {
     let keys = [];
     reactive.renderEffect(() => {
+      const props = typeof source === "function" ? source() ?? {} : source;
       const next = Object.keys(props);
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
       for (const key of next) prop(node, key, props[key]);
