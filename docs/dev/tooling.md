@@ -523,8 +523,14 @@ applied brought none, and no frame is wanted. While a request is in flight (its 
 handler, the test's JS) or work keeps coming, it waits for 100 ms of quiet as on the system's clock. A bundled file
 the engine is reading (`fetch("asset:/…")`, read on the blocking pool; the flush's answer says so, `Net::reading`)
 ends by itself in real time: the step waits for it, by the 2 s settle limit at most, and neither the quiet window nor
-a stub network whose answers all wait for the clock or are held open ends the step before it lands. Work the app
-hands to other threads that has not woken the engine yet (the app's own file I/O, a task awaiting a thread) is not
+a stub network whose answers all wait for the clock or are held open ends the step before it lands. While a step
+settles on a manual clock, before each frame (an animation it started) it waits for a stub route function's answer
+still owed, runs it at the clock's present time and looks at what it set off (`Headless::wait_for_route_answers`).
+These waits share 2 s of real time from the start of the settle. After that, the settle's frames run without
+waiting for answers. The clock stands still while the step waits, so the time waited does not count against the
+settle's own limits. A move (`runFor`) waits the same way before each of its frames, with a deadline per frame.
+Work the app hands to other threads that has not woken the engine yet (the app's own file I/O,
+a task awaiting a thread) is not
 waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock
 a frame at a time
 (`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
