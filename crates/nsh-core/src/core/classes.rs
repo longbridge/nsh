@@ -646,7 +646,9 @@ impl<M: TextEngine> Core<M> {
                 .input
                 .as_ref()
                 .is_some_and(|input| input.config.editable);
-        edits || self.keyboard_moves_focus()
+        edits
+            || self.components.environment.keyboard_cues == Some(true)
+            || self.keyboard_moves_focus()
     }
 
     /// Whether the focus moving now is the keyboard's, by the surface's
@@ -655,7 +657,9 @@ impl<M: TextEngine> Core<M> {
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// focus, except where the system hides keyboard cues until a key
+    /// (`Environment::keyboard_cues` `Some(false)`, Windows'
+    /// `UISF_HIDEFOCUS` start). `focus-visible:` ([`Self::focus_shows`]) follows it; the
     /// hints the focus shows (`Core::focus_hints`) ask for a key first
     /// and a platform whose tooltips follow the focus
     /// ([`Self::focus_shows_hints`]).
@@ -680,7 +684,24 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn keyboard_moves_focus(&self) -> bool {
-        self.modality != Some(InputModality::Pointer)
+        match self.modality {
+            Some(modality) => modality == InputModality::Keyboard,
+            None => self.components.environment.keyboard_cues != Some(false),
+        }
+    }
+
+    /// The system's keyboard cues setting changed
+    /// (`Environment::keyboard_cues`): the focus shows (or hides) by it
+    /// now, without waiting for it to move.
+    pub(super) fn keyboard_cues_changed(&mut self) {
+        let Some((key, _)) = self.focus else {
+            return;
+        };
+        let shows = self.focus_shows(key);
+        if shows != self.focus_visible {
+            self.focus_visible = shows;
+            self.focus_visible_moved = true;
+        }
     }
 
     /// Puts `FOCUS_VISIBLE` on the focus while it shows and takes it off

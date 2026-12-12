@@ -1400,7 +1400,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             out,
             release,
             split,
-        } => build::build(&entry, &out, release, split),
+        } => {
+            check::advise(&entry);
+            build::build(&entry, &out, release, split)
+        }
         Command::Check {
             entry, tsc, args, ..
         } => check::check(&entry, tsc.as_deref(), &args),
@@ -1501,6 +1504,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url,
                 shared_runtime,
             } = *args;
+            check::advise(&entry);
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
             config.version = version.or(config.version);

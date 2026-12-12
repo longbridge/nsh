@@ -13597,3 +13597,59 @@ fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
     }
     assert_eq!(last, "log hold|button|after");
 }
+
+const BASE_BUTTON_FOCUS: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <Button testID="save" onFocusIn={() => note("in")} onFocusOut={() => note("out")}>
+        <Text>Save</Text>
+      </Button>
+      <View testID="c" focusable style={{ height: 20 }} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's host hears `onFocusIn` / `onFocusOut` as a view
+/// does: the app acts on the keyboard focus reaching the control itself.
+#[test]
+fn a_component_host_hears_the_focus_come_in_and_leave() {
+    let (engine, rx) = start(BASE_BUTTON_FOCUS);
+    let first = until(&rx, |b| shows(b, "log "));
+    let id = |wanted: &str| -> nsh_core::NodeId {
+        first
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (save, c) = (id("save"), id("c"));
+    let control = engine.control();
+    control.set_states(save, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(save, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in")).last().unwrap(),
+        "log in"
+    ));
+    control.set_states(save, 0);
+    control.dispatch_event(save, EventKind::Blur, EventPayload::None);
+    control.set_states(c, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(c, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in|out")).last().unwrap(),
+        "log in|out"
+    ));
+}

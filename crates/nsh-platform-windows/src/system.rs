@@ -42,6 +42,9 @@
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
 //!   it);
+//! - keyboard cues: Settings > Accessibility > Keyboard > Underline access
+//!   keys (`SPI_GETKEYBOARDCUES`): on, the keyboard focus shows whatever
+//!   moved it; off, none shows until a key is typed;
 //! - the pixel ratio: the window's DPI over 96;
 //! - the OS version: `RtlGetVersion`'s major and minor version (10.0 on
 //!   Windows 10 and 11 alike: Windows 11 kept the version number);
@@ -128,9 +131,9 @@ use windows::{
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLOSE,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
             },
         },
     },
@@ -184,6 +187,7 @@ struct Settings {
     reduce_motion: bool,
     rtl: bool,
     screen_reader: bool,
+    keyboard_cues: Option<bool>,
     locale: Locale,
     /// All but the time zone, which [`update`] reads ([`time_zone`]).
     locale_settings: LocaleSettings,
@@ -299,6 +303,10 @@ fn settings() -> Settings {
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
+        // Settings > Accessibility > Keyboard > Underline access keys: on,
+        // Windows draws focus rectangles whatever moved the focus; off, a
+        // window hides them until a key is typed in it (`UISF_HIDEFOCUS`).
+        keyboard_cues: Some(spi_bool(SPI_GETKEYBOARDCUES) == Some(true)),
         locale,
         locale_settings: locale_settings(locale, name.as_deref()),
     }
@@ -501,6 +509,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
+    env.keyboard_cues = settings.keyboard_cues;
     if !surface.hwnd().is_invalid() {
         env.pixel_ratio = surface.scale();
     }

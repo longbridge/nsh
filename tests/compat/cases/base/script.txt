@@ -5001,6 +5001,9 @@ expect BETA
 # The files, and their changes counted across them.
 tap id:files
 expect Files: a.ts@0 b.ts@1 hunks 0:0 1:1
+# A line's file and its number in that file, from either side; none past the last.
+tap id:line-info
+expect Line info: 1:1 0:2 null
 # The app's header collapses its file through the ref, reported.
 tap id:file-0
 expect Toggled: a.ts true

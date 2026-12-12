@@ -193,6 +193,10 @@ pub struct DiffLine {
     /// The one-based line number shown in the gutter, including any patch
     /// offset. Use this for display or matching source/patch line numbers.
     pub number: u64,
+    /// The index of its file among the patch's (`files()`); none for two
+    /// texts. `number` counts in that file.
+    #[prop(skip_none)]
+    pub file: Option<u32>,
 }
 
 /// Lines `start` to `end` (both included, from 0) of a side: the lines
@@ -467,6 +471,14 @@ impl DiffViewApi {
     /// Collapses the unchanged lines again.
     pub fn collapse_all(&self) {
         self.dv.collapse_all();
+    }
+
+    /// Line `line` (from 0) of `side` as `onLineNumberPress` reports it:
+    /// its gutter `number` and, for a patch, its `file`. Use it on the ends
+    /// of a [`DiffLineRange`] to tell the file and file lines it covers;
+    /// `null` past the side's last line.
+    pub fn line_info(&self, side: DiffSide, line: u32) -> Option<DiffLine> {
+        self.dv.line_info(side, line as usize)
     }
 
     /// The lines selected on the line numbers, `null` for none.
