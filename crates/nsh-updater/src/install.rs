@@ -340,9 +340,9 @@ impl Staged {
     /// Swaps the staged app in for the installed one, as
     /// [`Installation::install`] does: on Linux two renames, on macOS the
     /// `.app`'s `Contents` (two renames of the bundle when it takes a new
-    /// name), on Windows the entries of the directory. Fails, leaving the installed
-    /// app as it was, when either moved meanwhile (another update, the user
-    /// moving the app). Returns the new app's executable, the one to
+    /// name), on Windows the entries of the directory. Fails, leaving the
+    /// installed app as it was, when either moved meanwhile (another
+    /// update, the user moving the app). Returns the new app's executable, the one to
     /// restart. The running app is left as it is.
     pub fn finish(self) -> Result<PathBuf, Error> {
         let Installation { root, executable } = &self.installation;
