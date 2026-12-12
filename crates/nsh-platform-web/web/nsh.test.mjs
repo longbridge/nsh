@@ -2302,6 +2302,29 @@ test("announce writes messages that arrive together in order", (t) => {
   assert.equal(player.live.textContent, "Third");
 });
 
+test("announce clears the live region once the message has had time to be read", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  player.live = { textContent: "" };
+  player.announce("Saved");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "Saved");
+  t.mock.timers.tick(6999);
+  assert.equal(player.live.textContent, "Saved");
+  t.mock.timers.tick(1);
+  assert.equal(player.live.textContent, "");
+  // A newer message gets its own time: the older one's clearing does not cut it short.
+  player.announce("First");
+  t.mock.timers.tick(50);
+  t.mock.timers.tick(6000);
+  player.announce("Second");
+  t.mock.timers.tick(50);
+  t.mock.timers.tick(1000);
+  assert.equal(player.live.textContent, "Second");
+  t.mock.timers.tick(6000);
+  assert.equal(player.live.textContent, "");
+});
+
 test("blur takes the focus off its own view only; the root's off any", () => {
   const { player } = fakePlayer();
   const focusable = (children = []) => {
