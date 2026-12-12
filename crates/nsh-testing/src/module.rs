@@ -261,10 +261,19 @@ impl Testing {
     /// platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming
     /// it): `width` and `height` on iOS and Android, a `platform` the
     /// target is not (a phone's on a desktop, a desktop's on a phone, the
-    /// other phone), `host.handlers`, `modules`, `url`.
+    /// other phone), `host.handlers`, `modules`, `url`, `reservedRegions`,
+    /// `keyboardHeight`.
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(height) = options.keyboard_height
+            && !(height.0.is_finite() && height.0 >= 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): keyboardHeight must be a number of points, 0 or more, got {}",
+                height.0
+            )));
+        }
         if let Some(scale) = options.font_scale
             && !(scale.is_finite() && scale > 0.0)
         {
@@ -288,6 +297,7 @@ impl Testing {
             height: options.height,
             safe_area: options.safe_area,
             reserved_regions: options.reserved_regions,
+            keyboard_height: options.keyboard_height,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
@@ -432,6 +442,13 @@ pub struct OpenOptions {
     /// (none). Headless only: on a device the system reports its own, so
     /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
     pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The height of the software keyboard over the viewport in points (0:
+    /// none), as a phone shows it while an input has the focus
+    /// (`keyboardFrame().height`, `env(keyboard-inset-height)`, the overlays
+    /// that stay clear of it). Headless only: on a device the keyboard is
+    /// the system's own, so with `--target` giving it rejects with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
+    pub keyboard_height: Option<Points>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -1907,6 +1924,8 @@ pub(crate) struct Launch {
     pub(crate) safe_area: Option<SafeArea>,
     /// The regions the device reserves (a headless run's only).
     pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The software keyboard's height (a headless run's only).
+    pub(crate) keyboard_height: Option<Points>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
@@ -3191,6 +3210,22 @@ impl App {
         regions: Vec<nsh_core::platform::ReservedRegion>,
     ) -> Result<(), JsError> {
         step(&this, move |app| app.set_reserved_regions(regions)).await
+    }
+
+    /// Makes the software keyboard over the viewport `height` points tall,
+    /// or puts it away with `0`, as a phone does while an input takes the
+    /// focus: `keyboardFrame()`, `env(keyboard-inset-height)` and the
+    /// overlays that stay clear of it follow. Headless only: on a device the
+    /// keyboard is the system's own. Rejects a negative or a non-finite
+    /// height.
+    pub async fn set_keyboard_height(this: Instance<Self>, height: f64) -> Result<(), JsError> {
+        if !(height.is_finite() && height >= 0.0) {
+            return Err(JsError::Range(format!(
+                "setKeyboardHeight: height must be a number of points, 0 or more, got {height}"
+            )));
+        }
+        let height = Points(height as f32);
+        step(&this, move |app| app.set_keyboard_height(height)).await
     }
 
     /// The text on the clipboard now, `null` when it holds none.
