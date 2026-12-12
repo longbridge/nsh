@@ -26,7 +26,7 @@ use ropey::Rope;
 use rustc_hash::FxHashSet;
 
 use super::{
-    DiffFile, DiffFileStatus, DiffHunk, DiffViewPart,
+    DiffFile, DiffFileStatus, DiffHunk, DiffSide, DiffViewPart,
     controller::Dv,
     layout::{self, Expansions, Header, Layout, Options, Row},
     model::{self, DiffModel, Hunk},
@@ -335,6 +335,21 @@ impl Files {
         !self.sections.is_empty()
     }
 
+    /// The index of the file line `line` of `side`'s joined text belongs
+    /// to; `None` for two texts. A file with no lines on a side starts where
+    /// the next one does, so the last file that starts at or before `line`
+    /// is the one.
+    pub(crate) fn file_of(&self, side: DiffSide, line: usize) -> Option<usize> {
+        let starts = |section: &FileSection| match side {
+            DiffSide::Old => section.old_at,
+            DiffSide::New => section.new_at,
+        };
+        let after = self.sections.partition_point(|s| starts(s) <= line);
+        after
+            .checked_sub(1)
+            .map(|at| self.sections[at].file.index as usize)
+    }
+
     /// How many files there are.
     pub(crate) fn count(&self) -> usize {
         self.sections.len()
@@ -625,6 +640,18 @@ Binary files a/logo.png and b/logo.png differ
         );
         assert!(after.segments.1[0].highlighter.is_none());
         assert!(after.segments.1[1].highlighter.is_some());
+    }
+
+    #[test]
+    fn a_line_belongs_to_the_file_it_starts_in() {
+        let mut files = Files::default();
+        assert_eq!(files.file_of(DiffSide::Old, 0), None);
+        files.set(join(PATCH, None, false).sections);
+        // a.rs: old 0..5, new 0..6; c.txt: old 5..7, new 6..7.
+        assert_eq!(files.file_of(DiffSide::Old, 4), Some(0));
+        assert_eq!(files.file_of(DiffSide::Old, 5), Some(1));
+        assert_eq!(files.file_of(DiffSide::New, 5), Some(0));
+        assert_eq!(files.file_of(DiffSide::New, 6), Some(1));
     }
 
     #[test]
