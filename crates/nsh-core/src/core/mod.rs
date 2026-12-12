@@ -3136,39 +3136,64 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The user moved scroll view `id` with scroll key move `key_move`, which
-    /// the platform animates to what it knows of the content. On a list of its
-    /// own End queues an animated `scrollToEnd`, in order with the app's
-    /// scroll commands, so the list follows its end and rows below that
-    /// were never rendered, sized by their estimate, do not stop it short;
-    /// a repeat while the list follows its end changes nothing. Any other
-    /// key takes back an End not resolved yet and ends the target the list
-    /// followed, as the user scrolling away does. Lists in their parent's
-    /// viewport and inverted lists are left to the platform.
+    /// Handles a scroll key for `id`. Native desktops request vertical
+    /// Home and End before moving; the core can expose the destination with
+    /// its rows. For keys the platform already moved, a list follows End
+    /// while its estimates settle, or releases the earlier key target.
     pub fn key_scrolled(&mut self, id: NodeId, key_move: crate::scroll::KeyMove) {
         let Ok(key) = self.key(id) else { return };
-        let queued = self.commands.iter().filter(|(to, _)| *to == id).count() as u32;
-        let Some(list) = self.nodes[key as usize].list.as_mut() else {
-            return;
-        };
-        if !list.follows_end_key() {
+        let env = &self.components.environment;
+        if env.os.is_desktop() && env.platform.is_none() {
+            if self.key_edge(key, key_move) {
+                return;
+            }
+            self.cancel_key_edge(key);
+            if key_move != crate::scroll::KeyMove::End {
+                self.cancel_list_keys(key);
+                return;
+            }
+        }
+        if !self.nodes[key as usize]
+            .list
+            .as_ref()
+            .is_some_and(|l| l.follows_end_key())
+        {
             return;
         }
         if key_move == crate::scroll::KeyMove::End {
-            // A repeat: the last scroll queued or followed is the end.
-            let repeat = match list.key_ends.last() {
-                Some(&n) => n + 1 == queued,
-                None => queued == 0 && list.follows_end(),
-            };
-            if !repeat {
-                list.key_ends.push(queued);
-                self.commands
-                    .push((id, Command::ScrollToEnd { animated: true }));
-            }
+            self.queue_list_key(key, Command::ScrollToEnd { animated: true });
             return;
         }
+        self.cancel_list_keys(key);
+    }
+
+    fn queue_list_key(&mut self, key: Key, command: Command) {
+        let node = &mut self.nodes[key as usize];
+        let id = node.id;
+        let list = node.list.as_mut().expect("list");
+        let mut commands = self.commands.iter().filter(|(to, _)| *to == id);
+        let queued = commands.clone().count() as u32;
+        // A held key continues to follow its target, including across queues.
+        let repeat = match list.key_scrolls.last() {
+            Some(&n) => n + 1 == queued && commands.next_back().is_some_and(|(_, c)| *c == command),
+            None => {
+                queued == 0 && matches!(command, Command::ScrollToEnd { .. }) && list.follows_end()
+            }
+        };
+        if !repeat {
+            list.key_scrolls.push(queued);
+            self.commands.push((id, command));
+        }
+    }
+
+    fn cancel_list_keys(&mut self, key: Key) {
+        let node = &mut self.nodes[key as usize];
+        let id = node.id;
+        let Some(list) = node.list.as_mut() else {
+            return;
+        };
         list.unpin();
-        let ends = std::mem::take(&mut list.key_ends);
+        let ends = std::mem::take(&mut list.key_scrolls);
         // The latest first, so the places of the earlier ones hold.
         for &n in ends.iter().rev() {
             let at = self
@@ -4156,7 +4181,21 @@ impl<M: TextEngine> Core<M> {
                 Ok(())
             }
             Op::Command { id, command } => {
-                self.key(id)?;
+                let key = self.key(id)?;
+                if matches!(
+                    command,
+                    Command::ScrollTo { .. }
+                        | Command::ScrollToEnd { .. }
+                        | Command::ScrollToIndex { .. }
+                        | Command::ZoomTo { .. }
+                ) {
+                    let view = self.nodes[key as usize]
+                        .list
+                        .as_ref()
+                        .and_then(|l| l.outer)
+                        .map_or(key, |outer| outer.view);
+                    self.cancel_key_edge(view);
+                }
                 self.commands.push((id, command));
                 Ok(())
             }
@@ -5317,7 +5356,15 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .is_some_and(|s| s.horizontal);
                 let to = if horizontal { x.0 } else { y.0 };
-                self.edge_released(key);
+                // An edge asked after this app command goes out at the end
+                // of this commit. An app command after the key cancelled it.
+                if !self.nodes[key as usize]
+                    .scroll
+                    .as_ref()
+                    .is_some_and(|s| s.key_target().is_some() && s.asked.is_some())
+                {
+                    self.edge_released(key);
+                }
                 self.scroll_issued(
                     key,
                     PendingScroll::To {
@@ -15275,7 +15322,7 @@ impl<M: TextEngine> Core<M> {
 
         // The End key's commands, if any, are resolved below with the
         // rest (`Core::key_scrolled`).
-        list.key_ends.clear();
+        list.key_scrolls.clear();
         // Scroll commands for the list, now that sizes are known: the
         // window follows a jump in this same commit. In its parent's
         // viewport, the view around it scrolls instead.

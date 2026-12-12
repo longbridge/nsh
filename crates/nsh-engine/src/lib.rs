@@ -2110,10 +2110,9 @@ impl EngineControl {
         let _ = self.tx.send(Message::Scroll(id, offset, applied));
     }
 
-    /// Reports that a scroll key moved scroll view `id` by `key_move`. Sent
-    /// after the platform started its own key scroll, for every key move
-    /// and not End alone: the core takes a list on to its real end from
-    /// End and lets go of it on the others (`Core::key_scrolled`).
+    /// A scroll key for `id`. Native desktops delegate vertical Home and
+    /// End before moving, so the destination mounts with the offset. Other
+    /// keys report the host's move (`Core::key_scrolled`).
     pub fn key_scrolled(&self, id: NodeId, key_move: nsh_core::scroll::KeyMove) {
         let _ = self.tx.send(Message::KeyScrolled(id, key_move));
     }

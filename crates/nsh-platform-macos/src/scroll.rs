@@ -3672,7 +3672,18 @@ pub(crate) fn key_scroll(
         ),
     );
     interrupt(surface, &view);
-    animate_to(surface, &view, to, KEY_ANIMATION, false, true);
+    let doc_edge = !axis
+        && matches!(m, KeyMove::Start | KeyMove::End)
+        && view
+            .state()
+            .scroll
+            .as_ref()
+            .is_some_and(|s| !s.behavior.zooms());
+    if doc_edge {
+        report(surface, &view);
+    } else {
+        animate_to(surface, &view, to, KEY_ANIMATION, false, true);
+    }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it.
     let id = view.state().id;
