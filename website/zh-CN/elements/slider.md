@@ -149,6 +149,20 @@ const price = signal<[number, number]>([200, 800]);
 | `onChange` | `.on_change(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | 用户要一个新值：按压轨道、拖动的一步、按键、屏幕阅读器的增加或减少。 |
 | `onChangeEnd` | `.on_change_end(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | 修改结束：指针抬起，一次按键或屏幕阅读器的步进完成。每次修改一次。 |
 
+## Ref 方法
+
+可以通过 `nsh/base` 的 `SliderRef` 把键盘焦点移到滑块上。例如，音量浮层打开时调用 `volume.focus()`，
+用户就能直接用方向键调整音量。聚焦本身不会改变数值。控件禁用时，焦点留在原处。
+
+| TypeScript | Rust（`SliderApi`） | 聚焦目标 |
+|---|---|---|
+| `focus()` | `focus(None)` | 单值滑块，或按 Tab 进入范围控件时的第一个滑块（起点）。 |
+| `focus("start")` | `focus(Some(SliderThumb::Start))` | 范围的下限。 |
+| `focus("end")` | `focus(Some(SliderThumb::End))` | 范围的上限。 |
+
+对于单值控件，三种调用都会聚焦同一个滑块。如需访问宿主视图，TypeScript 使用 `ref.node`，Rust 使用
+`ComponentRef::node()`。
+
 ## 部件
 
 | 部件 | 位于 | 样式 |
