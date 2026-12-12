@@ -303,9 +303,9 @@ pub trait ScrollHost {
     fn report_zoom(&self, scale: f32) {
         let _ = scale;
     }
-    /// Tells the engine that a scroll key moved the view by `key_move`
-    /// (`EngineControl::key_scrolled`), once [`key_scroll`] started its
-    /// animation: a list follows its real end from End on.
+    /// Reports a scroll key to the engine. [`key_scroll`] reports the
+    /// native move; [`desktop_key_scroll`] first delegates a document edge
+    /// so the engine can mount the offset and its rows together.
     fn key_scrolled(&self, key_move: KeyMove) {
         let _ = key_move;
     }
@@ -2409,7 +2409,7 @@ const KEY_PAGE: f32 = 0.875;
 const KEY_ANIMATION: f64 = 200.0;
 /// How many viewports away Home and End jump rather than animate
 /// ([`key_scroll`]).
-const KEY_JUMP_PAGES: f32 = 3.0;
+pub(crate) const KEY_JUMP_PAGES: f32 = 3.0;
 
 /// Where a scroll key moves along an axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2482,6 +2482,22 @@ fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
         KeyMove::End => max,
     }
     .clamp(min, max)
+}
+
+/// Scrolls by a key on an NSH desktop surface. Vertical document edges go
+/// through the engine so it can mount the destination before exposing it.
+pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
+    if matches!(m, KeyMove::Start | KeyMove::End)
+        && host
+            .scroll(|s, _| !s.horizontal && !s.behavior.zooms())
+            .unwrap_or(false)
+    {
+        interrupt(host);
+        report(host);
+        host.key_scrolled(m);
+    } else {
+        key_scroll(host, m, flip);
+    }
 }
 
 /// Scrolls the view by the key move `m`, animated; a repeat continues
@@ -3597,6 +3613,21 @@ mod tests {
         key_scroll(&host, KeyMove::Points(KEY_LINE), true);
         assert_eq!(host.state.borrow().goal(), 1000.0 - KEY_LINE.0);
         assert_eq!(*host.key_moves.borrow(), [KeyMove::Points(KEY_LINE)]);
+    }
+
+    #[test]
+    fn desktop_document_keys_wait_for_the_batch_that_moves_the_view() {
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        desktop_key_scroll(&host, KeyMove::End, false);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End]);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+
+        desktop_key_scroll(&host, KeyMove::Pages(1.0), false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
     }
 
     #[test]

@@ -696,7 +696,7 @@ fn key_pressed(
     let Some(view) = target else {
         return false;
     };
-    shared::key_scroll(&Host::new(surface, &view), m, false);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, false);
     true
 }
 
