@@ -45,6 +45,8 @@ use crate::{
 /// current commit, sent at its end.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct Asked {
+    /// This offset was requested by a keyboard document edge.
+    pub(super) key: bool,
     /// A scroll to this offset (main axis), animated or not.
     to: Option<(f32, bool)>,
     /// Then by this much.
@@ -481,6 +483,7 @@ impl<M: TextEngine> Core<M> {
                     start: Points(r.start),
                     end: Points(r.end),
                     offset: r.offset,
+                    pinned: r.pinned,
                 })
                 .collect();
             self.nodes[view as usize]
@@ -593,6 +596,10 @@ impl<M: TextEngine> Core<M> {
             // A root view: nothing scrolls.
             return;
         };
+        if scroll.key_target().is_some() && to.is_none() {
+            // Refining the edge already accounts for row-height changes.
+            return;
+        }
         let asked = match &mut scroll.asked {
             Some(asked) => asked,
             None => {
@@ -602,6 +609,7 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(to) = to {
             *asked = Asked {
+                key: false,
                 to: Some(to),
                 by: 0.0,
             };

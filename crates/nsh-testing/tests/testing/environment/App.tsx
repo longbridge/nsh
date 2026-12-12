@@ -1,6 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { reduceMotion } from "nsh";
+import { fontScale, reduceMotion } from "nsh";
 import { colorScheme, lifecycle, locale, localeSettings, network, platform, reservedRegions, wakeCount, windowSize } from "nsh";
 
 // Whether `Intl`'s local time is in the zone it names, read again when the
@@ -46,6 +46,7 @@ function App() {
       <Text>{`Scheme: ${colorScheme()}`}</Text>
       <Text>{`Locale: ${locale()}`}</Text>
       <Text>{`Motion: ${reduceMotion() ? "reduced" : "full"}`}</Text>
+      <Text>{`Font scale: ${fontScale()}`}</Text>
       <Text>{`OS: ${platform.os}`}</Text>
       <Text>{`Size: ${windowSize().width}x${windowSize().height}`}</Text>
       <Text>{`Reserved: ${reservedRegions().map((r) => `${r.kind} ${r.bounds.origin.x},${r.bounds.origin.y} ${r.bounds.size.width}x${r.bounds.size.height}`).join("; ") || "none"}`}</Text>

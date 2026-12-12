@@ -101,6 +101,7 @@ struct EnvSignals {
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
     dark: Memo<bool>,
+    accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
@@ -149,6 +150,7 @@ impl EnvSignals {
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
                 dark: part!(dark),
+                accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
@@ -405,6 +407,15 @@ pub fn dark() -> bool {
 pub fn color(color: impl Into<AdaptiveColor>) -> Hsla {
     let color = color.into();
     if dark() { color.dark } else { color.light }
+}
+
+/// The accent color the user chose in the system's settings, in a shade
+/// for each appearance (reactive; TS: `accentColor()`, the shade of the
+/// appearance shown). `None` where the system has none (iOS, the terminal)
+/// or does not say (a browser without the `AccentColor` system color), so
+/// an app falls back to its own: `accent_color().unwrap_or(theme().ring)`.
+pub fn accent_color() -> Option<AdaptiveColor> {
+    env(|e| e.accent_color)
 }
 
 /// The user's text size relative to the default (TS: `fontScale()`).
@@ -1469,6 +1480,16 @@ pub fn set_color_scheme(appearance: Appearance) {
     act(Action::Appearance(appearance));
 }
 
+/// Shows the app's text at `scale` times its size whatever the user's text
+/// size (TS: `setFontScale`): [`font_scale`] reads it and every text that
+/// allows font scaling is laid out again, as when the user changes the
+/// setting, until `None` follows the user's again. It holds over an
+/// embedding app's text size too. A scale that is not finite and positive
+/// counts as `None`.
+pub fn set_font_scale(scale: Option<f32>) {
+    act(Action::FontScale(scale));
+}
+
 /// Draws the bar of every scroll view and list whose `scrollbar` is `true`
 /// with the built-in bar `source` makes of `theme` (the UI set's, which
 /// `source` gets back: [`BuiltInScrollbar::app_theme`](super::BuiltInScrollbar::app_theme)),
@@ -2044,8 +2065,9 @@ impl super::ElementRef {
     ///
     /// It listens while the current owner lives, to whatever element
     /// carries the ref, and runs at the end of the commit round the focus
-    /// moved in (what it changes goes out in the same batch). The focus is
-    /// what the platform reports: an input's, or a view's that Tab or
+    /// moved in (what it changes goes out in the same batch). For one
+    /// focus move, watches for the elements it left run before the ones
+    /// it enters. The focus is what the platform reports: an input's, or a view's that Tab or
     /// `focus()` reached where the keyboard moves between views (macOS,
     /// the web).
     pub fn on_focus_in(&self, listener: impl Fn() + 'static) {
@@ -2321,7 +2343,10 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
 }
 
 /// What the user last gave the surface input with (TS: `inputModality()`):
-/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone
+/// nor a shortcut (held with Command, Control or Alt, as a browser's
+/// `:focus-visible` ignores them: Cmd+C after selecting with the mouse
+/// leaves `Pointer`),
 /// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
 /// down, `None` before either. It is the input `focus-visible:` follows.
 /// Reading it in a binding subscribes it, and it changes only when the

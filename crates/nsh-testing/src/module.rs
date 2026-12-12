@@ -68,6 +68,10 @@ pub(crate) fn runner_registry() -> Registry {
 /// How long a test or a hook may take unless it says (Jest's `timeout`).
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The longest a wait step may last: ten years. A longer one is no wait a
+/// test means, and the platforms differ in how far off a clock can be set.
+const LONGEST_WAIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
 /// A `describe` block, or the file: its tests and blocks in order, and the
 /// hooks that run around them.
 #[derive(Default)]
@@ -261,6 +265,13 @@ impl Testing {
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(scale) = options.font_scale
+            && !(scale.is_finite() && scale > 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): fontScale must be a positive number, got {scale}"
+            )));
+        }
         let (network, mut server) = network_setup(options.network);
         let host_handlers = options
             .host
@@ -282,6 +293,7 @@ impl Testing {
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
+            font_scale: options.font_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -432,6 +444,10 @@ pub struct OpenOptions {
     pub locale_settings: Option<LocaleSettingsOptions>,
     /// The user asked for less motion (false).
     pub reduced_motion: Option<bool>,
+    /// The user's text size relative to the default (`fontScale()`, 1):
+    /// on a desktop the system's text size setting no longer changes the
+    /// test's layout or screenshots.
+    pub font_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -1421,7 +1437,8 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`. The values are those the app set last: while an animation
+/// `#rrggbbaa`; corner radii, borders and shadows are listed only when the view
+/// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1434,14 +1451,109 @@ pub struct ViewStyle {
     pub opacity: f64,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f64,
+    /// The radius of each corner in points: top left, top right, bottom
+    /// right, bottom left. Absent when every corner is square.
+    #[prop(skip_none)]
+    pub corner_radii: Option<Vec<f64>>,
+    /// The width of each border in points: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_widths: Option<Vec<f64>>,
+    /// The color of each border, `#rrggbbaa`: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_colors: Option<Vec<String>>,
+    /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
+    #[prop(skip_none)]
+    pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
+/// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
+/// `box_shadow` is absent here because the snapshot carries no shadow layers.
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
+        Self::from(crate::style_protocol::snapshot(style))
+    }
+}
+
+impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
+    fn from(style: nsh_dev::protocol::ViewStyle) -> Self {
+        let borders = points(style.border_widths);
         ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
+            corner_radii: points(style.corner_radii),
+            border_colors: borders
+                .as_ref()
+                .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
+            border_widths: borders,
+            box_shadow: (!style.box_shadow.is_empty()).then(|| {
+                style
+                    .box_shadow
+                    .into_iter()
+                    .map(|layer| ResolvedBoxShadow {
+                        x: f64::from(layer.x),
+                        y: f64::from(layer.y),
+                        blur: f64::from(layer.blur),
+                        spread: f64::from(layer.spread),
+                        color: format!("#{:08x}", layer.color),
+                        inset: layer.inset,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// One resolved shadow layer as `app.viewStyle` reports it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ResolvedBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f64,
+    /// Vertical offset in points.
+    pub y: f64,
+    /// Blur radius in points.
+    pub blur: f64,
+    /// Spread in points.
+    pub spread: f64,
+    /// Resolved color as `#rrggbbaa`.
+    pub color: String,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
+}
+
+/// `values` in points, `None` when all are zero.
+fn points(values: [f32; 4]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .any(|&value| value > 0.0)
+        .then(|| values.into_iter().map(f64::from).collect())
+}
+
+/// A registered native component a view hosts (`app.nativeProps`): its
+/// name and the props the app set last.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: String,
+    /// Its props, by name, as JSON.
+    pub props: JsonValue,
+}
+
+impl From<crate::screen::NativeComponent> for NativeComponent {
+    fn from(native: crate::screen::NativeComponent) -> Self {
+        NativeComponent {
+            name: native.name.to_string(),
+            props: JsonValue::Object(
+                native
+                    .props
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
         }
     }
 }
@@ -1556,11 +1668,21 @@ pub enum WaitState {
 }
 
 impl WaitOptions {
-    fn timeout(&self) -> Duration {
-        self.timeout.map_or(crate::headless::WAIT, |ms| {
-            Duration::from_secs_f64(ms.max(0.0) / 1000.0)
-        })
+    fn timeout(&self) -> Result<Duration, JsError> {
+        self.timeout.map_or(Ok(crate::headless::WAIT), wait_time)
     }
+}
+
+/// How long a wait lasts when a test gives `ms` milliseconds: a negative
+/// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
+/// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
+fn wait_time(ms: f64) -> Result<Duration, JsError> {
+    Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
+        .ok()
+        .filter(|time| !ms.is_nan() && *time <= LONGEST_WAIT)
+        .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
 impl From<&nsh_core::AlertDialogRequest> for Dialog {
@@ -1790,6 +1912,7 @@ pub(crate) struct Launch {
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
+    pub(crate) font_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.
@@ -2527,7 +2650,7 @@ impl App {
     /// manual clock, moves it by `ms` (`clock.runFor`); on a paused one
     /// (`clock.pause()`) it waits in real time only.
     pub async fn wait(this: Instance<Self>, ms: f64) -> Result<(), JsError> {
-        let time = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        let time = wait_time(ms)?;
         step(&this, move |app| app.wait(time)).await
     }
 
@@ -2544,7 +2667,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
-        let timeout = options.timeout();
+        let timeout = options.timeout()?;
         match options.state.unwrap_or_default() {
             WaitState::Shown => {
                 step(&this, move |app| app.wait_for_within(&selector, timeout)).await
@@ -2566,7 +2689,7 @@ impl App {
         condition: Callback<(), bool>,
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
-        let timeout = options.unwrap_or_default().timeout();
+        let timeout = options.unwrap_or_default().timeout()?;
         let deadline = std::time::Instant::now() + timeout;
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());
@@ -2675,10 +2798,23 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it); `null` when none matches. The values are
+    /// every view's around it), borders, corner radii and resolved
+    /// `boxShadow` layers; `null` when none matches. The values are
     /// those the app set last, an animation's end value while it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
+    }
+
+    /// The registered native component the view `selector` names hosts
+    /// (`native()`): its `name` and the `props` the app set last, which a
+    /// headless run keeps in place of the platform's view; `null` when
+    /// none matches. Rejects when the view hosts no native component.
+    /// Headless runs only.
+    pub fn native_props(&self, selector: String) -> Result<Option<NativeComponent>, JsError> {
+        self.with(|app| {
+            app.native_component(&selector)
+                .map(|n| n.map(NativeComponent::from))
+        })
     }
 
     /// Where layout placed the view `selector` names, in the root's
@@ -2782,6 +2918,21 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The registered native component the view `selector` names emits
+    /// its event `name` with `data`, as its platform view does
+    /// (`onNativeEvent`), and resolves once the app is quiet. Rejects when
+    /// the view hosts no native component or nothing listens to it.
+    /// Headless runs only.
+    pub async fn native_event(
+        this: Instance<Self>,
+        selector: String,
+        name: String,
+        data: Option<JsonValue>,
+    ) -> Result<(), JsError> {
+        let data = data.unwrap_or(JsonValue::Null);
+        step(&this, move |app| app.native_event(&selector, &name, data)).await
     }
 
     /// The work the app's core did since the app opened, every step

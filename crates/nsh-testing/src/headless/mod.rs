@@ -101,6 +101,11 @@ const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long a step on a manual clock waits in real time for an engine still
+/// running what the step sent it (on a loaded host that can take more than
+/// [`SETTLE`]). Nothing on that clock moves meanwhile, so the wait does not
+/// end at [`SETTLE`]; an engine busy this long fails the step.
+const BUSY: Duration = Duration::from_secs(30);
 /// How long [`Headless::idle`] may take at most.
 const MAX_IDLE: Duration = Duration::from_secs(10);
 /// How far a scroll moves per display frame, in points.
@@ -446,6 +451,12 @@ pub struct Headless {
     /// took up did not finish, so it may still move the clock under a later
     /// step. Every step fails from then on (`check`).
     clock_lost: Option<String>,
+    /// The last flush got no answer by its deadline: the engine was still
+    /// running what it was sent ([`Headless::flush_until_due`]).
+    flush_timed_out: bool,
+    /// The last wait on a manual clock ended while the engine was still
+    /// running what the step sent it, [`BUSY`] on: the step fails.
+    busy_cut: bool,
     /// Why the step's clock move did not happen: the engine took it up
     /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
     /// withdrawn and the clock stayed. The step fails with it (`check`).
@@ -726,6 +737,8 @@ impl Headless {
             reported: 0,
             exited: false,
             clock_lost: None,
+            flush_timed_out: false,
+            busy_cut: false,
             clock_stalled: None,
             stopped,
             stop_reported: false,
@@ -913,6 +926,7 @@ impl Headless {
     /// ([`EngineControl::flush_until_due`]), or not done by `deadline`.
     fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>, bool) {
         let (tx, rx) = crossbeam_channel::bounded(1);
+        self.flush_timed_out = false;
         self.engine
             .control()
             .flush_until_due(move |idle, due, reading| {
@@ -923,13 +937,46 @@ impl Headless {
             // Still running what it was sent: work of its own, which a
             // manual clock's wait doesn't take for quiet (its limit ends
             // the wait).
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None, true),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.flush_timed_out = true;
+                (false, None, true)
+            }
             // A gone engine sends nothing more.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.await_stop();
                 (true, None, false)
             }
         }
+    }
+
+    /// Whether the engine is reading a bundled file (or has not answered
+    /// its flush by `deadline`): work of its own that ends in real time.
+    fn reading(&mut self, deadline: Instant) -> bool {
+        let (_, _, reading) = self.flush_until_due(deadline);
+        self.drain();
+        reading
+    }
+
+    /// Applies a batch or keeps an error that comes by `deadline`, running
+    /// no frame meanwhile: the manual clock stays where it is. False if an
+    /// error came, which ends the step.
+    fn wait_unframed(&mut self, deadline: Instant) -> bool {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        crossbeam_channel::select_biased! {
+            recv(self.errors) -> error => {
+                if let Ok(error) = error {
+                    self.seen.push(error);
+                    return false;
+                }
+            }
+            recv(self.batches) -> batch => {
+                if let Ok(batch) = batch {
+                    self.apply(&batch);
+                }
+            }
+            default(timeout) => {}
+        }
+        true
     }
 
     /// The engine dropped a reply it owed: its thread is ending. Its
@@ -983,7 +1030,7 @@ impl Headless {
                 return false;
             }
         }
-        self.animator.tick();
+        self.animator.tick(&mut self.screen);
         self.report_finished();
         true
     }
@@ -1066,6 +1113,41 @@ impl Headless {
     pub fn send_host_event(&mut self, name: &str, data: nsh_core::JsonValue) -> Result<(), String> {
         self.step(format!("host.send({name})"));
         self.host.send(name, data)?;
+        self.done()
+    }
+
+    /// The step `nativeEvent(<selector>, <name>)`: the registered native
+    /// component the view `selector` names emits its event `name` with
+    /// `data`, as its platform view does (`onNativeEvent`); then waits
+    /// until the app is quiet. The screen does not see the component's
+    /// declared `events`, so `name` is sent as given; a name the component
+    /// did not declare finds no `on<Name>` handler and is ignored, as on a
+    /// real platform.
+    pub fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        self.step(format!("nativeEvent({selector}, {name})"));
+        let id = self.screen.native_view(selector)?.ok_or_else(|| {
+            format!(
+                "{}; {}",
+                failure::not_found("view", selector),
+                self.on_screen()
+            )
+        })?;
+        if !self.screen.hears(id, EventKind::NativeEvent) {
+            return Err(format!("no `onNativeEvent` of `{selector}` listens"));
+        }
+        self.send(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: name.into(),
+                data,
+            },
+        );
         self.done()
     }
 
@@ -1454,6 +1536,7 @@ impl Headless {
         for item in &batch.items {
             self.animator.apply(item);
         }
+        self.animator.show(&mut self.screen);
         for item in &batch.items {
             match item {
                 MountItem::Command {
@@ -1545,7 +1628,7 @@ impl Headless {
             if let Some(scroll) = self.screen.scroll(id) {
                 let (x, y) = (scroll.x, scroll.y);
                 control.scroll(id, point(x, y), scroll.applied);
-                self.animator.scrolled(id, point(x, y));
+                self.animator.scrolled(id, point(x, y), &mut self.screen);
             }
         }
         for modal in self.screen.take_presented() {
@@ -1745,7 +1828,7 @@ impl Headless {
             self.apply(&batch);
             applied = true;
         }
-        self.animator.tick();
+        self.animator.tick(&mut self.screen);
         self.report_finished();
         applied
     }
@@ -1804,7 +1887,7 @@ impl Headless {
             if framed {
                 return Pumped::Timeout;
             }
-            self.animator.tick();
+            self.animator.tick(&mut self.screen);
             self.report_finished();
             if Instant::now() >= deadline {
                 return Pumped::Timeout;
@@ -1866,16 +1949,35 @@ impl Headless {
     /// work keeps coming, it waits for the batches to stop for [`QUIET`],
     /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
+        let start = Instant::now();
+        let end = start + limit;
+        // While the engine is still running what it was sent, the clock
+        // does not move and nothing else can end the wait: real time is
+        // not a deterministic limit then, so the wait goes on, `BUSY` at
+        // most (#5692).
+        let busy_end = start + BUSY.max(limit);
         let clock_end = self.clock.now() + limit;
+        let mut busy = false;
+        self.busy_cut = false;
         loop {
             if self.exited || !self.errors.is_empty() || self.clock_failed() {
                 return true;
             }
-            if self.clock.now() >= clock_end || Instant::now() >= end {
+            let now = Instant::now();
+            if self.clock.now() >= clock_end || now >= if busy { busy_end } else { end } {
+                self.busy_cut = busy;
                 return false;
             }
             if self.wants_frames() {
+                // A bundled file being read ends in real time: the frames
+                // wait for it, so it lands at the clock moment the step
+                // began however fast the host runs them (#5727).
+                if self.reading(end) {
+                    if !self.wait_unframed((Instant::now() + FRAME).min(end)) {
+                        return true;
+                    }
+                    continue;
+                }
                 self.frame(FRAME);
                 self.drain();
                 continue;
@@ -1883,7 +1985,8 @@ impl Headless {
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
-            let (idle, _, own_work) = self.flush_until_due(end);
+            let (idle, _, own_work) = self.flush_until_due(busy_end);
+            busy = self.flush_timed_out;
             self.drain();
             // An animation that ended in the drain was reported after the
             // engine said it was idle: the next flush runs what its end
@@ -2076,7 +2179,13 @@ impl Headless {
     /// Settles after a step, answers the dialogs it showed (unless the
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
-        self.settle();
+        if !self.settle() && self.busy_cut {
+            return Err(format!(
+                "the engine was still running what this step sent it after {} s of real \
+                 time: the step did not finish",
+                BUSY.as_secs()
+            ));
+        }
         if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
             // `settle()` stops as soon as an error arrives; do a single flush of
             // events already queued by this step (such as a drag's release) so
@@ -2550,7 +2659,8 @@ impl Headless {
                 [named] => named,
                 _ => id,
             };
-            let Some(bounds) = self.screen.bounds_in_root(named) else {
+            // The offset is in the view, where it is drawn.
+            let Some(point) = self.screen.point_in_root(named, offset) else {
                 return Err(format!(
                     "`{selector}` has no bounds to place a press at {}, {}; {}",
                     offset.x.0,
@@ -2558,7 +2668,6 @@ impl Headless {
                     self.on_screen()
                 ));
             };
-            let point = bounds.origin + offset;
             page = Some(point);
             // A real finger lands where the view is drawn, so what covers
             // that point takes the press, as it does at the middle.
@@ -2582,11 +2691,16 @@ impl Headless {
             // still reaches as before. A view that takes no pointer (in a
             // `pointerEvents: none` subtree, as a data table's cells under
             // its hit layer) is pressed where it is, by the view a pointer
-            // there reaches.
+            // there reaches. All of it is where the views are drawn, their
+            // transforms (animated ones at their value now) applied.
             let point = self
                 .screen
                 .press_point(&parsed, id)
-                .map_or(target.center(), |p| target.origin + p);
+                .unwrap_or(target.size.center());
+            let point = self
+                .screen
+                .point_in_root(id, point)
+                .unwrap_or(target.origin + point);
             let visible = self.screen.visible_bounds_in_root(id);
             let point = match visible {
                 Some(visible) if visible.contains(&point) => point,
@@ -2610,11 +2724,7 @@ impl Headless {
             .or_else(|| {
                 self.screen
                     .canvas_node(&parsed)
-                    .and_then(|(canvas, center)| {
-                        self.screen
-                            .bounds_in_root(canvas)
-                            .map(|b| b.origin + center)
-                    })
+                    .and_then(|(canvas, center)| self.screen.point_in_root(canvas, center))
             })
             .or(landed);
         self.activate_window_of(id);
@@ -2633,7 +2743,7 @@ impl Headless {
             self.move_focus(Some(id));
         }
         let inside = routed.or_else(|| match page {
-            Some(page) => self.screen.bounds_in_root(id).map(|b| page - b.origin),
+            Some(page) => self.screen.local_point(id, page),
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
@@ -2729,12 +2839,15 @@ impl Headless {
                 Points(bounds.size.height.0 / 2.0),
             )
         });
+        // On the page where the view draws that point, its transforms and
+        // those around it applied.
+        let page_position = self
+            .screen
+            .point_in_root(view, position)
+            .unwrap_or(bounds.origin + position);
         EventPayload::Press(PressEvent {
             position,
-            page_position: point(
-                Points(bounds.origin.x.0 + position.x.0),
-                Points(bounds.origin.y.0 + position.y.0),
-            ),
+            page_position,
             modifiers: self.held,
             clicks,
         })
@@ -3047,7 +3160,7 @@ impl Headless {
         at: Option<Point<Points>>,
         down: nsh_core::time::Instant,
     ) {
-        let location = at.and_then(|p| self.screen.bounds_in_root(target).map(|b| p - b.origin));
+        let location = at.and_then(|p| self.screen.local_point(target, p));
         let since = self.clock.now().saturating_duration_since(down);
         let touch = nsh_core::TouchEvent {
             phase,
@@ -3290,11 +3403,11 @@ impl Headless {
             }
             let (x, y, applied) = (scroll.x, scroll.y, scroll.applied);
             self.engine.control().scroll(id, point(x, y), applied);
-            self.animator.scrolled(id, point(x, y));
+            self.animator.scrolled(id, point(x, y), &mut self.screen);
             self.display_frame();
         }
         self.send(id, EventKind::ScrollDragEnd, offset(&self.screen));
-        self.animator.scroll_ended(id);
+        self.animator.scroll_ended(id, &mut self.screen);
         self.send(id, EventKind::ScrollEnd, offset(&self.screen));
         self.done()
     }
@@ -3334,11 +3447,7 @@ impl Headless {
         // The pointer's place: the view's center, and the view a pointer
         // there reaches (not the view the selector names: a child over it,
         // or a dialog over the window, takes what comes).
-        let Some(page) = self
-            .screen
-            .bounds_in_root(named)
-            .map(|bounds| bounds.center())
-        else {
+        let Some(page) = self.screen.drawn_center(named) else {
             return Err(format!(
                 "`{selector}` has no place on screen to turn the wheel at; {}",
                 self.on_screen()
@@ -3355,10 +3464,7 @@ impl Headless {
             Os::MacOs | Os::Windows | Os::Linux | Os::Web
         ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
         {
-            let local = self
-                .screen
-                .bounds_in_root(listener)
-                .map_or(Point::default(), |b| page - b.origin);
+            let local = self.screen.local_point(listener, page).unwrap_or_default();
             let wheel = nsh_core::WheelEvent::new(
                 local,
                 page,
@@ -3405,7 +3511,8 @@ impl Headless {
             }
             let (x, y, applied) = (state.x, state.y, state.applied);
             self.engine.control().scroll(scroll, point(x, y), applied);
-            self.animator.scrolled(scroll, point(x, y));
+            self.animator
+                .scrolled(scroll, point(x, y), &mut self.screen);
         }
         self.display_frame();
         self.done()
@@ -4299,6 +4406,36 @@ mod tests {
         app.wait_for("text:logo failed: true").unwrap();
     }
 
+    /// A press whose handler keeps the engine busy for longer than a
+    /// step's 2 s real-time limit (as on a loaded host), then shows `Done`.
+    #[component]
+    fn Busy() -> impl IntoElement {
+        let done = signal(false);
+        view()
+            .child(text(move || format!("Done: {}", done.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(2500) {
+                            std::hint::spin_loop();
+                        }
+                        done.set(true);
+                    })
+                    .child(text("Work")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_waits_for_the_engine_busy_past_the_real_time_limit() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Busy>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Work").unwrap();
+        assert!(app.shows("Done: true"), "{:?}", app.screen().texts());
+    }
+
     /// A press that, 10 ms later, reads the bundled `asset:/data.txt` and
     /// shows it (the timer lets the press's step end before the read
     /// starts), and one that fetches `https://api.test/x`.
@@ -4317,6 +4454,22 @@ mod tests {
                         });
                     })
                     .child(text("Read")),
+            )
+            .child(
+                view()
+                    .on_press(move || {
+                        // Wants a frame for a while, as an animation does.
+                        spawn(async {
+                            for _ in 0..120 {
+                                let _ = nsh_core::element::next_frame().await;
+                            }
+                        });
+                        spawn(async move {
+                            let read = nsh_core::element::fetch("asset:/data.txt").await;
+                            file.set(read.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Read moving")),
             )
             .child(
                 view()
@@ -4398,6 +4551,21 @@ mod tests {
     fn on_a_manual_clock_a_step_waits_for_a_bundled_file_being_read() {
         let (mut app, release) = reader_with_held_file(true);
         wait_for_held_read(&mut app, &release);
+    }
+
+    #[test]
+    fn on_a_manual_clock_frames_wait_for_a_bundled_file_being_read() {
+        let (mut app, release) = reader_with_held_file(false);
+        let before = app.clock.now();
+        // The read ends in real time: the frames the app wants wait for it,
+        // so it lands at the clock moment of the step whatever the host's
+        // speed.
+        let _ = app.press("Read moving");
+        assert_eq!(app.clock.now(), before, "frames ran during the read");
+        assert!(app.shows("File: unread"), "{:?}", app.screen().texts());
+        release.send(()).unwrap();
+        assert!(app.idle_on_manual_clock(SETTLE * 2));
+        assert!(app.shows("File: loaded"), "{:?}", app.screen().texts());
     }
 
     #[test]
@@ -4494,6 +4662,12 @@ mod tests {
     /// names as nodes. A press on a cell reaches the pad.
     #[component]
     fn Cells() -> impl IntoElement {
+        cell_pad(0.0)
+    }
+
+    /// [`Cells`] moved `shift` points right by a transform of the box
+    /// around the pad and the canvas.
+    fn cell_pad(shift: f32) -> impl IntoElement {
         let pressed = signal(0_u32);
         let touched = signal((Point::<Points>::default(), Point::<Points>::default()));
         let cell = |x: f32, label: &str, id: &str| {
@@ -4522,6 +4696,7 @@ mod tests {
                 view()
                     .w(px(200.0))
                     .h(px(40.0))
+                    .translate_x(px(shift))
                     .child(
                         view()
                             .test_id("pad")
@@ -4539,6 +4714,29 @@ mod tests {
                             .pointer_events(PointerEvents::None),
                     ),
             )
+    }
+
+    /// [`Cells`] with the box around the canvas moved right by a transform.
+    #[component]
+    fn MovedCells() -> impl IntoElement {
+        cell_pad(300.0)
+    }
+
+    #[test]
+    fn a_press_on_a_canvas_node_lands_where_its_canvas_is_drawn() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<MovedCells>())).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("id:cell-b1").unwrap();
+        app.press("id:cell-b1").unwrap();
+        app.wait_for("text:pressed: 1").unwrap();
+        // The page point is where the node shows; the pad hears it in its
+        // own box.
+        assert!(
+            app.shows("touch x: 450 local x: 150"),
+            "{:?}",
+            app.screen().texts()
+        );
     }
 
     #[test]
@@ -5596,6 +5794,59 @@ mod tests {
                 // closed.
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?} {close}");
             }
+        }
+    }
+
+    /// A button that opens a dialog with a field, which takes the focus as
+    /// the dialog opens; the dialog closes on its close attempt.
+    #[component]
+    fn DialogWithField() -> impl IntoElement {
+        let open = signal(false);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .on_close(move || open.set(false))
+                        .child(input().test_id("field").auto_focus(true))
+                })
+            }))
+    }
+
+    /// One Escape in a dialog's focused field closes the dialog on macOS,
+    /// Linux and the web, as native dialogs do; on Windows it only leaves
+    /// the field, and the next one closes the dialog.
+    #[test]
+    fn escape_in_a_dialogs_field_closes_the_dialog() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<DialogWithField>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.press("id:open").unwrap();
+            app.wait_for("id:field").unwrap();
+            let crate::screen::Pick::One(field) =
+                app.screen().view(&Selector::parse("id:field").unwrap())
+            else {
+                panic!("one field");
+            };
+            assert_eq!(app.screen().focused(), Some(field), "{os:?}");
+            app.press_key("escape").unwrap();
+            if os == Os::Windows {
+                app.wait(Duration::from_millis(100)).unwrap();
+                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
+                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
+                app.press_key("escape").unwrap();
+            }
+            app.wait_for_gone("id:field", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }
     }
 
@@ -7196,6 +7447,79 @@ mod tests {
         app.wait_for("down b false").unwrap();
         app.wait_for("up b false").unwrap();
         app.wait_for("ancestor b false").unwrap();
+    }
+
+    /// Two panels around inputs (#5471): panel A captures Tab, Shift+Tab
+    /// and F6 and logs what it hears; panel B's input notes its focus.
+    #[component]
+    fn InputPanels() -> impl IntoElement {
+        let log = signal(String::from("keys:"));
+        let b_focused = signal(false);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .capture_keys(KeyCapture::keys(
+                        ["tab", "shift+tab", "f6"].map(|k| Keystroke::parse(k, Os::Linux).unwrap()),
+                    ))
+                    .on_key_down(move |e: &KeyEvent| {
+                        log.update(|l| {
+                            l.push_str(&format!(" A:{}:{}", e.key.as_ref(), e.default_prevented))
+                        });
+                    })
+                    .child(input().test_id("a-input").h(px(28.0)))
+                    .child(input().test_id("a-notes").multiline(true).h(px(60.0))),
+            )
+            .child(
+                input()
+                    .test_id("b-input")
+                    .h(px(28.0))
+                    .on_focus(move |_: &()| b_focused.set(true)),
+            )
+            .child(text(move || log.get()))
+            .child(text(move || format!("b focused {}", b_focused.get())))
+    }
+
+    #[test]
+    fn a_single_line_input_lets_tab_and_function_keys_reach_a_capture_rule() {
+        let mut app = start_linux(crate::windowed_root::<InputPanels>());
+        app.first_render().unwrap();
+        app.type_text("id:a-input", "x").unwrap();
+        // Typing stays the field's: the panel hears none of it.
+        app.wait_for("text:keys:").unwrap();
+        // Tab and F6 are not the field's: the panel's rule takes them, so
+        // the focus stays in the panel.
+        app.press_key("tab").unwrap();
+        app.wait_for("text:keys: A:Tab:true").unwrap();
+        app.press_key("f6").unwrap();
+        app.wait_for("text:keys: A:Tab:true A:F6:true").unwrap();
+        app.press_key("shift+tab").unwrap();
+        app.wait_for("text:keys: A:Tab:true A:F6:true A:Tab:true")
+            .unwrap();
+        // Editing keys still edit, unheard.
+        app.type_text("id:a-input", "y").unwrap();
+        app.press_key("left").unwrap();
+        assert_eq!(app.screen().input_text("id:a-input"), Ok(Some("xy")));
+        app.wait_for("b focused false").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"keys: A:Tab:true A:F6:true A:Tab:true"),
+        );
+    }
+
+    #[test]
+    fn a_multiline_input_keeps_tab_but_lets_function_keys_go() {
+        let mut app = start_linux(crate::windowed_root::<InputPanels>());
+        app.first_render().unwrap();
+        app.type_text("id:a-notes", "x").unwrap();
+        app.press_key("f6").unwrap();
+        app.wait_for("text:keys: A:F6:true").unwrap();
+        app.press_key("tab").unwrap();
+        app.type_text("id:a-notes", "y").unwrap();
+        app.press_key("f6").unwrap();
+        // Tab was the field's: only the second F6 joins the log.
+        app.wait_for("text:keys: A:F6:true A:F6:true").unwrap();
     }
 
     /// A portaled pad in a view that hears and captures "a", and a second

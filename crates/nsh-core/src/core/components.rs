@@ -46,8 +46,12 @@ const MAX_TASK_ROUNDS: u32 = 64;
 struct ByName {
     id: std::any::TypeId,
     props: Box<dyn crate::element::builder::AnyProps>,
-    /// Where it was made: its context comes from there.
+    /// The run that made its host: it goes with that run, and reads its
+    /// context until a view places it.
     owner: crate::element::Owner,
+    /// Where its element was built: it reads what this one sees and its
+    /// placement does not.
+    caller: crate::element::Owner,
 }
 
 thread_local! {
@@ -1466,6 +1470,9 @@ pub(super) struct Components {
     /// The language the app asked to show in (`Some(None)`: the user's
     /// again), for the engine ([`Core::take_locale_request`]).
     pub(super) locale_request: Option<Option<crate::platform::Locale>>,
+    /// The text size the app asked for (`Some(None)`: the user's again),
+    /// for the engine ([`Core::apply_environment_requests`]).
+    pub(super) font_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1658,6 +1665,7 @@ impl Default for Components {
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
             locale_request: None,
+            font_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -1884,7 +1892,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let waiting = self.components.by_name.remove(&host).expect("waiting");
-            inner.place(host, waiting.owner);
+            inner.place(host, waiting.owner, waiting.caller);
             inner.set_props(waiting.props.as_any());
             // Its view is made in place of the empty one it showed.
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -1899,23 +1907,27 @@ impl<M: TextEngine> Core<M> {
     /// Makes `host` the host of component element `c`: by its type, or
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
-        let Some(id) = c.by_name else {
-            self.create_instance_of(host, c.name, c.make, c.spec);
+        let Some(type_id) = c.by_name else {
+            self.create_instance_of(host, c.name, c.make, c.spec, c.caller);
             return;
         };
+        let id = type_id();
         if self.is_host(host) {
             return;
         }
         match self.components.registry.make_type(id) {
-            Some((spec, inner)) => self.insert_instance(host, Some(spec), Inner::Component(inner)),
+            Some((spec, inner)) => {
+                self.insert_instance(host, Some(spec), Inner::Component(inner), c.caller)
+            }
             None => {
-                self.insert_instance(host, None, Inner::Missing);
+                self.insert_instance(host, None, Inner::Missing, c.caller);
                 self.components.by_name.insert(
                     host,
                     ByName {
                         id,
                         props: c.props.clone_box(),
                         owner: crate::element::Owner::current(),
+                        caller: c.caller,
                     },
                 );
                 let name = crate::element::component::export_name(c.name);
@@ -2077,6 +2089,25 @@ impl<M: TextEngine> Core<M> {
     /// environment it gives the core and JS.
     pub fn take_locale_request(&mut self) -> Option<Option<crate::platform::Locale>> {
         self.components.locale_request.take()
+    }
+
+    /// Drains both app overrides together. Even a reset to the previous
+    /// value needs a report: JS may have shown another value this turn.
+    #[doc(hidden)]
+    pub fn apply_environment_requests(
+        &mut self,
+        app: &mut crate::platform::HostEnvironment,
+    ) -> bool {
+        let mut requested = false;
+        if let Some(locale) = self.take_locale_request() {
+            app.locale = locale;
+            requested = true;
+        }
+        if let Some(scale) = self.components.font_scale_request.take() {
+            app.font_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+            requested = true;
+        }
+        requested
     }
 
     /// The functions components, tasks and module functions asked to run
@@ -3232,7 +3263,7 @@ impl<M: TextEngine> Core<M> {
                 (None, Inner::Missing)
             }
         };
-        self.insert_instance(host, spec, inner);
+        self.insert_instance(host, spec, inner, crate::element::Owner::detached());
     }
 
     /// View `host` becomes the host of the component `make` creates (a
@@ -3243,6 +3274,7 @@ impl<M: TextEngine> Core<M> {
         name: &'static str,
         make: fn() -> Box<dyn AnyInstance>,
         spec: fn() -> ComponentSpec,
+        caller: crate::element::Owner,
     ) {
         if self.is_host(host) {
             return;
@@ -3253,14 +3285,17 @@ impl<M: TextEngine> Core<M> {
             .entry(name)
             .or_insert_with(|| Arc::new(spec()))
             .clone();
-        self.insert_instance(host, Some(spec), Inner::Component(make()));
+        self.insert_instance(host, Some(spec), Inner::Component(make()), caller);
     }
 
+    /// `caller`: where a Rust element of the component was built (none for
+    /// JS's), whose context it reads after its own.
     fn insert_instance(
         &mut self,
         host: NodeId,
         spec: Option<Arc<ComponentSpec>>,
         mut inner: Inner,
+        caller: crate::element::Owner,
     ) {
         // A style JS set before the component prop.
         let app_style = self
@@ -3269,9 +3304,10 @@ impl<M: TextEngine> Core<M> {
             .map(|k| self.nodes[k as usize].rare().inline_style.clone())
             .filter(|p| !p.is_empty());
         // A component is made where it is: its lifetime is that run's, and
-        // so is its context until a view places it (`adopt`).
+        // so is its context until a view places it (`adopt`). What neither
+        // provides it reads from where its Rust element was built.
         if let Inner::Component(c) = &mut inner {
-            c.place(host, crate::element::Owner::current());
+            c.place(host, crate::element::Owner::current(), caller);
         }
         let instance = Instance::new(inner, spec, Vec::new(), app_style);
         self.components.instances.insert(host, Box::new(instance));
@@ -4539,12 +4575,14 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if nr.drawing != or.drawing
-                && let Some(drawing) = &nr.drawing
+            // The painter's drawing goes to the canvas as it is (no copy); a
+            // new recording of the same drawing is compared once, there.
+            if let Some(drawing) = &nr.drawing
+                && or.drawing.as_ref().is_none_or(|o| !Arc::ptr_eq(o, drawing))
             {
                 let _ = self.apply_op(Op::Draw {
                     id,
-                    drawing: Box::new((**drawing).clone()),
+                    drawing: drawing.clone(),
                 });
             }
             if nr.window != or.window
@@ -7506,7 +7544,18 @@ impl<M: TextEngine> Core<M> {
         };
         // A native text input owns the keys that edit it: an ancestor's
         // capture never intercepts its typing, caret or editing commands.
-        if self.nodes[key as usize].kind == Kind::Input {
+        // Only the keys it does not use go on (a function key, Tab on a
+        // single-line field).
+        if self.nodes[key as usize].kind == Kind::Input
+            && !crate::keyboard::input_passes_key(
+                keystroke,
+                self.nodes[key as usize]
+                    .input
+                    .as_ref()
+                    .is_some_and(|i| i.config.multiline),
+                false,
+            )
+        {
             return false;
         }
         let window = self.key_window(key);
@@ -8306,6 +8355,7 @@ impl<M: TextEngine> Core<M> {
             Action::AddTranslations(map) => self.add_translations(map),
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
+            Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))

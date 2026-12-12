@@ -255,6 +255,11 @@ struct Sink {
     /// The composition's text as the platform last reported it, which
     /// may begin with text the document holds (`composed_beyond`).
     composed: String,
+    /// The text of a composition the app's change ended
+    /// (`end_composition_for_app`), until the sink's next text: a platform
+    /// that commits it as an edit (an input method that commits on reset)
+    /// reports it at that text's end, where it is not typed.
+    dropped: Option<String>,
     /// The sink's edit is being applied on iOS: the keys it makes leave the
     /// sink as the platform holds it, checked once they ran.
     editing: bool,
@@ -289,10 +294,15 @@ struct Sink {
 
 impl Sink {
     /// Whether the text before the place the editor's caret stands for ends
-    /// with `context`, and is empty when that is.
+    /// with `context`, and is empty when that is, or is a shorter end of
+    /// `context` that is not empty: a held Delete that took a character from
+    /// a sink of [`SINK_CONTEXT`] bytes leaves it one short of the context,
+    /// which still reaches further back in the document, and setting it
+    /// again would stop the repeat.
     fn holds(&self, context: &str) -> bool {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
-        before.ends_with(context) && (before.is_empty() || !context.is_empty())
+        (before.ends_with(context) && (before.is_empty() || !context.is_empty()))
+            || (!before.is_empty() && context.ends_with(before))
     }
 
     /// Records a prior sink text that may still be live on the platform until
@@ -723,12 +733,21 @@ impl Rv {
             .into_iter()
             .filter(|spec| spec.copy)
             .collect();
+        // Only whether the selection is empty decides the binding: moving
+        // the caret must not bind again, which sends the whole key table to
+        // the platform on every key typed (#5520).
+        let empty = {
+            let rv = rv.clone();
+            computed(move || {
+                rv.sel_rev.get();
+                untracked(|| rv.session.state().selection().empty())
+            })
+        };
         effect(move || {
             if !rv.focused.get() {
                 return;
             }
-            rv.sel_rev.get();
-            let empty = untracked(|| rv.session.state().selection().empty());
+            let empty = empty.get();
             for spec in &copy_keys {
                 let rv = rv.clone();
                 let event = spec.event.clone();
@@ -810,6 +829,7 @@ impl Rv {
             .borrow_mut()
             .take()
             .is_some_and(|own| own.doc().ptr_eq(state.doc()) && same_selection(&own, &state));
+        let ended = doc_changed && !own && self.end_composition_for_app(&old, &state);
         if selection_changed {
             if doc_changed {
                 // Boxes found for the old content are not reused.
@@ -839,6 +859,11 @@ impl Rv {
                 )));
         }
         self.restart_blink();
+        // Last, as `composition_changed` reports it: an observer can unmount
+        // the editor.
+        if ended {
+            self.cx.emit(RichEditorEvent::CompositionChange(false));
+        }
     }
 
     // The tree of blocks.
@@ -1292,7 +1317,17 @@ impl Rv {
 
     /// The sink's text changed: what was deleted and typed since.
     pub(crate) fn sink_changed(&self, text: &str) {
-        self.sink.borrow_mut().pointer_ends.clear();
+        let dropped = {
+            let mut sink = self.sink.borrow_mut();
+            sink.pointer_ends.clear();
+            sink.dropped.take()
+        };
+        // A composition the app's change ended, committed by the platform
+        // after all: its text is not typed into the new content.
+        let text = match dropped {
+            Some(dropped) => text.strip_suffix(dropped.as_str()).unwrap_or(text),
+            None => text,
+        };
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
         // while it lasts; the document takes only the commit. Any prior sink
         // text that is no longer a prefix of what the platform now reports is
@@ -1722,6 +1757,45 @@ impl Rv {
         }
     }
 
+    /// A state from outside the view changed the document while an input
+    /// method composes in the sink (a composer's Send clearing it,
+    /// `setContent`): when it changed the text the composition goes into
+    /// (the text around the caret in its textblock, [`same_caret_text`]), the
+    /// composition ends there, as ProseMirror's does when a transaction
+    /// redraws the text under it. Its text was never in the document the app
+    /// changed, so it is not typed into the new one: left to the input
+    /// method's own commit, it would land in the next message. The platform
+    /// is told to end the composition (the sink's `commit_composition`) and
+    /// the sink, which still holds the composed text, is emptied; a commit
+    /// the platform reports as an edit after that types nothing
+    /// (`Sink::dropped`). A change elsewhere (a remote edit before the
+    /// line's text or in another block) leaves the composition alone. Whether it ended one; the caller
+    /// reports the end once the state is taken.
+    fn end_composition_for_app(&self, old: &EditorState, state: &EditorState) -> bool {
+        if !self.sink.borrow().composing || same_caret_text(old, state) {
+            return false;
+        }
+        {
+            let mut sink = self.sink.borrow_mut();
+            sink.composing = false;
+            sink.composition = None;
+            let composed = std::mem::take(&mut sink.composed);
+            sink.dropped = (!composed.is_empty()).then_some(composed);
+            // What the platform holds with the composition ended: the text
+            // it last reported, which `empty_sink` replaces and keeps as one
+            // it may still report.
+            if let Some(held) = sink.held.take() {
+                sink.text = held;
+                sink.caret = None;
+            }
+        }
+        self.session.set_composing(false);
+        self.input.commit_composition();
+        self.empty_sink();
+        self.show_composition();
+        true
+    }
+
     /// The text the sink holds for the caret on iOS ([`sink_holds_context`]):
     /// its textblock's before it, the last [`SINK_CONTEXT`] bytes. Empty for
     /// a range, a node selection or a gap cursor, and on other platforms.
@@ -1753,10 +1827,23 @@ impl Rv {
     /// An input method's composition started, changed or ended: its text
     /// shows at the caret, the document waits for the commit (one
     /// transaction, grouped in the history with the composition's).
-    pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
+    pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
+            if composing
+                && !sink.composing
+                && let Some(start) = start
+            {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
+                sink.emptied.retain(|old| utf16_len(old) == start);
+            }
             let changed = sink.composing != composing;
+            if composing {
+                // A new composition: what an ended one composed is no
+                // longer the platform's to report.
+                sink.dropped = None;
+            }
             if composing && sink.composition.is_none() {
                 let id = self.next_composition.get();
                 self.next_composition.set(id + 1);
@@ -2383,15 +2470,31 @@ impl Rv {
     }
 
     /// Selects `selection`, which the pointer made: with the `pointer`
-    /// meta.
+    /// meta. A caret it places where the caret is keeps the stored marks.
     pub(crate) fn set_pointer_selection(&self, selection: Selection, scroll: bool) {
         self.select(selection, scroll, true);
     }
 
     fn select(&self, selection: Selection, scroll: bool, pointer: bool) {
         let state = self.session.state();
+        // A press or tap on the caret leaves its position as it is, and the
+        // marks set for the text typed there (a toolbar's italic) stay:
+        // prosemirror-view dispatches no pointer selection equal to the
+        // current one (`updateSelection`), and a selection set clears them.
+        // The press may still change the caret's affinity (past a line's end
+        // after End), which ProseMirror's positions do not have.
+        let current = state.selection();
+        let kept = (pointer
+            && current.cursor().is_some()
+            && selection.cursor().is_some()
+            && current.head() == selection.head())
+        .then(|| state.stored_marks().map(<[Mark]>::to_vec))
+        .flatten();
         let mut tr = state.tr();
         tr.set_selection(selection);
+        if kept.is_some() {
+            tr.set_stored_marks(kept);
+        }
         if scroll {
             tr.scroll_into_view();
         }
@@ -2502,7 +2605,7 @@ impl Rv {
     /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
     /// copied along with them, which the app inserts if it wants; otherwise
     /// text and HTML go into the document.
-    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
+    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) -> Option<RichEditorEvent> {
         if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
         {
             let files = p
@@ -2514,25 +2617,24 @@ impl Rv {
                     data: f.data.clone(),
                 })
                 .collect();
-            self.cx
-                .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
-                    files,
-                    too_large: p
-                        .too_large
-                        .iter()
-                        .map(|file| RichEditorUnreadFile {
-                            name: file.name.clone(),
-                            mime: file.mime.clone(),
-                            size: file.len,
-                        })
-                        .collect(),
-                    uris: p.uris.clone(),
-                    text: p.text.clone(),
-                    html: p.html.clone(),
-                }));
-            return;
+            return Some(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
+                files,
+                too_large: p
+                    .too_large
+                    .iter()
+                    .map(|file| RichEditorUnreadFile {
+                        name: file.name.clone(),
+                        mime: file.mime.clone(),
+                        size: file.len,
+                    })
+                    .collect(),
+                uris: p.uris.clone(),
+                text: p.text.clone(),
+                html: p.html.clone(),
+            }));
         }
         self.paste(&p.text, &p.html);
+        None
     }
 
     pub(crate) fn paste(&self, text: &str, html: &str) {
@@ -3694,6 +3796,28 @@ impl Rv {
         let state = self.st.borrow();
         let sel = state.selection();
         self.geo.borrow().caret_rect(sel.head(), sel.affinity())
+    }
+
+    /// Where the selection is drawn, for accessibility clients, in the
+    /// content box: the caret's box for an empty text selection, the
+    /// lines' rects of a text selection, else the selected node's or
+    /// cells' box (none without a layout).
+    pub(crate) fn accessible_selection_rects(&self) -> Vec<Bounds<Points>> {
+        if let Some(cells) = self.cells_box() {
+            return vec![cells];
+        }
+        if let Some(node) = self.node_selection_box() {
+            return vec![node];
+        }
+        let (from, to) = {
+            let state = self.st.borrow();
+            let sel = state.selection();
+            (sel.from(), sel.to())
+        };
+        if from == to {
+            return self.caret_rect().into_iter().collect();
+        }
+        self.geo.borrow().range_rects(from, to)
     }
 
     /// The caret as drawn: the glyphs' height of its line.
@@ -5056,6 +5180,29 @@ fn selection_rect_updates(
         }
     }
     out
+}
+
+/// Whether `state` leaves the text an input method composes into as `old`
+/// had it: the text of the caret's textblock before the caret still ends
+/// with what it was, and the text after it still starts with what it was.
+/// A remote edit further along the line, or in another block, leaves it; a
+/// clear or a new document replaces it.
+fn same_caret_text(old: &EditorState, state: &EditorState) -> bool {
+    let around = |s: &EditorState| {
+        let at = s.doc().resolve(s.selection().head()).ok()?;
+        let parent = at.parent();
+        let leaf = Some("\u{fffc}");
+        Some((
+            parent.text_between(0, at.parent_offset, None, leaf),
+            parent.text_between(at.parent_offset, parent.content().size(), None, leaf),
+        ))
+    };
+    match (around(old), around(state)) {
+        (Some((old_before, old_after)), Some((before, after))) => {
+            before.ends_with(&old_before) && after.starts_with(&old_after)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -3767,6 +3767,17 @@
 			else insert(parent, child);
 		};
 		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const component = (Component, props) => reactive.untracked(() => Component(props));
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
@@ -3878,7 +3889,9 @@
 				merge,
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
-				ref
+				ref,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);
@@ -5364,6 +5377,7 @@
 				const entry = untracked(read);
 				const rendered = untracked(() => props.children(entry.route, index));
 				const screenFor = (rendered) => {
+					if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
 					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
 					return page;
@@ -5596,6 +5610,7 @@
 				duration: .25
 			},
 			colorScheme: "light",
+			accentColor: null,
 			fontScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
@@ -5656,14 +5671,27 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
+		let requestedFontScale = null;
+		const setFontScale = (scale) => {
+			const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
+			requestedFontScale = scale === "system" ? null : scale;
+			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+			invoke(410, [requestedFontScale]);
+		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
 			verticalSizeClass: () => fields.verticalSizeClass(),
 			windowSize: () => fields.window(),
 			colorScheme: () => fields.colorScheme(),
 			setColorScheme,
+			accentColor: () => {
+				const accent = fields.accentColor();
+				return accent ? accent[fields.colorScheme()] : null;
+			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
+			setFontScale,
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
 			localeSettings: () => fields.localeSettings(),
@@ -5715,8 +5743,13 @@
 				});
 				reactive.batch(() => {
 					for (const [name, signal] of Object.entries(fields)) {
-						const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (!same(value, reactive.untracked(signal), 4)) signal.set(value);
+						let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+						if (name === "fontScale" && requestedFontScale !== null) {
+							if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
+							else requestedFontScale = null;
+						}
+						const previous = reactive.untracked(signal);
+						if (!same(value, previous, 4)) signal.set(value);
 					}
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);

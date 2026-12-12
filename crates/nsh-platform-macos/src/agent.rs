@@ -323,18 +323,12 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     ))
 }
 
-/// `rect` of `view` (its coordinates) in the window's content, where it is
-/// drawn: AppKit's conversion ([`in_window`]) places it as the frames and
-/// scroll offsets do but leaves the views' layer transforms out, which
-/// hit testing heeds, so each corner moves by what the transforms on the
-/// way shift it ([`crate::input::to_top`]) and the box around them is
-/// where it shows. A thumb centered with a `translate(-50%)` is pressed on
-/// its middle.
-fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
+/// The layout box in the window, including native scroll offsets and zoom.
+fn layout_box(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
     crate::scroll::commit_ancestors(view);
     // A leaf (#2066) is in no window: walk up nested leaf boxes to the nearest
     // view-backed ancestor's container, accumulating each leaf's origin.
-    let plain = if view.is_leaf_layer() {
+    if view.is_leaf_layer() {
         let mut cur = view.clone();
         let mut at = rect;
         while cur.is_leaf_layer() {
@@ -343,10 +337,16 @@ fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
             at.origin.y += o.y;
             cur = cur.parent_view()?;
         }
-        in_window(&cur.container(), at)?
+        in_window(&cur.container(), at)
     } else {
-        in_window(view.ns(), rect)?
-    };
+        in_window(view.ns(), rect)
+    }
+}
+
+/// The visual bounds used for input. AppKit's window conversion leaves out
+/// layer transforms, so hit testing maps every corner through them.
+fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
+    let plain = layout_box(view, rect)?;
     let (x0, y0) = (rect.origin.x as f32, rect.origin.y as f32);
     let (w, h) = (rect.size.width as f32, rect.size.height as f32);
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -385,6 +385,24 @@ impl Native for MacNative {
             mapped(view, view.ns().bounds())
         })
         .flatten()
+    }
+
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.on_main(|surface, _| {
+            let mounter = surface.mounter.borrow();
+            let view = mounter.views.get(&id)?;
+            layout_box(view, view.ns().bounds())
+        })
+        .flatten()
+    }
+
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            crate::scroll::room(mounter.views.get(&id)?, horizontal)
+        })
+        .flatten()
+        .map(|(back, on)| (Points(back), Points(on)))
     }
 
     fn text_bounds(&self, text: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
@@ -753,6 +771,7 @@ impl Native for MacNative {
             NSApplication::sharedApplication(MainThreadMarker::from(window))
                 .setAppearance(appearance.as_deref());
             crate::window::set_appearance(surface, appearance.as_deref());
+            crate::popup::set_appearance(surface, appearance.as_deref());
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

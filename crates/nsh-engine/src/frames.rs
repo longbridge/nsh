@@ -143,7 +143,11 @@ impl Target {
         let chosen_serial = selected.serial;
         let changed = chosen_serial > frame.serial;
         if changed {
-            let data = selected.buffer.slice(..).get_mapped_range();
+            let data = selected
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .expect("a mapped readback buffer maps its whole range");
             frame.pixels.clear();
             frame.pixels.extend_from_slice(&data);
             frame.width = self.width;
@@ -227,6 +231,7 @@ pub(crate) fn window_config(
     Some(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
         width,
         height,
         present_mode,
@@ -346,7 +351,27 @@ impl FrameTarget {
             config.present_mode,
             config.alpha_mode
         );
+        // A window Android abandoned (its `SurfaceTexture` released while
+        // the frames were on their way) refuses its configuration. That is
+        // no app error, and a surface that was never configured must not be
+        // asked for a texture (wgpu panics then): the window goes, and frames
+        // wait for the next one.
+        let scopes = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::Validation,
+        ]
+        .map(|filter| device.push_error_scope(filter));
         window.surface.configure(device, &config);
+        let mut refused = None;
+        for scope in scopes.into_iter().rev() {
+            refused = refused.or(pollster::block_on(scope.pop()));
+        }
+        if let Some(e) = refused {
+            log::debug!("shaders: the view's window refused its configuration ({e})");
+            self.window = None;
+            return;
+        }
         window.config = Some(config);
     }
 
@@ -549,7 +574,7 @@ impl FrameTarget {
                 drop(view);
                 write(queue, writes);
                 queue.submit([encoder.finish()]);
-                texture.present();
+                queue.present(texture);
                 window.presented = true;
                 self.frame.serial = self.serial;
                 return;
@@ -827,11 +852,12 @@ mod window_tests {
         modes: &[wgpu::PresentMode],
         alpha: &[wgpu::CompositeAlphaMode],
     ) -> wgpu::SurfaceCapabilities {
-        let mut caps = wgpu::SurfaceCapabilities::default();
-        caps.formats = formats.to_vec();
-        caps.present_modes = modes.to_vec();
-        caps.alpha_modes = alpha.to_vec();
-        caps
+        wgpu::SurfaceCapabilities {
+            formats: formats.to_vec(),
+            present_modes: modes.to_vec(),
+            alpha_modes: alpha.to_vec(),
+            ..Default::default()
+        }
     }
 
     #[test]

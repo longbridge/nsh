@@ -1,7 +1,7 @@
 //! `process`: desktop subprocesses owned by one VM, and the VM's process
-//! metadata (`platform`, `arch`, `env`, `dataDir`, `exit`). `nsh-js` makes
-//! the module's default object the global `process` and adds `nextTick`
-//! (a JS job).
+//! metadata (`platform`, `arch`, `env`, `dataDir`, `cacheDir`, `exit`).
+//! `nsh-js` makes the module's default object the global `process` and
+//! adds `nextTick` (a JS job).
 //!
 //! A child runs under a supervisor thread with a reader per pipe and a
 //! writer for stdin; they never touch the VM. Output goes through a channel
@@ -159,6 +159,13 @@ impl Process {
     #[getter]
     pub(crate) fn data_dir(sys: System) -> Option<String> {
         sys.data_dir.map(|dir| dir.to_string_lossy().into_owned())
+    }
+
+    /// The app's own cache directory, `null` when the host has none (the
+    /// web, disk caching off).
+    #[getter]
+    pub(crate) fn cache_dir() -> Option<String> {
+        crate::app_dirs::cache_dir().map(|dir| dir.to_string_lossy().into_owned())
     }
 
     /// The file the app's log lines are written to (a packaged desktop
@@ -1088,6 +1095,14 @@ mod native {
                 libc::SIGABRT => "SIGABRT",
                 libc::SIGSEGV => "SIGSEGV",
                 libc::SIGPIPE => "SIGPIPE",
+                libc::SIGILL => "SIGILL",
+                libc::SIGTRAP => "SIGTRAP",
+                libc::SIGBUS => "SIGBUS",
+                libc::SIGFPE => "SIGFPE",
+                libc::SIGUSR1 => "SIGUSR1",
+                libc::SIGUSR2 => "SIGUSR2",
+                libc::SIGALRM => "SIGALRM",
+                libc::SIGSYS => "SIGSYS",
                 _ => return format!("signal {signal}"),
             }
             .to_owned()
@@ -1746,6 +1761,7 @@ mod tests {
             "export declare const platform: string;",
             "  readonly env: Record<string, string>;",
             "  readonly dataDir: string | null;",
+            "  readonly cacheDir: string | null;",
             "  readonly logFile: string | null;",
             "} & { nextTick: typeof nextTick };",
             "  on(event: ExitEvent, handler: (result: ExitResult) => void): ChildProcess;",

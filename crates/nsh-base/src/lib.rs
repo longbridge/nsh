@@ -165,7 +165,7 @@ pub use crate::{
         ColorSpace, ColorSwatch, ColorSwatchElement, ColorSwatchEvent, ColorSwatchProps,
         color_area, color_eye_dropper, color_field, color_picker, color_slider, color_swatch,
     },
-    combobox::{Combobox, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
+    combobox::{Combobox, ComboboxApi, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
     command::{
         Command, CommandApi, CommandElement, CommandEntry, CommandEvent, CommandGroup, CommandItem,
         CommandProps, command,
@@ -240,7 +240,8 @@ pub use crate::{
         SliderValue, slider,
     },
     split_view::{
-        ColumnVisibility, SplitView, SplitViewElement, SplitViewEvent, SplitViewProps, split_view,
+        ColumnVisibility, SplitColumnWidth, SplitView, SplitViewElement, SplitViewEvent,
+        SplitViewProps, split_view,
     },
     switch::{Switch, SwitchElement, SwitchEvent, SwitchProps, switch},
     table::{
@@ -257,7 +258,7 @@ pub use crate::{
         TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
         TextViewElement, TextViewEvent, TextViewImageContext, TextViewImageLink,
         TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem, TextViewPart,
-        TextViewParts, TextViewProps, TextViewSelectionEvent, TextViewStyles,
+        TextViewParts, TextViewProps, TextViewRange, TextViewSelectionEvent, TextViewStyles,
         TextViewTaskPressEvent, text_view,
     },
     theme::{DEFAULT_THEME, Theme, ThemeError, theme, theme_overrides, tokens_of},
@@ -288,8 +289,8 @@ pub use crate::{
     diff::{
         DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
         DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent,
-        DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffStats, DiffStatsOptions, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement,
+        DiffViewEvent, DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
@@ -545,7 +546,7 @@ pub mod parts {
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.register::<DiffView>();
+        registry.register::<DiffView>().module::<DiffView>();
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its
@@ -743,6 +744,7 @@ mod tests {
             modules,
             [
                 "AlertDialog",
+                "DiffView",
                 "RichEditorApi",
                 "RichExtensionApi",
                 "RichTableApi",

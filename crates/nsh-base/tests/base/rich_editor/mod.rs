@@ -30,6 +30,7 @@ mod view_features;
 use std::{sync::Arc, time::Duration};
 
 use nsh_base::rich_editor::{
+    commands::{BoxCommand, registry::CommandRegistry},
     extensions::{markdown::markdown, starter, suggestion::mention_node},
     model::{Node, NodeSpec, Schema},
     state::{EditorState, EditorStateConfig, NodeSelection},
@@ -109,9 +110,25 @@ fn schema() -> Schema {
     Schema::new(spec).unwrap()
 }
 
+/// The keys a `details` extension adds, ahead of the starter's: as an editor
+/// built with `[StarterKit, Details]` has them.
+fn details_keymap(schema: &Schema) -> Vec<(String, BoxCommand)> {
+    let details = nsh_base::rich_editor::extensions::kit::details_kit();
+    details
+        .children()
+        .into_iter()
+        .filter(|extension| extension.name == "detailsKeymap")
+        .flat_map(|extension| extension.keyboard_shortcuts(schema, &CommandRegistry::default()))
+        .collect()
+}
+
 fn session(doc: Value) -> EditorSession {
     let schema = schema();
     let mut plugins = markdown(Default::default());
+    // Before the starter's keymap: the fold's own Backspace runs first.
+    plugins.push(nsh_base::rich_editor::extensions::keymap(details_keymap(
+        &schema,
+    )));
     plugins.extend(starter::plugins(&schema));
     let doc = schema.node_from_json(&doc).unwrap();
     let state =
@@ -271,23 +288,7 @@ fn keys(app: &mut Headless, list: &[&str]) {
     }
 }
 
-/// An input method's composition in the editor's sink: started or
-/// changed (`composing`) with `text`, or ended. The headless driver has
-/// no composition step and does not expose an input's node id, so the
-/// event goes to every node; only the sink listens to it.
-fn compose(app: &mut Headless, composing: bool, text: &str) {
-    for id in 1..4096 {
-        app.engine().control().dispatch_event(
-            id,
-            EventKind::CompositionChange,
-            EventPayload::Map(vec![
-                ("composing", PayloadValue::Bool(composing)),
-                ("text", PayloadValue::Str(text.to_owned())),
-            ]),
-        );
-    }
-    app.wait(Duration::from_millis(50)).unwrap();
-}
+use crate::{compose, composition_event};
 
 /// The sink's text changed to `text`, as platforms report it while an
 /// input method composes (the uncommitted text in it). Sent to every node,

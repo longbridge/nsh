@@ -117,7 +117,8 @@ text("Run ")
 ```
 
 Horizontal padding on a span takes room in its line at the span's two ends, and its background covers it, as a CSS
-inline box's does; vertical padding grows its background above and below the text, leaving the line's height as it
+inline box's does; the padding wraps with the span's text, so a line never starts or ends with a padded span's padding
+alone. Vertical padding grows its background above and below the text, leaving the line's height as it
 is, and borders leave a span as it is. A relative `fontSize` keeps the span in
 proportion to its paragraph wherever it is used:
 
@@ -179,6 +180,11 @@ element with a `copyText` (`.copy_text(..)`), whose text the copy gives in its p
 inline element takes the color of the text around it, as CSS's `color` reaches an inline block, unless it sets its own
 (the `LIVE` badge above does); its font and line height stay its own.
 
+An inline element is laid out in the width of the text's content box, as CSS lays out an `inline-block`: a
+percentage width (`width: "100%"`) is a share of that width, content wider than it wraps (a card holding a long
+sentence), and an element narrower than it keeps its own size. When the text changes width, the elements inside it
+are laid out again in the new one.
+
 The style key `verticalAlign` places an inline element in its line, as CSS's `vertical-align` places an image:
 `"baseline"` (the default) stands its bottom on the baseline, `"text-top"` and `"text-bottom"` put its top or bottom
 at the top or bottom of the text's font, and `"middle"` centers it half the font's x height above the baseline. The
@@ -186,6 +192,20 @@ line grows to hold the element wherever it reaches past the font, also with a fi
 line up with the text's bottom, as Android's `ImageSpan` draws it, takes `"text-bottom"`. The classes are
 `align-baseline`, `align-text-top`, `align-text-bottom` and `align-middle`; in Rust `.align_text_bottom()` and the
 others of the same names.
+
+`"super"` and `"sub"` raise or lower the baseline itself, as CSS's `vertical-align` does for `<sup>` and `<sub>`: on
+a nested `<Text>` they move its characters (a third or a fifth of the surrounding font size, and a point), and a
+length moves them that far (`verticalAlign: 4`, `"0.25rem"`, a negative one lowers them; a percentage is of the
+span's line height). The line grows to hold the moved characters. The classes are `align-super`, `align-sub` and
+`align-[4px]`; in Rust `.align_super()` and `.align_sub()`. On an inline view or image they
+raise or lower the baseline it stands on. They are drawn on macOS, iOS, Android and the web; Linux, Windows and GPUI
+lay shifted characters on the baseline for now, and move inline views.
+
+```tsx
+<Text style={{ fontSize: 16 }}>
+  E = mc<Text style={{ fontSize: "0.75em", verticalAlign: "super" }}>2</Text>, H<Text style={{ fontSize: "0.75em", verticalAlign: "sub" }}>2</Text>O
+</Text>
+```
 
 ```tsx
 <Text style={{ fontSize: 16 }}>
@@ -314,7 +334,7 @@ Text follows the user's text size setting (Dynamic Type on iOS, font size on And
 | `allowFontScaling` | `.allow_font_scaling(false)` | `false` keeps the size fixed. Default `true` |
 | `maxFontSizeMultiplier` | `.max_font_size_multiplier(1.5)` | The largest scale applied, e.g. `1.5`. `0` is no limit |
 
-`font_scale()` in Rust and `fontScale()` from [`nsh`](../modules/nsh.md#device) in TSX are the current scale, and change when the user changes the setting. Inputs take `allowFontScaling` and `maxFontSizeMultiplier` too.
+`font_scale()` in Rust and `fontScale()` from [`nsh`](../modules/nsh.md#device) in TSX are the current scale, and change when the user changes the setting. An app sets a text size of its own with `set_font_scale` (`setFontScale`) ([Text size](./device-and-environment.md#text-size)). Inputs take `allowFontScaling` and `maxFontSizeMultiplier` too.
 
 ```tsx tabs
 <Text maxFontSizeMultiplier={1.3} style={{ fontSize: 13 }}>Tab label</Text>

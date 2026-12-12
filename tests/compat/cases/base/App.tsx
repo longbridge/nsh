@@ -34,6 +34,7 @@ import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
+import BaseNavTransition from "./base-nav-transition";
 import BaseNavHeaderItems from "./base-nav-header-items";
 import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
@@ -95,6 +96,7 @@ import BaseTabsOrientation from "./base-tabs-orientation";
 import BaseTextView from "./base-text-view";
 import BaseTimeField from "./base-time-field";
 import BaseToast from "./base-toast";
+import BaseTextViewSearch from "./base-text-view-search";
 import BaseToggle from "./base-toggle";
 import BaseTitleBar from "./base-title-bar";
 import BaseToolbar from "./base-toolbar";
@@ -133,6 +135,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-host-props": BaseHostProps,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
+  "base-nav-transition": BaseNavTransition,
   "base-nav-header-items": BaseNavHeaderItems,
   "base-nav-stack": BaseNavStack,
   "base-nav-stack-change": BaseNavStackChange,
@@ -168,6 +171,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-table-full-width": BaseRichEditorTableFullWidth,
   "base-tabs": BaseTabs,
   "base-tabs-orientation": BaseTabsOrientation,
+  "base-text-view-search": BaseTextViewSearch,
   "base-toggle": BaseToggle,
   "base-title-bar": BaseTitleBar,
   "base-toolbar": BaseToolbar,

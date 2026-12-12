@@ -9,7 +9,7 @@ use nsh_core::{
 };
 
 use crate::{
-    keys::{bind_while, bind_while_directed},
+    keys::bind_while,
     numeric::{self, Range},
     terminal::{self, SLIDER_THUMB, columns_in, is_terminal, slider_track, track_cell},
 };
@@ -289,6 +289,8 @@ enum Thumb {
 enum Nudge {
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
     Min,
@@ -299,9 +301,9 @@ enum Nudge {
 /// Left and Up on a horizontal one in a right-to-left layout, which has its
 /// `min` at the right); arrows and pages repeat while held.
 const KEYS: &[(&str, bool, Nudge)] = &[
-    ("right", true, Nudge::Up),
+    ("right", true, Nudge::Right),
     ("up", true, Nudge::Up),
-    ("left", true, Nudge::Down),
+    ("left", true, Nudge::Left),
     ("down", true, Nudge::Down),
     ("pageup", true, Nudge::PageUp),
     ("pagedown", true, Nudge::PageDown),
@@ -416,6 +418,10 @@ impl Ctl {
         let to = match nudge {
             Nudge::Up => range.step_by(v, 1.0),
             Nudge::Down => range.step_by(v, -1.0),
+            Nudge::Left | Nudge::Right => {
+                let raises = (nudge == Nudge::Right) != self.mirrored.get_untracked();
+                range.step_by(v, if raises { 1.0 } else { -1.0 })
+            }
             Nudge::PageUp => range.page(v, 1.0),
             Nudge::PageDown => range.page(v, -1.0),
             Nudge::Min => range.min(),
@@ -588,6 +594,7 @@ impl Ctl {
             max: Some(high as f32),
             now: Some(now as f32),
             text: Some(range.format(now).into()),
+            ..Default::default()
         }
     }
 }
@@ -614,6 +621,8 @@ impl Ctl {
 #[component]
 pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
+    let track_ref = (axis == Axis::Horizontal).then(element_ref);
+    let rtl = track_ref.map(|track| track.layout_rtl());
     let ctl = Ctl {
         controlled: props.value,
         own: signal(props.default_value.get_untracked()),
@@ -623,7 +632,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         scale: props.scale,
         disabled: props.disabled,
         axis,
-        mirrored: computed(move || axis == Axis::Horizontal && layout_rtl()),
+        mirrored: computed(move || rtl.is_some_and(|rtl| rtl.get().unwrap_or_else(layout_rtl))),
         rail: stored(Bounds::default()),
         drag: stored(None),
         dragging: signal(None),
@@ -645,10 +654,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     };
     // A horizontal slider runs along the reading direction, a vertical one
     // keeps Right raising (WAI-ARIA's keys).
-    match axis {
-        Axis::Horizontal => bind_while_directed(move || focused.get().is_some(), KEYS, nudge),
-        Axis::Vertical => bind_while(move || focused.get().is_some(), KEYS, nudge),
-    }
+    bind_while(move || focused.get().is_some(), KEYS, nudge);
     let thumb = move |which: Thumb| {
         let label = move || match which {
             Thumb::Start => props
@@ -815,6 +821,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         ))
         .child(thumb(Thumb::End));
     let track = view()
+        .when_some(track_ref, |view, track| view.element_ref(&track))
         .group()
         .project_disabled(disabled)
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {

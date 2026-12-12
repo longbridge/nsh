@@ -111,6 +111,7 @@ impl ScrollHost for Host<'_> {
     fn relayout(&self) {
         self.view.invalidate_culled();
         self.view.queue_allocate();
+        pin_sticky(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -319,6 +320,11 @@ pub(crate) fn config(
 /// `ScrollContent`.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
     shared::content(&Host::new(surface, view), size);
+}
+
+/// The scroll view's frame changed size (nothing for other views).
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    shared::resized(&Host::new(surface, view));
 }
 
 /// `ScrollBy`.
@@ -695,7 +701,7 @@ fn key_pressed(
     let Some(view) = target else {
         return false;
     };
-    shared::key_scroll(&Host::new(surface, &view), m, false);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, false);
     true
 }
 
@@ -995,7 +1001,7 @@ mod tests {
                 }
                 mounter.end_batch(surface);
             };
-            let run_case = |rows: usize, stickies: usize, append_rows: usize| {
+            let run_case = |rows: usize, stickies: usize, append_rows: usize, warm: bool| {
                 let surface = surface();
                 let mut init = vec![
                     MountItem::Create {
@@ -1039,6 +1045,13 @@ mod tests {
                         before: None,
                     });
                 }
+                // Cold: no spare widgets, as when a batch comes before the
+                // main thread was idle. Warm: the spares made while idle.
+                if warm {
+                    crate::view::fill_spares();
+                } else {
+                    crate::view::drop_spares();
+                }
                 let t0 = Instant::now();
                 apply_batch(&surface, &batch);
                 let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1068,6 +1081,9 @@ mod tests {
                         before: None,
                     });
                 }
+                if !warm {
+                    crate::view::drop_spares();
+                }
                 let t1 = Instant::now();
                 apply_batch(&surface, &append);
                 let append_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -1075,12 +1091,15 @@ mod tests {
             };
 
             // Warm up GTK types once.
-            let _ = run_case(20, 4, 10);
-            for (rows, stickies, append_rows) in [(1_000, 20, 200), (2_000, 20, 200)] {
-                let (mount_ms, append_ms) = run_case(rows, stickies, append_rows);
-                println!(
-                    "linux_gtk rows={rows} sticky={stickies} mount_ms={mount_ms:.3} append_{append_rows}_ms={append_ms:.3}"
-                );
+            let _ = run_case(20, 4, 10, false);
+            for warm in [false, true] {
+                for (rows, stickies, append_rows) in [(1_000, 20, 200), (2_000, 20, 200)] {
+                    let (mount_ms, append_ms) = run_case(rows, stickies, append_rows, warm);
+                    let spares = if warm { "warm" } else { "cold" };
+                    println!(
+                        "linux_gtk rows={rows} sticky={stickies} spares={spares} mount_ms={mount_ms:.3} append_{append_rows}_ms={append_ms:.3}"
+                    );
+                }
             }
         });
         assert!(

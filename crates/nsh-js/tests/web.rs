@@ -304,6 +304,55 @@ fn events_dispatch_as_in_the_dom() {
 }
 
 #[test]
+fn abort_signal_does_not_remove_readded_listener() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        const t = new EventTarget();
+        // Explicit removal then re-addition: aborting the old signal must not
+        // remove the newly added listener.
+        const c1 = new AbortController();
+        const f = () => log.push("f");
+        t.addEventListener("x", f, { signal: c1.signal });
+        t.removeEventListener("x", f);
+        t.addEventListener("x", f);
+        c1.abort();
+        t.dispatchEvent(new Event("x"));
+        // Auto-removal via `{ once: true }` then re-addition: aborting the old
+        // signal must not remove the newly added listener.
+        const c2 = new AbortController();
+        const g = () => log.push("g");
+        t.addEventListener("y", g, { signal: c2.signal, once: true });
+        t.dispatchEvent(new Event("y"));
+        t.addEventListener("y", g);
+        c2.abort();
+        t.dispatchEvent(new Event("y"));
+        // Regression guard: an active `{ signal }` listener is still removed on abort.
+        const c3 = new AbortController();
+        const h = () => log.push("h");
+        t.addEventListener("z", h, { signal: c3.signal });
+        t.dispatchEvent(new Event("z"));
+        c3.abort();
+        t.dispatchEvent(new Event("z"));
+        // Re-adding with the same signal: the stale abort algorithm is a no-op
+        // and the new registration's abort algorithm removes the active listener.
+        const c4 = new AbortController();
+        const k = () => log.push("k");
+        t.addEventListener("w", k, { signal: c4.signal });
+        t.removeEventListener("w", k);
+        t.addEventListener("w", k, { signal: c4.signal });
+        t.dispatchEvent(new Event("w"));
+        c4.abort();
+        t.dispatchEvent(new Event("w"));
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(out, r#"["f","g","g","h","k"]"#);
+}
+
+#[test]
 fn abort_signals_abort_once_and_propagate() {
     let host = Host::new().unwrap();
     host.eval_source(
@@ -364,6 +413,13 @@ fn urls_and_their_params_stay_in_sync() {
         log.push([...p].map(([k, v]) => k + v).join(), p.keys().toArray().join(), Object.prototype.toString.call(p.entries()));
         log.push(new URLSearchParams([["k", "v"]]).toString(), new URLSearchParams("?a=1+2&b=%20").get("a"), URL.canParse("x"), URL.parse("x"), URL.parse("https://e.com/") instanceof URL);
         log.push(JSON.stringify({ u: new URL("https://e.com/p") }), String(new URL("https://e.com")));
+        const q = new URL("https://x/??a=1");
+        log.push(q.searchParams.get("?a"));
+        q.search = "??b=2";
+        log.push(q.searchParams.get("?b"));
+        q.href = "https://x/??c=3";
+        log.push(q.searchParams.get("?c"));
+        log.push(new URLSearchParams("??d=4").get("?d"));
         globalThis.out = log;
         "#,
     );
@@ -373,7 +429,7 @@ fn urls_and_their_params_stay_in_sync() {
             r##"["https://user:pw@example.com:8080/b?x=1&y=2#h","https://example.com:8080","user","example.com:8080","/b","?x=1&y=2","#h","##,
             r##""?x=1&y=2&z=a+b%26c","é","https://user:pw@example.com:8080/b?q=%C3%A9#h","https://user:pw@example.com:8080/b#h","","##,
             r##""http://user:pw@example.org/b#h",true,"a=1&a=0&b=2",3,"1,0",true,false,"ax,b2","a,b","[object Iterator]","##,
-            r#""k=v","1 2",false,null,true,"{\"u\":\"https://e.com/p\"}","https://e.com/"]"#
+            r#""k=v","1 2",false,null,true,"{\"u\":\"https://e.com/p\"}","https://e.com/","1","2","3","4"]"#
         )
     );
 }
@@ -729,6 +785,37 @@ fn blobs_files_and_form_data() {
 }
 
 #[test]
+fn blob_text_strips_leading_utf8_bom() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const bom = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])]);
+        const doubleBom = await new Blob(["\uFEFF\uFEFFhi"]).text();
+        const file = new File([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])], "bom.txt");
+        const sliced = new Blob(["xx\uFEFFhi"]).slice(2);
+        return [
+            await bom.text(),
+            doubleBom === "\uFEFFhi",
+            Array.from(doubleBom, (c) => c.codePointAt(0)),
+            await new Blob([new Uint8Array([0xEF, 0xBB, 0xBF])]).text(),
+            await new Blob(["a\uFEFFb"]).text() === "a\uFEFFb",
+            JSON.parse(await new Blob(['\uFEFF{"a":1}']).text()).a,
+            await file.text(),
+            await sliced.text(),
+            bom.size,
+            Array.from(await bom.bytes()),
+            (await bom.arrayBuffer()).byteLength,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["hi",true,[65279,104,105],"",true,1,"hi","hi",5,[239,187,191,104,105],5]"#
+    );
+}
+
+#[test]
 fn queuing_strategies_size_chunks() {
     let host = Host::new().unwrap();
     let out = run(
@@ -1022,6 +1109,8 @@ fn bodies_extract_and_consume_as_in_fetch() {
         log.push(bl.type, await bl.text());
         const form = await new Response("x=1&y=%202", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData();
         log.push(form.get("y"));
+        const qform = await new Response("?e=5", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData();
+        log.push(qform.get("?e"));
         const h = new Headers([["Set-Cookie", "a=1"], ["set-cookie", "b=2"], ["B", "2"], ["a", " 1 "]]);
         h.append("b", "3");
         log.push([...h].map(([k, v]) => `${k}=${v}`).join("|"), h.getSetCookie().join(","));
@@ -1036,7 +1125,7 @@ fn bodies_extract_and_consume_as_in_fetch() {
         concat!(
             r#"[true,true,"1\r\n2","f.txt","x",true,true,"application/x-www-form-urlencoded;charset=UTF-8","q=a+b","POST",true,"#,
             r#"1,"{\"k\":[1]}",true,201,"z","default","application/json",202,"{\"a\":1}",307,"https://e.com/next","error",0,true,true,"#,
-            r#""text/plain","hi"," 2","a=1|b=2, 3|set-cookie=a=1|set-cookie=b=2","a=1,b=2",true,2]"#
+            r#""text/plain","hi"," 2","5","a=1|b=2, 3|set-cookie=a=1|set-cookie=b=2","a=1,b=2",true,2]"#
         )
     );
 }
@@ -1095,6 +1184,32 @@ fn date_time_format_offset_time_zones_handle_unicode_minus() {
 }
 
 #[test]
+fn date_time_format_truncates_a_fractional_time_value() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            dateStyle: "short",
+            timeStyle: "medium",
+        });
+        globalThis.out = [
+            fmt.format(-0.5),
+            fmt.format(-1.5),
+            fmt.format(1.9),
+            fmt.formatToParts(-0.5).map((p) => p.value).join(""),
+        ];
+        "#,
+    );
+    // TimeClip truncates toward zero: -0.5 is the epoch, -1.5 is -1 ms.
+    assert_eq!(
+        out,
+        r#"["1/1/70, 12:00:00 AM","12/31/69, 11:59:59 PM","1/1/70, 12:00:00 AM","1/1/70, 12:00:00 AM"]"#
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;
@@ -1111,3 +1226,20 @@ fn bench_first_web_global() {
 
 #[path = "standard/mod.rs"]
 mod standard;
+
+#[test]
+fn url_search_params_pairs_must_be_objects() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        for (const init of [["ab"], [1], [["a", "b"], "cd"], [["a", "b", "c"]]]) {
+            try { new URLSearchParams(init); log.push("no throw"); } catch (e) { log.push(e instanceof TypeError); }
+        }
+        log.push(new URLSearchParams([["a", "b"], new Set(["c", "d"])]).toString());
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(out, r#"[true,true,true,true,"a=b&c=d"]"#);
+}

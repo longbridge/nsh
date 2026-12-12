@@ -536,31 +536,24 @@ impl MediaFiles {
         }
         let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not granted");
         let path = lexical(path);
-        if !self
+        // A host grant may contain the declared root or narrow it. Open
+        // through the inner root in either case, so a link cannot escape it.
+        let grants = self.granted.as_deref();
+        let covers = |roots: &[(PathBuf, PathBuf)], inner: &Path| {
+            roots
+                .iter()
+                .any(|root| in_root(&path, root).is_some() && inside(inner, &root.1).is_some())
+        };
+        let declared = self
             .declared
             .iter()
-            .any(|root| in_root(&path, root).is_some())
-        {
-            return Some(Err(refused()));
-        }
-        // Opened under the narrowest root that grants it: the host's grant
-        // when there is one (inside a declared root), so a link in it cannot
-        // reach the rest of a wider declared root.
-        let granted: Vec<&(PathBuf, PathBuf)> = match &self.granted {
-            Some(roots) => roots
-                .iter()
-                .filter(|(_, canonical)| {
-                    self.declared
-                        .iter()
-                        .any(|(_, declared)| inside(canonical, declared).is_some())
-                })
-                .collect(),
-            None => self.declared.iter().collect(),
-        };
-        // The innermost root holding it (a nested root may be reached
-        // through a link in its parent's).
-        let Some(((_, canonical), relative)) = granted
-            .into_iter()
+            .filter(|(_, root)| grants.is_none_or(|roots| covers(roots, root)));
+        let granted = grants
+            .unwrap_or_default()
+            .iter()
+            .filter(|(_, root)| covers(&self.declared, root));
+        let Some(((_, canonical), relative)) = declared
+            .chain(granted)
             .filter_map(|root| Some((root, in_root(&path, root)?)))
             .max_by_key(|((_, canonical), _)| canonical.components().count())
         else {
@@ -1354,6 +1347,124 @@ impl Capabilities {
             // The host's functions are never granted without a declaration.
             ..Self::default()
         }
+    }
+
+    /// Whether everything `self` grants, `outer` grants too: `Err` names
+    /// the first capability that reaches further. Conservative: a grant
+    /// counts as within only when `outer` has the same one (a host pattern
+    /// is not matched against a wider one), so it may refuse what a closer
+    /// reading would admit, never the other way around. For code that runs
+    /// under another's access (an extension in its host app's VM), which
+    /// must not declare more than it gets.
+    pub fn within(&self, outer: &Capabilities) -> Result<(), String> {
+        fn each<T: PartialEq>(name: &str, inner: &[T], outer: &[T]) -> Result<(), String> {
+            match inner.iter().all(|x| outer.contains(x)) {
+                true => Ok(()),
+                false => Err(name.to_owned()),
+            }
+        }
+        fn flag(name: &str, inner: bool, outer: bool) -> Result<(), String> {
+            match !inner || outer {
+                true => Ok(()),
+                false => Err(name.to_owned()),
+            }
+        }
+        // Empty lists that grant everything: within only when `outer`'s is
+        // empty too, or `inner` names a part of it.
+        fn all_when_empty<T: PartialEq>(
+            name: &str,
+            inner: &[T],
+            outer: &[T],
+        ) -> Result<(), String> {
+            if outer.is_empty() || (!inner.is_empty() && inner.iter().all(|x| outer.contains(x))) {
+                Ok(())
+            } else {
+                Err(name.to_owned())
+            }
+        }
+        // Every field, so a new capability cannot be forgotten here.
+        let Capabilities {
+            process,
+            fs,
+            network,
+            webview,
+            webview_input,
+            webview_runtime_origin,
+            webview_media,
+            status_bar,
+            clipboard,
+            picker,
+            share,
+            speech,
+            notifications,
+            audio,
+            media_library,
+            application,
+            home_dir,
+            host,
+            open_url,
+            windows,
+        } = self;
+        each("process.execute", &process.execute, &outer.process.execute)?;
+        flag("process.exit", process.exit, outer.process.exit)?;
+        each("process.env", &process.env, &outer.process.env)?;
+        each("fs.read", &fs.read, &outer.fs.read)?;
+        each("fs.write", &fs.write, &outer.fs.write)?;
+        // `*` is every host.
+        let hosts = |name: &str, inner: &[HostPattern], outer: &[HostPattern]| {
+            if outer.iter().any(|p| p.0 == "*") {
+                Ok(())
+            } else {
+                each(name, inner, outer)
+            }
+        };
+        hosts("network.hosts", &network.hosts, &outer.network.hosts)?;
+        each("network.http", &network.http, &outer.network.http)?;
+        each("network.sockets", &network.sockets, &outer.network.sockets)?;
+        if let Some(webview) = webview {
+            hosts(
+                "webview",
+                webview,
+                outer.webview.as_deref().ok_or("webview")?,
+            )?;
+        }
+        flag("webview.input", *webview_input, outer.webview_input)?;
+        flag(
+            "webview.runtimeOrigin",
+            *webview_runtime_origin,
+            outer.webview_runtime_origin,
+        )?;
+        each("webview.media", webview_media, &outer.webview_media)?;
+        flag("statusBar", *status_bar, outer.status_bar)?;
+        flag("clipboard", *clipboard, outer.clipboard)?;
+        flag("picker", *picker, outer.picker)?;
+        flag("share", *share, outer.share)?;
+        flag("speech", *speech, outer.speech)?;
+        flag("notifications", *notifications, outer.notifications)?;
+        flag("audio", *audio, outer.audio)?;
+        flag("mediaLibrary", *media_library, outer.media_library)?;
+        flag("application", *application, outer.application)?;
+        flag("homeDir", *home_dir, outer.home_dir)?;
+        if !outer.host.iter().any(|h| h == "*") {
+            each("host", host, &outer.host)?;
+        }
+        if let Some(open_url) = open_url {
+            let theirs = outer.open_url.as_ref().ok_or("openUrl")?;
+            all_when_empty("openUrl", &open_url.schemes, &theirs.schemes)?;
+        }
+        if let Some(windows) = windows {
+            let theirs = outer.windows.as_ref().ok_or("windows")?;
+            all_when_empty("windows.kinds", &windows.kinds, &theirs.kinds)?;
+            all_when_empty("windows.levels", &windows.levels, &theirs.levels)?;
+            flag("windows.overlay", windows.overlay, theirs.overlay)?;
+            if theirs
+                .max
+                .is_some_and(|max| windows.max.is_none_or(|m| m > max))
+            {
+                return Err("windows.max".into());
+            }
+        }
+        Ok(())
     }
 
     /// Parses `capabilities` strictly: unknown keys are errors. What NSH
@@ -2850,6 +2961,49 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capabilities_within_others() {
+        let caps = |json: Value| Capabilities::from_json(&json).unwrap();
+        let app = caps(serde_json::json!({
+            "network": { "hosts": ["api.example.com", "cdn.example.com"] },
+            "clipboard": true,
+            "openUrl": { "schemes": ["https"] },
+            "windows": { "max": 3 },
+        }));
+        assert!(Capabilities::default().within(&app).is_ok());
+        assert!(app.within(&app).is_ok());
+        let fine = caps(serde_json::json!({
+            "network": { "hosts": ["api.example.com"] }, "clipboard": true,
+            "openUrl": { "schemes": ["https"] }, "windows": { "max": 2 },
+        }));
+        assert!(fine.within(&app).is_ok());
+        for (wider, name) in [
+            (
+                serde_json::json!({ "network": { "hosts": ["evil.example.com"] } }),
+                "network.hosts",
+            ),
+            (serde_json::json!({ "audio": true }), "audio"),
+            (serde_json::json!({ "openUrl": true }), "openUrl"),
+            (serde_json::json!({ "windows": {} }), "windows.max"),
+            (
+                serde_json::json!({ "windows": { "max": 4 } }),
+                "windows.max",
+            ),
+            (
+                serde_json::json!({ "webview": { "hosts": ["*"] } }),
+                "webview",
+            ),
+        ] {
+            assert_eq!(
+                caps(wider.clone()).within(&app),
+                Err(name.into()),
+                "{wider}"
+            );
+        }
+        // Everything an undeclared app gets.
+        assert!(app.within(&Capabilities::all()).is_ok());
+    }
+
     #[test]
     fn slash_is_every_local_drive_on_windows() {
         use std::path::Path;
@@ -4646,6 +4800,22 @@ mod tests {
             Some(Err(_))
         ));
         assert!(matches!(files.open(&path), Some(Err(_))));
+        // A host grant broader than the declaration still confines opens
+        // to the declared subdirectory, even after a symlink swap.
+        let broader = Access {
+            declared: narrowed.granted.clone().unwrap(),
+            granted: Some(narrowed.declared.clone()),
+        };
+        let broad = MediaFiles::new(&broader, None, &TrustedPaths::default(), true);
+        assert!(matches!(
+            broad.open(&allowed.join("sub/ok.png")),
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            broad.open(&allowed.join("sub/link.png")),
+            Some(Err(_))
+        ));
+        assert!(matches!(broad.open(&path), Some(Err(_))));
         // `file://localhost/` names the same local file, and is refused the same.
         let localhost = format!("file://localhost{}", allowed.join("sub/link.png").display());
         assert_eq!(narrowed.media_url(&localhost, None, Some(&files)), None);

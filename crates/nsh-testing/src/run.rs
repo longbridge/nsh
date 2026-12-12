@@ -826,6 +826,7 @@ impl Session {
                 // preferences) in UTC, but for what the test sets.
                 locale_settings: LocaleSettings::of(locale.unwrap_or(Locale::EN_US)),
                 reduce_motion: launch.reduced_motion.unwrap_or(false),
+                font_scale: launch.font_scale.unwrap_or(1.0) as f32,
                 os: match platform {
                     Platform::Ios => Os::Ios,
                     Platform::Android => Os::Android,
@@ -934,6 +935,10 @@ impl Session {
         environment.measurement_system = settings.measurement_system.map(|s| s.name().to_owned());
         environment.temperature_unit = settings.temperature_unit.map(|u| u.name().to_owned());
         environment.reduced_motion = launch.reduced_motion;
+        // The text size holds at 1 unless the test gives one: a desktop's
+        // text size setting would change the layout from machine to machine.
+        let attached = self.run.target.as_ref().is_some_and(|t| t.attached);
+        environment.font_scale = (!attached).then(|| launch.font_scale.unwrap_or(1.0));
         environment.safe_area = launch.safe_area.map(|safe_area| {
             [
                 safe_area.top.0,
@@ -1153,6 +1158,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
                 launch.locale_settings != crate::module::LocaleSettingsOptions::default(),
             ),
             ("reducedMotion", launch.reduced_motion.is_some()),
+            ("fontScale", launch.font_scale.is_some()),
             ("platform", launch.platform.is_some()),
             ("clock", launch.clock.is_some()),
             ("host.params", !launch.host.params().is_empty()),
@@ -1555,6 +1561,7 @@ mod tests {
             locale: None,
             locale_settings: Default::default(),
             reduced_motion: None,
+            font_scale: None,
             platform: None,
             clock: None,
             host: nsh_engine::HostChannel::new(),

@@ -448,6 +448,37 @@ fn dev_desktop_entry(id: &str, exec: &Path) {
 
 const DEV_DESKTOP_MARK: &str = "X-NSH-Development=true";
 
+/// `arg` as the program of an `Exec` line. The line is split into words at
+/// spaces and expanded for `%` codes, so a path with a space (or a quote,
+/// a `$`, a `%`...) is quoted as the Desktop Entry Specification says,
+/// whose escapes of a backslash apply twice: once for the string value, once
+/// for the quoted argument.
+fn exec_argument(arg: &str) -> String {
+    const RESERVED: &[char] = &[
+        ' ', '\t', '\n', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(',
+        ')', '`', '%',
+    ];
+    if !arg.contains(RESERVED) {
+        return arg.to_owned();
+    }
+    let mut out = String::from("\"");
+    for c in arg.chars() {
+        match c {
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '%' => out.push_str("%%"),
+            // A line break would end the key: the string escape.
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
     let path = dir.join(format!("{id}.desktop"));
     if let Ok(existing) = fs::read_to_string(&path)
@@ -457,7 +488,7 @@ fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<
     }
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName={id}\nExec={}\nStartupWMClass={id}\nTerminal=false\nNoDisplay=true\n{DEV_DESKTOP_MARK}\n",
-        exec.display()
+        exec_argument(&exec.to_string_lossy())
     );
     if fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
         return Ok(());
@@ -925,6 +956,7 @@ fn run_android(
             libraries: &config.android.libraries,
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
+            min_sdk: config.android.min_sdk()?,
             schemes: &config.schemes,
         }),
     )?;
@@ -959,6 +991,10 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// `nsh.json` `android.targetSdk`: the host compiles against it when it
     /// is newer than its own.
     pub(crate) target_sdk: u32,
+    /// `nsh.json` `android.minSdk`: the host runs on the API levels the
+    /// app does, so the app's Java libraries that need a later Android than
+    /// the runtime's minimum go in as they do in its package.
+    pub(crate) min_sdk: u32,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
@@ -1031,6 +1067,12 @@ pub(crate) fn install_android_host(
     if target_sdk != android::DEFAULT_TARGET_SDK {
         version.push_str(&format!("\ntargetSdk {target_sdk}"));
     }
+    // The oldest API level it runs on: the app's (no higher than the level
+    // it targets, so no higher than the host's either).
+    let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
+    if min_sdk != android::MIN_SDK {
+        version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
     let placeholders = app.map(|app| app.placeholders);
     for (name, value) in placeholders.into_iter().flatten() {
         version.push_str(&format!("\n${{{name}}}={value}"));
@@ -1052,6 +1094,7 @@ pub(crate) fn install_android_host(
                 version_name: "0.1.0",
                 version_code: 1,
                 target_sdk,
+                min_sdk,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext: true,
@@ -1923,6 +1966,29 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[Desktop Entry]\nName=A\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dev_desktop_entry_quotes_a_host_path_with_a_space() {
+        assert_eq!(super::exec_argument("/x/host"), "/x/host");
+        assert_eq!(
+            super::exec_argument("/home/a b/target/debug/host"),
+            "\"/home/a b/target/debug/host\""
+        );
+        assert_eq!(super::exec_argument("/a/$x%y"), "\"/a/\\$x%%y\"");
+        assert_eq!(super::exec_argument("/a\\b c"), "\"/a\\\\\\\\b c\"");
+        let dir =
+            std::env::temp_dir().join(format!("nsh-dev-desktop-quote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::write_dev_desktop_entry(
+            &dir,
+            "com.example.a",
+            std::path::Path::new("/my apps/host"),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(dir.join("com.example.a.desktop")).unwrap();
+        assert!(written.contains("\nExec=\"/my apps/host\"\n"), "{written}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

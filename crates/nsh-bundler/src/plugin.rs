@@ -66,6 +66,10 @@ pub(crate) struct NshPlugin {
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
+    /// What the `asset:/` URLs of the files it ships start with after the
+    /// scheme: empty for an app, `ext/<id>/` for an extension, whose files
+    /// the runtime serves under its own directory.
+    pub(crate) asset_prefix: String,
 }
 
 /// The `"tailwind"`, `"theme"`, `"appearance"` and `"statusBar"` of the
@@ -249,7 +253,13 @@ fn css_animates(css: &str) -> bool {
         }
         piece.split_once(':').is_some_and(|(property, value)| {
             let property = property.trim().trim_start_matches("-webkit-");
-            matches!(property, "animation" | "animation-name") && value.trim() != "none"
+            // `none !important` (a reduced-motion rule) still plays nothing.
+            let value = match value.rsplit_once('!') {
+                Some((value, flag)) if flag.trim() == "important" => value,
+                _ => value,
+            }
+            .trim();
+            matches!(property, "animation" | "animation-name") && value != "none"
         })
     })
 }
@@ -487,11 +497,16 @@ impl NshPlugin {
         Ok(name)
     }
 
+    /// The `asset:/` URL of the shipped file `name` ([`NshPlugin::ship`]).
+    fn asset_url(&self, name: &str) -> String {
+        format!("asset:/{}{name}", self.asset_prefix)
+    }
+
     /// A module whose default export is the `asset:/` URL of `path`, which
     /// ships with the app.
     fn url_module(&self, path: &Path) -> anyhow::Result<HookLoadOutput> {
         let name = self.ship(path)?;
-        let code = format!("export default {:?};", format!("asset:/{name}"));
+        let code = format!("export default {:?};", self.asset_url(&name));
         Ok(HookLoadOutput {
             code: code.into(),
             module_type: Some(ModuleType::Js),
@@ -721,7 +736,7 @@ impl Plugin for NshPlugin {
             let name = self.ship(path)?;
             let code = format!(
                 "import {{ font }} from \"nsh:rt\";\nexport default font({uri:?}, {family:?});",
-                uri = format!("asset:/{name}"),
+                uri = self.asset_url(&name),
             );
             return Ok(Some(HookLoadOutput {
                 code: code.into(),
@@ -775,7 +790,7 @@ impl Plugin for NshPlugin {
             self.ship(variant)?;
         }
         let scales: Vec<f32> = variants.iter().map(|(s, _)| *s).collect();
-        let code = image_module(&format!("asset:/{name}"), (w, h), &scales);
+        let code = image_module(&self.asset_url(&name), (w, h), &scales);
         Ok(Some(HookLoadOutput {
             code: code.into(),
             module_type: Some(ModuleType::Js),
@@ -1458,6 +1473,8 @@ mod tests {
             r#"<rect class="animation" width="5" height="5" style="fill: red"/>"#,
             r#"<rect id="animate" width="5" height="5"/>"#,
             r#"<rect width="5" height="5" style="animation: none"/>"#,
+            "<style>@media (prefers-reduced-motion: reduce) { rect { animation: none !important } }</style>",
+            r#"<rect width="5" height="5" style="animation-name: NONE ! important"/>"#,
         ] {
             assert!(warnings(still).is_empty(), "{still}");
         }
