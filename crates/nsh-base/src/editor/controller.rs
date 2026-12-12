@@ -1081,6 +1081,8 @@ impl Ed {
             let mut sink = self.sink.borrow_mut();
             let started = composing && !sink.composing;
             if started && let Some(start) = start {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
                 sink.emptied
                     .take_if(|old| old.encode_utf16().count() != start);
             }

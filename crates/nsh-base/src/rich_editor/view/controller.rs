@@ -1834,6 +1834,8 @@ impl Rv {
                 && !sink.composing
                 && let Some(start) = start
             {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
                 sink.emptied.retain(|old| utf16_len(old) == start);
             }
             let changed = sink.composing != composing;
