@@ -263,6 +263,7 @@ impl Mounter {
                     view.moved_translation_only();
                 } else {
                     view.moved();
+                    crate::scroll::resized(surface, view);
                 }
                 crate::transition::frame_changed(
                     surface,
