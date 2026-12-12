@@ -59,7 +59,10 @@ running TypeScript itself. The options were:
   `typescript` package's optional dependencies. It needs no Node and checks the same as TypeScript 6.
 
 `nsh check` does the last (`crates/nsh-cli/src/check.rs`): it writes `.nsh/types` as every command does, then runs
-`tsc -p <app dir> --noEmit` (arguments after `--` are passed on). The compiler is a pinned release (`TYPESCRIPT`),
+`tsc -p <app dir> --noEmit --incremental --tsBuildInfoFile <app dir>/.nsh/tsc.tsbuildinfo` (arguments after `--` are
+passed on; ones that set `--incremental` or `--tsBuildInfoFile` replace nsh's). The build info records the compiler's
+version and options, so another `tsc` or a changed `tsconfig.json` starts a full check; an unchanged app is re-checked in
+a fraction of the time, and an edit that keeps a file's exported types re-checks that file only. The compiler is a pinned release (`TYPESCRIPT`),
 downloaded from the npm registry's tarball URL the first time (ureq, no npm client), checked against the
 `dist.integrity` (SHA-512) recorded in the source for each host it supports (macOS, Linux and Windows, arm64 and x64; on Windows the compiler is
 `package/lib/tsc.exe`), unpacked into NSH's cache (`NSH_CACHE`, else `~/Library/Caches/nsh` / `$XDG_CACHE_HOME/nsh` /

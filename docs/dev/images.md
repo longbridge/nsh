@@ -14,7 +14,9 @@
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
   `fadeDuration` (iOS: `CATransition`; Android: alpha over the placeholder; default 0 on iOS and 300ms on Android, as in React
   Native). Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
-  divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame); Android
+  divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
+  On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
+  holds the last frame so removing the animation leaves it visible. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
   API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Windows, Linux and GPUI decode
   GIF and WebP with `nsh_core::image::animation` at the view's size bucket: frames over 48 MiB stream on Windows and

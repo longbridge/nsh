@@ -81,6 +81,11 @@ fn open_device() -> Option<Device> {
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
+            // Release-build flags in every build: keep indirect-call
+            // validation (renderers are app code), but never enable backend
+            // validation layers; D3D12's debug layer is process-wide and
+            // removes the shaders' existing device.
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter =
@@ -1263,9 +1268,10 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(
-            views.with_surface(1, |_| ()).is_none(),
-            "the new pool has no collected frame"
+        assert_eq!(
+            views.with_surface(1, |s| (s.width(), s.height())),
+            Some((2, 2)),
+            "the previous size's surface stays shown while the resized frame is pending"
         );
 
         views.set_size(1, size(px(0.0), px(0.0)), 1.0);

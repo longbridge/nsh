@@ -119,6 +119,12 @@ pub(crate) trait Driver: Send {
         let _ = regions;
         Err(headless_only("setReservedRegions"))
     }
+    /// The software keyboard over the viewport becomes `height` points tall
+    /// (`keyboardFrame()`), as the platform reports it.
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let _ = height;
+        Err(headless_only("setKeyboardHeight"))
+    }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
         Err(headless_only("reopen"))
@@ -396,6 +402,10 @@ impl Driver for Headless {
         self.set_environment(&what, |e| {
             e.reserved_regions = ReservedRegions::new(regions)
         })
+    }
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let what = format!("setKeyboardHeight({})", height.0);
+        self.set_environment(&what, |e| e.keyboard_height = height)
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)

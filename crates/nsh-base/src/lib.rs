@@ -236,8 +236,8 @@ pub use crate::{
     },
     sheet::{Sheet, SheetDetent, SheetElement, SheetEvent, SheetProps, sheet},
     slider::{
-        Slider, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumbContext,
-        SliderValue, slider,
+        Slider, SliderApi, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumb,
+        SliderThumbContext, SliderValue, slider,
     },
     split_view::{
         ColumnVisibility, SplitColumnWidth, SplitView, SplitViewElement, SplitViewEvent,

@@ -2277,7 +2277,7 @@ mod tests {
         }
     }
 
-    fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
+    pub(super) fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
         super::Apk {
             package: "com.example.app",
             label: "App",
