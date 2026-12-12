@@ -2046,7 +2046,8 @@ pub struct ApproxPrepared {
     /// `textIndent`: how far each paragraph's first line starts in, in
     /// points (0 by default).
     indent: Points,
-    attachments: Vec<TextAttachment>,
+    /// Character index and aligned attachment, in text order.
+    attachments: Vec<(u32, TextAttachment)>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
     /// The indices of its word joiners (the glue of spans' padding,
@@ -2081,7 +2082,7 @@ impl Default for ApproxPrepared {
 }
 
 /// A deterministic, platform-free [`TextEngine`] for headless runs and
-/// tests: every character is `0.55 × font size` wide (in the largest span's
+/// tests: attachments take their own widths, every other character is `0.55 × font size` wide (in the largest span's
 /// font; a word joiner, [`PADDING_GLUE`], none) and lines are as tall as the spans' `lineHeight` (or `1.2 × font size`
 /// by default); a text with line breaks measures as wide as its widest line and
 /// as tall as its lines (each wrapped on its own), their baseline placed with
@@ -2107,7 +2108,7 @@ impl TextEngine for ApproxTextEngine {
     ) -> Self::Prepared {
         let (font, line) = text.approx_metrics();
         // Empty (no allocation) for text in the Basic Multilingual Plane.
-        let astral = text
+        let astral: Vec<u32> = text
             .text
             .chars()
             .enumerate()
@@ -2133,6 +2134,29 @@ impl TextEngine for ApproxTextEngine {
             .filter_map(|(i, _)| u32::try_from(i).ok())
             .collect();
         let metrics = FontExtent::new(font * 1.2, Points::ZERO, font * 0.5);
+        // Attachment indices count UTF-16 units. Count each surrogate pair
+        // before a placeholder only once, as the line measurements do.
+        let mut pairs = 0;
+        let attachments = text
+            .attachments
+            .iter()
+            .map(|a| {
+                while astral
+                    .get(pairs)
+                    .is_some_and(|&at| at as usize + pairs < a.index as usize)
+                {
+                    pairs += 1;
+                }
+                let k = a.index.saturating_sub(pairs as u32);
+                (
+                    k,
+                    TextAttachment {
+                        height: alignments.ascent(a, metrics),
+                        ..*a
+                    },
+                )
+            })
+            .collect();
         ApproxPrepared {
             chars: text.text.chars().count(),
             font,
@@ -2145,14 +2169,7 @@ impl TextEngine for ApproxTextEngine {
             line,
             max_lines: text.max_lines,
             indent: Points::ZERO,
-            attachments: text
-                .attachments
-                .iter()
-                .map(|a| TextAttachment {
-                    height: alignments.ascent(a, metrics),
-                    ..*a
-                })
-                .collect(),
+            attachments,
             astral,
             breaks,
             joiners,
@@ -2179,48 +2196,7 @@ impl TextEngine for ApproxTextEngine {
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
-        // The order of the products is kept: it decides the last bit.
-        let wrap = |chars: usize| {
-            let width = Points(chars as f32 * prepared.font.0 * 0.55);
-            match max_width {
-                // No indent: the historic product order decides the last
-                // bit, and with it how many lines a width gives.
-                Some(max) if max > Points::ZERO && prepared.indent == Points::ZERO => {
-                    match width > max {
-                        true => (max, (width / max).ceil()),
-                        false => (width, 1.0),
-                    }
-                }
-                Some(max) if max > Points::ZERO => {
-                    // A paragraph's first line starts `indent` in, so it
-                    // holds `indent` less and is `indent` wider as a box.
-                    let first = (max - prepared.indent).max(Points::ZERO);
-                    if width <= first {
-                        (width + prepared.indent, 1.0)
-                    } else {
-                        (
-                            first + prepared.indent,
-                            1.0 + ((width - first) / max).ceil(),
-                        )
-                    }
-                }
-                _ => (width + prepared.indent, 1.0),
-            }
-        };
-        let (width, mut lines) = match prepared.breaks.is_empty() {
-            true => wrap(prepared.chars - prepared.joiners.len()),
-            false => prepared
-                .breaks
-                .iter()
-                .fold((Points::ZERO, 0.0), |(w, n), &c| {
-                    let (lw, ln) = wrap(c);
-                    (w.max(lw), n + ln)
-                }),
-        };
-        if prepared.max_lines > 0 {
-            lines = lines.min(prepared.max_lines as f32);
-        }
-        size(width, prepared.line * lines)
+        prepared.flow(max_width, |_, _, _| {})
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
@@ -2250,35 +2226,19 @@ impl TextEngine for ApproxTextEngine {
         layout.attachment_widths = prepared
             .attachments
             .iter()
-            .map(|a| (layout.char_at(a.index), a.width))
+            .map(|&(at, a)| (at, a.width))
             .chain(prepared.joiners.iter().map(|&k| (k, Points::ZERO)))
             .collect();
         layout.attachment_widths.sort_unstable_by_key(|&(k, _)| k);
-        // Where `measure` wraps a character: as if the joiners were not
-        // there.
-        let visible = |k: u32| k as usize - prepared.joiners.partition_point(|&j| j < k);
-        // An attachment sits on the line its character wraps to, as
-        // `measure` wraps the text in a box this wide.
-        layout.attachments = prepared
-            .attachments
-            .iter()
-            .map(|a| {
-                let (row, x) = approx_place(
-                    visible(layout.char_at(a.index)),
-                    prepared.chars - prepared.joiners.len(),
-                    font,
-                    &prepared.breaks,
-                    size.width,
+        if !prepared.attachments.is_empty() {
+            layout.attachments.reserve(prepared.attachments.len());
+            prepared.flow(Some(size.width), |a, row, x| {
+                let visible = prepared.max_lines == 0 || row < prepared.max_lines as f32;
+                layout.attachments.push(
+                    visible.then(|| point(x, line * row + (baseline - a.height).max(Points::ZERO))),
                 );
-                if prepared.max_lines > 0 && row >= prepared.max_lines as f32 {
-                    return None;
-                }
-                Some(point(
-                    x,
-                    line * row + (baseline - a.height).max(Points::ZERO),
-                ))
-            })
-            .collect();
+            });
+        }
         TextLayout(Arc::new(layout))
     }
 
@@ -2328,43 +2288,63 @@ impl TextEngine for ApproxTextEngine {
     }
 }
 
-/// Where [`ApproxTextEngine`] puts character `k` of a text of `chars`
-/// characters in a box `width` wide (`breaks`: each line's character count
-/// when the text has line breaks): its line, counted from 0, and its x. A
-/// line wraps as `measure` wraps it: at the box's width, the characters
-/// running on.
-fn approx_place(
-    k: usize,
-    chars: usize,
-    font: Points,
-    breaks: &[usize],
-    width: Points,
-) -> (f32, Points) {
-    let whole = [chars];
-    let lines: &[usize] = if breaks.is_empty() { &whole } else { breaks };
-    // The order of the products is `measure`'s: it decides the last bit.
-    let wraps = |chars: usize| {
-        let w = Points(chars as f32 * font.0 * 0.55);
-        match w > width && width > Points::ZERO {
-            true => (w / width).ceil(),
-            false => 1.0,
-        }
-    };
-    let (mut row, mut start) = (0.0, 0);
-    for (i, &n) in lines.iter().enumerate() {
-        if k <= start + n || i + 1 == lines.len() {
-            let x = Points(k.saturating_sub(start) as f32 * font.0 * 0.55);
-            let n_wraps = wraps(n);
-            if n_wraps <= 1.0 {
-                return (row, x);
+impl ApproxPrepared {
+    // Measure and place with the same advances. A run of text flows across
+    // the available width; an inline view wraps as one box.
+    fn flow(
+        &self,
+        width: Option<Points>,
+        mut place: impl FnMut(&TextAttachment, f32, Points),
+    ) -> Size<Points> {
+        let limit = width
+            .filter(|w| *w > Points::ZERO)
+            .unwrap_or(Points(f32::INFINITY));
+        let whole = [self.chars - self.joiners.len()];
+        let paragraphs = if self.breaks.is_empty() {
+            &whole[..]
+        } else {
+            &self.breaks
+        };
+        let mut views = self
+            .attachments
+            .iter()
+            .map(|(k, a)| (*k as usize - self.joiners.partition_point(|j| j < k), a))
+            .peekable();
+        let mut widest = Points::ZERO;
+        let mut row = 0.;
+        let mut start = 0;
+        for &chars in paragraphs {
+            let end = start + chars;
+            let mut x = self.indent;
+            loop {
+                let next = views.next_if(|&(k, _)| k < end);
+                let k = next.map_or(end, |(k, _)| k);
+                x += Points(k.saturating_sub(start) as f32 * self.font.0 * 0.55);
+                if x > limit {
+                    let wraps = (x / limit).ceil() - 1.;
+                    row += wraps;
+                    x -= limit * wraps;
+                    widest = limit;
+                }
+                let Some((_, a)) = next else { break };
+                if x > Points::ZERO && x + a.width > limit {
+                    widest = limit;
+                    row += 1.;
+                    x = Points::ZERO;
+                }
+                place(a, row, x);
+                x += a.width.min(limit);
+                start = k + 1;
             }
-            let wrapped = (x / width).floor().min(n_wraps - 1.0);
-            return (row + wrapped, x - width * wrapped);
+            widest = widest.max(x);
+            row += 1.;
+            start = end + 1;
         }
-        row += wraps(n);
-        start += n + 1;
+        if self.max_lines > 0 {
+            row = row.min(self.max_lines as f32);
+        }
+        size(widest, self.line * row)
     }
-    (row, Points::ZERO)
 }
 
 /// [`ApproxTextEngine`]'s final layout: reported as one line.
@@ -3354,6 +3334,32 @@ mod tests {
         assert_eq!(y(VerticalAlign::TextTop), Some((px(11.0), px(0.0))));
         assert_eq!(y(VerticalAlign::TextBottom), Some((px(11.0), px(6.0))));
         assert_eq!(y(VerticalAlign::Middle), Some((px(11.0), px(6.5))));
+    }
+
+    #[test]
+    fn approx_engine_keeps_adjacent_inline_views_apart() {
+        let engine = ApproxTextEngine;
+        let style = ResolvedTextStyle {
+            font_size: px(10.0),
+            ..ResolvedTextStyle::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("😀", style);
+        text.push_attachment(size(px(70.), px(6.)), style);
+        text.push(" ", style);
+        text.push_attachment(size(px(45.), px(6.)), style);
+        let prepared = engine.prepare(&text);
+        let natural = engine.measure(&prepared, None);
+        assert_eq!(natural, size(px(126.), px(12.)));
+        let layout = engine.layout(&prepared, natural);
+        assert_eq!(
+            engine.attachments(&layout),
+            [Some(point(px(5.5), px(6.))), Some(point(px(81.), px(6.)))]
+        );
+        let wrapped = engine.measure(&prepared, Some(px(100.)));
+        assert_eq!(wrapped, size(px(100.), px(24.)));
+        let layout = engine.layout(&prepared, wrapped);
+        assert_eq!(engine.attachments(&layout)[1], Some(point(px(0.), px(18.))));
     }
 
     #[test]
