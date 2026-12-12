@@ -80861,7 +80861,9 @@ fn equal_texts_in_a_batch_share_one_request() {
     let sizes = text_sizes(batched.commit().unwrap());
     assert_eq!(sizes.len(), 24);
     assert_eq!(*batched.text_engine.batched.borrow(), [3]);
-    assert_eq!(batched.text_engine.prepares.get(), 3);
+    // And one line of their style, typeset once to know that a label
+    // measured in its row is on one line (`fits_unbroken`).
+    assert_eq!(batched.text_engine.prepares.get(), 4);
     assert_eq!(batched.measure_cache.prepares, 3);
 
     let mut one_by_one = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
