@@ -1025,6 +1025,7 @@ pub(crate) fn can_scroll(view: &NshView, dx: f32, dy: f32) -> bool {
 /// one has no room: no gesture moves it. The test agent asks it before it
 /// scrolls a view near an edge into view, so it does not pull a list
 /// already at that end ([`nsh_testing::agent::Native::scroll_room`]).
+#[cfg(feature = "dev")]
 pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
     let state = view.state();
     let s = state.scroll.as_ref()?;
@@ -1036,6 +1037,7 @@ pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
 }
 
 /// [`room`] for scroll state `s` in a viewport of `viewport` points.
+#[cfg(any(feature = "dev", test))]
 fn room_in(s: &ScrollState, viewport: (f32, f32), horizontal: bool) -> (f32, f32) {
     if !s.behavior.enabled {
         return (0.0, 0.0);
