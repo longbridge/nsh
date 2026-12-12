@@ -116,7 +116,9 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   callback's is now after a batch, which may change what it has left) with one `glib::timeout_add_local_once` timer
   50 ms past it: if no frame ran since it came due, it runs one at GLib's monotonic time (the frame clock's), so
   animations end and report it on time without frames ("Deadlines" in docs/dev/animation.md). Drawing-only work (an
-  endless animation, a JS frame request) waits for the frame clock.
+  endless animation, a JS frame request) waits for the frame clock. The tick callback sits on the clock of a window that
+  shows (`window::tick_root`: the main window's, else one of the app's own), and moves whenever the main window or
+  an app window maps or unmaps, so a frame asked for while no window shows runs once one does.
 - **Embedding**: `AppView` (`app.rs`) is one surface as a widget; `run_app` opens one in a window. `set_ui_sets`
   serves the UI sets beside the runtime's modules (`nsh/base` by default; an app with Rust components of its own passes
   `nsh_base::registry()` and its sets).
