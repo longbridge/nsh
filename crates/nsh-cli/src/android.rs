@@ -313,6 +313,10 @@ pub(crate) struct Apk<'a> {
     /// runtime and the app's native code stay built for [`MIN_SDK`], which
     /// runs on every later level.
     pub(crate) min_sdk: u32,
+    /// Screen orientation declared on the app's main `<activity>`
+    /// (`android:screenOrientation`), from `nsh.json`
+    /// `android.screenOrientation`. `None` leaves the attribute off.
+    pub(crate) screen_orientation: Option<&'a str>,
     /// `com.longbridge.nsh.DevActivity` or `com.longbridge.nsh.AppActivity`.
     pub(crate) activity: &'a str,
     /// Development builds: debuggable, cleartext HTTP (the dev server).
@@ -1156,6 +1160,13 @@ fn manifest_xml(
         } else {
             r#" android:launchMode="singleTask""#
         };
+    let screen_orientation = match apk.screen_orientation {
+        Some(orientation) => format!(
+            " android:screenOrientation=\"{}\"",
+            xml_attribute(orientation)
+        ),
+        None => String::new(),
+    };
     let schemes = if apk.schemes.is_empty() {
         String::new()
     } else {
@@ -1256,7 +1267,7 @@ fn manifest_xml(
             android:authorities="{package}.files"
             android:exported="false"
             android:grantUriPermissions="true" />
-        <activity android:name="{activity}" android:exported="true"{launch_mode}
+        <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
             <intent-filter>
@@ -2285,6 +2296,7 @@ mod tests {
             version_code: 1,
             target_sdk: super::DEFAULT_TARGET_SDK,
             min_sdk: super::MIN_SDK,
+            screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
             cleartext: false,
@@ -3177,6 +3189,35 @@ mod tests {
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find(attribute).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
+    }
+
+    #[test]
+    fn an_app_that_declares_screen_orientation_sets_it_on_the_activity() {
+        assert!(!manifest_of(&apk(false, false)).contains("android:screenOrientation"));
+        for orientation in ["landscape", "sensorLandscape"] {
+            let manifest = manifest_of(&super::Apk {
+                screen_orientation: Some(orientation),
+                ..apk(false, false)
+            });
+            let attribute = format!(r#" android:screenOrientation="{orientation}""#);
+            let activity = manifest.find("<activity").unwrap();
+            let intent_filter = manifest.find("<intent-filter>").unwrap();
+            let at = manifest.find(&attribute).expect(&manifest);
+            assert!(activity < at && at < intent_filter, "{manifest}");
+        }
+        // Combines cleanly with `android:launchMode` when schemes are also set.
+        let schemes = ["demo".to_owned()];
+        let manifest = manifest_of(&super::Apk {
+            schemes: &schemes,
+            screen_orientation: Some("sensorLandscape"),
+            ..apk(false, false)
+        });
+        assert!(
+            manifest.contains(
+                r#"android:launchMode="singleTask" android:screenOrientation="sensorLandscape""#
+            ),
+            "{manifest}"
+        );
     }
 
     #[test]

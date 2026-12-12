@@ -431,6 +431,11 @@ pub(crate) struct AndroidConfig {
     ///
     /// [`android::MIN_SDK`]: crate::android::MIN_SDK
     min_sdk: Option<u32>,
+    /// Screen orientation declared on the app's main `<activity>`
+    /// (`android:screenOrientation`). None leaves the attribute off, so
+    /// Android follows the system default (`unspecified`). Read through
+    /// [`AndroidConfig::screen_orientation`].
+    screen_orientation: Option<String>,
     /// The app may make plain HTTP requests
     /// (`android:usesCleartextTraffic`): servers on a local network without
     /// TLS. Off by default, as Android has it from API 28 on.
@@ -529,7 +534,44 @@ impl AndroidConfig {
         }
         Ok(level)
     }
+
+    /// `screenOrientation`, checked against Android's `<activity
+    /// android:screenOrientation>` values.
+    pub(crate) fn screen_orientation(&self) -> anyhow::Result<Option<&str>> {
+        let Some(value) = self.screen_orientation.as_deref() else {
+            return Ok(None);
+        };
+        if !ANDROID_SCREEN_ORIENTATIONS.contains(&value) {
+            bail!(
+                "nsh.json android.screenOrientation `{value}` is not a valid Android \
+                 screenOrientation (expected one of: {})",
+                ANDROID_SCREEN_ORIENTATIONS.join(", ")
+            );
+        }
+        Ok(Some(value))
+    }
 }
+
+/// Valid values of Android's `<activity android:screenOrientation>`
+/// attribute (AOSP `attrs_manifest.xml`, API 18+).
+const ANDROID_SCREEN_ORIENTATIONS: &[&str] = &[
+    "unspecified",
+    "behind",
+    "landscape",
+    "portrait",
+    "reverseLandscape",
+    "reversePortrait",
+    "sensorLandscape",
+    "sensorPortrait",
+    "userLandscape",
+    "userPortrait",
+    "sensor",
+    "fullSensor",
+    "nosensor",
+    "user",
+    "fullUser",
+    "locked",
+];
 
 /// Whether `name` is a bare name (one of Android's own) with a lower case
 /// letter, which no permission of Android's has: most likely a typo.
@@ -2210,6 +2252,7 @@ fn package_android(
     fs::create_dir_all(options.out)?;
     let target_sdk = config.android.target_sdk()?;
     let min_sdk = config.android.min_sdk()?;
+    let screen_orientation = config.android.screen_orientation()?;
     let permissions = config.android.permissions()?;
     let apk_path = options
         .out
@@ -2230,6 +2273,7 @@ fn package_android(
             version_code: config.build.unwrap_or(1),
             target_sdk,
             min_sdk,
+            screen_orientation,
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
@@ -4454,6 +4498,54 @@ mod tests {
             min(serde_json::json!({ "android": { "minSdk": 36, "targetSdk": 36 } })),
             Ok(36)
         );
+    }
+
+    #[test]
+    fn android_screen_orientation_defaults_and_is_checked() {
+        let orientation = |json: serde_json::Value| {
+            let config = serde_json::from_value::<AppConfig>(json).unwrap();
+            config
+                .android
+                .screen_orientation()
+                .map(|v| v.map(str::to_owned))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(orientation(serde_json::json!({})), Ok(None));
+        for &valid in ANDROID_SCREEN_ORIENTATIONS {
+            assert_eq!(
+                orientation(serde_json::json!({ "android": { "screenOrientation": valid } })),
+                Ok(Some(valid.to_owned())),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            "horizontal",
+            "Landscape",
+            "",
+            r#"landscape" android:exported="false""#,
+        ] {
+            let error =
+                orientation(serde_json::json!({ "android": { "screenOrientation": invalid } }))
+                    .unwrap_err();
+            assert!(error.contains(invalid), "{error}");
+            assert!(
+                error.contains("landscape") && error.contains("sensorLandscape"),
+                "{error}"
+            );
+        }
+        // Values of another JSON type are leniently ignored with a warning.
+        for wrong_type in [
+            r#"{ "android": { "screenOrientation": 123 } }"#,
+            r#"{ "android": { "screenOrientation": true } }"#,
+            r#"{ "android": { "screenOrientation": ["landscape"] } }"#,
+        ] {
+            let (config, ignored) = parse_config(wrong_type).unwrap();
+            assert_eq!(config.android.screen_orientation().unwrap(), None);
+            assert!(
+                ignored.len() == 1 && ignored[0].starts_with("android.screenOrientation:"),
+                "{wrong_type}: {ignored:?}"
+            );
+        }
     }
 
     #[test]
