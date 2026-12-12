@@ -2579,12 +2579,7 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
             return;
         };
         s.content = (size.width.0, size.height.0);
-        let (p, zooms) = (pos(s), s.behavior.zooms());
-        let (min, max) = limits(&state);
-        (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
-            zooms,
-        )
+        (past_end(&state), s.behavior.zooms())
     };
     if zooms {
         // Centered content moves with its size.
@@ -2595,6 +2590,28 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
     }
     update_overlays(view);
     crate::access::scroll_bar::moved(view);
+}
+
+/// Whether the offset of `state` lies past the far end of its content.
+fn past_end(state: &ViewState) -> bool {
+    let Some(s) = state.scroll.as_deref() else {
+        return false;
+    };
+    let p = pos(s);
+    let (min, max) = limits(state);
+    p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5
+}
+
+/// The scroll view's frame changed size. A viewport that grew past the
+/// end of the content (scrolled to the bottom, then the window made
+/// taller) pulls the offset back on the next frame, as content that
+/// shrank does ([`content`]); otherwise the space below the content
+/// shows empty until the next scroll. Waits for the frame, not now: a
+/// `ScrollContent` later in the batch may grow the content with it.
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    if past_end(&view.state()) {
+        ensure_ticking(surface, view);
+    }
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above

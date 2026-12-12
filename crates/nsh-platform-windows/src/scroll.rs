@@ -307,6 +307,11 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
     shared::content(&Host::new(surface, view), size);
 }
 
+/// The scroll view's frame changed size (nothing for other views).
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    shared::resized(&Host::new(surface, view));
+}
+
 /// `ScrollBy`.
 pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::scroll_by(&Host::new(surface, view), point(Points(dx), Points(dy)));
