@@ -361,7 +361,8 @@ in a part of its own is the root, always made by type, registers whole, and only
 demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. A component made by name reads the same context and takes the same Rust props as
-one made by type, also when its part loads after its element was built. The parts of one set gated before the app starts make up
+one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
+when the page is back online or shown again (`web/nsh.js`), and the components still waiting for it are made then. A download that stopped making progress is given up and made again the next time the part is asked for; one that keeps receiving bytes is left to finish, however slow. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
 main module, the smallest of them, so a large part never moves there for its place in the order.
@@ -977,7 +978,8 @@ browsers' touches into what phones report:
   `Dialog` or alert are `inert`; the focus one took comes back when it closes.
 - **Accessibility**: `op_vp` sets ARIA from the accessibility props (roles mapped by `ARIA_ROLES`, `aria-disabled`,
   `-selected`, `-checked`, `-busy`, `-expanded`, `-value*`, `-live`, `-hidden`, the hint as `aria-description`);
-  `Command::Announce` writes into a polite live region, `Command::AccessibilityFocus` focuses the view.
+  `Command::Announce` writes into a polite live region and clears it 7 s later (`ANNOUNCE_CLEAR`), so the message
+  does not stay in the accessibility tree; `Command::AccessibilityFocus` focuses the view.
 - **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: a stack inside the newest
   dialog pops, else the dialog gets the close attempt (`onCancel`, reason `"cancel"`) and closes natively when
   `closeOnEscape` (the default), reporting `onOpenChange({ open: false, reason: "cancel" })` and `onClose`; without a dialog the root's

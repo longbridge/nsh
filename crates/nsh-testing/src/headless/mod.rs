@@ -101,6 +101,11 @@ const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long a step on a manual clock waits in real time for an engine still
+/// running what the step sent it (on a loaded host that can take more than
+/// [`SETTLE`]). Nothing on that clock moves meanwhile, so the wait does not
+/// end at [`SETTLE`]; an engine busy this long fails the step.
+const BUSY: Duration = Duration::from_secs(30);
 /// How long [`Headless::idle`] may take at most.
 const MAX_IDLE: Duration = Duration::from_secs(10);
 /// How far a scroll moves per display frame, in points.
@@ -446,6 +451,12 @@ pub struct Headless {
     /// took up did not finish, so it may still move the clock under a later
     /// step. Every step fails from then on (`check`).
     clock_lost: Option<String>,
+    /// The last flush got no answer by its deadline: the engine was still
+    /// running what it was sent ([`Headless::flush_until_due`]).
+    flush_timed_out: bool,
+    /// The last wait on a manual clock ended while the engine was still
+    /// running what the step sent it, [`BUSY`] on: the step fails.
+    busy_cut: bool,
     /// Why the step's clock move did not happen: the engine took it up
     /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
     /// withdrawn and the clock stayed. The step fails with it (`check`).
@@ -726,6 +737,8 @@ impl Headless {
             reported: 0,
             exited: false,
             clock_lost: None,
+            flush_timed_out: false,
+            busy_cut: false,
             clock_stalled: None,
             stopped,
             stop_reported: false,
@@ -913,6 +926,7 @@ impl Headless {
     /// ([`EngineControl::flush_until_due`]), or not done by `deadline`.
     fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>, bool) {
         let (tx, rx) = crossbeam_channel::bounded(1);
+        self.flush_timed_out = false;
         self.engine
             .control()
             .flush_until_due(move |idle, due, reading| {
@@ -923,13 +937,46 @@ impl Headless {
             // Still running what it was sent: work of its own, which a
             // manual clock's wait doesn't take for quiet (its limit ends
             // the wait).
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None, true),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.flush_timed_out = true;
+                (false, None, true)
+            }
             // A gone engine sends nothing more.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.await_stop();
                 (true, None, false)
             }
         }
+    }
+
+    /// Whether the engine is reading a bundled file (or has not answered
+    /// its flush by `deadline`): work of its own that ends in real time.
+    fn reading(&mut self, deadline: Instant) -> bool {
+        let (_, _, reading) = self.flush_until_due(deadline);
+        self.drain();
+        reading
+    }
+
+    /// Applies a batch or keeps an error that comes by `deadline`, running
+    /// no frame meanwhile: the manual clock stays where it is. False if an
+    /// error came, which ends the step.
+    fn wait_unframed(&mut self, deadline: Instant) -> bool {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        crossbeam_channel::select_biased! {
+            recv(self.errors) -> error => {
+                if let Ok(error) = error {
+                    self.seen.push(error);
+                    return false;
+                }
+            }
+            recv(self.batches) -> batch => {
+                if let Ok(batch) = batch {
+                    self.apply(&batch);
+                }
+            }
+            default(timeout) => {}
+        }
+        true
     }
 
     /// The engine dropped a reply it owed: its thread is ending. Its
@@ -1066,6 +1113,41 @@ impl Headless {
     pub fn send_host_event(&mut self, name: &str, data: nsh_core::JsonValue) -> Result<(), String> {
         self.step(format!("host.send({name})"));
         self.host.send(name, data)?;
+        self.done()
+    }
+
+    /// The step `nativeEvent(<selector>, <name>)`: the registered native
+    /// component the view `selector` names emits its event `name` with
+    /// `data`, as its platform view does (`onNativeEvent`); then waits
+    /// until the app is quiet. The screen does not see the component's
+    /// declared `events`, so `name` is sent as given; a name the component
+    /// did not declare finds no `on<Name>` handler and is ignored, as on a
+    /// real platform.
+    pub fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        self.step(format!("nativeEvent({selector}, {name})"));
+        let id = self.screen.native_view(selector)?.ok_or_else(|| {
+            format!(
+                "{}; {}",
+                failure::not_found("view", selector),
+                self.on_screen()
+            )
+        })?;
+        if !self.screen.hears(id, EventKind::NativeEvent) {
+            return Err(format!("no `onNativeEvent` of `{selector}` listens"));
+        }
+        self.send(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: name.into(),
+                data,
+            },
+        );
         self.done()
     }
 
@@ -1867,16 +1949,35 @@ impl Headless {
     /// work keeps coming, it waits for the batches to stop for [`QUIET`],
     /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
+        let start = Instant::now();
+        let end = start + limit;
+        // While the engine is still running what it was sent, the clock
+        // does not move and nothing else can end the wait: real time is
+        // not a deterministic limit then, so the wait goes on, `BUSY` at
+        // most (#5692).
+        let busy_end = start + BUSY.max(limit);
         let clock_end = self.clock.now() + limit;
+        let mut busy = false;
+        self.busy_cut = false;
         loop {
             if self.exited || !self.errors.is_empty() || self.clock_failed() {
                 return true;
             }
-            if self.clock.now() >= clock_end || Instant::now() >= end {
+            let now = Instant::now();
+            if self.clock.now() >= clock_end || now >= if busy { busy_end } else { end } {
+                self.busy_cut = busy;
                 return false;
             }
             if self.wants_frames() {
+                // A bundled file being read ends in real time: the frames
+                // wait for it, so it lands at the clock moment the step
+                // began however fast the host runs them (#5727).
+                if self.reading(end) {
+                    if !self.wait_unframed((Instant::now() + FRAME).min(end)) {
+                        return true;
+                    }
+                    continue;
+                }
                 self.frame(FRAME);
                 self.drain();
                 continue;
@@ -1884,7 +1985,8 @@ impl Headless {
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
-            let (idle, _, own_work) = self.flush_until_due(end);
+            let (idle, _, own_work) = self.flush_until_due(busy_end);
+            busy = self.flush_timed_out;
             self.drain();
             // An animation that ended in the drain was reported after the
             // engine said it was idle: the next flush runs what its end
@@ -2077,7 +2179,13 @@ impl Headless {
     /// Settles after a step, answers the dialogs it showed (unless the
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
-        self.settle();
+        if !self.settle() && self.busy_cut {
+            return Err(format!(
+                "the engine was still running what this step sent it after {} s of real \
+                 time: the step did not finish",
+                BUSY.as_secs()
+            ));
+        }
         if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
             // `settle()` stops as soon as an error arrives; do a single flush of
             // events already queued by this step (such as a drag's release) so
@@ -4298,6 +4406,36 @@ mod tests {
         app.wait_for("text:logo failed: true").unwrap();
     }
 
+    /// A press whose handler keeps the engine busy for longer than a
+    /// step's 2 s real-time limit (as on a loaded host), then shows `Done`.
+    #[component]
+    fn Busy() -> impl IntoElement {
+        let done = signal(false);
+        view()
+            .child(text(move || format!("Done: {}", done.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(2500) {
+                            std::hint::spin_loop();
+                        }
+                        done.set(true);
+                    })
+                    .child(text("Work")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_waits_for_the_engine_busy_past_the_real_time_limit() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Busy>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Work").unwrap();
+        assert!(app.shows("Done: true"), "{:?}", app.screen().texts());
+    }
+
     /// A press that, 10 ms later, reads the bundled `asset:/data.txt` and
     /// shows it (the timer lets the press's step end before the read
     /// starts), and one that fetches `https://api.test/x`.
@@ -4316,6 +4454,22 @@ mod tests {
                         });
                     })
                     .child(text("Read")),
+            )
+            .child(
+                view()
+                    .on_press(move || {
+                        // Wants a frame for a while, as an animation does.
+                        spawn(async {
+                            for _ in 0..120 {
+                                let _ = nsh_core::element::next_frame().await;
+                            }
+                        });
+                        spawn(async move {
+                            let read = nsh_core::element::fetch("asset:/data.txt").await;
+                            file.set(read.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Read moving")),
             )
             .child(
                 view()
@@ -4397,6 +4551,21 @@ mod tests {
     fn on_a_manual_clock_a_step_waits_for_a_bundled_file_being_read() {
         let (mut app, release) = reader_with_held_file(true);
         wait_for_held_read(&mut app, &release);
+    }
+
+    #[test]
+    fn on_a_manual_clock_frames_wait_for_a_bundled_file_being_read() {
+        let (mut app, release) = reader_with_held_file(false);
+        let before = app.clock.now();
+        // The read ends in real time: the frames the app wants wait for it,
+        // so it lands at the clock moment of the step whatever the host's
+        // speed.
+        let _ = app.press("Read moving");
+        assert_eq!(app.clock.now(), before, "frames ran during the read");
+        assert!(app.shows("File: unread"), "{:?}", app.screen().texts());
+        release.send(()).unwrap();
+        assert!(app.idle_on_manual_clock(SETTLE * 2));
+        assert!(app.shows("File: loaded"), "{:?}", app.screen().texts());
     }
 
     #[test]

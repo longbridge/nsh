@@ -729,10 +729,10 @@ fn invisible_cursor() -> Retained<NSCursor> {
     NONE.with(Clone::clone)
 }
 
-/// The cursor over `hit`: the innermost view's that asks for one (the
+/// The cursor over `view`: the innermost view's that asks for one (the
 /// I-beam over selectable text).
-fn cursor_at(hit: &Hit) -> Cursor {
-    chain(&hit.view)
+fn cursor_at(view: &NshView) -> Cursor {
+    chain(view)
         .iter()
         .find_map(|v| {
             let s = v.state();
@@ -740,7 +740,7 @@ fn cursor_at(hit: &Hit) -> Cursor {
                 .or_else(|| s.props().window_resize.map(resize_cursor))
                 .or_else(|| crate::text::selectable(&s).then_some(Cursor::Text))
                 .or_else(|| {
-                    (v == &hit.view
+                    (v == view
                         && crate::selectable_view::is_area_text(v, &s)
                         && !crate::selectable_view::cursor_above(v))
                     .then_some(Cursor::Text)
@@ -772,13 +772,21 @@ fn over_link(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
 /// cursor image again: ~3 ms on macOS 26), so only the mouse coming in
 /// (it may bring another app's cursor) and a press's end set it always.
 fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool) {
-    if surface.input.pointer.borrow().is_some() {
-        // A drag keeps the cursor it began with unless a JS responder's
-        // drag preview explicitly shows a closed hand.
-        if surface.input.js_block.get()
-            && pick(root, x, y).is_some_and(|hit| cursor_at(&hit) == Cursor::Grabbing)
-            && let Some(cursor) =
-                cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+    if let Some(pointer) = surface.input.pointer.borrow().as_ref() {
+        let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+        else {
+            return;
+        };
+        // A pressed style can close the hand before the pointer moves. An
+        // explicit cursor on a child still wins over the pressed ancestor.
+        let pressed_hand = pointer
+            .pressed
+            .iter()
+            .any(|view| view.state().style().cursor == Cursor::Grabbing)
+            && cursor_at(&pointer.target) == Cursor::Grabbing;
+        if pressed_hand
+            || (surface.input.js_block.get()
+                && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
         {
             ns_cursor(cursor).set();
             surface.input.cursor.set(Some(cursor));
@@ -800,7 +808,7 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             if over_link(surface, &hit.view, x, y) {
                 Cursor::Pointer
             } else {
-                cursor_at(&hit)
+                cursor_at(&hit.view)
             }
         }
         None => Cursor::Default,

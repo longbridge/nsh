@@ -495,20 +495,25 @@ fn text_scale() -> f32 {
     }
 }
 
+/// Sizes the grid to `frame`. A box with no room for one cell (a tab out of
+/// the layout is laid out at nothing, a dock before its first layout at a
+/// sliver) is no size to fit: the terminal keeps the grid it has, so hiding
+/// it never shrinks the screen to one cell and resizes the program, and
+/// showing it again needs no replay of the output.
 fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
-    if frame.size.width.0 <= 0.0
-        || frame.size.height.0 <= 0.0
-        || cell_width.0 <= 0.0
+    if cell_width.0 <= 0.0
         || line_height.0 <= 0.0
+        || frame.size.width < cell_width
+        || frame.size.height < line_height
     {
         return;
     }
     let cols = (frame.size.width.0 / cell_width.0)
         .floor()
-        .clamp(1.0, u16::MAX as f32) as u16;
+        .min(u16::MAX as f32) as u16;
     let rows = (frame.size.height.0 / line_height.0)
         .floor()
-        .clamp(1.0, u16::MAX as f32) as u16;
+        .min(u16::MAX as f32) as u16;
     term.resize(TerminalSize::new(cols, rows));
 }
 

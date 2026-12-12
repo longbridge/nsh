@@ -733,6 +733,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
         icon,
         symbol,
         destructive: flag("destructive").unwrap_or(false),
+        subtitle: None,
     }))
 }
 

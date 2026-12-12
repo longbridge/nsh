@@ -18025,6 +18025,7 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
             icon: icon(uri),
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let items = || -> Arc<[MenuItem]> {
@@ -22457,6 +22458,67 @@ mod components {
     thread_local! {
         static MEASURED_OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
         static MEASURED_HEARD: Cell<u32> = const { Cell::new(0) };
+        static DIRECTION_STAGE: Cell<Option<Signal<u8>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn DirectionProbe() -> impl IntoElement {
+        let stage = signal(0_u8);
+        DIRECTION_STAGE.set(Some(stage));
+        let target = element_ref();
+        let direction = target.layout_rtl();
+        view()
+            .child(
+                view()
+                    .direction(move || {
+                        if stage.get() == 0 {
+                            LayoutDirection::Ltr
+                        } else {
+                            LayoutDirection::Rtl
+                        }
+                    })
+                    .child(when(
+                        move || stage.get() < 3,
+                        move || {
+                            view().element_ref(&target).direction(move || {
+                                if stage.get() == 2 {
+                                    LayoutDirection::Ltr
+                                } else {
+                                    LayoutDirection::Inherit
+                                }
+                            })
+                        },
+                    )),
+            )
+            .child(when(
+                move || stage.get() == 3,
+                move || view().element_ref(&target).direction(LayoutDirection::Rtl),
+            ))
+            .child(text(move || format!("{:?}", direction.get())))
+    }
+
+    #[test]
+    fn direction_watch_follows_style_inheritance_retarget_and_detach() {
+        let mut core = core();
+        core.mount_root(&crate::element::Root::new::<DirectionProbe>(|| ()));
+        let mut labels = texts(&core.commit().unwrap());
+        assert_eq!(labels.pop().as_deref(), Some("Some(false)"));
+        for (stage, expected) in [
+            (1, "Some(true)"),
+            (2, "Some(false)"),
+            (3, "Some(true)"),
+            (4, "None"),
+        ] {
+            {
+                let _entered = core.components.runtime.enter();
+                DIRECTION_STAGE.get().unwrap().set(stage);
+            }
+            assert!(
+                texts(&core.commit().unwrap()).iter().any(|s| s == expected),
+                "stage {stage}"
+            );
+            assert!(core.commit().is_none(), "settles in one batch");
+        }
     }
 
     /// A pane that keeps its width and moves when `MEASURED_OPEN` changes,
@@ -44417,7 +44479,7 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
                 4,
                 crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
             ),
-            overlay_prop(4, crate::OverlayProp::StaysOpen(true)),
+            overlay_prop(4, crate::OverlayProp::PassSecondaryPress(true)),
             Op::Listen {
                 id: 4,
                 event: EventKind::PressOutside,
@@ -44436,7 +44498,10 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
 
     apply(
         &mut c,
-        vec![overlay_prop(4, crate::OverlayProp::StaysOpen(false))],
+        vec![overlay_prop(
+            4,
+            crate::OverlayProp::PassSecondaryPress(false),
+        )],
     );
     let batch = c.commit().unwrap();
     assert!(c.closes_on_press_outside(4));
@@ -61192,6 +61257,84 @@ fn far_text_catches_up_when_a_resize_ends() {
         frame_of(&batch, 6).unwrap().size.height,
         Points(64.0),
         "caught up"
+    );
+}
+
+#[test]
+fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(120.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("height", StyleValue::Number(1000.0)),
+                    ("visibility", StyleValue::Str("hidden")),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 6,
+                text: "Offscreen row".into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(Points::ZERO, Points(240.0)), 0);
+    c.set_resizing(true);
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(420.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ScrollBy { id: 2, .. }))
     );
 }
 
@@ -80669,4 +80812,115 @@ fn a_settled_edge_pin_does_not_follow_later_growth() {
             .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
         "growth after the pin settled is not followed"
     );
+}
+
+mod lazy_rows_reading_their_position {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{element::Root, prelude::*};
+
+    thread_local! {
+        static ITEMS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+        static EXTRA: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    /// 33 rows 20 wide, each `mr-1 last:mr-0`, in a row of a horizontal
+    /// scroll view 100 wide: an `each` that culls, so row 32 (past
+    /// `EAGER_ROWS`) waits as a placeholder. Beside the scroll view, two
+    /// views shown while `EXTRA` holds.
+    #[component]
+    fn StripOfRows() -> impl IntoElement {
+        let items = signal((0..33u32).collect::<Vec<_>>());
+        let extra = signal(true);
+        ITEMS.with(|i| i.set(Some(items)));
+        EXTRA.with(|e| e.set(Some(extra)));
+        view()
+            .child(
+                scroll()
+                    .horizontal()
+                    .scrollbar(false)
+                    .w(px(100.0))
+                    .h(px(20.0))
+                    .child(view().flex_row().child(each(
+                        items,
+                        |n| *n,
+                        |_, _| {
+                            view()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .app_class(Some(SharedString::from("mr-1 last:mr-0")))
+                        },
+                    ))),
+            )
+            .child(dynamic(move || {
+                extra
+                    .get()
+                    .then(|| view().child(view().h(px(1.0))).child(view().h(px(1.0))))
+            }))
+    }
+
+    /// The width of the row holding the strip's rows: 20 each, and 4
+    /// between two of them when only the last one reads `last:`.
+    fn strip_width(c: &Core<FakeEngine>, scroller: NodeId) -> f32 {
+        let content = c.nodes[c.key(scroller).unwrap() as usize].children[0];
+        c.measure(c.nodes[content as usize].id)
+            .unwrap()
+            .frame
+            .size
+            .width
+            .0
+    }
+
+    /// A placeholder replaced in place by its row (`replace_placeholder_node_in_place`)
+    /// as its parent's last element: the parent's settled positions name the
+    /// row now, not the placeholder's key, which is free (here, and not
+    /// handed out again before the next row comes).
+    #[test]
+    fn a_last_row_made_in_its_placeholders_place_then_a_row_after_it() {
+        let mut c = core();
+        c.mount_root(&Root::new::<StripOfRows>(|| ()));
+        let mut scroller = None;
+        for _ in 0..3 {
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Create { id, kind } = item
+                        && *kind == ViewKind::Scroll
+                    {
+                        scroller = Some(*id);
+                    }
+                }
+            }
+        }
+        let scroller = scroller.unwrap();
+        // Scrolled to its end: row 32 is made in its placeholder's place.
+        c.set_scroll_offset(scroller, point(Points(560.0), Points::ZERO), 0);
+        for _ in 0..4 {
+            c.commit();
+            if !c.has_due_answers() {
+                break;
+            }
+        }
+        assert_eq!(strip_width(&c, scroller), 33.0 * 20.0 + 32.0 * 4.0);
+        // Views elsewhere go: their keys are the next handed out.
+        let extra = EXTRA.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            extra.set(false);
+        }
+        c.commit();
+        // A row after the last: the old last row takes its margin.
+        let items = ITEMS.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            items.set((0..34u32).collect());
+        }
+        for _ in 0..4 {
+            c.commit();
+            if !c.has_due_answers() {
+                break;
+            }
+        }
+        assert_eq!(strip_width(&c, scroller), 34.0 * 20.0 + 33.0 * 4.0);
+    }
 }

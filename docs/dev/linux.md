@@ -52,6 +52,13 @@ it. `cargo xtask dist` builds both with web views when `pkg-config` finds `webki
 (`--no-default-features`, with a warning), so a distribution made without WebKitGTK's development files still
 works and its runner only needs GTK.
 
+WebKitGTK runs its web and D-Bus proxy processes in a bubblewrap sandbox and ends the whole app (`g_error`, "Failed
+to fully launch dbus-proxy") when bubblewrap cannot set one up, which happens where unprivileged user namespaces are
+restricted (Ubuntu 24.04's AppArmor, `kernel.apparmor_restrict_unprivileged_userns`). Before opening WebKitGTK,
+`native/webkit.rs` runs `bwrap` once as WebKit would (not under `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`, nor in
+Flatpak, Snap or Docker, where WebKit does not use it); when that fails, web views are unavailable and the error log
+carries bubblewrap's reason, as when WebKitGTK is not installed.
+
 ## Architecture
 
 - **One widget per node.** Each node is an `NshView` (`view.rs`, a `gtk::Widget` subclass). The core lays everything
@@ -90,8 +97,10 @@ works and its runner only needs GTK.
   it, for the drain after the frame. A resize GTK allocates while the engine's messages are applied (a batch shows a
   window it opened, which GTK sizes as it shows it) does not wait.
 - **Text is typeset on the engine thread** with a Pango font map of the engine's own (Pango objects are not
-  thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a fresh Fontconfig
-  configuration before it is attached to each map; configurations already used by shaping threads stay immutable.
+  thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a Fontconfig configuration
+  built once per list of registered files and attached to every map, the engines' and the main thread's: building
+  one loads the system's setup and scans each app font, too slow to repeat for each new engine. A new font gets a
+  new configuration; configurations already used by shaping threads stay immutable.
   The final layout is plain data, per glyph run the font's
   description, glyph ids and positions; the main thread loads the same fonts by description from GTK's font map and
   draws `gsk::TextNode`s where the engine put them. Hinted metrics and rounded positions are off on both sides, so

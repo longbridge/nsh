@@ -1153,6 +1153,32 @@ fn date_time_format_offset_time_zones_handle_unicode_minus() {
 }
 
 #[test]
+fn date_time_format_truncates_a_fractional_time_value() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            dateStyle: "short",
+            timeStyle: "medium",
+        });
+        globalThis.out = [
+            fmt.format(-0.5),
+            fmt.format(-1.5),
+            fmt.format(1.9),
+            fmt.formatToParts(-0.5).map((p) => p.value).join(""),
+        ];
+        "#,
+    );
+    // TimeClip truncates toward zero: -0.5 is the epoch, -1.5 is -1 ms.
+    assert_eq!(
+        out,
+        r#"["1/1/70, 12:00:00 AM","12/31/69, 11:59:59 PM","1/1/70, 12:00:00 AM","1/1/70, 12:00:00 AM"]"#
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;
@@ -1169,3 +1195,20 @@ fn bench_first_web_global() {
 
 #[path = "standard/mod.rs"]
 mod standard;
+
+#[test]
+fn url_search_params_pairs_must_be_objects() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        for (const init of [["ab"], [1], [["a", "b"], "cd"], [["a", "b", "c"]]]) {
+            try { new URLSearchParams(init); log.push("no throw"); } catch (e) { log.push(e instanceof TypeError); }
+        }
+        log.push(new URLSearchParams([["a", "b"], new Set(["c", "d"])]).toString());
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(out, r#"[true,true,true,true,"a=b&c=d"]"#);
+}

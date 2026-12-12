@@ -427,6 +427,7 @@ impl Decoder {
             icon,
             symbol,
             destructive: flag(cx, v, c"destructive").unwrap_or(false),
+            subtitle: None,
         })))
     }
 
