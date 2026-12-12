@@ -721,6 +721,11 @@ impl Ed {
         self.props.completion.get_untracked()
     }
 
+    /// Whether the editor is read-only.
+    fn read_only(&self) -> bool {
+        self.props.read_only.get_untracked()
+    }
+
     /// The keys of the list and of inline completion, bound while they
     /// show (after the editor's own, so they win), and the list closing
     /// when the caret scrolls out of view.
@@ -816,6 +821,11 @@ impl Ed {
         if !self.completion_on() || self.completion.inner.borrow().inserting {
             return;
         }
+        if self.read_only() {
+            self.hide_completions();
+            self.hide_inline_completion();
+            return;
+        }
         self.hide_inline_completion();
         enum Next {
             Request(usize, EditorCompletionTrigger, Option<String>, bool),
@@ -902,6 +912,10 @@ impl Ed {
             return;
         }
         self.hide_inline_completion();
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let keep = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
@@ -941,6 +955,10 @@ impl Ed {
             return;
         }
         self.hide_inline_completion();
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let keep = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
@@ -959,6 +977,10 @@ impl Ed {
     /// edits, and an edit outside them ends the walk.
     pub(crate) fn snippet_edited(&self, changes: &[Change]) {
         if changes.is_empty() {
+            return;
+        }
+        if self.read_only() {
+            self.end_snippet();
             return;
         }
         let ended = {
@@ -1000,6 +1022,10 @@ impl Ed {
         character: Option<String>,
         again: bool,
     ) {
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let event = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1038,7 +1064,7 @@ impl Ed {
 
     /// `showCompletions`: asks at the caret, the query the word before it.
     pub(crate) fn show_completions(&self) {
-        if !self.completion_on() || self.props.read_only.get_untracked() {
+        if !self.completion_on() || self.read_only() {
             return;
         }
         let start = {
@@ -1062,6 +1088,11 @@ impl Ed {
         items: Vec<EditorCompletionItem>,
         incomplete: bool,
     ) {
+        // Ignore in-flight completion answers once the editor is read-only.
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let fresh = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
@@ -1092,6 +1123,10 @@ impl Ed {
 
     /// Filters the list by the query as it is now, the best match selected.
     fn refine_completions(&self) {
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let shown = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1196,6 +1231,13 @@ impl Ed {
     /// Accepts hit `index` (the selected one with `None`): its text
     /// replaces its range, as one undo step.
     fn accept_completion(&self, index: Option<usize>) {
+        // Never start a snippet, move selections, or emit CompletionAccept on a
+        // read-only editor even if an accept arrives before the prop effect runs.
+        if self.read_only() {
+            self.hide_completions();
+            self.end_snippet();
+            return;
+        }
         let found = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1247,6 +1289,10 @@ impl Ed {
     /// Starts walking the placeholders of `parsed`, inserted at `at`: the
     /// first stop is selected.
     fn start_snippet(&self, at: usize, parsed: &snippet::Parsed) {
+        if self.read_only() {
+            self.end_snippet();
+            return;
+        }
         let stops: Vec<Vec<Range<usize>>> = parsed
             .stops()
             .into_iter()
@@ -1272,6 +1318,10 @@ impl Ed {
     /// Tab in a snippet: the next placeholder, or with `back` the one
     /// before. Tab after the last stop ends the walk.
     fn snippet_tab(&self, back: bool) {
+        if self.read_only() {
+            self.end_snippet();
+            return;
+        }
         let ranges = {
             let mut inner = self.completion.inner.borrow_mut();
             let Some(snippet) = inner.snippet.as_mut() else {
@@ -1383,6 +1433,10 @@ impl Ed {
     /// Asks for an inline completion once typing pauses: one task waits,
     /// whatever the number of keystrokes.
     fn schedule_inline_completion(&self) {
+        if self.read_only() {
+            self.hide_inline_completion();
+            return;
+        }
         let Some(due) = inline_due(self.props.inline_completion_delay.get_untracked()) else {
             let mut inner = self.completion.inner.borrow_mut();
             inner.inline = None;
@@ -1427,6 +1481,10 @@ impl Ed {
     /// The pause ended: asks, unless the caret or the text moved on or the
     /// list shows.
     fn request_inline_completion(&self) {
+        if self.read_only() {
+            self.hide_inline_completion();
+            return;
+        }
         if self.completion.open.get_untracked() || !self.focused.get_untracked() {
             return;
         }
@@ -1457,7 +1515,8 @@ impl Ed {
     /// The app's answer to inline request `id`: its text shows at the
     /// caret, unless stale.
     pub(crate) fn present_inline_completion(&self, id: u32, text: String) {
-        if text.is_empty() {
+        // Ignore in-flight inline answers once the editor is read-only.
+        if self.read_only() || text.is_empty() {
             self.hide_inline_completion();
             return;
         }
@@ -1494,6 +1553,11 @@ impl Ed {
 
     /// Tab: inserts the inline completion at the caret.
     fn accept_inline_completion(&self) {
+        if self.read_only() {
+            self.hide_inline_completion();
+            self.end_snippet();
+            return;
+        }
         let found = {
             let inner = self.completion.inner.borrow();
             inner

@@ -312,23 +312,34 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             // Every option that is not the text's.
+            let read_only = ed.props.read_only.get();
             let _ = (
-                ed.props.read_only.get(),
                 ed.props.tab_size.get(),
                 ed.props.hard_tabs.get(),
                 ed.props.auto_close.get(),
                 ed.props.auto_indent.get(),
             );
-            let mut st = ed.st.borrow_mut();
-            let options = options_of(&ed.props, st.language);
-            let relayout = options.tab_size != st.options.tab_size;
-            st.options = options;
+            let relayout = {
+                let mut st = ed.st.borrow_mut();
+                let options = options_of(&ed.props, st.language);
+                let relayout = options.tab_size != st.options.tab_size;
+                st.options = options;
+                if relayout {
+                    let tab = st.options.tab_size;
+                    st.display.set_tab_size(tab);
+                    st.relayout();
+                }
+                relayout
+            };
             if relayout {
-                let tab = st.options.tab_size;
-                st.display.set_tab_size(tab);
-                st.relayout();
-                drop(st);
                 ed.bump_text();
+            }
+            // Dismiss active completions, ghost text, pending inline timers, and
+            // snippet sessions once editing is disabled while the editor keeps focus.
+            if read_only {
+                ed.hide_completions();
+                ed.hide_inline_completion();
+                ed.end_snippet();
             }
         });
         let ed = self.clone();
