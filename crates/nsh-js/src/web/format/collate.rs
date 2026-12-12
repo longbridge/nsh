@@ -70,16 +70,21 @@ const PUNCT: u32 = 0x0100_0000;
 const DIGIT: u32 = 0x0200_0000;
 const LETTER: u32 = 0x0300_0000;
 
-/// A letter's primary: its code point, four apart so that tailored letters
-/// fit after one.
+/// How far apart letters' primaries are: room for the tailored letters a
+/// language puts after one (Estonian puts four after `w`).
+const LETTER_GAP: u32 = 16;
+
+/// A letter's primary: its code point, [`LETTER_GAP`] apart so that
+/// tailored letters fit after one.
 fn letter(c: char) -> u32 {
-    LETTER + (c as u32) * 4
+    LETTER + (c as u32) * LETTER_GAP
 }
 
 /// Where a language's alphabet puts a letter of its own: after another
 /// letter (`after`, a base letter), in order. Matched on the lowercase
 /// letter before decomposition.
-/// (letter, after, rank).
+/// (letter, after, rank). Letters of the same rank are one letter told
+/// apart by their accent, in the order listed (Swedish `ä` then `æ`).
 type Tailored = (char, char, u32);
 
 /// The letters a language sorts apart from the base letter (CLDR's
@@ -242,7 +247,17 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
         'İ' if turkic => 'i',
         _ => c.to_lowercase().next().unwrap_or(c),
     };
-    let tailored = |c: char| tailoring.iter().find(|t| t.0 == c);
+    // The letter and its secondary: its place among the letters of the
+    // same rank.
+    let tailored = |c: char| {
+        let t = tailoring.iter().find(|t| t.0 == c)?;
+        let variant = tailoring
+            .iter()
+            .take_while(|o| o.0 != c)
+            .filter(|o| o.1 == t.1 && o.2 == t.2)
+            .count() as u32;
+        Some((t, variant))
+    };
     let tailored_primary = |t: &Tailored| -> u32 {
         // An anchor that is itself tailored (Turkish `i` after `ı`).
         let base = match fold(t.1) {
@@ -262,8 +277,9 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
         let lower = lower_of(c);
         let upper = lower != c;
         // A language's own letter, as one letter.
-        if let Some(t) = tailored(lower) {
+        if let Some((t, variant)) = tailored(lower) {
             key.push(tailored_primary(t), upper);
+            key.accent(variant);
             continue;
         }
         // Digits: by value, as a number when `numeric`.
@@ -304,7 +320,10 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
             } else if d.is_alphabetic() {
                 // A letter whose base is tailored (`Ç` in Turkish is `ç`).
                 match tailored(d) {
-                    Some(t) => key.push(tailored_primary(t), upper),
+                    Some((t, variant)) => {
+                        key.push(tailored_primary(t), upper);
+                        key.accent(variant);
+                    }
                     None => key.push(letter(d), upper),
                 }
             } else if d.is_numeric() {
@@ -392,6 +411,24 @@ mod tests {
             ..o
         };
         assert_eq!(compare("I", "ı", "tr", &base), Ordering::Equal);
+        // Letters tailored after the same letter keep their own places.
+        assert_eq!(
+            sorted(&["ü", "x", "ö", "ä", "õ", "w"], "et", o),
+            ["w", "õ", "ä", "ö", "ü", "x"]
+        );
+        assert_eq!(compare("ü", "x", "et", &o), Ordering::Less);
+        // Letters sharing a place differ by accent, in the language's order.
+        for lang in ["sv", "fi"] {
+            assert_eq!(compare("ä", "æ", lang, &o), Ordering::Less);
+            assert_eq!(compare("ö", "ø", lang, &o), Ordering::Less);
+            assert_eq!(compare("ä", "æ", lang, &base), Ordering::Equal);
+        }
+        for lang in ["da", "nb", "nn", "no"] {
+            assert_eq!(compare("æ", "ä", lang, &o), Ordering::Less);
+            assert_eq!(compare("ø", "ö", lang, &o), Ordering::Less);
+            assert_eq!(compare("æ", "ä", lang, &base), Ordering::Equal);
+        }
+        assert_eq!(sorted(&["äb", "æa"], "sv", o), ["æa", "äb"]);
         assert_eq!(compare("İ", "i", "tr", &base), Ordering::Equal);
     }
 
