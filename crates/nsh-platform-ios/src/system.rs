@@ -1426,6 +1426,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         )
         .caches();
         surface.fill("ios-system-surface");
