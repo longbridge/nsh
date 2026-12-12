@@ -186,6 +186,10 @@ const PAN_SLOP = 6;
  * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
 const ZOOM_STEP = 1.1;
 const ZOOM_NOTCH = 48;
+/** How long an announcement stays in the live region (ms) before it is
+ * cleared, so it is not left in the accessibility tree after it is read
+ * (as React Aria's `LiveAnnouncer` does, after the same 7 s). */
+const ANNOUNCE_CLEAR = 7000;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
  * edge a press grabs (points), and how long a shown bar stays (ms). */
 const BAR_THICK = 4;
@@ -10161,6 +10165,7 @@ class Player {
   announce(text) {
     // Cleared first: the same text again is announced again.
     this.live.textContent = "";
+    clearTimeout(this.liveClear);
     if (this.announcements) {
       this.announcements.push(text);
       return;
@@ -10169,6 +10174,7 @@ class Player {
     setTimeout(() => {
       this.live.textContent = this.announcements.join("\n");
       this.announcements = null;
+      this.liveClear = setTimeout(() => (this.live.textContent = ""), ANNOUNCE_CLEAR);
     }, 50);
   }
 
