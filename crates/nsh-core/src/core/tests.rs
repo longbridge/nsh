@@ -61380,8 +61380,9 @@ fn a_streamed_text_walks_only_its_new_words() {
     }
 }
 
-/// The longest word is only measured for a text that does not fit its
-/// room unbroken, and once per content.
+/// A text that fits its room unbroken is measured once and kept for that
+/// room, as without the floor, its words not looked up; one that does not
+/// has its words measured, once per content.
 #[test]
 fn a_fitting_text_measures_no_word_of_its_own() {
     let engine = WordsEngine::default();
@@ -61389,26 +61390,42 @@ fn a_fitting_text_measures_no_word_of_its_own() {
     let mut cx = styled_words("hello world");
     assert_eq!(
         fit_content_width(&engine, &mut cache, &mut cx, 200.0, None),
-        None
+        200.0
     );
     assert_eq!(engine.measures.get(), 1);
     assert_eq!(cx.min_content, None);
+    // Measured in its room next, as the layout does: already known.
+    assert_eq!(
+        measure_text(&engine, &mut cache, &mut cx, Some(200.0)),
+        size_pt(88.0, 16.0)
+    );
+    assert_eq!(engine.measures.get(), 1);
     // 88 points do not fit in 30: the words (40 each) are measured.
     assert_eq!(
         fit_content_width(&engine, &mut cache, &mut cx, 30.0, None),
-        Some(40.0)
+        40.0
     );
     assert_eq!(cx.min_content, Some(Points(40.0)));
     let measures = engine.measures.get();
     assert_eq!(
         fit_content_width(&engine, &mut cache, &mut cx, 50.0, None),
-        Some(50.0)
+        50.0
     );
     assert_eq!(
         fit_content_width(&engine, &mut cache, &mut cx, 10.0, Some(24.0)),
-        Some(24.0)
+        24.0
     );
     assert_eq!(engine.measures.get(), measures, "known from then on");
+    // Measured whole with no limit already (88): in more room than that,
+    // nothing more is measured.
+    let engine = WordsEngine::default();
+    let mut cx = styled_words("hello world");
+    measure_text(&engine, &mut MeasureCache::default(), &mut cx, None);
+    assert_eq!(
+        fit_content_width(&engine, &mut MeasureCache::default(), &mut cx, 100.0, None),
+        100.0
+    );
+    assert_eq!(engine.measures.get(), 1);
 }
 
 /// A paragraph's first line starts `textIndent` in: its first word needs

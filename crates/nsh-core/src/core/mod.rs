@@ -16916,7 +16916,7 @@ fn measure_content<M: TextEngine>(
                 (Some(known), _, _) => Some(known),
                 (None, AvailableSpace::Definite(w), Some(field)) => Some(field.min(w)),
                 (None, AvailableSpace::Definite(w), None) => {
-                    fit_content_width(engine, cache, cx, w, max.width)
+                    Some(fit_content_width(engine, cache, cx, w, max.width))
                 }
                 (None, _, Some(field)) => Some(field),
                 (None, AvailableSpace::MinContent, None) => {
@@ -16996,8 +16996,8 @@ fn prepared_of<M: TextEngine>(
 /// longest one ([`min_content_width`]): the text is then as wide as that
 /// word, unless its box's maximum width (`limit`) is narrower still, a
 /// width it was given and breaks its words in, as a box given a width
-/// does. `None` when the whole text fits in `available` on the lines it
-/// has with no limit, which it is then measured with.
+/// does. A text whose words fit is measured in `available`, as without
+/// the floor.
 ///
 /// A box given its width (a size, a stretched or flexed item) keeps it,
 /// and the platform breaks a word wider than it between characters.
@@ -17007,27 +17007,18 @@ fn fit_content_width<M: TextEngine>(
     cx: &mut TextContext<M::Prepared>,
     available: f32,
     limit: Option<f32>,
-) -> Option<f32> {
+) -> f32 {
     // A terminal gives each text the Cells it has room for and keeps a
     // row's texts at their longest words itself (`terminal_layout`): a
     // text wider than its room would run off the grid.
     if cache.on_grid() {
-        return Some(available);
+        return available;
     }
     let longest = match cx.min_content {
         Some(longest) => longest,
         None => {
-            // Most labels fit unbroken, measured once with no limit, and
-            // their longest word is not needed. Either way gives the same
-            // size: a text that fits has its words fit too. A text far
-            // longer than its room (a paragraph, streamed) would only be
-            // typeset once more whole: its words, measured on their own
-            // and kept by the measure cache, are looked up instead.
-            if estimate_line(&cx.text, &cx.text.text).0 <= 2.0 * available {
-                let unbroken = measure_text(engine, cache, cx, None);
-                if unbroken.width.0 <= available {
-                    return None;
-                }
+            if !cx.deferred && fits_unbroken(engine, cache, cx, available) {
+                return available;
             }
             min_content_width(engine, cache, cx)
         }
@@ -17035,7 +17026,57 @@ fn fit_content_width<M: TextEngine>(
     // Rounded up as a measured width is: in exactly its natural width, a
     // word measured in its line could come out a hair wider and break.
     let longest = ceil_to_pixel(longest, cache.pixel_ratio()).0;
-    Some(available.max(limit.map_or(longest, |limit| longest.min(limit))))
+    available.max(limit.map_or(longest, |limit| longest.min(limit)))
+}
+
+/// Whether `cx` fits in `available` on the lines it has with no limit, so
+/// its words do too and need not be looked up: most labels do. Measured
+/// whole only when it is known that way already or looks short enough to
+/// fit; a longer text (a paragraph, streamed) has its words looked up
+/// instead, kept by the measure cache, rather than typeset once more.
+fn fits_unbroken<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &mut TextContext<M::Prepared>,
+    available: f32,
+) -> bool {
+    let known = match cx.cache {
+        Some((None, size)) => Some(size),
+        _ => cache.get(cx.layout_hash, None),
+    };
+    let unbroken = match known {
+        Some(size) => size,
+        None if estimate_fits(&cx.text, available) => measure_text(engine, cache, cx, None),
+        None => return false,
+    };
+    if unbroken.width.0 > available {
+        return false;
+    }
+    // It measures the same in its room: kept for that width, which the
+    // layout asks for next, as it would without the floor.
+    let typed = Some(Points(available));
+    if cache.get(cx.layout_hash, typed).is_none() {
+        cache.insert(cx.layout_hash, typed, unbroken);
+    }
+    true
+}
+
+/// Whether `text`'s estimated width ([`estimate_line`]) is at most
+/// `available`, looking no further than that.
+fn estimate_fits(text: &AttributedText, available: f32) -> bool {
+    let (size, _) = text_metrics(text);
+    let mut width = 0.0;
+    for c in text.text.chars() {
+        width += if c as u32 >= 0x2e80 {
+            size
+        } else {
+            size * 0.55
+        };
+        if width > available {
+            return false;
+        }
+    }
+    true
 }
 
 fn measure_text<M: TextEngine>(
