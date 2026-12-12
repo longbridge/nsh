@@ -3287,6 +3287,63 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.Collator` and `localeCompare` sort as the language does: accents
+    /// with their letter, the language's own letters, numbers by value,
+    /// and only the levels `sensitivity` asks for (#5729).
+    #[test]
+    fn collates_strings() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "sv"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(typeof Intl.Collator);
+            report(["z", "ä", "a"].sort(new Intl.Collator("de").compare).join(" "));
+            report(["z", "ä", "a"].sort((a, b) => a.localeCompare(b, "de")).join(" "));
+            report(["ö", "z", "å", "ä"].sort(new Intl.Collator("sv").compare).join(" "));
+            report(["b", "B", "a", "A"].sort(new Intl.Collator("de").compare).join(" "));
+            report(["b", "B", "a", "A"].sort(new Intl.Collator("de", {{ caseFirst: "upper" }}).compare).join(" "));
+            report(["Datei 10", "Datei 2", "Datei 1"].sort(new Intl.Collator("de", {{ numeric: true }}).compare).join(" | "));
+            report(["Datei 10", "Datei 2"].sort((a, b) => a.localeCompare(b, "de-u-kn")).join(" | "));
+            report("a".localeCompare("ä", "de", {{ sensitivity: "base" }}));
+            report("a".localeCompare("A", "de", {{ sensitivity: "accent" }}));
+            report("a".localeCompare("ä", "de", {{ sensitivity: "accent" }}));
+            report("a".localeCompare("b"));
+            report(JSON.stringify(new Intl.Collator("de", {{ numeric: true, sensitivity: "base" }}).resolvedOptions()));
+            report(Intl.Collator.supportedLocalesOf(["sv", "xx"]).join());
+            try {{ new Intl.Collator("de", {{ sensitivity: "all" }}); }} catch (e) {{ report(e.name); }}
+            try {{ String.prototype.localeCompare.call(null, "a"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "function",
+                "a ä z",
+                "a ä z",
+                "z å ä ö",
+                "a A b B",
+                "A a B b",
+                "Datei 1 | Datei 2 | Datei 10",
+                "Datei 2 | Datei 10",
+                "0",
+                "0",
+                "-1",
+                "-1",
+                r#"{"locale":"de","usage":"sort","sensitivity":"base","ignorePunctuation":false,"collation":"default","numeric":true,"caseFirst":"false"}"#,
+                "sv",
+                "RangeError",
+                "TypeError",
+            ]
+        );
+    }
+
     /// `Intl.ListFormat` reads any iterable (or `undefined` as empty),
     /// rejects non-iterables, and closes the iterator when an element is
     /// not a string primitive (ECMA-402 `StringListFromIterable`).
