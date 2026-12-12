@@ -2197,6 +2197,117 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
 }
 
+/// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
+/// `text-<step>` when the tokens have them, as Tailwind 4's `--radius-*`
+/// and `--text-*`; without them they are the theme's steps, and do not
+/// depend on the tokens.
+#[test]
+fn named_steps_read_their_tokens() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("radius", 10.0);
+    theme.set_tokens(&tokens);
+    // `radius` alone (the default theme's) names no step.
+    for class in ["rounded-md", "rounded", "text-sm", "text-sm/6"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(6.0));
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(4.0));
+    assert_eq!(styled_in(&theme, "text-sm").text.font_size, Some(px(14.0)));
+
+    tokens.set_number("radius-sm", 6.0);
+    tokens.set_number("radius-md", 8.0);
+    tokens.set_number("text-sm", 13.0);
+    // A name that is no step of the scale makes no class.
+    tokens.set_number("radius-card", 20.0);
+    tokens.set_number("text-ui", 15.0);
+    theme.set_tokens(&tokens);
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(8.0));
+    // Bare `rounded` and `rounded-t` are `sm`.
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(6.0));
+    let corners = styled_in(&theme, "rounded-t").view.corner_radius;
+    assert_eq!(corners.top_left, Some(px(6.0)));
+    assert_eq!(corners.bottom_left, None);
+    let corners = styled_in(&theme, "rounded-tl-md rounded-b-md")
+        .view
+        .corner_radius;
+    assert_eq!(corners.top_left, Some(px(8.0)));
+    assert_eq!(corners.bottom_right, Some(px(8.0)));
+    // Steps without a token, and the keywords, stay Tailwind's.
+    assert_eq!(styled_in(&theme, "rounded-lg").view.border_radius, px(8.0));
+    assert_eq!(
+        styled_in(&theme, "rounded-none").view.border_radius,
+        px(0.0)
+    );
+    assert!(parse(&theme, "rounded-card").unknown().len() == 1);
+    for class in [
+        "rounded-md",
+        "rounded",
+        "rounded-t",
+        "rounded-tl-md",
+        "text-sm",
+        "text-sm/6",
+    ] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    for class in [
+        "rounded-lg",
+        "rounded-full",
+        "rounded-[3px]",
+        "text-base",
+        "text-red-500",
+    ] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // The size is the token's; the line height stays the step's multiple,
+    // which a modifier or any `leading-*` still replaces.
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height_multiple, Some(1.25 / 0.875));
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height, Some(px(24.0)));
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(s.text.line_height_multiple, Some(1.25));
+    assert_eq!(
+        styled_in(&theme, "text-base").text.font_size,
+        Some(px(16.0))
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step of the same name,
+    // which wins over Tailwind's.
+    let mut configured = Theme::from_json(r#"{ "radius": { "md": 20, "lg": 18 } }"#).unwrap();
+    configured.set_tokens(&tokens);
+    assert_eq!(
+        styled_in(&configured, "rounded-md").view.border_radius,
+        px(8.0)
+    );
+    assert_eq!(
+        styled_in(&configured, "rounded-lg").view.border_radius,
+        px(18.0)
+    );
+
+    // A changed value resolves them again, as other classes naming tokens.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(8.0), Some(px(13.0)))
+    );
+    tokens.set_number("radius-md", 12.0);
+    tokens.set_number("text-sm", 15.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(12.0), Some(px(15.0)))
+    );
+}
+
 /// `classes` applied with `theme`, in light appearance.
 fn styled_in(theme: &Theme, classes: &str) -> Style {
     let group = |_: &str| 0;
