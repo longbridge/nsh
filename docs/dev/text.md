@@ -42,7 +42,12 @@
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
-  spacers and their glue).
+  spacers and their glue). `TextGeometry::line_boundary(&lines, index)` gives the first and last caret and
+  `TextLineBreak::Soft`, `Hard(n)` or `End` for the lines returned by `TextGeometry::lines`. A soft wrap
+  shares one offset with the next line. A hard break takes `n` UTF-16 units (two for CRLF), whether the
+  engine includes it in the line or leaves it between ranges. The last caret is after any spaces but before
+  that separator. An empty line has one downstream position. `End` means the last reported line without
+  a separator, which may be the last visible line of truncated text.
   An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
   that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
   them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,

@@ -187,8 +187,8 @@ pub use crate::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
         AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, PrepareRequest,
         ResolvedTextStyle, SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry,
-        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, font_data,
-        font_family, keep_font,
+        TextLayout, TextLine, TextLineBoundary, TextLineBreak, TextLink, TextOptions, TextPosition,
+        TextSpan, font_data, font_family, keep_font,
     },
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,
