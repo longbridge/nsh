@@ -5,6 +5,10 @@
 //! always on character boundaries; JS sees UTF-16 units (converted by the
 //! helpers at the end).
 
+use std::iter::Peekable;
+
+use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+
 /// How far a caret movement or a deletion goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
@@ -480,21 +484,6 @@ fn class(c: char) -> Class {
     }
 }
 
-/// The class of the character `c` at byte `at` of `s`. A mark, variation
-/// selector or emoji modifier belongs to the character before it, so a
-/// word boundary never falls inside a cluster (`class` alone calls every
-/// mark part of a word, even one on an emoji or a punctuation sign).
-fn class_at(s: &str, at: usize, c: char) -> Class {
-    if !extends(c) {
-        return class(c);
-    }
-    s[..at]
-        .chars()
-        .rev()
-        .find(|&b| !extends(b))
-        .map_or(Class::Word, class)
-}
-
 /// CJK ideographs, kana and Hangul: a run of them is one word (Windows'
 /// editors have no dictionary either).
 fn is_ideograph(c: char) -> bool {
@@ -503,84 +492,153 @@ fn is_ideograph(c: char) -> bool {
         | 0xF900..=0xFAFF | 0x20000..=0x3134F)
 }
 
-/// Ctrl+Right: past the word at `at` and the spaces after it.
-pub fn word_right(s: &str, at: usize) -> usize {
-    let mut chars = s[at..].char_indices().peekable();
-    let Some(&(_, first)) = chars.peek() else {
-        return s.len();
-    };
-    let first = class_at(s, at, first);
-    if first != Class::Space {
-        while let Some(&(i, c)) = chars.peek() {
-            if class_at(s, at + i, c) != first {
-                break;
-            }
-            chars.next();
+/// The clusters word movement steps over. Unicode segmentation keeps every
+/// combining sequence, keycap, modifier pair, flag and line break together;
+/// a cluster ending in a zero-width joiner takes the next cluster too, as
+/// `next_cluster` joins what follows a joiner even outside an emoji sequence.
+struct Clusters<'a> {
+    s: &'a str,
+    iter: Peekable<GraphemeIndices<'a>>,
+}
+
+impl<'a> Clusters<'a> {
+    fn new(s: &'a str) -> Self {
+        Clusters {
+            s,
+            iter: s.grapheme_indices(true).peekable(),
         }
     }
-    while let Some(&(i, c)) = chars.peek() {
-        if c == '\n' && first != Class::Space {
-            return at + i;
+}
+
+impl Iterator for Clusters<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (start, first) = self.iter.next()?;
+        let mut end = start + first.len();
+        while self.s[start..end].ends_with('\u{200D}') {
+            let Some(&(_, next)) = self.iter.peek() else {
+                break;
+            };
+            // UAX #29 keeps CR and LF out of what precedes them (GB4/GB5):
+            // a joiner never carries a line break into the word before it.
+            if next.starts_with('\r') || next.starts_with('\n') {
+                break;
+            }
+            let Some((next_start, next)) = self.iter.next() else {
+                break;
+            };
+            end = next_start + next.len();
         }
-        if class_at(s, at + i, c) != Class::Space {
-            return at + i;
+        Some((start, end))
+    }
+}
+
+/// The class of a whole cluster: its marks and modifiers go with its first
+/// character, so a boundary never needs the characters before it.
+fn cluster_class(cluster: &str) -> Class {
+    class(cluster.chars().next().unwrap())
+}
+
+/// Ctrl+Right: past the word at `at` and the spaces after it.
+pub fn word_right(s: &str, at: usize) -> usize {
+    let at = floor(s, at);
+    let mut clusters = Clusters::new(s);
+    let Some(first_cluster) = clusters.by_ref().find(|&(_, end)| end > at) else {
+        return s.len();
+    };
+    let first = cluster_class(&s[first_cluster.0..first_cluster.1]);
+    let mut current = Some(first_cluster);
+    if first != Class::Space {
+        current = None;
+        let mut cursor = first_cluster;
+        loop {
+            if cluster_class(&s[cursor.0..cursor.1]) != first {
+                current = Some(cursor);
+                break;
+            }
+            let Some(next) = clusters.next() else {
+                break;
+            };
+            cursor = next;
         }
-        chars.next();
+    }
+    while let Some((start, end)) = current {
+        let cluster = &s[start..end];
+        if cluster.contains('\n') && first != Class::Space {
+            return start;
+        }
+        if cluster_class(cluster) != Class::Space {
+            return start;
+        }
+        current = clusters.next();
     }
     s.len()
 }
 
 /// Ctrl+Left: back over spaces, then to the start of the word before.
 pub fn word_left(s: &str, at: usize) -> usize {
-    let mut chars = s[..at].char_indices().rev().peekable();
-    while let Some(&(i, c)) = chars.peek() {
-        if class_at(s, i, c) != Class::Space {
+    let at = floor(s, at);
+    let mut run_start = 0;
+    let mut run_class = None;
+    let mut separated = true;
+    for (start, end) in Clusters::new(s) {
+        if start >= at {
             break;
         }
-        chars.next();
-    }
-    let Some(&(mut pos, c)) = chars.peek() else {
-        return 0;
-    };
-    let kind = class_at(s, pos, c);
-    for (i, c) in chars {
-        if class_at(s, i, c) != kind {
-            break;
+        let kind = cluster_class(&s[start..end]);
+        if kind == Class::Space {
+            separated = true;
+        } else if separated || run_class != Some(kind) {
+            run_start = start;
+            run_class = Some(kind);
+            separated = false;
         }
-        pos = i;
     }
-    pos
+    if run_class.is_some() { run_start } else { 0 }
 }
 
 /// The run of one class of characters around `at` (a double click).
 pub fn word_at(s: &str, at: usize) -> (usize, usize) {
     let at = floor(s, at);
-    // The character after the point, or the one before it at the end.
-    let probe = if at < s.len() { at } else { prev_char(s, at) };
-    let Some(c) = s[probe..].chars().next() else {
-        return (at, at);
-    };
-    if c == '\n' {
-        // At the end of its line, or on the empty line past a trailing
-        // line break (`probe` is the break before it then).
+    if s.is_empty() {
         return (at, at);
     }
-    let kind = class_at(s, probe, c);
-    let mut start = probe;
-    for (i, c) in s[..probe].char_indices().rev() {
-        if class_at(s, i, c) != kind || c == '\n' {
-            break;
+    // The cluster after the point, or the one before it at the end. The end
+    // probe is numeric only: it is never used to slice inside a character.
+    let probe = if at < s.len() { at } else { s.len() - 1 };
+    let mut clusters = Clusters::new(s);
+    let mut run: Option<(usize, Class)> = None;
+    while let Some((start, end)) = clusters.next() {
+        let cluster = &s[start..end];
+        let kind = cluster_class(cluster);
+        if cluster.contains('\n') {
+            if (start..end).contains(&probe) {
+                // At the end of its line, or on the empty line past a
+                // trailing line break (`at` is the break's end then).
+                let empty = if at < end { start } else { at };
+                return (empty, empty);
+            }
+            run = None;
+            continue;
         }
-        start = i;
-    }
-    let mut end = s.len();
-    for (i, c) in s[probe..].char_indices() {
-        if class_at(s, probe + i, c) != kind || c == '\n' {
-            end = probe + i;
-            break;
+        if !matches!(run, Some((_, run_kind)) if run_kind == kind) {
+            run = Some((start, kind));
+        }
+        if (start..end).contains(&probe) {
+            let word_start = run.map_or(start, |(start, _)| start);
+            let mut word_end = end;
+            for (next_start, next_end) in clusters {
+                let cluster = &s[next_start..next_end];
+                if cluster.contains('\n') || cluster_class(cluster) != kind {
+                    break;
+                }
+                word_end = next_end;
+            }
+            return (word_start, word_end);
         }
     }
-    (start, end)
+    (at, at)
 }
 
 /// Length of `s` in UTF-16 units.
@@ -883,6 +941,184 @@ mod tests {
         let accent = "cafe\u{301} au";
         assert_eq!(word_right(accent, 0), 7);
         assert_eq!(word_at(accent, 3), (0, 6));
+    }
+
+    fn assert_grapheme_boundary(s: &str, at: usize) {
+        let boundary =
+            at == 0 || at == s.len() || s.grapheme_indices(true).any(|(index, _)| index == at);
+        assert!(boundary, "{at} is inside a grapheme cluster of {s:?}");
+    }
+
+    fn assert_word_positions_are_grapheme_boundaries(s: &str) {
+        let positions = s.char_indices().map(|(index, _)| index).chain([s.len()]);
+        for at in positions {
+            assert_grapheme_boundary(s, word_right(s, at));
+            assert_grapheme_boundary(s, word_left(s, at));
+            let (start, end) = word_at(s, at);
+            assert_grapheme_boundary(s, start);
+            assert_grapheme_boundary(s, end);
+        }
+    }
+
+    #[test]
+    fn word_movement_never_splits_zwj_clusters() {
+        // A zero-width joiner joins what follows it into the cluster the
+        // caret steps over, even when the sides have different word classes.
+        let s = "a\u{200D}😀";
+        assert_eq!(word_right(s, 0), s.len());
+        assert_eq!(word_right(s, 1), s.len());
+        assert_eq!(word_left(s, 4), 0);
+        assert_eq!(word_left(s, s.len()), 0);
+        assert_eq!(word_at(s, 1), (0, s.len()));
+        assert_eq!(word_at(s, 4), (0, s.len()));
+        assert_word_positions_are_grapheme_boundaries(s);
+
+        let s = "😀\u{200D}a";
+        assert_eq!(word_right(s, 0), s.len());
+        assert_eq!(word_right(s, 4), s.len());
+        assert_eq!(word_left(s, 7), 0);
+        assert_eq!(word_left(s, s.len()), 0);
+        assert_eq!(word_at(s, 4), (0, s.len()));
+        assert_eq!(word_at(s, 7), (0, s.len()));
+        assert_word_positions_are_grapheme_boundaries(s);
+    }
+
+    #[test]
+    fn zwj_does_not_join_a_line_break() {
+        let s = "a\u{200D}\nb";
+        assert_eq!(word_right(s, 0), 4);
+        assert_eq!(word_left(s, s.len()), 5);
+        assert_eq!(word_at(s, 0), (0, 4));
+        assert_word_positions_are_grapheme_boundaries(s);
+
+        let s = "foo\u{200D}\nbar";
+        assert_eq!(word_right(s, 0), 6);
+        assert_eq!(word_left(s, 9), 7);
+        assert_eq!(word_at(s, 0), (0, 6));
+        assert_word_positions_are_grapheme_boundaries(s);
+
+        let s = "a\u{200D}\r\nb";
+        assert_eq!(word_right(s, 0), 4);
+        assert_eq!(word_right(s, 4), 6);
+        assert_eq!(word_left(s, s.len()), 6);
+        assert_eq!(word_at(s, 0), (0, 4));
+        assert_word_positions_are_grapheme_boundaries(s);
+    }
+
+    #[test]
+    fn word_movement_never_splits_emoji_clusters() {
+        for (s, inside) in [
+            ("👨\u{200D}👩\u{200D}👧\u{200D}👦", 7),
+            ("1\u{FE0F}\u{20E3}", 4),
+            ("👋🏽", 4),
+            ("🇺🇸", 4),
+        ] {
+            assert_eq!(word_right(s, 0), s.len(), "word_right {s:?}");
+            assert_eq!(word_right(s, inside), s.len(), "word_right inside {s:?}");
+            assert_eq!(word_left(s, inside), 0, "word_left inside {s:?}");
+            assert_eq!(word_left(s, s.len()), 0, "word_left {s:?}");
+            assert_eq!(word_at(s, inside), (0, s.len()), "word_at {s:?}");
+            assert_word_positions_are_grapheme_boundaries(s);
+        }
+    }
+
+    #[test]
+    fn word_movement_starts_inside_clusters() {
+        let accent = "a\u{301}";
+        assert_eq!(word_right(accent, 1), accent.len());
+        assert_eq!(word_left(accent, 1), 0);
+        assert_eq!(word_at(accent, 1), (0, accent.len()));
+        // Byte offsets that are not even character boundaries move down to
+        // one rather than panicking, as `word_at` already did.
+        assert_eq!(word_right(accent, 2), accent.len());
+        assert_eq!(word_left(accent, 2), 0);
+        assert_eq!(word_at(accent, 2), (0, accent.len()));
+
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        for at in [4, 7, 11, 14, 18, 21] {
+            assert_eq!(word_right(family, at), family.len());
+            assert_eq!(word_left(family, at), 0);
+            assert_eq!(word_at(family, at), (0, family.len()));
+        }
+
+        // Combining marks beyond the small ranges `extends` names stay in
+        // their base character's cluster too.
+        let nukta = "क\u{93C}";
+        assert_eq!(word_right(nukta, 3), nukta.len());
+        assert_eq!(word_left(nukta, 3), 0);
+        assert_eq!(word_at(nukta, 3), (0, nukta.len()));
+    }
+
+    #[test]
+    fn word_movement_handles_leading_marks_and_crlf() {
+        let leading = "\u{301}\u{301} hello";
+        assert_eq!(word_right(leading, 0), 5);
+        assert_eq!(word_left(leading, 4), 0);
+        assert_eq!(word_at(leading, 2), (0, 4));
+        assert_word_positions_are_grapheme_boundaries(leading);
+
+        let s = "one \r\ntwo";
+        assert_eq!(word_right(s, 0), 4);
+        assert_eq!(word_right(s, 4), 6);
+        assert_eq!(word_right(s, 5), 6);
+        assert_eq!(word_left(s, 5), 0);
+        assert_eq!(word_left(s, 6), 0);
+        assert_eq!(word_at(s, 3), (3, 4));
+        assert_eq!(word_at(s, 4), (4, 4));
+        assert_eq!(word_at(s, 5), (4, 4));
+        assert_word_positions_are_grapheme_boundaries(s);
+    }
+
+    #[test]
+    fn word_movement_handles_crlf_edges_and_zwj_chains() {
+        let trailing = "abc\r\n";
+        assert_eq!(word_at(trailing, trailing.len()), (5, 5));
+        assert_eq!(word_at("\r\n", 1), (0, 0));
+        assert_eq!(word_at("\r\n", 2), (2, 2));
+
+        let blank = "one\r\n\r\ntwo";
+        assert_eq!(word_right(blank, 0), 3);
+        assert_eq!(word_right(blank, 3), 7);
+        assert_eq!(word_left(blank, 7), 0);
+        assert_eq!(word_left(blank, blank.len()), 7);
+        assert_eq!(word_at(blank, 5), (5, 5));
+        assert_eq!(word_at(blank, 6), (5, 5));
+        assert_word_positions_are_grapheme_boundaries(blank);
+
+        for s in [
+            "a\u{200D}😀\u{200D}b",
+            "a\u{200D}",
+            "\u{200D}a",
+            "a\u{200D}\u{200D}b",
+        ] {
+            assert_eq!(word_right(s, 0), s.len(), "word_right {s:?}");
+            assert_eq!(word_left(s, s.len()), 0, "word_left {s:?}");
+            assert_eq!(word_at(s, 1), (0, s.len()), "word_at {s:?}");
+            assert_word_positions_are_grapheme_boundaries(s);
+        }
+    }
+
+    #[test]
+    fn word_movement_clamps_offsets_past_the_end() {
+        let s = "abc";
+        assert_eq!(word_right(s, 99), s.len());
+        assert_eq!(word_left(s, 99), 0);
+        assert_eq!(word_at(s, 99), (0, s.len()));
+    }
+
+    #[test]
+    fn long_combining_mark_clusters_have_exact_word_boundaries() {
+        for base in ["a", "!"] {
+            let s = format!("{}{}", base, "\u{301}".repeat(50_000));
+            assert_eq!(word_right(&s, 0), s.len());
+            assert_eq!(word_left(&s, s.len()), 0);
+            assert_eq!(word_at(&s, 1), (0, s.len()));
+        }
+
+        let s = "\u{301}".repeat(50_000);
+        assert_eq!(word_right(&s, 0), s.len());
+        assert_eq!(word_left(&s, s.len()), 0);
+        assert_eq!(word_at(&s, 2), (0, s.len()));
     }
 
     #[test]
