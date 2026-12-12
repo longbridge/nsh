@@ -786,8 +786,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
-- **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK and `nsh-dev.aar` set
-  `usesCleartextTraffic`; the release AAR does not.
+- **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
+  only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
+  `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
+  `usesCleartextTraffic` (an embedded host may connect over a LAN IP), and the release AAR does not.
 - **Android, activities**: create the decor view (`getDecorView()`) before asking for the insets controller; apps draw edge to edge
   and get the system bars through `safeArea()`.
 - **Android, the back key without `OnBackInvokedCallback`** (below 13, or `enableOnBackInvokedCallback` off): the window

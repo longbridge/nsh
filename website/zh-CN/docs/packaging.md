@@ -249,7 +249,7 @@ Android 包运行在 API 26（Android 8）及以上，这是 NSH 运行时支持
 }
 ```
 
-开发构建（`nsh run --target android`）始终允许明文 HTTP：它们通过明文 HTTP 从开发服务器加载应用。
+`nsh run --target android` 同样遵循这项设置。默认情况下，开发宿主只允许向 `127.0.0.1` 发明文 HTTP 请求，用于连接开发服务器。需要开发期间向其他主机发 `http://` 请求时，把 `android.usesCleartextTraffic` 设为 `true`。
 
 ### 备份
 
