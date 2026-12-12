@@ -3,14 +3,20 @@ use std::{
     mem::{Discriminant, discriminant},
 };
 
-use nsh_core::{Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind};
+use nsh_core::{
+    Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind, id_table::IdTable,
+};
 
 use crate::{Appearance, ComponentFactory, canvas::CanvasView, view::NshView};
+
+// Component IDs keep increasing across replacements. Box each view so
+// a sparse page kept by one long-lived node holds only pointers.
+pub(crate) type Views = IdTable<Box<NshView>>;
 
 pub(crate) struct Mounter {
     pub(crate) animator: nsh_core::animation::Animator,
     pub(crate) responder: Option<NodeId>,
-    pub(crate) views: Vec<Option<NshView>>,
+    pub(crate) views: Views,
     pub(crate) components: HashMap<String, ComponentFactory>,
     pub(crate) appearance: Option<Appearance>,
     pub(crate) exit: bool,
@@ -62,7 +68,7 @@ impl Default for Mounter {
         let mut this = Self {
             animator: Default::default(),
             responder: None,
-            views: Vec::new(),
+            views: Views::new(),
             components: HashMap::new(),
             appearance: None,
             exit: false,
@@ -96,17 +102,15 @@ impl Default for Mounter {
 
 impl Mounter {
     fn insert(&mut self, id: NodeId, view: NshView) {
-        self.views
-            .resize_with(self.views.len().max(id as usize + 1), || None);
-        self.views[id as usize] = Some(view);
+        self.views.insert(id as usize, Box::new(view));
     }
 
     pub(crate) fn get(&self, id: NodeId) -> Option<&NshView> {
-        self.views.get(id as usize)?.as_ref()
+        self.views.get(id as usize).map(Box::as_ref)
     }
 
     pub(crate) fn get_mut(&mut self, id: NodeId) -> Option<&mut NshView> {
-        self.views.get_mut(id as usize)?.as_mut()
+        self.views.get_mut(id as usize).map(Box::as_mut)
     }
 
     /// Whether `id` is `scope` or inside it.
@@ -274,9 +278,7 @@ impl Mounter {
                 MountItem::Remove { id } => self.detach(id),
                 MountItem::Delete { id } => {
                     self.detach(id);
-                    if let Some(slot) = self.views.get_mut(id as usize) {
-                        *slot = None;
-                    }
+                    self.views.remove(id as usize);
                 }
                 MountItem::Frame { id, frame } => {
                     if let Some(view) = self.get_mut(id) {
@@ -632,5 +634,48 @@ impl Mounter {
         if moved.is_some() && !self.scrolled.contains(&id) {
             self.scrolled.push(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_views_only_retains_live_nodes() {
+        let mut tree = Mounter::default();
+        let mut batch = MountBatch::default();
+        // Churn across several pages while the root stays alive.
+        let last = 4 * nsh_core::id_table::PAGE as NodeId + 3;
+        for id in (3..last).step_by(2) {
+            batch.items.push(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+            batch.items.push(MountItem::Delete { id });
+        }
+        batch.items.push(MountItem::Create {
+            id: last,
+            kind: ViewKind::View,
+        });
+        let attach = || MountItem::Insert {
+            parent: ROOT_ID,
+            child: last,
+            before: None,
+        };
+        batch.items.push(attach());
+        batch.items.push(MountItem::Remove { id: last });
+        tree.apply(batch);
+
+        assert!(tree.get(last - 2).is_none());
+        assert_eq!(tree.get(last).unwrap().parent, None);
+        assert_eq!(tree.views.len(), 2);
+
+        // A detached view can be mounted again with the same ID.
+        let mut batch = MountBatch::default();
+        batch.items.push(attach());
+        tree.apply(batch);
+        assert_eq!(tree.get(ROOT_ID).unwrap().children, [last]);
+        assert_eq!(tree.get(last).unwrap().parent, Some(ROOT_ID));
     }
 }

@@ -296,9 +296,12 @@ compared side by side with the others. Its layout and colors' meanings are the g
   `mount.rs` applies a whole batch before callbacks, drawing or input can observe it. Replacing or stopping an
   app drops its engine and inbox, so messages from the previous app cannot reach the next one.
 - **One retained view per node.** `view.rs` stores tree links, point frames, styles, props, events and laid-out
-  text, indexed by node id. `render.rs` walks children in paint order, propagating clipping, visibility, opacity
-  and pointer policy, and paints each view's fill, borders, text and content into the buffer Cell by Cell,
-  keeping every Cell's resolved colors so translucent layers blend (Drawing below).
+  text. Component ids keep increasing across replacements. `mount.rs` keeps boxed views in the core's
+  `IdTable` for direct lookup and traversal in id order. `Remove` detaches a view for reinsertion.
+  `Delete` drops the view and lets the table reclaim empty pages. `render.rs` walks children in paint order,
+  propagating clipping, visibility, opacity and pointer policy, and paints each view's fill, borders, text and
+  content into the buffer Cell by Cell, keeping every Cell's resolved colors so translucent layers blend
+  (Drawing below).
 - **Input belongs to the embedder.** `Input` is independent of a terminal backend. Mouse positions are absolute
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the
