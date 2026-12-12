@@ -8,6 +8,7 @@ use nsh_core::{
     prelude::*,
 };
 
+use self::SliderThumb as Thumb;
 use crate::{
     keys::bind_while,
     numeric::{self, Range},
@@ -276,12 +277,37 @@ pub enum SliderEvent {
     ChangeEnd(SliderValue),
 }
 
-/// One of a slider's thumbs: a range's start, or the end (a single
-/// value's only thumb).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Thumb {
+/// Which thumb of a range to focus, in value order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum SliderThumb {
+    /// The lower value.
     Start,
+    /// The upper value, or a single slider's only value.
     End,
+}
+
+/// The methods of a [`Slider`]'s ref.
+pub struct SliderApi {
+    start: ElementRef,
+    end: ElementRef,
+    disabled: Prop<bool>,
+}
+
+#[methods]
+impl SliderApi {
+    /// Moves keyboard focus to the thumb without changing its value.
+    /// A range defaults to its start, the first Tab stop. A single
+    /// value always focuses its only thumb. A disabled slider does nothing.
+    pub fn focus(&self, thumb: Option<SliderThumb>) {
+        if self.disabled.get_untracked() {
+            return;
+        }
+        if thumb != Some(Thumb::End) && self.start.node().is_some() {
+            self.start.focus();
+        } else {
+            self.end.focus();
+        }
+    }
 }
 
 /// What a key or a screen reader's action does to the focused thumb.
@@ -618,7 +644,7 @@ impl Ctl {
 /// row of `─` as wide as the slider, `━` from `min` to the value (a range:
 /// between its thumbs), and a `●` for each thumb on the Cell of its value;
 /// a vertical slider is a column of `│` and `┃` ([`crate::terminal`]).
-#[component]
+#[component(methods = SliderApi)]
 pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
     let track_ref = (axis == Axis::Horizontal).then(element_ref);
@@ -646,6 +672,13 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let disabled = props.disabled;
     // In a terminal: the Cell grid the terminal's slider is drawn on.
     let grid = is_terminal().then(Grid::new);
+    let start = element_ref();
+    let end = element_ref();
+    cx.methods(SliderApi {
+        start,
+        end,
+        disabled,
+    });
     let focused = signal(None::<Thumb>);
     let nudge = move |nudge| {
         if let Some(thumb) = focused.get_untracked() {
@@ -669,6 +702,10 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         };
         let said = stored(None::<AccessibilityValue>);
         view()
+            .element_ref(match which {
+                Thumb::Start => &start,
+                Thumb::End => &end,
+            })
             .absolute()
             .map(|v| match grid {
                 // On the Cell the value falls on, one glyph.

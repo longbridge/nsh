@@ -304,6 +304,19 @@ key enter
 expect Confirms: 1
 covers [nsh/base] Sheet
 covers [props] autoFocus
+# base-slider-focus
+tap id:case-base-slider-focus
+tap id:focus-volume
+style label:Volume opacity 0.5
+prop label:Volume accessibilityValue min=0 max=100 now=50 text=50
+tap id:focus-start
+style label:Minimum opacity 0.5
+tap id:focus-end
+style label:Maximum opacity 0.5
+# The range defaults to its start. A disabled slider cannot take focus from it.
+tap id:focus-disabled
+style label:Minimum opacity 0.5
+covers [nsh/base] Slider
 # base-split-view-widths
 tap id:case-base-split-view-widths
 # A regular window: the three columns side by side, the sidebar at its
