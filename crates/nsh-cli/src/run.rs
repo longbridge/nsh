@@ -455,27 +455,42 @@ const DEV_DESKTOP_MARK: &str = "X-NSH-Development=true";
 /// for the quoted argument.
 fn exec_argument(arg: &str) -> String {
     const RESERVED: &[char] = &[
-        ' ', '\t', '\n', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(',
-        ')', '`', '%',
+        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
+        '(', ')', '`', '%',
     ];
-    if !arg.contains(RESERVED) {
+    if !arg.is_empty() && !arg.contains(RESERVED) {
         return arg.to_owned();
     }
-    let mut out = String::from("\"");
+    let mut quoted = String::from("\"");
     for c in arg.chars() {
         match c {
-            '\\' => out.push_str("\\\\\\\\"),
-            '"' | '`' | '$' => {
-                out.push('\\');
-                out.push(c);
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
             }
-            '%' => out.push_str("%%"),
-            // A line break would end the key: the string escape.
+            '%' => quoted.push_str("%%"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    desktop_entry_string(&quoted)
+}
+
+fn desktop_entry_string(value: &str) -> String {
+    let start = value.len() - value.trim_start_matches(' ').len();
+    let end = value.trim_end_matches(' ').len().max(start);
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in value.char_indices() {
+        let edge = i < start || i >= end;
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' ' if edge => out.push_str("\\s"),
+            '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
     }
-    out.push('"');
     out
 }
 
@@ -1866,6 +1881,187 @@ fn info_plist(target: Target) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn desktop_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        let blank = |c: char| c.is_ascii_whitespace();
+        let mut group = "";
+        let mut found = None;
+        for line in text.lines() {
+            let line = line.trim_matches(blank);
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                group = name;
+            } else if group == "Desktop Entry"
+                && let Some((k, value)) = line.split_once('=')
+                && k.trim_end_matches(blank) == key
+            {
+                found = Some(value.trim_start_matches(blank));
+            }
+        }
+        found
+    }
+
+    fn keyfile_unescape(value: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c.is_control() {
+                return Err(format!("a raw control character {c:?} in the string value"));
+            }
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    return Err(format!("invalid string escape sequence \\{other}"));
+                }
+                None => return Err("a string escape at the end of the value".to_owned()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn reserved_outside_quotes(c: char) -> bool {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '\n'
+                | '"'
+                | '\''
+                | '\\'
+                | '>'
+                | '<'
+                | '~'
+                | '|'
+                | '&'
+                | ';'
+                | '$'
+                | '*'
+                | '?'
+                | '#'
+                | '('
+                | ')'
+                | '`'
+        )
+    }
+
+    fn split_exec(exec: &str) -> Result<Vec<String>, String> {
+        let chars: Vec<char> = exec.chars().collect();
+        let mut arguments = Vec::new();
+        let mut at = 0;
+        while at < chars.len() {
+            while at < chars.len() && chars[at] == ' ' {
+                at += 1;
+            }
+            if at == chars.len() {
+                break;
+            }
+            if chars[at] == '"' {
+                at += 1;
+                let mut argument = String::new();
+                loop {
+                    if at == chars.len() {
+                        return Err("a quoted argument is not closed".to_owned());
+                    }
+                    match chars[at] {
+                        '"' => {
+                            at += 1;
+                            break;
+                        }
+                        '\\' => {
+                            at += 1;
+                            if at == chars.len() {
+                                return Err("a quoted argument ends in an escape".to_owned());
+                            }
+                            if !matches!(chars[at], '"' | '`' | '$' | '\\') {
+                                return Err(format!(
+                                    "invalid quoted-argument escape \\{}",
+                                    chars[at]
+                                ));
+                            }
+                            argument.push(chars[at]);
+                            at += 1;
+                        }
+                        '`' | '$' => {
+                            return Err(format!(
+                                "an unescaped character {:?} in a quoted argument",
+                                chars[at]
+                            ));
+                        }
+                        c => {
+                            argument.push(c);
+                            at += 1;
+                        }
+                    }
+                }
+                if at < chars.len() && chars[at] != ' ' {
+                    return Err("a quoted argument is not quoted in whole".to_owned());
+                }
+                arguments.push(argument);
+            } else {
+                let mut argument = String::new();
+                while at < chars.len() && chars[at] != ' ' {
+                    if reserved_outside_quotes(chars[at]) {
+                        return Err(format!(
+                            "a reserved character {:?} outside a quoted argument",
+                            chars[at]
+                        ));
+                    }
+                    argument.push(chars[at]);
+                    at += 1;
+                }
+                arguments.push(argument);
+            }
+        }
+        if arguments.is_empty() {
+            return Err("the Exec key has no command line".to_owned());
+        }
+        Ok(arguments)
+    }
+
+    fn expand_field_codes(arguments: Vec<String>) -> Result<Vec<String>, String> {
+        arguments
+            .into_iter()
+            .map(|argument| {
+                let mut out = String::new();
+                let mut chars = argument.chars();
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    match chars.next() {
+                        Some('%') => out.push('%'),
+                        Some(code) => return Err(format!("unexpected field code %{code}")),
+                        None => return Err("a field code at the end of an argument".to_owned()),
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+
+    fn exec_arguments(text: &str) -> Result<Vec<String>, String> {
+        let value = desktop_value(text, "Exec").ok_or("the Exec key is missing")?;
+        let value = keyfile_unescape(value)?;
+        expand_field_codes(split_exec(&value)?)
+    }
+
+    fn exec_program(text: &str) -> Result<String, String> {
+        let arguments = exec_arguments(text)?;
+        if arguments.len() != 1 {
+            return Err(format!("the Exec key has {} arguments", arguments.len()));
+        }
+        Ok(arguments.into_iter().next().unwrap())
+    }
+
     /// `nsh run --sign` signs a copy of the host, once per build of it
     /// and identity: a run that changed nothing starts the host it signed
     /// last time, and the host itself (an installed runtime) is untouched.
@@ -1970,14 +2166,70 @@ mod tests {
     }
 
     #[test]
-    fn dev_desktop_entry_quotes_a_host_path_with_a_space() {
+    fn exec_argument_applies_string_escaping_after_quoting() {
         assert_eq!(super::exec_argument("/x/host"), "/x/host");
         assert_eq!(
             super::exec_argument("/home/a b/target/debug/host"),
             "\"/home/a b/target/debug/host\""
         );
-        assert_eq!(super::exec_argument("/a/$x%y"), "\"/a/\\$x%%y\"");
-        assert_eq!(super::exec_argument("/a\\b c"), "\"/a\\\\\\\\b c\"");
+        assert_eq!(super::exec_argument("/a/$x%y"), r#""/a/\\$x%%y""#);
+        assert_eq!(super::exec_argument("/a/`x"), r#""/a/\\`x""#);
+        assert_eq!(super::exec_argument("/a/\"x"), r#""/a/\\"x""#);
+        assert_eq!(super::exec_argument("/a\\b c"), r#""/a\\\\b c""#);
+        assert_eq!(super::exec_argument("/a\nb"), r#""/a\nb""#);
+        assert_eq!(super::exec_argument("/a\rb"), r#""/a\rb""#);
+        assert_eq!(super::exec_argument("/a\tb"), r#""/a\tb""#);
+        assert_eq!(super::exec_argument(""), "\"\"");
+    }
+
+    #[test]
+    fn dev_desktop_entries_round_trip_exec_in_two_passes() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let programs = [
+            "/x/host",
+            "/home/a b/target/debug/host",
+            "/a/$x%y",
+            "/a\\b c",
+            "/opt/my \"b\" `x` $x 100%/a\\b/app",
+            "/a\nb",
+            "/a\rb",
+            "/a\tb",
+            "/a'b",
+            "/a ><~|&;*?#() b",
+            "/a/100%/app",
+            " /app",
+            "/app ",
+            "/a/b=c",
+            r"/a\nb",
+            "/opt/日本語 テスト/host",
+            "",
+        ];
+        let mut failures = Vec::new();
+        for program in programs {
+            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new(program))
+                .unwrap();
+            let path = dir.join("com.example.a.desktop");
+            let written = std::fs::read_to_string(&path).unwrap();
+            let raw = desktop_value(&written, "Exec")
+                .unwrap_or("<missing>")
+                .to_owned();
+            match exec_program(&written) {
+                Ok(parsed) if parsed == program => {}
+                Ok(parsed) => failures.push(format!(
+                    "{program:?} encoded as {raw:?} but read back as {parsed:?}"
+                )),
+                Err(error) => {
+                    failures.push(format!("{program:?} encoded as {raw:?}: {error}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn dev_desktop_entry_quotes_a_host_path_with_a_space() {
         let dir =
             std::env::temp_dir().join(format!("nsh-dev-desktop-quote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
