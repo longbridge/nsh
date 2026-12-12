@@ -305,6 +305,10 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {
+                    // Ignore presses while the sheet is still mounted for its exit motion.
+                    if !open.get_untracked() {
+                        return;
+                    }
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_backdrop_press.get_untracked() {
                         change(false, OpenChangeReason::BackdropPress);
@@ -464,6 +468,10 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                     })
                 })
                 .on_cancel(move || {
+                    // Ignore Escape and back while the sheet is still mounted for its exit motion.
+                    if !open.get_untracked() {
+                        return;
+                    }
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_escape.get_untracked() {
                         change(false, OpenChangeReason::Cancel);
