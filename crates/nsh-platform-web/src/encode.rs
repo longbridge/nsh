@@ -1837,6 +1837,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
+        // Variants added by a newer core than this backend handles.
+        _ => {}
     }
 }
 

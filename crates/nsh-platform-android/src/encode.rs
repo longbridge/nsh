@@ -1016,6 +1016,8 @@ pub(crate) fn encode(
                     }
                 }
             }
+            // Variants added by a newer core than this backend handles.
+            _ => {}
         }
     }
     e

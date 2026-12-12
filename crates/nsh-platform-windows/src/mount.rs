@@ -486,6 +486,8 @@ impl Mounter {
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. } => {}
+            // Variants added by a newer core than this backend handles.
+            _ => {}
         }
         // What the item may change on screen is drawn again, whether or not
         // what applied it said so: a partial frame draws only that.
@@ -717,5 +719,7 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::ComponentProps { id, .. }
         | MountItem::Command { id, .. } => Redraw::View(*id),
         MountItem::LayoutDirection { .. } | MountItem::Appearance { .. } => Redraw::Window,
+        // `Mounter::apply` ignores variants it does not know.
+        _ => Redraw::Nothing,
     }
 }

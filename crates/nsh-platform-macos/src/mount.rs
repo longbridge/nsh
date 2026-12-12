@@ -881,6 +881,8 @@ impl Mounter {
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. } => {}
+            // Variants added by a newer core than this backend handles.
+            _ => {}
         }
     }
 

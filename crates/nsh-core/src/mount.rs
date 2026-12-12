@@ -824,6 +824,7 @@ pub struct ImageOptions {
 /// Items must be applied in order: [`MountItem::Insert`] refers to views
 /// created by the preceding items.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum MountItem {
     /// Mounted nodes in depth-first logical tree order, independent of native
     /// stacking (`Insert`); a list's cells, which it recycles, in the order
