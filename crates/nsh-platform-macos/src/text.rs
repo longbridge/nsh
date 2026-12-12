@@ -7327,3 +7327,118 @@ mod font_cache {
         assert!(generations_made < cleared_made);
     }
 }
+
+#[cfg(test)]
+mod fit_content {
+    use nsh_core::{Core, MountItem, Op, ROOT_ID, Style, StylePatch, StyleValue, Tag};
+
+    use super::*;
+
+    /// The first offsets of the lines `words` (20 points) is drawn in, and
+    /// its frame's size, absolutely placed `left` points into a view of no
+    /// size: the room it has is that view's zero width less `left` (#5252).
+    fn drawn(words: &str, left: f32) -> (Vec<u32>, Size<Points>) {
+        let mut core = Core::new(
+            CoreTextEngine::default(),
+            Size::new(Points(320.0), Points(480.0)),
+        );
+        let style = |id, props: &[(&str, StyleValue<'_>)]| {
+            let mut style = Box::<Style>::default();
+            let mut patch = StylePatch::default();
+            for &(key, value) in props {
+                patch.set(&mut style, key, value).unwrap();
+            }
+            Op::SetStyle { id, style, patch }
+        };
+        let ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: words.into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            style(
+                2,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("left", StyleValue::Number(0.0)),
+                ],
+            ),
+            style(
+                3,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("top", StyleValue::Number(24.0)),
+                    ("left", StyleValue::Number(left)),
+                    ("fontSize", StyleValue::Number(20.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        for op in ops {
+            core.apply(op).unwrap();
+        }
+        let batch = core.commit().unwrap();
+        let mut starts = None;
+        let mut size = None;
+        for item in &batch.items {
+            match item {
+                MountItem::Text { id: 3, layout, .. } => {
+                    starts = Some(
+                        CoreTextEngine::default()
+                            .lines(layout)
+                            .iter()
+                            .map(|line| line.start)
+                            .collect(),
+                    );
+                }
+                MountItem::Frame { id: 3, frame } => size = Some(frame.size),
+                _ => {}
+            }
+        }
+        (starts.expect("text"), size.expect("frame"))
+    }
+
+    /// A text sized by its content, given less room than its longest word
+    /// (none, 1 and 8 points, where a frame breaks between characters), is
+    /// as wide as that word as CoreText measures it on its own, and its
+    /// frame breaks no word.
+    #[test]
+    fn a_text_sized_by_its_content_keeps_its_words_whole() {
+        // Room for all of it: the sizes to compare with.
+        let (_, event) = drawn("event", -300.0);
+        let (_, hello) = drawn("hello", -300.0);
+        let (_, world) = drawn("world", -300.0);
+        let (_, han) = drawn("你", -300.0);
+        for left in [48.0, -1.0, -8.0] {
+            assert_eq!(drawn("event", left), (vec![0], event), "left {left}");
+            let (starts, size) = drawn("hello world", left);
+            assert_eq!(starts, [0, 6], "left {left}");
+            assert_eq!(size.width, hello.width.max(world.width), "left {left}");
+            let (starts, size) = drawn("你好世界", left);
+            assert_eq!(starts, [0, 1, 2, 3], "left {left}");
+            assert_eq!(size.width, han.width, "left {left}");
+        }
+    }
+}

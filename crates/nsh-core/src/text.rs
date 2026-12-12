@@ -2715,6 +2715,11 @@ impl<P> MeasureCache<P> {
         ))
     }
 
+    /// Whether it measures on a grid surface (a terminal's Cells).
+    pub(crate) fn on_grid(&self) -> bool {
+        self.cell.is_some()
+    }
+
     /// Drops every measurement (the fonts changed), keeping the ratio.
     pub(crate) fn clear(&mut self) {
         self.current.clear();
