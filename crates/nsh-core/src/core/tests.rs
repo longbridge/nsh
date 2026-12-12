@@ -15609,6 +15609,83 @@ fn focus_moved_after_a_pointer_does_not_show_until_a_key() {
 }
 
 #[test]
+fn keyboard_cues_off_hide_the_first_focus_until_a_key() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        keyboard_cues: Some(false),
+        ..Default::default()
+    });
+    views(
+        &mut c,
+        &[(2, ROOT_ID, "opacity-50 focus-visible:opacity-100")],
+    );
+    c.commit();
+    // An `autoFocus` at launch, before any input: no ring (Windows'
+    // `UISF_HIDEFOCUS`).
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!focus_visible(&c, 2));
+    // A key typed in the window shows it.
+    c.set_input_modality(InputModality::Keyboard);
+    let batch = c.commit().unwrap();
+    assert_eq!(view_style_of(&batch, 2).unwrap().opacity, 1.0);
+    assert!(focus_visible(&c, 2));
+}
+
+#[test]
+fn keyboard_cues_on_show_a_focus_the_pointer_moved() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    views(
+        &mut c,
+        &[
+            (2, ROOT_ID, "opacity-50 focus-visible:opacity-100"),
+            (4, ROOT_ID, "opacity-50 focus-visible:opacity-100"),
+        ],
+    );
+    c.commit();
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(!focus_visible(&c, 2));
+    // Underline access keys turned on: the focus shows where it is...
+    c.set_environment(crate::element::Environment {
+        keyboard_cues: Some(true),
+        ..Default::default()
+    });
+    c.commit();
+    assert!(focus_visible(&c, 2));
+    // ...and a click moving it shows on the next view.
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(4, FOCUSED);
+    c.set_states(2, 0);
+    c.commit();
+    assert!(focus_visible(&c, 4) && !focus_visible(&c, 2));
+    // Turned off again: hidden until a key.
+    c.set_environment(crate::element::Environment {
+        keyboard_cues: Some(false),
+        ..Default::default()
+    });
+    c.commit();
+    assert!(!focus_visible(&c, 4));
+}
+
+#[test]
+fn without_a_keyboard_cues_setting_the_first_focus_shows() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = core();
+    views(
+        &mut c,
+        &[(2, ROOT_ID, "opacity-50 focus-visible:opacity-100")],
+    );
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+}
+
+#[test]
 fn focus_moved_by_the_keyboard_shows_at_once() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let mut c = core();

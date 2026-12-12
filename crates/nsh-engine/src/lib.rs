@@ -5276,6 +5276,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
+        keyboard_cues: env.keyboard_cues,
         rtl: env.rtl,
         pixel_ratio: env.pixel_ratio,
         os: env.os,
