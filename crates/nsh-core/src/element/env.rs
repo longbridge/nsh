@@ -39,6 +39,9 @@ pub struct Environment {
     /// The platform's screen readers follow active descendants
     /// ([`crate::platform::Environment::reads_active_descendants`]).
     pub reads_active_descendants: bool,
+    /// The system's keyboard cues setting
+    /// ([`crate::platform::Environment::keyboard_cues`]).
+    pub keyboard_cues: Option<bool>,
     /// Right-to-left layout.
     pub rtl: bool,
     /// Device pixels per point.
@@ -149,6 +152,7 @@ impl Default for Environment {
             reduce_motion: false,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             rtl: false,
             pixel_ratio: 1.0,
             os: Os::default(),
