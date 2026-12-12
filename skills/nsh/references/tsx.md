@@ -358,7 +358,7 @@ Use the native material on a floating `View`, with a blur for older systems and 
 </View>
 ```
 
-`glassEffect` draws Apple's Liquid Glass on iOS 26+ and macOS 26+; elsewhere `backdropFilter` supplies the fallback.
+`glassEffect` draws Apple's Liquid Glass on iOS 26+ and macOS 26+ and a matching glass material on Android 13+; elsewhere `backdropFilter` supplies the fallback.
 Verify these properties against the project's generated types. An opaque background drawn over the material hides the
 effect; use a transparent or restrained translucent tint if needed, checking contrast in light and dark appearance.
 The native material already draws its edge: inspect before adding a border or shadow, which can make a double outline.

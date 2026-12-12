@@ -30,8 +30,8 @@
 - **Extensions**, the keys and classes NSH has that CSS / Tailwind do not: `placeholderColor` (`<Input>`'s
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
-  Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
+  Liquid Glass on iOS 26 / macOS 26, NSH's own glass material on Android 13, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
+  glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, the plain material on Android, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
@@ -308,8 +308,9 @@
   `ios={{ backdropMaterial }}` prop: `ultraThin` by default, then `thin`, `regular`, `thick`, `chrome`;
   the radius approximates strength as a fraction of the material, rather than a Gaussian radius; macOS takes
   an explicit `macos={{ backdrop }}` instead (below), and blurs with `NSVisualEffectView` otherwise), `glassEffect`
-  (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time) and nowhere else, so give a glass
-  view a blur to fall back to), `glassTintColor` (the tint of the native glass on iOS 26 and macOS 26;
+  (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time), and on Android 13 and later
+  by NSH's own material (`Glass.java`, [below](#android-glass)); elsewhere the blur, so give a glass
+  view a blur to fall back to), `glassTintColor` (the tint of the glass on iOS 26, macOS 26 and Android 13;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
   filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
   path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
@@ -624,3 +625,18 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
   radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.
+
+### Android glass
+
+Android has no system glass material, so `glassEffect` is drawn by NSH (`Glass.java`) on API 33 and later, where
+`RuntimeShader` exists. It builds on the backdrop blur: the view gets a `Backdrop` blurred by the material's own
+deviation (regular 10 pt, clear 3 pt) in place of `backdropFilter`'s, still recorded small and stretched by its node.
+`Glass` draws that node at the view's full size into a second `RenderNode` whose render effect is an AGSL
+`RuntimeShaderEffect` (`Glass.SOURCE`), with the stretched blur as its `backdrop` input, so the shader runs at full
+resolution: the edge band refracts and gathers what is behind towards the center, the body takes the style's tint
+(regular whitens and resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the
+shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
+view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
+an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
+style, tint, density). The outline is the view's box, since nothing is drawn outside it. `interactive` has no press
+response on Android. Below API 33 the view draws `backdropFilter`'s blur as before.
