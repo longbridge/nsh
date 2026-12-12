@@ -958,6 +958,7 @@ fn run_android(
             target_sdk: config.android.target_sdk()?,
             min_sdk: config.android.min_sdk()?,
             schemes: &config.schemes,
+            uses_cleartext_traffic: config.android.uses_cleartext_traffic,
         }),
     )?;
     // The device reaches the dev server on its own 127.0.0.1 through
@@ -999,6 +1000,76 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
     pub(crate) schemes: &'a [String],
+    /// `nsh.json` `android.usesCleartextTraffic`: when false (the default),
+    /// the host allows plain HTTP only to `127.0.0.1` for the dev server;
+    /// when true, it sets `android:usesCleartextTraffic="true"` as the
+    /// packaged app does.
+    pub(crate) uses_cleartext_traffic: bool,
+}
+
+/// Whether the Android development host allows cleartext HTTP to any host
+/// (`android:usesCleartextTraffic="true"`). Without an app config (the shared
+/// test host, which connects only to `127.0.0.1` via `adb reverse`) or when
+/// `nsh.json` leaves `android.usesCleartextTraffic` false, cleartext is
+/// limited to `127.0.0.1`.
+fn android_host_cleartext(app: Option<&AndroidHostConfig<'_>>) -> bool {
+    app.is_some_and(|app| app.uses_cleartext_traffic)
+}
+
+/// The build stamp for the Android development host APK: changes whenever the
+/// runtime, crate metadata, Java libraries, or host-affecting `nsh.json`
+/// settings change.
+fn android_host_version(
+    mut version: String,
+    meta: &crate::module_meta::ModuleMeta,
+    libraries: &[crate::android::Library],
+    app: Option<&AndroidHostConfig<'_>>,
+) -> String {
+    let package = app.map_or(BUNDLE_ID, |app| app.package);
+    if package != BUNDLE_ID {
+        version.push_str(&format!("\npackage {package}"));
+    }
+    for line in meta
+        .android_permissions
+        .iter()
+        .chain(&meta.android_queries)
+        .chain(&meta.android_application)
+    {
+        version.push('\n');
+        version.push_str(line);
+    }
+    for library in libraries {
+        let sha256 = crate::android::file_sha256(&library.path).unwrap_or_default();
+        version.push_str(&format!("\n{} {sha256}", library.path.display()));
+        if let Some(owner) = &library.owner {
+            version.push_str(&format!(" ({owner})"));
+        }
+    }
+    let target_sdk = app.map_or(crate::android::DEFAULT_TARGET_SDK, |app| {
+        app.target_sdk.max(crate::android::DEFAULT_TARGET_SDK)
+    });
+    if target_sdk != crate::android::DEFAULT_TARGET_SDK {
+        version.push_str(&format!("\ntargetSdk {target_sdk}"));
+    }
+    let min_sdk = app.map_or(crate::android::MIN_SDK, |app| app.min_sdk);
+    if min_sdk != crate::android::MIN_SDK {
+        version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
+    for (name, value) in app.map(|app| app.placeholders).into_iter().flatten() {
+        version.push_str(&format!("\n${{{name}}}={value}"));
+    }
+    let schemes = app.map_or(&[][..], |app| app.schemes);
+    if !schemes.is_empty() {
+        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
+    }
+    // Always recorded so toggling `android.usesCleartextTraffic` and upgrading
+    // from an older dev host without this line both rebuild the APK.
+    version.push_str(if android_host_cleartext(app) {
+        "\ncleartext any"
+    } else {
+        "\ncleartext loopback"
+    });
+    version
 }
 
 /// Builds the Android development host (when its runtime changed) into
@@ -1030,19 +1101,6 @@ pub(crate) fn install_android_host(
         "aarch64-linux-android",
         crate::module_meta::Platform::Android,
     );
-    let mut version = runtime_version(runtime, abis)?;
-    if package != BUNDLE_ID {
-        version.push_str(&format!("\npackage {package}"));
-    }
-    for line in meta
-        .android_permissions
-        .iter()
-        .chain(&meta.android_queries)
-        .chain(&meta.android_application)
-    {
-        version.push('\n');
-        version.push_str(line);
-    }
     // A library's contents, not its time: a rebuilt jar that is the same
     // keeps the host. Their order and crates settle which of two AARs'
     // resources of one name the host takes.
@@ -1052,36 +1110,19 @@ pub(crate) fn install_android_host(
             libraries.push(library.clone());
         }
     }
-    for library in &libraries {
-        let sha256 = android::file_sha256(&library.path).unwrap_or_default();
-        version.push_str(&format!("\n{} {sha256}", library.path.display()));
-        if let Some(owner) = &library.owner {
-            version.push_str(&format!(" ({owner})"));
-        }
-    }
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
     let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
         app.target_sdk.max(android::DEFAULT_TARGET_SDK)
     });
-    if target_sdk != android::DEFAULT_TARGET_SDK {
-        version.push_str(&format!("\ntargetSdk {target_sdk}"));
-    }
     // The oldest API level it runs on: the app's (no higher than the level
     // it targets, so no higher than the host's either).
     let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
-    if min_sdk != android::MIN_SDK {
-        version.push_str(&format!("\nminSdk {min_sdk}"));
-    }
     let placeholders = app.map(|app| app.placeholders);
-    for (name, value) in placeholders.into_iter().flatten() {
-        version.push_str(&format!("\n${{{name}}}={value}"));
-    }
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
-    if !schemes.is_empty() {
-        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
-    }
+    let cleartext = android_host_cleartext(app);
+    let version = android_host_version(runtime_version(runtime, abis)?, &meta, &libraries, app);
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1097,7 +1138,7 @@ pub(crate) fn install_android_host(
                 min_sdk,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
-                cleartext: true,
+                cleartext,
                 backup: true,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
@@ -2765,5 +2806,39 @@ mod tests {
         assert!(!saw_entitlements_after.get());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn android_dev_host_stamp_tracks_cleartext_policy() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let config = |uses_cleartext_traffic: bool| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            schemes: &[],
+            uses_cleartext_traffic,
+        };
+        let loopback_cfg = config(false);
+        let any_cfg = config(true);
+
+        assert!(!super::android_host_cleartext(None));
+        assert!(!super::android_host_cleartext(Some(&loopback_cfg)));
+        assert!(super::android_host_cleartext(Some(&any_cfg)));
+
+        let base = "classes.dex:100:1";
+        let shared_stamp = super::android_host_version(base.to_owned(), &meta, &[], None);
+        let loopback_stamp =
+            super::android_host_version(base.to_owned(), &meta, &[], Some(&loopback_cfg));
+        let any_stamp = super::android_host_version(base.to_owned(), &meta, &[], Some(&any_cfg));
+
+        assert_eq!(shared_stamp, loopback_stamp);
+        assert_ne!(loopback_stamp, any_stamp);
+        // Both differ from an older stamp that recorded no cleartext policy,
+        // so upgrading from an older dev host rebuilds the APK.
+        assert_ne!(loopback_stamp, base);
+        assert_ne!(any_stamp, base);
     }
 }

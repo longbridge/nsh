@@ -276,7 +276,9 @@ Packaged apps make requests over HTTPS. For servers without TLS, such as one on 
 }
 ```
 
-Development builds (`nsh run --target android`) always allow plain HTTP: they load the app from the dev server over it.
+`nsh run --target android` follows this setting too. By default, the development host allows plain HTTP only to
+`127.0.0.1` for the dev server. Set `android.usesCleartextTraffic` to `true` to allow plain HTTP to other hosts in
+development as well.
 
 ### Backups
 
