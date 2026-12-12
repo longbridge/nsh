@@ -156,6 +156,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
     let zoom = signal(String::from("none"));
     let locked = signal(false);
     let group_a = signal(String::from("none"));
+    let outside = signal(Vec::<String>::new());
     let area = component_ref::<DockArea>();
     let api = move |f: &dyn Fn(&DockAreaApi)| {
         if let Some(api) = area.api::<DockAreaApi>() {
@@ -259,6 +260,14 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                                 active.update(|log| log.push(format!("{panel}{sign}")));
                             }
                         })
+                        .on_panel_drop_outside(move |event: &DockAreaEvent| {
+                            if let DockAreaEvent::PanelDropOutside(panel, screen) = event {
+                                let at = screen.map_or("none".into(), |p| {
+                                    format!("{}x{}", p.x.0.round(), p.y.0.round())
+                                });
+                                outside.update(|log| log.push(format!("{panel}@{at}")));
+                            }
+                        })
                         .on_zoom_change(move |panel: &Option<PanelId>| {
                             zoom.set(panel.as_ref().map_or("out".into(), |p| p.to_string()))
                         })
@@ -279,6 +288,9 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
             format!("Sizes {}", parts.join(" "))
         }))
         .child(text(move || format!("Zoom {}", zoom.get())))
+        .child(text(move || {
+            format!("Outside [{}]", outside.get().join(" "))
+        }))
         .child(text(move || format!("Group of a {}", group_a.get())))
         .child(
             view()
@@ -913,6 +925,54 @@ fn a_locked_area_moves_nothing() {
     app.press("id:close-c").unwrap();
     app.wait(std::time::Duration::from_millis(100)).unwrap();
     assert!(app.shows("Removed none"));
+}
+
+#[test]
+fn a_tab_released_outside_the_window_is_reported_and_moves_nothing() {
+    let mut app = start(two_groups(), 1000.0);
+    // Moved by these from the middle of each tab (a at 40, 12; b at 120,
+    // 12): past the window's left edge, then past its bottom one
+    // (1000 × 900).
+    app.drag(
+        "id:tab-a",
+        point(px(-60.0), px(120.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    app.drag(
+        "id:tab-b",
+        point(px(500.0), px(950.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"), "nothing moved");
+    assert!(app.shows("Removed none"));
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Outside ["))
+        .unwrap_or_default()
+        .to_string();
+    // The headless window's content is at the screen's origin.
+    assert_eq!(log, "Outside [a@-20x132 b@620x962]");
+}
+
+#[test]
+fn a_tab_released_inside_the_window_off_every_target_is_not_reported() {
+    let mut app = start(two_groups(), 1000.0);
+    // To 540, 812: below the area (600 tall) in the 900 tall window.
+    app.drag(
+        "id:tab-a",
+        point(px(500.0), px(800.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Outside []"));
 }
 
 #[test]

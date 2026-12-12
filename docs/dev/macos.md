@@ -19,7 +19,8 @@ layout. `defaultVisible` and the main window's `show()` no longer apply.
 
 ## Building and checking
 
-The crates need only Xcode's command line tools (the macOS SDK) and, for QuickJS, clang. Off macOS they are empty (like
+The crates need Xcode's command line tools (the macOS SDK and clang). QuickJS uses its bundled Rust bindings for
+`aarch64-apple-darwin` and `x86_64-apple-darwin`. Off macOS the platform crates are empty (like
 the other platform crates off their targets). They are built for the machine itself, so the CLI finds them in
 `target/<profile>` and builds them first in a checkout; `cargo xtask dist` puts them in `dist/nsh/runtime/macos/`.
 
@@ -935,8 +936,13 @@ disabled or `focusable={false}` (`text_input::held_stop`), and the focus
 leaves one a batch hid for the root (`input::release_hidden_focus`), so no
 key acts on what cannot be seen.
 Tab/Shift+Tab stay within the newest modal and advance from the currently
-focused stop. The root and passive layout views stay outside that loop. A
-modal remembers the input or Tab stop that had the focus when it was
+focused stop. The root and passive layout views stay outside that loop.
+AppKit gives each popover panel its own key view loop. For each Tab,
+`text_input::KeyLoop` follows the panel's loop after the view named by
+`ViewProps::tab_after` and then resumes the owner's loop. Shift+Tab follows
+the same links in reverse. AppKit's own links stay unchanged.
+
+A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it
 closes, if the focus fell to the root or the window meanwhile: Escape on a
 popover returns to its trigger. A field edits in the window's shared field

@@ -2594,6 +2594,103 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
 }
 
+const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
+
+const refused = [0, -1, NaN, Infinity, 1e300, "large", null].map((scale) => {
+  try {
+    setFontScale(scale as number);
+    return "taken";
+  } catch (e) {
+    return (e as Error).name;
+  }
+});
+const steps = [1.3, "system"] as const;
+const step = signal(0);
+
+mount(() => (
+  <View
+    onPress={() => {
+      setFontScale(steps[step()]);
+      step.set(step() + 1);
+    }}
+  >
+    <Text>{`scale ${fontScale()} ${colorScheme()}`}</Text>
+    <Text>Sample</Text>
+    <Text>{`refused ${refused.join(" ")}`}</Text>
+  </View>
+));
+"#;
+
+/// The app's text size holds whatever the platform reports until it
+/// follows the system's again.
+#[test]
+fn the_apps_font_scale_overrides_the_systems() {
+    let (engine, rx) = start(FONT_SCALE);
+    // The size `Sample` was last laid out at.
+    let sample = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Text { text, .. } if text.text == "Sample" => {
+                    Some(text.spans[0].style.font_size.0)
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "scale 1 light"));
+    assert!(first.iter().any(|b| shows(b, "scale 1 light")), "{first:?}");
+    let refused = "refused TypeError TypeError TypeError TypeError TypeError TypeError TypeError";
+    assert!(first.iter().any(|b| shows(b, refused)), "{first:?}");
+    let size = sample(&first).expect("Sample laid out");
+    let press = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the press target");
+
+    // `setFontScale(1.3)`: `fontScale()` and the text follow at once.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let larger = until(&rx, |b| shows(b, "scale 1.3 light"));
+    assert!(
+        larger.iter().any(|b| shows(b, "scale 1.3 light")),
+        "{larger:?}"
+    );
+    let scaled = sample(&larger).expect("Sample laid out again");
+    assert!((scaled - size * 1.3).abs() < 0.01, "{size} -> {scaled}");
+
+    // The system's text size changes: the app's holds.
+    engine.control().set_environment(Environment {
+        font_scale: 2.0,
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        ..Environment::default()
+    });
+    let held = until(&rx, |b| shows(b, "scale 1.3 dark"));
+    assert!(held.iter().any(|b| shows(b, "scale 1.3 dark")), "{held:?}");
+    assert!(
+        sample(&held).is_none_or(|s| s == scaled),
+        "{scaled} -> {:?}",
+        sample(&held)
+    );
+
+    // `setFontScale("system")`: the system's again.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let system = until(&rx, |b| shows(b, "scale 2 dark"));
+    assert!(
+        system.iter().any(|b| shows(b, "scale 2 dark")),
+        "{system:?}"
+    );
+    assert_eq!(sample(&system), Some(size * 2.0));
+}
+
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
 mount(() => (
@@ -2868,6 +2965,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     let quit = MenuAction {
         id: 0,
@@ -2880,6 +2978,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     assert_eq!(
         &*menu,

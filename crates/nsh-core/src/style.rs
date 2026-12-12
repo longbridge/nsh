@@ -2956,10 +2956,20 @@ impl Len {
             StyleValue::Str("auto") => Ok(Len::Auto),
             StyleValue::Str(s) => s
                 .strip_suffix('%')
-                .and_then(|p| p.trim().parse::<f32>().ok())
+                .and_then(css::number)
                 .map(|p| Len::Pct(p / 100.0))
                 .ok_or(StyleError::InvalidValue),
             StyleValue::Null => Ok(Len::Auto),
+        }
+    }
+
+    /// A size: CSS takes none below zero, and the layout cannot take one
+    /// that is not a number or is endless (a negative maximum or width
+    /// shrank the box to nothing instead of leaving it unbounded).
+    fn size(self) -> Result<Len, StyleError> {
+        match self {
+            Len::Px(v) | Len::Pct(v) if !v.is_finite() || v < 0.0 => Err(StyleError::InvalidValue),
+            len => Ok(len),
         }
     }
 
@@ -2994,7 +3004,7 @@ fn dimension(value: StyleValue<'_>) -> Result<Dimension, StyleError> {
         StyleValue::Str("min-content") => Dimension::min_content(),
         StyleValue::Str("max-content") => Dimension::max_content(),
         StyleValue::Str("fit-content") => Dimension::fit_content(),
-        value => Len::parse(value)?.dim(),
+        value => Len::parse(value)?.size()?.dim(),
     })
 }
 
@@ -3068,7 +3078,7 @@ fn current_bits(key: StyleKey) -> Option<u16> {
 fn min_len(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
     match v {
         StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
+        v => Ok(Len::parse(v)?.size()?.lpa()),
     }
 }
 
@@ -3572,9 +3582,15 @@ impl StyleKey {
                 };
                 PropertyValue::Flex(of(grow), of(shrink), basis)
             }
-            K::FlexGrow | K::FlexShrink | K::ZIndex => {
-                PropertyValue::Number(of(number(value, 0.0)?))
+            K::FlexGrow | K::FlexShrink => {
+                // Negative factors are no CSS, as in the `flex` shorthand.
+                let factor = number(value, 0.0)?;
+                if factor.is_nan() || factor < 0.0 {
+                    return Err(StyleError::InvalidValue);
+                }
+                PropertyValue::Number(of(factor))
             }
+            K::ZIndex => PropertyValue::Number(of(number(value, 0.0)?)),
             K::Opacity => PropertyValue::Number(of(number(value, 1.0)?.clamp(0.0, 1.0))),
             K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
             K::JustifyContent | K::AlignContent => {
@@ -3586,9 +3602,8 @@ impl StyleKey {
                 v => align_items(v)?,
             }),
             K::MinWidth | K::MinHeight => PropertyValue::Lpa(min_len(value)?),
-            K::MaxWidth | K::MaxHeight | K::Top | K::Right | K::Bottom | K::Left => {
-                PropertyValue::Lpa(Len::parse(value)?.lpa())
-            }
+            K::MaxWidth | K::MaxHeight => PropertyValue::Lpa(Len::parse(value)?.size()?.lpa()),
+            K::Top | K::Right | K::Bottom | K::Left => PropertyValue::Lpa(Len::parse(value)?.lpa()),
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
                 v => match opt_number(v)? {
@@ -5228,6 +5243,41 @@ mod tests {
         assert_eq!(s.layout.min_size.width, LengthPercentageAuto::length(0.0));
     }
 
+    /// A negative or endless size is no CSS: the box took it as 0 (a
+    /// negative `maxWidth`, `width`) or grew without end (`minWidth`
+    /// of infinity) rather than ignore the declaration.
+    #[test]
+    fn sizes_below_zero_or_not_finite_are_rejected() {
+        let mut s = Style::default();
+        let keys = [
+            "width",
+            "height",
+            "minWidth",
+            "minHeight",
+            "maxWidth",
+            "maxHeight",
+            "flexBasis",
+        ];
+        for key in keys {
+            for v in [
+                StyleValue::Number(-10.0),
+                StyleValue::Number(f32::NAN),
+                StyleValue::Number(f32::INFINITY),
+                StyleValue::Str("-10%"),
+                StyleValue::Str("NaN%"),
+                StyleValue::Str("inf%"),
+            ] {
+                assert_eq!(s.set(key, v), Err(StyleError::InvalidValue), "{key} {v:?}");
+            }
+            // Zero, however it is written, is no size below zero.
+            s.set(key, StyleValue::Number(-0.0)).unwrap();
+            s.set(key, StyleValue::Str("0%")).unwrap();
+        }
+        // Insets and margins reach outside the box.
+        s.set("top", StyleValue::Number(-10.0)).unwrap();
+        s.set("marginLeft", StyleValue::Number(-10.0)).unwrap();
+    }
+
     #[test]
     fn auto_minimum_sizes_are_css_automatic_minimums() {
         let mut s = Style::default();
@@ -5470,6 +5520,25 @@ mod tests {
         // Negative factors (React Native's `flex: -1`) are no CSS.
         for v in [n(-1.0), t("-1"), t("1 -1"), t("1 2 3 4"), t("nope")] {
             assert_eq!(flex(v), Err(StyleError::InvalidValue), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn flex_factors_are_not_negative() {
+        // As the `flex` shorthand's: a negative factor is no CSS, and the
+        // style keeps what it had.
+        for key in ["flexGrow", "flexShrink"] {
+            let mut s = Style::default();
+            s.set(key, StyleValue::Number(2.0)).unwrap();
+            for v in [-1.0, f32::NAN] {
+                assert_eq!(
+                    s.set(key, StyleValue::Number(v)),
+                    Err(StyleError::InvalidValue),
+                    "{key} {v}"
+                );
+            }
+            assert_eq!(s.layout.flex_grow + s.layout.flex_shrink, 2.0, "{key}");
+            s.set(key, StyleValue::Number(0.0)).unwrap();
         }
     }
 
@@ -6328,5 +6397,19 @@ mod tests {
         );
         s.set("width", StyleValue::Str("50%")).unwrap();
         assert_eq!(s.layout.size.width, Dimension::percent(0.5));
+    }
+
+    #[test]
+    fn percentages_must_be_finite() {
+        // Rust's float parser reads `inf` and `NaN`; CSS has no such numbers.
+        for bad in ["NaN%", "inf%", "-inf%", "infinity%", "1e40%"] {
+            for key in ["width", "maxHeight", "left", "marginTop", "padding", "gap"] {
+                assert_eq!(
+                    Style::default().set(key, StyleValue::Str(bad)),
+                    Err(StyleError::InvalidValue),
+                    "{key}: {bad}"
+                );
+            }
+        }
     }
 }

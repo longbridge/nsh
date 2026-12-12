@@ -294,10 +294,15 @@ struct Sink {
 
 impl Sink {
     /// Whether the text before the place the editor's caret stands for ends
-    /// with `context`, and is empty when that is.
+    /// with `context`, and is empty when that is, or is a shorter end of
+    /// `context` that is not empty: a held Delete that took a character from
+    /// a sink of [`SINK_CONTEXT`] bytes leaves it one short of the context,
+    /// which still reaches further back in the document, and setting it
+    /// again would stop the repeat.
     fn holds(&self, context: &str) -> bool {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
-        before.ends_with(context) && (before.is_empty() || !context.is_empty())
+        (before.ends_with(context) && (before.is_empty() || !context.is_empty()))
+            || (!before.is_empty() && context.ends_with(before))
     }
 
     /// Records a prior sink text that may still be live on the platform until
@@ -1822,9 +1827,17 @@ impl Rv {
     /// An input method's composition started, changed or ended: its text
     /// shows at the caret, the document waits for the commit (one
     /// transaction, grouped in the history with the composition's).
-    pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
+    pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
+            if composing
+                && !sink.composing
+                && let Some(start) = start
+            {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
+                sink.emptied.retain(|old| utf16_len(old) == start);
+            }
             let changed = sink.composing != composing;
             if composing {
                 // A new composition: what an ended one composed is no
@@ -2592,7 +2605,7 @@ impl Rv {
     /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
     /// copied along with them, which the app inserts if it wants; otherwise
     /// text and HTML go into the document.
-    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
+    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) -> Option<RichEditorEvent> {
         if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
         {
             let files = p
@@ -2604,25 +2617,24 @@ impl Rv {
                     data: f.data.clone(),
                 })
                 .collect();
-            self.cx
-                .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
-                    files,
-                    too_large: p
-                        .too_large
-                        .iter()
-                        .map(|file| RichEditorUnreadFile {
-                            name: file.name.clone(),
-                            mime: file.mime.clone(),
-                            size: file.len,
-                        })
-                        .collect(),
-                    uris: p.uris.clone(),
-                    text: p.text.clone(),
-                    html: p.html.clone(),
-                }));
-            return;
+            return Some(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
+                files,
+                too_large: p
+                    .too_large
+                    .iter()
+                    .map(|file| RichEditorUnreadFile {
+                        name: file.name.clone(),
+                        mime: file.mime.clone(),
+                        size: file.len,
+                    })
+                    .collect(),
+                uris: p.uris.clone(),
+                text: p.text.clone(),
+                html: p.html.clone(),
+            }));
         }
         self.paste(&p.text, &p.html);
+        None
     }
 
     pub(crate) fn paste(&self, text: &str, html: &str) {

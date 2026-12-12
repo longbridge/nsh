@@ -849,6 +849,8 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
         dynamic(move || {
             shown.get().then(|| {
                 view()
+                    // Keep the spacer in layout without treating it as a reading anchor.
+                    .invisible()
                     .flex_shrink_0()
                     .h(move || Length::from(px(height())))
                     .into_element()
@@ -2842,14 +2844,16 @@ fn sink(rv: Rv) -> impl IntoElement {
         .on_selection_change(move |selection: &nsh_core::element::Selection| {
             moved.sink_selection(selection)
         })
-        .on_composition_change(move |c: &Composition| {
-            composition.composition_changed(c.composing, &c.text)
+        .on(EventKind::CompositionChange, move |p: &EventPayload| {
+            if let Some((composing, text, start)) = crate::sink_text::sink_composition(p) {
+                composition.composition_changed(composing, text, start);
+            }
         })
         // With where the edit goes, when the platform says (iOS).
         .on(EventKind::KeyPress, move |p: &EventPayload| {
             key.sink_key_event(p)
         })
-        .on_paste(move |p: &PasteEvent| paste.paste_event(p))
+        .__forward_paste(rv.cx, move |p| paste.paste_event(p))
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
             menu.edit_action(p)

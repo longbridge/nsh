@@ -1437,7 +1437,7 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`; the corner radii and borders are listed only when the view
+/// `#rrggbbaa`; corner radii, borders and shadows are listed only when the view
 /// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
@@ -1463,28 +1463,99 @@ pub struct ViewStyle {
     /// Absent without a border.
     #[prop(skip_none)]
     pub border_colors: Option<Vec<String>>,
+    /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
+    #[prop(skip_none)]
+    pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
+/// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
+/// `box_shadow` is absent here because the snapshot carries no shadow layers.
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
+        Self::from(crate::style_protocol::snapshot(style))
+    }
+}
+
+impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
+    fn from(style: nsh_dev::protocol::ViewStyle) -> Self {
+        let borders = points(style.border_widths);
         ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
             corner_radii: points(style.corner_radii),
-            border_widths: points(style.border_widths),
-            border_colors: points(style.border_widths)
+            border_colors: borders
+                .as_ref()
                 .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
+            border_widths: borders,
+            box_shadow: (!style.box_shadow.is_empty()).then(|| {
+                style
+                    .box_shadow
+                    .into_iter()
+                    .map(|layer| ResolvedBoxShadow {
+                        x: f64::from(layer.x),
+                        y: f64::from(layer.y),
+                        blur: f64::from(layer.blur),
+                        spread: f64::from(layer.spread),
+                        color: format!("#{:08x}", layer.color),
+                        inset: layer.inset,
+                    })
+                    .collect()
+            }),
         }
     }
 }
 
+/// One resolved shadow layer as `app.viewStyle` reports it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ResolvedBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f64,
+    /// Vertical offset in points.
+    pub y: f64,
+    /// Blur radius in points.
+    pub blur: f64,
+    /// Spread in points.
+    pub spread: f64,
+    /// Resolved color as `#rrggbbaa`.
+    pub color: String,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
+}
+
 /// `values` in points, `None` when all are zero.
-fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
+fn points(values: [f32; 4]) -> Option<Vec<f64>> {
     values
         .iter()
-        .any(|v| v.0 > 0.0)
-        .then(|| values.iter().map(|v| f64::from(v.0)).collect())
+        .any(|&value| value > 0.0)
+        .then(|| values.into_iter().map(f64::from).collect())
+}
+
+/// A registered native component a view hosts (`app.nativeProps`): its
+/// name and the props the app set last.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: String,
+    /// Its props, by name, as JSON.
+    pub props: JsonValue,
+}
+
+impl From<crate::screen::NativeComponent> for NativeComponent {
+    fn from(native: crate::screen::NativeComponent) -> Self {
+        NativeComponent {
+            name: native.name.to_string(),
+            props: JsonValue::Object(
+                native
+                    .props
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// Where layout placed a view (`app.layout`), in the root's points.
@@ -2727,10 +2798,23 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it); `null` when none matches. The values are
+    /// every view's around it), borders, corner radii and resolved
+    /// `boxShadow` layers; `null` when none matches. The values are
     /// those the app set last, an animation's end value while it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
+    }
+
+    /// The registered native component the view `selector` names hosts
+    /// (`native()`): its `name` and the `props` the app set last, which a
+    /// headless run keeps in place of the platform's view; `null` when
+    /// none matches. Rejects when the view hosts no native component.
+    /// Headless runs only.
+    pub fn native_props(&self, selector: String) -> Result<Option<NativeComponent>, JsError> {
+        self.with(|app| {
+            app.native_component(&selector)
+                .map(|n| n.map(NativeComponent::from))
+        })
     }
 
     /// Where layout placed the view `selector` names, in the root's
@@ -2834,6 +2918,21 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The registered native component the view `selector` names emits
+    /// its event `name` with `data`, as its platform view does
+    /// (`onNativeEvent`), and resolves once the app is quiet. Rejects when
+    /// the view hosts no native component or nothing listens to it.
+    /// Headless runs only.
+    pub async fn native_event(
+        this: Instance<Self>,
+        selector: String,
+        name: String,
+        data: Option<JsonValue>,
+    ) -> Result<(), JsError> {
+        let data = data.unwrap_or(JsonValue::Null);
+        step(&this, move |app| app.native_event(&selector, &name, data)).await
     }
 
     /// The work the app's core did since the app opened, every step

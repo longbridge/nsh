@@ -297,10 +297,17 @@ pub(crate) struct Surface {
     /// surface starts, before its first frame.
     pub(crate) host_tokens: RefCell<Option<nsh_engine::Tokens>>,
     /// JS asked for a display frame.
-    js_frame: Cell<bool>,
+    pub(crate) js_frame: Cell<bool>,
     /// The view whose frame clock runs the tick callback
     /// ([`crate::window::tick_root`]), while it runs.
     ticking: RefCell<Option<NshView>>,
+    /// The tick callback on `ticking`'s clock, removed when another
+    /// clock takes over: a hidden window's never runs it to its end, and
+    /// one that maps again before it ticks would otherwise run two.
+    tick_callback: RefCell<Option<gtk::TickCallbackId>>,
+    /// Counts the tick callbacks added: one whose number is no longer the
+    /// latest stops, though its view ticks again.
+    tick_id: Cell<u64>,
     /// The frame clocks of the windows the user gave input to, each with
     /// whether input came since its last frame ([`Surface::input_given`]).
     answered_clocks: RefCell<Vec<AnsweredClock>>,
@@ -452,6 +459,8 @@ impl Surface {
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
             ticking: RefCell::new(None),
+            tick_callback: RefCell::new(None),
+            tick_id: Cell::new(0),
             answered_clocks: RefCell::default(),
             answer_late: Arc::default(),
             resize_late: Cell::new(false),
@@ -505,6 +514,23 @@ impl Surface {
                     }
                 });
                 crate::fps::log_first_frame(&clock);
+            }
+        });
+        // A GDK frame clock ticks only while its window is mapped: when the
+        // main window shows or hides, the frames asked for move to the clock
+        // of a window that shows (`tick_root`), or they would wait on one
+        // that does not tick. The app's own windows do the same
+        // (`window::connect`).
+        let weak = Rc::downgrade(&surface);
+        root.connect_map(move |_| {
+            if let Some(surface) = weak.upgrade() {
+                surface.ensure_ticking();
+            }
+        });
+        let weak = Rc::downgrade(&surface);
+        root.connect_unmap(move |_| {
+            if let Some(surface) = weak.upgrade() {
+                surface.ensure_ticking();
             }
         });
         crate::input::install(&surface);
@@ -1362,27 +1388,39 @@ impl Surface {
         if self.ticking.borrow().as_ref() == Some(&root) {
             return;
         }
+        let previous = self.tick_callback.borrow_mut().take();
+        if let Some(previous) = previous {
+            previous.remove();
+        }
         *self.ticking.borrow_mut() = Some(root.clone());
+        let id = self.tick_id.get() + 1;
+        self.tick_id.set(id);
         let weak = Rc::downgrade(self);
-        root.add_tick_callback(move |view, clock| {
+        let callback = root.add_tick_callback(move |_, clock| {
             let Some(surface) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             // Another window's clock took over.
-            if surface.ticking.borrow().as_ref() != Some(view) {
+            if surface.tick_id.get() != id {
                 return glib::ControlFlow::Break;
             }
             // GDK frame times are microseconds; the animation graph runs on
             // seconds. Never before a frame a deadline ran meanwhile.
             let now = clock.frame_time() as f64 / 1_000_000.0;
             surface.frame(now.max(surface.last_frame.get()), true);
+            // The frame may have moved the callback to another clock.
+            if surface.tick_id.get() != id {
+                return glib::ControlFlow::Break;
+            }
             if surface.wants_frames() {
                 glib::ControlFlow::Continue
             } else {
                 *surface.ticking.borrow_mut() = None;
+                surface.tick_callback.borrow_mut().take();
                 glib::ControlFlow::Break
             }
         });
+        *self.tick_callback.borrow_mut() = Some(callback);
     }
 
     /// When the next thing that changes the app's state comes due without

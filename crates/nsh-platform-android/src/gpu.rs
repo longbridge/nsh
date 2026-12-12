@@ -97,10 +97,11 @@ impl Gpu {
             if let Some(nsh_view) = nsh_view.clone() {
                 let ticking = ticking.clone();
                 views.on_ready(move || {
-                    // On the render thread: a frame or events are ready. A
-                    // tick to come collects them; with none to come, one is
-                    // asked for. `tick` clears `ticking` before it takes
-                    // the events a last time, so none is left behind.
+                    // On the render thread or an external `GpuWaker` thread: a
+                    // frame or events are ready. A tick to come collects them;
+                    // with none to come, one is asked for. `tick` clears
+                    // `ticking` before re-checking events and `wants_frame`, so
+                    // none is left behind.
                     if !ticking.load(Ordering::SeqCst) {
                         gpu_ready(&nsh_view);
                     }
@@ -255,9 +256,13 @@ impl Gpu {
         events.extend(views.take_events());
         self.ticking.store(more, Ordering::SeqCst);
         if !more {
-            // Events the render thread gave while this tick still counted
-            // as ticking: its wake-up asked for no tick.
+            // Re-check after clearing `ticking` to close the Dekker window with
+            // `on_ready` (from the render thread or an external `GpuWaker`).
             events.extend(views.take_events());
+            if views.wants_frame() || views.due_out_of_sight() {
+                self.ticking.store(true, Ordering::SeqCst);
+                return true;
+            }
         }
         more
     }

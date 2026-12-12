@@ -192,9 +192,9 @@ pub(super) struct OverlayState {
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
     pub(super) trigger: Option<Option<NodeId>>,
-    /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
-    /// open, so a secondary click outside it is not only its.
-    pub(super) stays_open: bool,
+    /// Internal (`OverlayProp::PassSecondaryPress`): a press outside leaves
+    /// it open, so a secondary click outside it is not only its.
+    pub(super) pass_secondary_press: bool,
     /// Internal (`OverlayProp::Closing`): on its way out, it takes no
     /// Escape, back or presses outside.
     pub(super) closing: bool,
@@ -370,7 +370,7 @@ impl<M: TextEngine> Core<M> {
                 platform_room: None,
                 tab_after: None,
                 trigger: None,
-                stays_open: false,
+                pass_secondary_press: false,
                 closing: false,
                 escape_only: false,
                 margin_set: false,
@@ -1366,7 +1366,7 @@ impl<M: TextEngine> Core<M> {
                 // tells where it is.
                 watched.push((key, node.id));
                 if node.events.contains(EventKind::PressOutside) && !state.closing {
-                    if !state.stays_open
+                    if !state.pass_secondary_press
                         && let Ok(k) = self.key(host)
                     {
                         hosts.push((k, host));
@@ -2388,9 +2388,9 @@ impl<M: TextEngine> Core<M> {
 
     /// A press outside shown overlay `id` closes it: it hears
     /// `onPressOutside`, is not on its way out (`OverlayProp::Closing`)
-    /// and is no `Popover` a press outside leaves open
-    /// (`OverlayProp::StaysOpen`). A secondary click that only reached
-    /// such overlays still opens its menu.
+    /// and is no `Popover` or `Menu` a press outside leaves open
+    /// (`OverlayProp::PassSecondaryPress`). A secondary click that only
+    /// reached such overlays still opens its menu.
     #[doc(hidden)]
     pub fn closes_on_press_outside(&self, id: NodeId) -> bool {
         self.key(id).is_ok_and(|key| {
@@ -2399,7 +2399,7 @@ impl<M: TextEngine> Core<M> {
                 .contains(EventKind::PressOutside)
                 && self
                     .overlay(key)
-                    .is_some_and(|s| !s.stays_open && !s.closing)
+                    .is_some_and(|s| !s.pass_secondary_press && !s.closing)
         })
     }
 

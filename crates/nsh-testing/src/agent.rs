@@ -992,16 +992,11 @@ impl Scene for Model {
         Ok(span)
     }
     fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
-        Ok(self.lock().screen.view_style(selector)?.map(|s| {
-            let mut style = ViewStyle::default();
-            style.background_color = s.background_color;
-            style.opacity = s.opacity;
-            style.effective_opacity = s.effective_opacity;
-            style.corner_radii = s.corner_radii.map(|r| r.0);
-            style.border_widths = s.border_widths.map(|w| w.0);
-            style.border_colors = s.border_colors;
-            style
-        }))
+        Ok(self
+            .lock()
+            .screen
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
         Ok(self
@@ -1114,6 +1109,7 @@ impl MenuValue {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             }),
             MenuValue::Submenu {
                 label,

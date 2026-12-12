@@ -248,7 +248,7 @@ own. A Rust plugin changes what is copied with `transform_copied`.
 Files reach the app, which decides what they become (an image node, an attachment, a link to an uploaded copy); the
 editor inserts nothing for them and keeps its selection, where the app inserts what it makes of them. A paste of
 images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
-their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. Set `pasteMaxSize` in bytes to limit which
+their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. On native platforms, receiving the event grants read access to those exact local paths, as with a paste into an `Input`. Set `pasteMaxSize` in bytes to limit which
 files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
 On the desktops, files or web links dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)

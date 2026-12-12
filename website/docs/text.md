@@ -334,7 +334,7 @@ Text follows the user's text size setting (Dynamic Type on iOS, font size on And
 | `allowFontScaling` | `.allow_font_scaling(false)` | `false` keeps the size fixed. Default `true` |
 | `maxFontSizeMultiplier` | `.max_font_size_multiplier(1.5)` | The largest scale applied, e.g. `1.5`. `0` is no limit |
 
-`font_scale()` in Rust and `fontScale()` from [`nsh`](../modules/nsh.md#device) in TSX are the current scale, and change when the user changes the setting. Inputs take `allowFontScaling` and `maxFontSizeMultiplier` too.
+`font_scale()` in Rust and `fontScale()` from [`nsh`](../modules/nsh.md#device) in TSX are the current scale, and change when the user changes the setting. An app sets a text size of its own with `set_font_scale` (`setFontScale`) ([Text size](./device-and-environment.md#text-size)). Inputs take `allowFontScaling` and `maxFontSizeMultiplier` too.
 
 ```tsx tabs
 <Text maxFontSizeMultiplier={1.3} style={{ fontSize: 13 }}>Tab label</Text>

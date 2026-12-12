@@ -154,8 +154,10 @@ go elsewhere under these rules rather than into them.
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
-  `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
+  `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
+  Rust's counterpart to `setFontScale` is `element::set_font_scale(Option<f32>)` in the prelude.
+  Both JS runtimes call that same function. `None` follows the system or embedding app again.
   The user's accent is `accentColor()`, CSS's `AccentColor` system color as a value (React Native has it only as
   `PlatformColor` names, one per platform); Rust's `accent_color()` gives both shades as an `AdaptiveColor`, as
   theme colors are.
@@ -376,6 +378,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **NavPage** | | | |
 | `headerShown` | `headerVisible` (default `true`) | States | `header` is the page's slot; as `headerBackVisible`, which stays |
 | **TextView** (`nsh/base`) | | | |
+| (none in GPUI Kit; the `Editor`'s `search`) | `searchMatches: TextViewRange[]` (UTF-16 offsets into `TextView.plainText`), `currentSearchMatch: number \| null`, parts `searchMatch` / `currentSearchMatch`, ref `revealRange(range)` | `Editor`'s `searchMatch` / `currentSearchMatch` parts and amber; `text_view/search.rs` | The Editor's words, so a find looks and reads alike in both. Ranges rather than a query: a reader's find spans many views (a conversation's messages), so the app finds and numbers the matches and each view draws its own. UTF-16 because JS strings index so and core text spans are UTF-16. `revealRange` as AppKit's `NSTextView.scrollRangeToVisible(_:)` and `Editor.revealPosition`: a range of the text, not a search-only method, so it serves a find and any other jump; centered; it waits a frame, since setting `currentSearchMatch` re-makes the blocks it moves between |
 | `onLinkPress(url)` | `onLinkPress({ url })` | Payloads | |
 | `caret` (a slot: the streaming reply's caret) | `streamingCaret` | States | Input's boolean `caret` is the part's switch; `cursor` is a style key. Rust `streaming_caret` |
 | `codeBlockScrollIndicator`, `tableScrollIndicator` | `codeBlockScrollbar`, `tableScrollbar` (default `true`) | States | As `scrollbar`. Rust `code_block_scrollbar`, `table_scrollbar` |

@@ -191,9 +191,9 @@ impl Editor {
         input_text(&string, NSRange::new(0, string.length()))
     }
 
-    /// The text an input method is composing in the editor (its marked
-    /// text), while a composition is in progress.
-    fn marked_text(&self) -> Option<String> {
+    /// The UTF-16 start offset and text an input method is composing in
+    /// the editor (its marked text), while a composition is in progress.
+    fn marked_text(&self) -> Option<(usize, String)> {
         let editing = self.editing()?;
         let view = editing.downcast_ref::<NSTextView>()?;
         if !view.hasMarkedText() {
@@ -211,7 +211,7 @@ impl Editor {
         {
             return None;
         }
-        Some(input_text(&string, range))
+        Some((range.location, input_text(&string, range)))
     }
 
     fn is_empty(&self) -> bool {
@@ -349,9 +349,19 @@ impl Editor {
             return;
         };
         if self.focused() {
-            return;
+            // AppKit can start editing in a new panel before autoFocus runs.
+            // Give the panel the keyboard through its current editor: asking
+            // the field to edit again would report a spurious blur.
+            let owner = crate::popup::key_window(window.clone());
+            if crate::popup::focus_window(&owner) == window {
+                return;
+            }
+            if let Some(editor) = self.editing() {
+                crate::popup::make_first_responder(&owner, Some(&editor));
+            }
+        } else {
+            crate::popup::make_first_responder(&window, Some(&responder));
         }
-        crate::popup::make_first_responder(&window, Some(&responder));
         if !keep_selection
             && let Editor::Line { field, .. } = self
             && let Some(editor) = field.currentEditor()
@@ -424,9 +434,9 @@ pub(crate) struct InputState {
     /// (`onChangeText`) or set from JS. A callback that sees another text
     /// comes before the change that reports it.
     known: RefCell<String>,
-    /// The text an input method is composing, while a composition is in
-    /// progress.
-    composition: RefCell<Option<String>>,
+    /// The UTF-16 start offset and text an input method is composing,
+    /// while a composition is in progress.
+    composition: RefCell<Option<(usize, String)>>,
     /// A value from JS (text, count) that came during a composition,
     /// applied when it ends.
     pending_value: RefCell<Option<(String, u32)>>,
@@ -589,13 +599,12 @@ impl Ctx {
 
     /// Records the composition `marked` (`None`: none) and reports it if
     /// it changed; its end applies a value JS wrote meanwhile.
-    fn compose(&self, input: &InputState, marked: Option<String>) {
+    fn compose(&self, input: &InputState, marked: Option<(usize, String)>) {
         if *input.composition.borrow() == marked {
             return;
         }
-        let text = marked.clone().unwrap_or_default();
         let composing = marked.is_some();
-        *input.composition.borrow_mut() = marked;
+        *input.composition.borrow_mut() = marked.clone();
         if !composing {
             if let Some((value, count)) = input.pending_value.take() {
                 // Only if JS saw every edit (a commit that changed the text was
@@ -636,11 +645,19 @@ impl Ctx {
                 });
             }
         }
+        // AppKit can report marked text without textDidChange: until commit.
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
-                ("composing", PayloadValue::Bool(composing)),
-                ("text", PayloadValue::Str(text)),
-            ])
+            EventPayload::Map(match marked {
+                Some((start, text)) => vec![
+                    ("composing", PayloadValue::Bool(true)),
+                    ("text", PayloadValue::Str(text)),
+                    ("start", PayloadValue::Number(start as f64)),
+                ],
+                None => vec![
+                    ("composing", PayloadValue::Bool(false)),
+                    ("text", PayloadValue::Str(String::new())),
+                ],
+            })
         });
     }
 
@@ -1226,6 +1243,82 @@ impl Ctx {
     }
 }
 
+/// AppKit has a separate key view loop for each window. Join a popover's
+/// panel to its owner's loop for this Tab only, leaving AppKit's links
+/// alone. Each pair replaces one forward link and its reverse.
+#[derive(Default)]
+struct KeyLoop {
+    links: Vec<(Retained<NSView>, Retained<NSView>)>,
+}
+
+impl KeyLoop {
+    fn new(surface: &Surface, window: &objc2_app_kit::NSWindow) -> Self {
+        // A window that recalculates its loop does so only in its own
+        // `selectNextKeyView:`: the views' links are empty until then.
+        window.recalculateKeyViewLoop();
+        let mut order = Self::default();
+        if !crate::popup::any_open() {
+            return order;
+        }
+        let root = crate::input::event_root(surface);
+        let panels = crate::popup::overlays_of(&root);
+        // A nested panel can follow a view in another panel. All their
+        // loops need to be current before we read the first link.
+        for view in std::iter::once(&root).chain(&panels) {
+            if let Some(other) = view.ns().window()
+                && &*other != window
+            {
+                other.recalculateKeyViewLoop();
+            }
+        }
+        // Insert from the last back so panels with the same predecessor
+        // keep their order.
+        for overlay in panels.into_iter().rev() {
+            let first = overlay.ns();
+            if let Some(after) = tab_predecessor(surface, &overlay)
+                && let Some(next) = order.next(&after, false)
+                && let Some(last) = order.next(first, true)
+            {
+                order.links.push((after, Retained::from(first)));
+                order.links.push((last, next));
+            }
+        }
+        order
+    }
+
+    fn next(&self, at: &NSView, backward: bool) -> Option<Retained<NSView>> {
+        for (prev, next) in self.links.iter().rev() {
+            let (from, to) = if backward { (next, prev) } else { (prev, next) };
+            if &**from == at {
+                return Some(to.clone());
+            }
+        }
+        // SAFETY: plain getters of the key view loop, on the main thread.
+        unsafe {
+            if backward {
+                at.previousKeyView()
+            } else {
+                at.nextKeyView()
+            }
+        }
+    }
+}
+
+/// The last view before the overlay in the app's tree can be just a
+/// layer (often the trigger's text). Its parent is in the key view loop.
+fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
+    let id = overlay.state().props().tab_after?;
+    let mut view = surface.mounter.try_borrow().ok()?.views.get(&id)?.clone();
+    while view.is_leaf_layer() {
+        view = view.parent_view()?;
+    }
+    // A field's editor follows its input in the loop unless raised.
+    if view.kind() == ViewKind::Input && raised_editor(view.ns()).is_none() {
+        return Some(accessibility_element(&view));
+    }
+    Some(Retained::from(view.ns()))
+}
+
 /// Moves the keyboard focus from `from` to the next (or previous) view of
 /// the window's key view loop inside the focus scope
 /// ([`crate::navigation::focus_scope`]): the window's loop holds every
@@ -1236,9 +1329,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
         return false;
     };
     let scope = crate::navigation::focus_scope(surface);
-    // A window that recalculates its loop does so only in its own
-    // `selectNextKeyView:`: the views' links are empty until then.
-    window.recalculateKeyViewLoop();
+    let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
     // the loop is walked from the input's place, and a raised editor is
@@ -1253,18 +1344,12 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
-        // SAFETY: plain getters of the key view loop, on the main thread.
-        let next = unsafe {
-            if backward {
-                at.previousKeyView()
-            } else {
-                at.nextKeyView()
-            }
-        };
-        let Some(next) = next else {
+        let Some(next) = order.next(&at, backward) else {
             return false;
         };
-        if next == start || &*next == from {
+        // A raised field can come between its input and the end of the
+        // panel. Pass over it until we return to the input's own place.
+        if next == start {
             return false;
         }
         if raised_input(&next).is_some() {
@@ -1290,7 +1375,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
         // A text view's clip view comes right before it in the loop and
         // gives the focus back to it: skip the views around `from`.
         if stop
-            && next.isDescendantOf(&scope)
+            && crate::view::is_descendant(&next, &scope)
             && !from.isDescendantOf(&next)
             && !start.isDescendantOf(&next)
         {
@@ -2097,6 +2182,9 @@ define_text_view!(
         /// ([`set_marked`]).
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
+            if !self.hasMarkedText() {
+                commit_for_input_method(self);
+            }
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             set_marked(input.as_deref(), || {
                 // SAFETY: NSTextView's own method (NSTextInputClient), with
@@ -2113,6 +2201,7 @@ define_text_view!(
         /// such text): the visible part, not the screen's corner.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            commit_for_input_method(self);
             // SAFETY: NSTextView's own method (NSTextInputClient); `actual`
             // is the caller's.
             let rect: NSRect = unsafe {
@@ -5592,22 +5681,66 @@ pub(crate) fn editing(surface: &Surface) -> bool {
 /// window follow AppKit's geometry, or a pad is hosted above transforms
 /// ([`lifted`]), possibly outside `view`, where the layer does not carry
 /// it.
+///
+/// A keyboard sink ([`is_idle_sink`]: the hidden text view a RichEditor or
+/// an Editor types through) is the exception while it composes nothing:
+/// it draws no caret and nothing reads its geometry until an input method
+/// does, so it rides the transform like an input at rest (nsh#5621, where
+/// a focused editor in an outer scroll view walked the whole document's
+/// views per step). An input method's first query commits the offset
+/// ([`commit_for_input_method`]) and its composition scrolls live.
 pub(crate) fn needs_live_bounds(surface: &Surface, view: &NshView) -> bool {
-    surface.inputs_lifted.get() || editing_in(view)
+    surface.inputs_lifted.get() || edited_in(view).is_some_and(|text| !is_idle_sink(&text))
 }
 
 /// Whether an input under `root` has its window's keyboard focus.
 pub(crate) fn editing_in(root: &NshView) -> bool {
+    edited_in(root).is_some()
+}
+
+/// The text view under `root` that has its window's keyboard focus.
+fn edited_in(root: &NshView) -> Option<Retained<NSTextView>> {
     let root = root.ns();
-    let Some(responder) = root
+    let responder = root
         .window()
-        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
-    else {
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())?;
+    let text = responder.downcast::<NSTextView>().ok()?;
+    crate::view::is_descendant(&text, root).then_some(text)
+}
+
+/// Whether `text` is a multiline input with no caret (`caret={false}`, the
+/// keyboard sink of a RichEditor or an Editor, which draw their own) that
+/// composes nothing: what it shows does not depend on AppKit's geometry
+/// being current.
+fn is_idle_sink(text: &NSTextView) -> bool {
+    let Some(area) = text.downcast_ref::<TextArea>() else {
         return false;
     };
-    responder
-        .downcast_ref::<NSTextView>()
-        .is_some_and(|text| crate::view::is_descendant(text, root))
+    !text.hasMarkedText()
+        && area
+            .ivars()
+            .get()
+            .and_then(|cx| cx.input.upgrade())
+            .is_some_and(|input| input.config.borrow().caret_hidden)
+}
+
+/// Puts the scroll offsets around `area` into AppKit's geometry before an
+/// input method reads it (the rect it opens its candidates at, a
+/// composition starting): a keyboard sink scrolled by layer transforms
+/// alone ([`needs_live_bounds`]) is not where AppKit has it meanwhile.
+/// Nothing to do for the views that scroll live. The other geometry
+/// queries (`characterIndexForPoint:`, the visible-rect ones of the input
+/// source indicator) still read the uncommitted bounds until the trailing
+/// commit: the sink is invisible and has no caret to point at.
+fn commit_for_input_method(area: &TextArea) {
+    if let Some(view) = area
+        .ivars()
+        .get()
+        .and_then(|cx| cx.view.load())
+        .and_then(|v| NshView::from_ns(&v))
+    {
+        crate::scroll::commit_ancestors(&view);
+    }
 }
 
 /// Clips a replacement to the characters left by the selected range.

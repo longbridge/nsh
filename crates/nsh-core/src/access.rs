@@ -536,31 +536,24 @@ impl MediaFiles {
         }
         let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not granted");
         let path = lexical(path);
-        if !self
+        // A host grant may contain the declared root or narrow it. Open
+        // through the inner root in either case, so a link cannot escape it.
+        let grants = self.granted.as_deref();
+        let covers = |roots: &[(PathBuf, PathBuf)], inner: &Path| {
+            roots
+                .iter()
+                .any(|root| in_root(&path, root).is_some() && inside(inner, &root.1).is_some())
+        };
+        let declared = self
             .declared
             .iter()
-            .any(|root| in_root(&path, root).is_some())
-        {
-            return Some(Err(refused()));
-        }
-        // Opened under the narrowest root that grants it: the host's grant
-        // when there is one (inside a declared root), so a link in it cannot
-        // reach the rest of a wider declared root.
-        let granted: Vec<&(PathBuf, PathBuf)> = match &self.granted {
-            Some(roots) => roots
-                .iter()
-                .filter(|(_, canonical)| {
-                    self.declared
-                        .iter()
-                        .any(|(_, declared)| inside(canonical, declared).is_some())
-                })
-                .collect(),
-            None => self.declared.iter().collect(),
-        };
-        // The innermost root holding it (a nested root may be reached
-        // through a link in its parent's).
-        let Some(((_, canonical), relative)) = granted
-            .into_iter()
+            .filter(|(_, root)| grants.is_none_or(|roots| covers(roots, root)));
+        let granted = grants
+            .unwrap_or_default()
+            .iter()
+            .filter(|(_, root)| covers(&self.declared, root));
+        let Some(((_, canonical), relative)) = declared
+            .chain(granted)
             .filter_map(|root| Some((root, in_root(&path, root)?)))
             .max_by_key(|((_, canonical), _)| canonical.components().count())
         else {
@@ -4807,6 +4800,22 @@ mod tests {
             Some(Err(_))
         ));
         assert!(matches!(files.open(&path), Some(Err(_))));
+        // A host grant broader than the declaration still confines opens
+        // to the declared subdirectory, even after a symlink swap.
+        let broader = Access {
+            declared: narrowed.granted.clone().unwrap(),
+            granted: Some(narrowed.declared.clone()),
+        };
+        let broad = MediaFiles::new(&broader, None, &TrustedPaths::default(), true);
+        assert!(matches!(
+            broad.open(&allowed.join("sub/ok.png")),
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            broad.open(&allowed.join("sub/link.png")),
+            Some(Err(_))
+        ));
+        assert!(matches!(broad.open(&path), Some(Err(_))));
         // `file://localhost/` names the same local file, and is refused the same.
         let localhost = format!("file://localhost{}", allowed.join("sub/link.png").display());
         assert_eq!(narrowed.media_url(&localhost, None, Some(&files)), None);

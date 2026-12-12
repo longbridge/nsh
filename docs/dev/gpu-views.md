@@ -10,8 +10,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 ## The pieces
 
 - **`nsh-gpu`** is what an app's crate depends on: the `GpuRenderer` trait (`prepare`, `set_prop`,
-  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuFrame` (device, queue, target view, format,
-  pixel size, scale, time, encoder, `emit`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
+  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, cloneable
+  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, encoder, `emit`,
+  `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
   set's `Registry` (from its `#[native_module]` function), `GpuViewExt::renderer(make)` on a Rust `gpu_view()`. It
   re-exports `wgpu` so the app's code and NSH's runtime use one version.
 - **The core** never names wgpu. A renderer's factory is a `GpuSource` (`Arc<dyn Any + Send + Sync>`, equal by
@@ -33,7 +34,46 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
   and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
   next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
-  `take_events` and reach the view's `NativeEvent` listeners.
+  `take_events` and reach the view's `NativeEvent` listeners. Renderers that are driven by external threads (such as a
+  media clock or off-screen producer) clone [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule
+  a single frame on demand without setting `animating() == true`; multiple wakes before the next render coalesce into
+  one host wake-up (`GpuViews::on_ready`, gated by each backend's `ticking` flag so running clocks avoid extra
+  main-thread hops), and per-renderer generation counters invalidate stale wakers on replacement, removal or drop.
+  Callbacks registered via `GpuFrame::on_gpu_done` run via `wgpu::Queue::on_submitted_work_done`, and the render thread
+  polls with bounded exponential backoff while any are pending (until all complete or the device is lost) so they fire
+  even after the display clock pauses.
+
+## External wake and completion callbacks
+
+- **Wake path per platform**: `GpuWaker::wake()` sets `external_dirty` (`SeqCst` swap) and `due` (`SeqCst` store); only
+  the `false -> true` transition invokes `GpuViews::on_ready`, coalescing multiple wakes per frame into one host
+  notification. Every native GPU backend gates `on_ready` on an atomic `ticking` flag (`SeqCst`) so running display
+  clocks do not hop to the main thread per frame, and performs a Dekker trailing re-check (clear `ticking`, then drain
+  `take_events()` and re-check `wants_frame()` / `due_out_of_sight()`) before stopping:
+  - **macOS**: `DispatchQueue::main().exec_async` → `ready(&surface)` (delivers events, calls `start`); re-schedules on
+    `try_borrow_mut()` contention.
+  - **iOS**: `DispatchQueue::main().exec_async` → `Mounter::gpu_ready` (delivers events, calls `reveal`); re-schedules on
+    `try_borrow_mut()` contention.
+  - **Linux**: `glib::idle_add_once` (strictly asynchronous, avoiding `MainContext::invoke` main-thread reentrancy) →
+    `ready(&surface)`; `ticking_active` mirrors `ticking: Option<NshView>`.
+  - **Android**: `NshView.gpuReady` when `!ticking`; `tick()` clears `ticking` then re-checks both `take_events()` and
+    `wants_frame() || due_out_of_sight()`.
+  - **Windows**: existing `surface.gpu_waker()` → `WM_NSH_SHADER_READY` → `ready(&surface)` (delivers events and calls
+    `start`).
+- **Lifetime and invalidation**: `make_waker` holds `Weak<Shared>` and `Weak<Mutex<Option<Wake>>>` plus a per-renderer
+  generation (`waker_gen`), bumped on `Set`, `Remove`, and `Drop for GpuViews`. Detached wakers retain no GPU frame
+  pools and become no-ops; `render()` clears any stale `external_dirty` if a wake raced with `Set(id, None)`.
+- **`on_gpu_done` polling policy**: while `pending_gpu_done > 0` on a live device (`!device.lost`), the render thread
+  uses `recv_timeout` with bounded exponential backoff (`2 -> 4 -> 8 -> 16 -> 32 ms`, resetting to `2 ms` whenever a
+  command arrives or a callback completes). There is no arbitrary time cutoff: polling continues at 32 ms until every
+  pending callback fires or `wgpu::Device::set_device_lost_callback` fires, then returns to blocking `rx.recv()`.
+- **Rejected alternatives**:
+  - Keeping `animating() == true` for 24/30 fps media views wastes 60/120 Hz display-link renders and battery while idle.
+  - Calling `frame.queue().on_submitted_work_done(...)` directly inside `GpuRenderer::render` binds to the *previous*
+    submission because `nsh-engine` submits the current frame's encoder after `render()` returns.
+  - A fixed 2 s poll cutoff risks leaking externally imported `IOSurface` / `DMA-BUF` handles under heavy GPU load.
+  - Exposing `GpuWaker::new` / `Default` / `GpuContext::with_waker` publicly would let apps construct orphan wakers not
+    connected to the engine; they stay `#[doc(hidden)]` for runtime/test use only.
 
 ## Platforms
 

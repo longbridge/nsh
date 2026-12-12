@@ -307,6 +307,12 @@ pub(crate) struct Apk<'a> {
     /// The API level the app targets (`targetSdkVersion`), which it also
     /// compiles against.
     pub(crate) target_sdk: u32,
+    /// The oldest API level the app runs on (`minSdkVersion`): [`MIN_SDK`]
+    /// unless `nsh.json` `android.minSdk` raises it. Its Java libraries
+    /// may need up to this level, and `d8` desugars them for it. The
+    /// runtime and the app's native code stay built for [`MIN_SDK`], which
+    /// runs on every later level.
+    pub(crate) min_sdk: u32,
     /// `com.longbridge.nsh.DevActivity` or `com.longbridge.nsh.AppActivity`.
     pub(crate) activity: &'a str,
     /// Development builds: debuggable, cleartext HTTP (the dev server).
@@ -739,7 +745,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(sdk.android_jar(apk.target_sdk)?)
         .arg("--manifest")
         .arg(&manifest)
-        .args(["--min-sdk-version", &MIN_SDK.to_string()])
+        .args(["--min-sdk-version", &apk.min_sdk.to_string()])
         .args(["--target-sdk-version", &apk.target_sdk.to_string()])
         .args(["--version-code", &apk.version_code.to_string()])
         .args(["--version-name", apk.version_name]);
@@ -2278,6 +2284,7 @@ mod tests {
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::DEFAULT_TARGET_SDK,
+            min_sdk: super::MIN_SDK,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
             cleartext: false,

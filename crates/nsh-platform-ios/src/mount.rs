@@ -943,16 +943,18 @@ impl Mounter {
     pub(crate) fn new(
         mtm: MainThreadMarker,
         root: Retained<UIView>,
-        control: EngineControl,
+        engine: &nsh_engine::Engine,
         shared: SharedMounter,
         asset_base: Option<AssetBase>,
         access: std::sync::Arc<nsh_engine::Access>,
         components: crate::component::Components,
     ) -> Self {
+        let control = engine.control();
         let scrolls = crate::scroll_watch::SurfaceScrolls::default();
         let target = EventTarget::new(mtm, control.clone(), shared.clone(), scrolls.clone());
         let target_for_link = target.clone();
         let shaders = crate::shader::Shaders::new(&target_for_link, &shared);
+        let gpu = crate::gpu::SurfaceGpu::new(&target_for_link, &shared);
         let mut views = IdTable::new();
         root.setTag(nsh_core::ROOT_ID as isize);
         let mounted_viewport = viewport_size(root.bounds().size);
@@ -987,6 +989,8 @@ impl Mounter {
                     })
                 },
                 access.clone(),
+                engine.media_files(),
+                engine.image_cache(),
             ),
             offscreen: Default::default(),
             audio: Default::default(),
@@ -1013,7 +1017,7 @@ impl Mounter {
             frame_link: crate::animation::frame_link(&target_for_link),
             frame_requested: Cell::new(false),
             shaders,
-            gpu: crate::gpu::SurfaceGpu::new(&target_for_link),
+            gpu,
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -4056,14 +4060,9 @@ impl Mounter {
     }
 
     /// What the image loader reports.
-    /// The disk cache the images it loads go through.
     /// The scroll views the embedding app watches ([`crate::AppView::watch_scroll`]).
     pub(crate) fn watch_scrolls(&mut self, watchers: crate::ScrollWatchers) {
         self.scroll_watchers = watchers;
-    }
-
-    pub(crate) fn set_image_cache(&mut self, cache: Option<nsh_core::image::DiskCache>) {
-        self.images.set_disk_cache(cache);
     }
 
     /// The images kept only to show them faster, for the surface to trim
@@ -6561,6 +6560,11 @@ impl Mounter {
         self.gpu.frame(&self.control);
     }
 
+    /// A GPU view woke from outside the display link ([`nsh_engine::gpu::GpuViews::on_ready`]).
+    pub(crate) fn gpu_ready(&mut self) {
+        self.gpu.ready(&self.control);
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -8069,7 +8073,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             root,
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -8234,7 +8238,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             root.clone(),
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -8478,7 +8482,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),

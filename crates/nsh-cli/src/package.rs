@@ -377,6 +377,15 @@ pub(crate) fn executable_name(name: &str) -> String {
     }
 }
 
+/// Whether `text` is one component of a path, as the name of a file or
+/// directory to create: not empty, `.` or `..`, and no separator of either
+/// system or control character.
+fn is_file_name(text: &str) -> bool {
+    !matches!(text, "" | "." | "..")
+        && !text.contains(['/', '\\'])
+        && !text.chars().any(char::is_control)
+}
+
 /// The directory of the app's `nsh.json`.
 pub(crate) fn config_dir(entry: &Path) -> PathBuf {
     nsh_bundler::app_dir::config_dir_of(entry)
@@ -415,6 +424,13 @@ pub(crate) struct AndroidConfig {
     ///
     /// [`android::DEFAULT_TARGET_SDK`]: crate::android::DEFAULT_TARGET_SDK
     pub(crate) target_sdk: Option<u32>,
+    /// The oldest API level the app runs on (`minSdkVersion`; default
+    /// [`android::MIN_SDK`], the runtime's): an app raises it for Java
+    /// libraries that need a later Android, never lowers it below the
+    /// runtime's. Read through [`AndroidConfig::min_sdk`].
+    ///
+    /// [`android::MIN_SDK`]: crate::android::MIN_SDK
+    min_sdk: Option<u32>,
     /// The app may make plain HTTP requests
     /// (`android:usesCleartextTraffic`): servers on a local network without
     /// TLS. Off by default, as Android has it from API 28 on.
@@ -491,6 +507,24 @@ impl AndroidConfig {
         if level < MIN_SDK {
             bail!(
                 "nsh.json android.targetSdk {level} is below the minimum, {MIN_SDK} (Android 8.0)"
+            );
+        }
+        Ok(level)
+    }
+
+    /// `minSdk`, checked: no lower than the runtime's minimum, no higher
+    /// than the level the app targets.
+    pub(crate) fn min_sdk(&self) -> anyhow::Result<u32> {
+        use crate::android::MIN_SDK;
+        let level = self.min_sdk.unwrap_or(MIN_SDK);
+        if level < MIN_SDK {
+            bail!("nsh.json android.minSdk {level} is below the minimum, {MIN_SDK} (Android 8.0)");
+        }
+        let target = self.target_sdk()?;
+        if level > target {
+            bail!(
+                "nsh.json android.minSdk {level} is above the level the app targets, {target}: \
+                 set android.targetSdk to {level} or more"
             );
         }
         Ok(level)
@@ -1194,6 +1228,18 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     {
         ignored.push(format!("application: {e}"));
         config.application = None;
+    }
+    // Both name the package's files (`<name>.app`, `<id>.desktop`) and the
+    // directory a package replaces, so neither may reach out of it.
+    for (key, value) in [("name", &mut config.name), ("id", &mut config.id)] {
+        if let Some(text) = value.as_deref()
+            && !is_file_name(text)
+        {
+            ignored.push(format!(
+                "{key}: `{text}` is part of the packages' file names, so it is not empty, `.` or `..` and has no `/`, `\\` or control character"
+            ));
+            *value = None;
+        }
     }
     // The runner resolves it again on the user's machine, with their home.
     if let Some(dir) = &config.data_dir
@@ -2163,6 +2209,7 @@ fn package_android(
     };
     fs::create_dir_all(options.out)?;
     let target_sdk = config.android.target_sdk()?;
+    let min_sdk = config.android.min_sdk()?;
     let permissions = config.android.permissions()?;
     let apk_path = options
         .out
@@ -2182,6 +2229,7 @@ fn package_android(
             version_name: version,
             version_code: config.build.unwrap_or(1),
             target_sdk,
+            min_sdk,
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
@@ -4381,6 +4429,34 @@ mod tests {
     }
 
     #[test]
+    fn android_min_sdk_defaults_and_is_checked() {
+        let min = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .min_sdk()
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(min(serde_json::json!({})), Ok(crate::android::MIN_SDK));
+        assert_eq!(
+            min(serde_json::json!({ "android": { "minSdk": 28 } })),
+            Ok(28)
+        );
+        let error = min(serde_json::json!({ "android": { "minSdk": 21 } })).unwrap_err();
+        assert!(error.contains("below the minimum, 26"), "{error}");
+        // No higher than the level the app targets, the default one too.
+        let error = min(serde_json::json!({ "android": { "minSdk": 36 } })).unwrap_err();
+        assert!(
+            error.contains("above the level the app targets, 35: set android.targetSdk to 36"),
+            "{error}"
+        );
+        assert_eq!(
+            min(serde_json::json!({ "android": { "minSdk": 36, "targetSdk": 36 } })),
+            Ok(36)
+        );
+    }
+
+    #[test]
     fn only_android_derives_an_application_id_and_the_flag_wins() {
         let id = Some("com.my-app.1x");
         for target in <PackageTarget as clap::ValueEnum>::value_variants() {
@@ -5743,6 +5819,34 @@ mod tests {
             let id = name_and_id(Path::new(dir), &config).1;
             assert_eq!(id, "com.example.app", "{dir}");
         }
+    }
+
+    /// `name` and `id` name the package's files and the directory a package
+    /// replaces: one that is no file name is left out, as any value
+    /// `nsh.json` cannot use, and the name and id the app has without them
+    /// apply.
+    #[test]
+    fn a_name_or_id_that_is_no_file_name_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("nsh-file-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let read = |name: &str, id: &str| {
+            fs::write(
+                dir.join("nsh.json"),
+                serde_json::json!({ "name": name, "id": id }).to_string(),
+            )
+            .unwrap();
+            read_config(&entry).unwrap()
+        };
+        for bad in ["", ".", "..", "A/B", "A\\B", "../out", "A\nB"] {
+            let config = read(bad, bad);
+            assert_eq!(config.name, None, "{bad:?}");
+            assert_eq!(config.id, None, "{bad:?}");
+        }
+        let config = read("AC DC: Live..", "com.acme.live");
+        assert_eq!(config.name.as_deref(), Some("AC DC: Live.."));
+        assert_eq!(config.id.as_deref(), Some("com.acme.live"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

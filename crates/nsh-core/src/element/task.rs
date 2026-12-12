@@ -260,6 +260,9 @@ pub(crate) enum Action {
     /// Shows the app in a language whatever the user's (`None`: the
     /// user's again).
     Locale(Option<crate::platform::Locale>),
+    /// Shows the app's text at a size of its own whatever the user's
+    /// (`None`: the user's again).
+    FontScale(Option<f32>),
     /// Draws the scroll views' bars with the built-in bar the source makes
     /// of the theme, or (no theme) with the platform's indicator.
     BuiltInScrollbars(super::ScrollbarSource, Option<super::AnyValue>),

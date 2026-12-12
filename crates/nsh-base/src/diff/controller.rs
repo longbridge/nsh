@@ -700,25 +700,35 @@ pub(crate) fn spans(
     tokens: &[(Range<usize>, Token)],
     changed: &[Range<usize>],
 ) -> Vec<Span> {
-    let mut cuts = vec![0, text.len()];
-    for (range, _) in tokens {
-        cuts.extend([range.start, range.end]);
-    }
-    for range in changed {
-        cuts.extend([range.start, range.end]);
-    }
-    cuts.retain(|c| *c <= text.len() && text.is_char_boundary(*c));
-    cuts.sort_unstable();
-    cuts.dedup();
+    // Both sources give sorted, non-overlapping ranges. Merge their
+    // boundaries, advancing each range only when it runs out.
+    let mut token_cuts = tokens.iter().flat_map(|(r, _)| [r.start, r.end]).peekable();
+    let mut change_cuts = changed.iter().flat_map(|r| [r.start, r.end]).peekable();
+    let cuts = std::iter::from_fn(|| match (token_cuts.peek(), change_cuts.peek()) {
+        (Some(a), Some(b)) if a <= b => token_cuts.next(),
+        (_, Some(_)) => change_cuts.next(),
+        _ => token_cuts.next(),
+    });
+    let (mut tokens, mut changed) = (tokens, changed);
     let mut out: Vec<Span> = Vec::new();
-    let mut column = 0;
-    for pair in cuts.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
+    let (mut start, mut column) = (0, 0);
+    for end in cuts.chain([text.len()]) {
+        if end <= start || !text.is_char_boundary(end) {
+            continue;
+        }
+        while tokens.first().is_some_and(|(r, _)| r.end <= start) {
+            tokens = &tokens[1..];
+        }
+        while changed.first().is_some_and(|r| r.end <= start) {
+            changed = &changed[1..];
+        }
         let token = tokens
-            .iter()
-            .find(|(r, _)| r.start <= start && end <= r.end)
+            .first()
+            .filter(|(r, _)| r.start <= start && end <= r.end)
             .map(|(_, t)| *t);
-        let is_changed = changed.iter().any(|r| r.start <= start && end <= r.end);
+        let is_changed = changed
+            .first()
+            .is_some_and(|r| r.start <= start && end <= r.end);
         let mut piece = String::with_capacity(end - start);
         for c in text[start..end].chars() {
             if c == '\t' {
@@ -740,6 +750,7 @@ pub(crate) fn spans(
                 changed: is_changed,
             }),
         }
+        start = end;
     }
     out
 }
@@ -1579,6 +1590,53 @@ mod tests {
         assert!(state.set_syntax(Syntax::Plain));
         state.make_highlighters();
         assert!(state.new.tokens(0).is_empty());
+    }
+
+    #[test]
+    fn spans_follow_interleaved_changes_tokens_and_plain_gaps() {
+        let tokens = [
+            (0..5, Token::Title),
+            (6..7, Token::Number),
+            (7..8, Token::Number),
+        ];
+        let runs = spans("中ab\t42!", &tokens, &[3..4, 5..7]);
+        let pieces: Vec<_> = runs
+            .iter()
+            .map(|s| (s.text.as_str(), s.token, s.changed))
+            .collect();
+        assert_eq!(
+            pieces,
+            [
+                ("中", Some(Token::Title), false),
+                ("a", Some(Token::Title), true),
+                ("b", Some(Token::Title), false),
+                ("    ", None, true),
+                ("4", Some(Token::Number), true),
+                ("2", Some(Token::Number), false),
+                ("!", None, false),
+            ]
+        );
+        // An invalid byte boundary never splits the character there.
+        let runs = spans("中ab", &[(1..4, Token::Title)], &[0..2, 3..5]);
+        assert_eq!(runs[0].text, "中");
+        assert_eq!(runs[0].token, None);
+        assert!(!runs[0].changed);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_diff_spans() {
+        let text = "x,".repeat(4_000);
+        let tokens: Vec<_> = (0..text.len())
+            .step_by(2)
+            .map(|i| (i..i + 1, Token::Attr))
+            .collect();
+        let changed: Vec<_> = (0..text.len()).step_by(8).map(|i| i..i + 3).collect();
+        let start = std::time::Instant::now();
+        let runs = spans(&text, &tokens, &changed);
+        eprintln!("spans 4000: {:?}", start.elapsed());
+        assert_eq!(runs.len(), text.len());
+        assert_eq!(runs.iter().filter(|s| s.changed).count(), 3_000);
     }
 
     #[test]

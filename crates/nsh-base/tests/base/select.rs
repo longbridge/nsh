@@ -1778,6 +1778,22 @@ fn the_highlight_follows_its_item_when_the_items_change() {
     app.see_row(">Kiwi");
 }
 
+#[test]
+fn items_arriving_for_a_query_that_matched_none_highlight_the_first_match() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.type_text("Search", "ki").unwrap();
+    app.see("No match");
+    // The items are replaced by ones the query matches (a search that
+    // answers late).
+    app.key("f5");
+    app.see("Kiwi");
+    app.see_row(">Kiwi");
+}
+
 // 13. What a move of the highlight costs.
 
 /// The `renderItem` calls of each app (by its `run`): tests run side by

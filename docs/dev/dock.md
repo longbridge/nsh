@@ -124,6 +124,13 @@ Escape: while a drag runs the area binds it (`tab_group.rs` `cancel_drag_on_esca
 held pointer's moves and release do nothing. With no drag the binding is gone and Escape reaches what else takes it.
 An open overlay's Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
+A release with no target past the root view's edges (the size `watch_measure` reports, kept in `AreaCx::root`) is a
+tab dropped outside the window: on the desktops it reports `onPanelDropOutside` with the panel and
+the window's `contentBounds.origin` plus the pointer as the screen point (the window kept from `current_window()` when
+the area rendered). Linux gives `None`: GTK 4 reports every window's content at the origin (Wayland never tells a client
+where its window is). A modal starts its own page coordinates, so an area whose root view is narrower than the window's
+reported `contentBounds` (a `Dialog`; the title bar changes only the height) reports nothing. The layout does not change; the app opens a window for the panel itself (`Window.open`). Drags
+between windows and out to other apps are not supported (#5649, #5474).
 In a terminal a press on a tab arms its drag at once, as on the desktops (a terminal's pointer is a mouse), and the
 area grows into its parent's room (`flex-grow: 1`: a terminal keeps no percentage height for a box of content); a
 bottom dock's size is its basis in the column (its rows), and each dock keeps a Cell on the edge its handle hugs for

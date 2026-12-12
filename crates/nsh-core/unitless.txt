@@ -354,6 +354,7 @@ element::ambient::animated_value(value)                               # an anima
 element::ambient::font_scale ->                                       # a font scale factor
 element::ambient::keyboard_duration ->                                # time
 element::ambient::pixel_ratio ->                                      # device pixels per point
+element::ambient::set_font_scale(scale)                               # a font scale factor
 element::animated::AnimatedNode::interpolate(input)                   # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate(output)                  # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_colors(input)            # an animated value (any quantity)
