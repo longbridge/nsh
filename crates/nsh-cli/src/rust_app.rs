@@ -34,10 +34,10 @@
 //!   runtime: `rust-<platform>`, with no QuickJS, so such an app never
 //!   builds the JS engine, the bundler or the CLI to run.
 //!
-//! During `nsh dev` / `nsh run` a change to the app's Rust code ends the
-//! session ([`Restart`]); the command describes the app again, builds what
-//! it runs anew and starts again in the same process (a build that fails
-//! then waits for the next change: [`RustApp::wait_after`]).
+//! Unless given `--no-watch-rust`, `nsh dev` and `nsh run` watch the app's
+//! Rust code for changes. A change ends the session ([`Restart`]). The
+//! command describes the app again, rebuilds and starts again in the same
+//! process. A failed rebuild waits for the next change ([`RustApp::wait_after`]).
 //!
 //! The workspace takes nsh's crates where the app's crates do
 //! ([`Nsh::of`]): from crates.io at this `nsh`'s version ([`VERSION`]: the
@@ -667,6 +667,9 @@ pub(crate) struct RustApp {
     /// local crates they depend on by path ([`path_dependencies`]), watched
     /// in development.
     watched: Vec<PathBuf>,
+    /// Whether to watch these directories. Build feature detection needs
+    /// the directories even with `--no-watch-rust`.
+    pub(crate) watch_rust: bool,
     /// The directories `nsh.json`'s `"watch"` skips (`WatchConfig`):
     /// events inside them are not the app's.
     watch_ignored: Vec<PathBuf>,
@@ -1676,6 +1679,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         nsh,
         crates: Vec::new(),
         watched,
+        watch_rust: true,
         // A TSX app packaged from flags alone has no manifest of its own.
         watch_ignored: Vec::new(),
         root: None,
@@ -1811,6 +1815,7 @@ pub(crate) fn of(
         nsh,
         crates,
         watched,
+        watch_rust: true,
         watch_ignored,
         root,
         retargeted,
@@ -3682,7 +3687,7 @@ impl RustApp {
         {
             return false;
         }
-        self.watched.iter().any(|dir| {
+        self.watched().iter().any(|dir| {
             let Ok(rest) = path.strip_prefix(dir) else {
                 return false;
             };
@@ -3705,10 +3710,10 @@ impl RustApp {
         &self.crates
     }
 
-    /// The directories of the app's Rust code (watched in development): its
-    /// crates' and those of the local crates they depend on.
+    /// The crate directories watched in development, including local path
+    /// dependencies. Empty with `--no-watch-rust`.
     pub(crate) fn watched(&self) -> &[PathBuf] {
-        &self.watched
+        if self.watch_rust { &self.watched } else { &[] }
     }
 
     /// Whether `path` is inside a directory `nsh.json`'s `"watch"` skips:
@@ -3719,7 +3724,7 @@ impl RustApp {
 
     /// Watches the app's Rust code with `watcher`.
     fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
-        for dir in &self.watched {
+        for dir in self.watched() {
             watcher
                 .watch(dir, notify::RecursiveMode::Recursive)
                 .with_context(|| format!("watch {}", dir.display()))?;
@@ -8160,6 +8165,7 @@ mod tests {
             workspace: dir.join(".nsh/rust"),
             nsh: Nsh::Source(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
             watched: crates.iter().map(|c| c.dir.clone()).collect(),
+            watch_rust: true,
             watch_ignored: Vec::new(),
             crates,
             root,
@@ -8526,6 +8532,28 @@ mod tests {
             ("/shared/other.rs", false),
         ] {
             assert_eq!(app.is_rust(Path::new(path)), rust, "{path}");
+        }
+    }
+
+    #[test]
+    fn disabling_rust_watching_skips_crates_and_path_dependencies() {
+        let mut app = app(
+            Path::new("/app"),
+            &[("app-native", "/app/native".into())],
+            None,
+        );
+        app.watched.push("/shared/ui".into());
+        app.watch_rust = false;
+
+        assert!(app.watched().is_empty());
+        // The source watcher can still report paths inside the app.
+        for path in [
+            "/app/native/src/lib.rs",
+            "/app/native/Cargo.toml",
+            "/app/native/assets/logo.png",
+            "/shared/ui/src/card.rs",
+        ] {
+            assert!(!app.is_rust(Path::new(path)), "{path}");
         }
     }
 

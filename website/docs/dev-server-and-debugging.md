@@ -138,6 +138,11 @@ reload. Without such a host, `nsh run` restarts the app as soon as the code chan
 after a restart; keep what must survive one in [storage](../modules/nsh.md#storage). In an app with TSX and Rust, TSX
 edits stay hot updates (below).
 
+To save a batch of Rust edits without rebuilding on each save, use `nsh run --no-watch-rust` or
+`nsh dev --no-watch-rust`. Rust builds at startup. After that, changes to `.rs` files, `Cargo.toml` and `assets/`
+in the app's crates and local path dependencies skip the Rust build. TSX hot reload stays on. Run the command
+again when you want to pick up the Rust edits.
+
 ## Hot module replacement
 
 TSX development builds keep one module per source file. When you save, NSH rebuilds, compares the modules with the last

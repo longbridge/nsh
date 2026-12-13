@@ -1165,6 +1165,9 @@ program that describes them, builds the hosts and runners with them, and does ev
   without building the TSX first: the new session builds it against the sets described anew
   (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
+  With `--no-watch-rust`, `RustApp::watched` returns no directories. This also filters Rust changes reported by
+  the recursive source watcher, including those saved alongside TSX. The initial build still scans the crates for
+  features. Run the command again to build Rust changes.
   While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
   a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
   (`RustApp::prebuild`: the describer and each host this command built, recorded by `RustApp::runtime`) while the

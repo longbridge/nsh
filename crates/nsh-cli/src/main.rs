@@ -347,6 +347,10 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Build Rust at startup only. Keep hot reload for TSX and rerun
+        /// the command to pick up changes to Rust crates.
+        #[arg(long)]
+        no_watch_rust: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -445,6 +449,10 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Build Rust at startup only. Keep hot reload for TSX and rerun
+        /// the command to pick up changes to Rust crates.
+        #[arg(long)]
+        no_watch_rust: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -916,6 +924,13 @@ enum ComponentAction {
 }
 
 impl Command {
+    fn watch_rust(&self) -> bool {
+        match self {
+            Self::Run { no_watch_rust, .. } | Self::Dev { no_watch_rust, .. } => !no_watch_rust,
+            _ => true,
+        }
+    }
+
     /// The entry argument of the commands that build an app.
     fn entry_mut(&mut self) -> Option<&mut PathBuf> {
         match self {
@@ -1309,7 +1324,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     if types && let Some(entry) = command.entry_mut() {
         types = nshm::left_out(entry, target)?.is_empty();
     }
-    let Some(app) = app else {
+    let Some(mut app) = app else {
         if let Some(entry) = command.entry_mut() {
             if rust_app::is_root(entry) {
                 anyhow::bail!("nsh.json: \"root\" needs \"rust\", the path of the app's crate");
@@ -1321,8 +1336,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         return dispatch(command);
     };
     // An app with Rust crates of its own: described by the program built
-    // from them, its hosts built with them. A development session ends
-    // when its Rust code changes, and starts again with it built anew.
+    // from them, its hosts built with them. By default a development
+    // session starts again when its Rust code changes.
+    app.watch_rust = command.watch_rust();
     rust_app::set_current(app.clone());
     // Its crates are checked with cargo before anything is described from
     // them: their errors are cargo's own. A Rust app without TypeScript
@@ -1454,6 +1470,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             device,
             server_only,
             auto_reload,
+            no_watch_rust: _,
         } => {
             no_limits_for_rust(&entry, limits)?;
             dev::set_auto_reload(auto_reload);
@@ -1553,6 +1570,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             sign,
             extensions,
             auto_reload,
+            no_watch_rust: _,
         } => {
             no_limits_for_rust(&entry, limits)?;
             dev::set_auto_reload(auto_reload);
@@ -1747,6 +1765,23 @@ mod command_tests {
             cli.command,
             Command::Run { ref extensions, .. } if extensions.len() == 2
         ));
+    }
+
+    #[test]
+    fn run_and_dev_watch_rust_by_default() {
+        let watch = |args: &[&str]| Cli::try_parse_from(args).unwrap().command.watch_rust();
+        for command in ["run", "dev"] {
+            assert!(watch(&["nsh", command]));
+            assert!(watch(&["nsh", command, "--auto-reload"]));
+            assert!(!watch(&["nsh", command, "--no-watch-rust"]));
+        }
+        assert!(!watch(&[
+            "nsh",
+            "dev",
+            "--server-only",
+            "--auto-reload",
+            "--no-watch-rust"
+        ]));
     }
 
     #[test]
