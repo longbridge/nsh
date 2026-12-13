@@ -16,6 +16,8 @@
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
+- **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
+  its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; at most once per engine turn), `onScrollDragStart` /
@@ -160,8 +162,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   (`Core::reveal_scrolls`, `core/measure.rs`), innermost first, each from where the ones inside it end up and the
   commit's earlier scroll commands put it (`Core::scrolled_to`) or, before that, where the last `ScrollTo` sent in an
   earlier commit goes until a report shows it applied (`ScrollState::target`, by the platforms' count of applied
-  scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the content widened by
-  `contentInset`: `-inset.leading ..= content + inset.trailing - viewport`); a scroll view already where it would go
+  scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the zoomed content widened by
+  `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
   gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
