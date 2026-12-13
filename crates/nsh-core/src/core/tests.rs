@@ -38446,6 +38446,7 @@ mod rust_windows {
     #[test]
     fn a_dialog_with_an_auto_focus_field_leaves_the_focus_to_it() {
         let (batch, _) = open_focus_dialog(crate::platform::Os::MacOs, true);
+        assert_eq!(input_auto_focuses(&batch), [true]);
         assert!(
             focus_commands(&batch).is_empty(),
             "{:?}",
@@ -38494,6 +38495,67 @@ mod rust_windows {
         )
     }
 
+    /// A dialog whose first field is disabled itself but asks for the
+    /// focus, before an enabled button.
+    #[component]
+    fn DirectDisabledAutoFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(input().disabled(true).auto_focus(true))
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
+    /// A dialog whose first field is in a disabled view and asks for the
+    /// focus, before an enabled button.
+    #[component]
+    fn GroupDisabledAutoFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(view().disabled(true).child(input().auto_focus(true)))
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
+    /// A dialog whose first field asks for the focus but is no keyboard
+    /// stop, before an enabled button.
+    #[component]
+    fn UnfocusableAutoFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(input().focusable(false).auto_focus(true))
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
+    /// A dialog in a disabled view, its field asking for the focus.
+    #[component]
+    fn DisabledOutsideModalAutoFocusDialog() -> impl IntoElement {
+        view()
+            .disabled(true)
+            .child(modal().child(input().auto_focus(true)))
+    }
+
+    /// A dialog itself disabled, with an enabled-looking button in it.
+    #[component]
+    fn DisabledRootFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .disabled(true)
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
+    /// A dialog with a pressable inline text span before an enabled button.
+    #[component]
+    fn InlineSpanFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(text("Read ").child(text("terms").on_press(|| {})))
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
     /// A dialog whose only control is after a hidden overlay of its own
     /// holding another.
     #[component]
@@ -38519,6 +38581,30 @@ mod rust_windows {
             MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
             _ => None,
         })
+    }
+
+    /// The `autoFocus` flags the batch gives its inputs.
+    fn input_auto_focuses(batch: &MountBatch) -> Vec<bool> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Input { config, .. } => Some(config.auto_focus),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The first batch of a macOS dialog-focus fixture.
+    fn dialog_focus_batch(root: &Root) -> MountBatch {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(root);
+        c.commit().unwrap()
     }
 
     #[test]
@@ -38552,6 +38638,48 @@ mod rust_windows {
         c.set_viewport(size(px(800.0), px(600.0)));
         c.mount_root(&Root::of::<DisabledGroupFocusDialog>());
         let batch = c.commit().unwrap();
+        let ok = text_parent(&batch, "ok").expect("the ok button");
+        assert_eq!(focus_commands(&batch), [ok]);
+    }
+
+    #[test]
+    fn a_dialog_passes_over_a_disabled_auto_focus_field() {
+        for root in [
+            Root::of::<DirectDisabledAutoFocusDialog>(),
+            Root::of::<GroupDisabledAutoFocusDialog>(),
+        ] {
+            let batch = dialog_focus_batch(&root);
+            assert_eq!(input_auto_focuses(&batch), [false]);
+            let ok = text_parent(&batch, "ok").expect("the ok button");
+            assert_eq!(focus_commands(&batch), [ok]);
+        }
+    }
+
+    #[test]
+    fn a_dialog_passes_over_an_unfocusable_auto_focus_field() {
+        let batch = dialog_focus_batch(&Root::of::<UnfocusableAutoFocusDialog>());
+        assert_eq!(input_auto_focuses(&batch), [false]);
+        let ok = text_parent(&batch, "ok").expect("the ok button");
+        assert_eq!(focus_commands(&batch), [ok]);
+    }
+
+    #[test]
+    fn a_disabled_view_outside_a_dialog_does_not_consume_its_auto_focus() {
+        let batch = dialog_focus_batch(&Root::of::<DisabledOutsideModalAutoFocusDialog>());
+        assert_eq!(input_auto_focuses(&batch), [true]);
+        assert!(focus_commands(&batch).is_empty());
+    }
+
+    #[test]
+    fn a_disabled_dialog_focuses_no_control_as_it_opens() {
+        let batch = dialog_focus_batch(&Root::of::<DisabledRootFocusDialog>());
+        assert!(text_parent(&batch, "ok").is_some(), "the ok button");
+        assert!(focus_commands(&batch).is_empty(), "{:?}", batch.items);
+    }
+
+    #[test]
+    fn a_dialog_passes_over_a_pressable_inline_text_span() {
+        let batch = dialog_focus_batch(&Root::of::<InlineSpanFocusDialog>());
         let ok = text_parent(&batch, "ok").expect("the ok button");
         assert_eq!(focus_commands(&batch), [ok]);
     }
