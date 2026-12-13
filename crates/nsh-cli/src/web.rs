@@ -2,7 +2,7 @@
 //! (as a frontend build does), and the dev server serves a web host page
 //! (`nsh run --target web`).
 //!
-//! A packaged site, `<out>/<name>/`:
+//! A packaged site, `<out>/<stem>/` ([`crate::package::output_stem`]):
 //!
 //! ```text
 //! index.html                       the app's page (the only file that changes in place)
@@ -84,8 +84,9 @@ const DIGEST_LEN: usize = 10;
 /// Ports `--run` tries first (the next free one is used).
 const PORT: u16 = 4173;
 
-/// Writes the site `<out>/<name>/` and, with `--run`, serves it on this
-/// machine (the address is printed for the user to open).
+/// Writes the site `<out>/<stem>/` ([`crate::package::output_stem`])
+/// and, with `--run`, serves it on this machine (the address is printed
+/// for the user to open).
 pub(crate) fn package(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -130,7 +131,7 @@ pub(crate) fn package(
             "--shared-runtime needs nsh's own runtime: an app with Rust components or wasm-bindgen glue has a runtime of its own"
         );
     }
-    let dir = options.out.join(name);
+    let dir = crate::package::output_dir(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
 
     if dir.exists() {
