@@ -2179,6 +2179,18 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         crate::text_input::blur_in(event_root(surface).upcast_ref());
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
+        // A press in an input's padding or border misses its hosted GTK
+        // editor (`native` is false); focus the editor so clicking anywhere
+        // inside the field's box edits it, as on the other desktops.
+        if hit.view.state().kind == ViewKind::Input {
+            let focusable = {
+                let state = hit.view.state();
+                !state.props.accessibility.state.disabled && state.props.focusable != Some(false)
+            };
+            if focusable && hit.view.is_sensitive() {
+                crate::text_input::focus(&hit.view);
+            }
+        }
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
@@ -2211,7 +2223,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     // A text field takes its own clicks, and GTK still gets them; the
     // `Input` itself hears them as a press, after the focus GTK gives it
     // (a combobox opens its list), but no view around it does.
-    let input_view = native && hit.view.state().kind == ViewKind::Input;
+    let input_view = hit.view.state().kind == ViewKind::Input;
     let press = if native && !input_view {
         None
     } else {
@@ -4187,6 +4199,98 @@ mod tests {
             assert_eq!(hidden, Some(v(2)), "hidden, the page under it does");
             assert!(!dragged_hidden, "and the press is not a window drag");
             assert_eq!(rects_hidden, 1, "only the shown page takes the pointer");
+        });
+    }
+
+    /// Clicking inside an `Input`'s padding or border misses its hosted GTK
+    /// editor (`hit.native` is `None`); the press still focuses the field so
+    /// typing goes into it, unless the field is disabled.
+    #[test]
+    fn a_press_in_an_inputs_padding_focuses_it() {
+        use nsh_core::{InputConfig, MountItem};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            for (id, y, disabled) in [(2, 10.0, false), (4, 60.0, true)] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                });
+                items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(10.0, y, 200.0, 34.0),
+                });
+                items.push(MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        editable: !disabled,
+                        ..Default::default()
+                    }),
+                });
+                // 14 pt horizontal padding around the hosted editor.
+                items.push(MountItem::InputContent {
+                    id,
+                    content: frame(14.0, 2.0, 172.0, 30.0),
+                });
+            }
+            apply(&surface, &items);
+            let enabled = view(&surface, 2);
+            let disabled = view(&surface, 4);
+            disabled.state_mut().props.accessibility.state.disabled = true;
+            disabled.state_mut().props.focusable = Some(false);
+            let window = show(&surface);
+            let editor = crate::text_input::editor(&enabled).expect("enabled editor");
+            assert!(wait_until(|| {
+                enabled.is_mapped() && enabled.width() > 0 && editor.width() > 0
+            }));
+            // Point (14, 27) is 4 pt into the enabled input's 14 pt left
+            // padding: inside the Input view, outside the hosted GTK editor.
+            let hit = pick(&surface.root, 14.0, 27.0).expect("hit padding");
+            assert_eq!(hit.view, enabled);
+            assert!(hit.native.is_none(), "click is in the padding, not editor");
+
+            down(
+                &surface,
+                Key::Mouse,
+                14.0,
+                27.0,
+                1.0,
+                gdk::ModifierType::empty(),
+            );
+            up(&surface, Key::Mouse, 14.0, 27.0, 2.0, false);
+            let focused_after_enabled = RootExt::focus(&window);
+
+            // Clicking the disabled input's padding must not focus it.
+            crate::text_input::blur(&enabled);
+            down(
+                &surface,
+                Key::Mouse,
+                14.0,
+                77.0,
+                3.0,
+                gdk::ModifierType::empty(),
+            );
+            up(&surface, Key::Mouse, 14.0, 77.0, 4.0, false);
+            let focused_after_disabled = RootExt::focus(&window);
+
+            window.destroy();
+            assert_eq!(
+                focused_after_enabled,
+                Some(editor),
+                "a press in an enabled Input's padding focuses its editor"
+            );
+            assert!(
+                focused_after_disabled.is_none(),
+                "a press in a disabled Input's padding does not focus it"
+            );
         });
     }
 }
