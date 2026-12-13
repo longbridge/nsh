@@ -10845,6 +10845,23 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` or a view around it is disabled.
+    fn disabled_in_tree(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.states & crate::tailwind::state::DISABLED != 0 {
+                return true;
+            }
+            // A modal is a focus scope of its own: what disables the view
+            // it came from does not disable its controls.
+            if node.kind == Kind::Modal {
+                break;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
     /// The first view under modal `key` (depth first) the keyboard focus
     /// can go to: an enabled input, or an enabled view that takes presses
     /// or is `focusable`, with no disabled view around it. Not in a hidden
@@ -10852,15 +10869,19 @@ impl<M: TextEngine> Core<M> {
     /// all). An overlay shown in this modal's own root view counts where
     /// the app put it, as in the Tab order: a dialog may draw its panel in
     /// one.
-    /// `Err` when an input under it focuses itself (`autoFocus`).
+    /// `Err` when an input under it that can take the focus focuses itself
+    /// (`autoFocus`). Inline text spans are no target: they have no native
+    /// view of their own, as in [`Self::tab_neighbor`].
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
-        let host = self.nodes[key as usize].id;
+        let modal = &self.nodes[key as usize];
+        let host = modal.id;
+        let modal_disabled = modal.states & crate::tailwind::state::DISABLED != 0;
         let mut found = None;
-        let mut stack: Vec<(Key, bool)> = self.nodes[key as usize]
+        let mut stack: Vec<(Key, bool)> = modal
             .children
             .iter()
             .rev()
-            .map(|&c| (c, false))
+            .map(|&c| (c, modal_disabled))
             .collect();
         while let Some((k, ancestor_disabled)) = stack.pop() {
             let node = &self.nodes[k as usize];
@@ -10875,14 +10896,16 @@ impl<M: TextEngine> Core<M> {
             let disabled = ancestor_disabled || node.states & crate::tailwind::state::DISABLED != 0;
             let focusable = node.props.as_ref().and_then(|p| p.focusable);
             if let Some(input) = node.input.as_ref() {
-                if input.config.auto_focus {
+                let stop = !disabled && focusable != Some(false);
+                if input.config.auto_focus && stop {
                     return Err(());
                 }
-                if found.is_none() && !disabled && focusable != Some(false) {
+                if found.is_none() && stop {
                     found = Some(node.id);
                 }
             } else if found.is_none()
                 && !disabled
+                && !(node.inline && node.kind == Kind::Text)
                 && (focusable == Some(true)
                     || (focusable.is_none() && node.mounted_events().contains(EventKind::Press)))
             {
@@ -12170,6 +12193,16 @@ impl<M: TextEngine> Core<M> {
             if let Some(input) = &node.input {
                 if flags & dirty::INPUT != 0 {
                     let mut config = input.config.clone();
+                    // `autoFocus` is the one shot of a field that can take
+                    // the keyboard focus as it appears. One disabled or
+                    // kept out of that order cannot take it, whether the
+                    // focus would be its own or a dialog's first control's.
+                    if config.auto_focus
+                        && (node.props.as_ref().and_then(|p| p.focusable) == Some(false)
+                            || self.disabled_in_tree(key))
+                    {
+                        config.auto_focus = false;
+                    }
                     config.accessory = config
                         .accessory_id
                         .as_deref()

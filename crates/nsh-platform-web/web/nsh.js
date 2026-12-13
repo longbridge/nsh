@@ -3471,6 +3471,10 @@ class Player {
       }
       if (!el.isConnected) continue;
       this.autoFocusing.delete(el);
+      // autoFocus gives the keyboard focus to a field as it appears: one
+      // disabled or kept out of the keyboard order cannot take it. It is
+      // one-shot, forgotten rather than deferred.
+      if (this.keysOff(el) || el._props?.focusable === false || el.closest?.("[inert]")) continue;
       el._field?.focus();
       this.pressFocus = el._field ?? null;
     }
@@ -7773,13 +7777,13 @@ class Player {
     else field.removeAttribute("autocomplete");
     field._maxLength = config.maxLength ?? null;
     this.fieldLimit(field);
+    const first = !el._config;
     el._config = config;
     field.classList.toggle("nsh-ph", !!config.placeholderColor);
     // A built-in bar of the app's takes the textarea's indicator's place.
     field.classList.toggle("nsh-noindicator", !!config.noIndicator);
     this.inputScrolled(el, field);
-    if (config.autoFocus && !el._autoFocused) {
-      el._autoFocused = true;
+    if (first && config.autoFocus) {
       // Focused once the batch has put it in the page (`focusAppeared`).
       (this.autoFocusing ??= new Set()).add(el);
     }
