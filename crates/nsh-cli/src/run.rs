@@ -972,6 +972,7 @@ fn run_android(
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
             min_sdk: config.android.min_sdk()?,
+            screen_orientation: config.android.screen_orientation()?,
             schemes: &config.schemes,
             uses_cleartext_traffic: config.android.uses_cleartext_traffic,
         }),
@@ -1011,6 +1012,9 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// app does, so the app's Java libraries that need a later Android than
     /// the runtime's minimum go in as they do in its package.
     pub(crate) min_sdk: u32,
+    /// `nsh.json` `android.screenOrientation`: the orientation declared on
+    /// the host's `<activity>` (`android:screenOrientation`).
+    pub(crate) screen_orientation: Option<&'a str>,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
@@ -1069,6 +1073,9 @@ fn android_host_version(
     let min_sdk = app.map_or(crate::android::MIN_SDK, |app| app.min_sdk);
     if min_sdk != crate::android::MIN_SDK {
         version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
+    if let Some(orientation) = app.and_then(|app| app.screen_orientation) {
+        version.push_str(&format!("\nscreenOrientation {orientation}"));
     }
     for (name, value) in app.map(|app| app.placeholders).into_iter().flatten() {
         version.push_str(&format!("\n${{{name}}}={value}"));
@@ -1133,6 +1140,7 @@ pub(crate) fn install_android_host(
     // The oldest API level it runs on: the app's (no higher than the level
     // it targets, so no higher than the host's either).
     let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
+    let screen_orientation = app.and_then(|app| app.screen_orientation);
     let placeholders = app.map(|app| app.placeholders);
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
@@ -1151,6 +1159,7 @@ pub(crate) fn install_android_host(
                 version_code: 1,
                 target_sdk,
                 min_sdk,
+                screen_orientation,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext,
@@ -3070,6 +3079,7 @@ mod tests {
             placeholders: &placeholders,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
+            screen_orientation: None,
             schemes: &[],
             uses_cleartext_traffic,
         };
@@ -3092,5 +3102,49 @@ mod tests {
         // so upgrading from an older dev host rebuilds the APK.
         assert_ne!(loopback_stamp, base);
         assert_ne!(any_stamp, base);
+    }
+
+    #[test]
+    fn android_host_stamp_changes_with_screen_orientation() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let host = |screen_orientation| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            screen_orientation,
+            schemes: &[],
+            uses_cleartext_traffic: false,
+        };
+        let shared = super::android_host_version("runtime-v1".to_owned(), &meta, &[], None);
+        let unset =
+            super::android_host_version("runtime-v1".to_owned(), &meta, &[], Some(&host(None)));
+        assert_eq!(unset, shared);
+        assert!(!unset.contains("screenOrientation"), "{unset}");
+
+        let landscape = super::android_host_version(
+            "runtime-v1".to_owned(),
+            &meta,
+            &[],
+            Some(&host(Some("landscape"))),
+        );
+        let sensor_landscape = super::android_host_version(
+            "runtime-v1".to_owned(),
+            &meta,
+            &[],
+            Some(&host(Some("sensorLandscape"))),
+        );
+        assert_ne!(landscape, unset);
+        assert_ne!(landscape, sensor_landscape);
+        assert!(
+            landscape.contains("\nscreenOrientation landscape\n"),
+            "{landscape}"
+        );
+        assert!(
+            sensor_landscape.contains("\nscreenOrientation sensorLandscape\n"),
+            "{sensor_landscape}"
+        );
     }
 }
