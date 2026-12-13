@@ -2313,11 +2313,18 @@ mod command_tests {
     }
 
     #[test]
-    fn the_test_binary_sits_in_the_checkouts_target() {
-        // `cargo test` runs this from `target/debug/deps`, whose ancestors
-        // are the checkout the build script stamped the revision from.
-        let exe = std::env::current_exe().unwrap();
-        let dir = checkout_of(&exe).expect("the tests run out of the checkout's target");
+    fn the_tests_own_binary_sits_in_the_checkouts_target() {
+        // A path in the checkout's `target`, as the executable's is when
+        // cargo built it there (`CARGO_TARGET_DIR` elsewhere included, the
+        // walk is over the path given, not where this test runs from).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let exe = manifest
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/debug/nsh-under-test.exe");
+        let dir = checkout_of(&exe).expect("the checkout is the manifest's grandparent");
         assert!(
             dir.join("Cargo.toml").is_file(),
             "{} is the checkout",
