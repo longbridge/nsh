@@ -10266,7 +10266,8 @@ fn right_to_left_classes_stay_physical() {
     assert_eq!(v.borders.widths.left, px(4.0));
     assert_eq!(v.borders.widths.right, px(0.0));
     assert_eq!(v.borders.colors[3], Color(0xfb2c_36ff));
-    assert_eq!(v.corner_radius.top_left, Some(px(8.0)));
+    // `rounded-tl-lg`: the tokens' `radius-lg`.
+    assert_eq!(v.corner_radius.top_left, Some(px(16.0)));
     assert_eq!(v.corner_radius.top_right, None);
     // Back to left to right, the same.
     apply(
@@ -10283,7 +10284,7 @@ fn right_to_left_classes_stay_physical() {
     assert_eq!(x(&batch, 6), None);
     let v = view_style_of(&batch, 6).unwrap();
     assert_eq!(v.borders.widths.left, px(4.0));
-    assert_eq!(v.corner_radius.top_left, Some(px(8.0)));
+    assert_eq!(v.corner_radius.top_left, Some(px(16.0)));
 }
 
 #[test]
@@ -11579,7 +11580,8 @@ fn classes_style_views_and_inline_styles_win() {
     assert_eq!(frame_of(&batch, 2).unwrap().size.width.0, 80.0);
     let v = view_style_of(&batch, 2).unwrap();
     assert_eq!(v.background_color, Color(0x2b7f_ffff));
-    assert_eq!(v.border_radius, px(8.0));
+    // The tokens' `radius-lg`.
+    assert_eq!(v.border_radius, px(16.0));
     // The inline style applies over the classes, and survives a class change.
     c.apply(style_op(
         2,
@@ -71428,7 +71430,9 @@ mod resolved_style_cache {
         }
 
         let token_node = c.key(16).unwrap();
-        let plain_node = c.key(10).unwrap();
+        // `rounded-md`, a step the tokens do not set (their `radius-lg` is
+        // what `rounded-lg` reads).
+        let plain_node = c.key(11).unwrap();
         let token_view_before = c.nodes[token_node as usize].view_style.0.clone().unwrap();
         let plain_view_before = c.nodes[plain_node as usize].view_style.0.clone().unwrap();
 

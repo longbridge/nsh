@@ -129,7 +129,13 @@
   (`bg-(--primary)`, `rounded-(--radius)`, `text-(length:--x)`, `font-(family-name:--font-mono)`); the fonts
   `font-sans` / `font-mono`, when the theme sets them, are what the `font-sans` / `font-mono` utilities set
   (`ClassTokens::replaces`), and `font-sans` is the default font of every text (Tailwind's `--font-sans`, a page's
-  preflight). Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
+  preflight). The numbers `radius-<step>` and `text-<step>` are the values of the steps of the same names of the
+  Tailwind theme's `radius` and `text` scales (`ClassTokens::step`, read by `utilities.rs` `radius` / `text`), as
+  Tailwind 4's `--radius-*` and `--text-*`: a token wins over `nsh.json` `"tailwind"`'s step, which wins over
+  Tailwind's; `rounded` and the bare sides read `radius-sm`; a `text-<step>` token sets only the font size, the line
+  height staying the step's multiple (a `Decl::Default`, as before). Such a rule is one rule (numbers have one value)
+  marked `theme` (`utilities::reads_token`), so it depends on `deps::THEME` only when such a token exists; without
+  one the step resolves as before. Typed methods keep Tailwind's default scales. Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
