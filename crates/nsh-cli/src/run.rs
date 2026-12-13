@@ -640,7 +640,7 @@ fn run_rust_app(
                 config,
                 std::slice::from_ref(&abi),
             )?;
-            let apk = out.join(format!("{name}.apk"));
+            let apk = crate::package::android_output_path(&out, &name, "apk");
             let step = ui::Step::start(format!("installing {id} on {serial}"));
             android::install(&sdk, &serial, &apk, &id, &["-r"], android::AppData::Kept)?;
             let activity = format!("{id}/com.longbridge.nsh.AppActivity");

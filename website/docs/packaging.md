@@ -11,6 +11,10 @@ group: publishing
 devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
 `--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
 
+The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
+app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
+prefixed with `_`); the name as written stays the app's display name.
+
 - **A Rust app** (`nsh.json` names its `"root"`) is packaged from its directory. `nsh` builds the target's runner in
   release mode with your crate compiled in and the root mounted, with no QuickJS: Cargo, the Rust target of the
   platform (`rustup target add …`), and for Android the NDK.
@@ -56,7 +60,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 | Key | Type | Default | Used for |
 |---|---|---|---|
-| `name` | string | the entry's directory name | The display name under the icon (`CFBundleDisplayName`, Android `android:label`) and the output file name, so it is not empty, `.` or `..` and has no `/`, `\`, `:` or control character: `nsh.json` leaves out one that does and warns. |
+| `name` | string | the entry's directory name | The display name under the icon (`CFBundleDisplayName`, Android `android:label`) and the output file name, so it is not empty, `.` or `..` and has no `/`, `\` or control character: `nsh.json` leaves out one that does and warns. |
 | `id` | string | required | The bundle identifier / Android package name, in reverse-DNS form under a domain you own. It also names where the app keeps its [storage](../modules/nsh.md#storage), so each app has its own. `nsh package` and `nsh publish` warn about the `com.example.` placeholder. |
 | `version` | string | `"1.0.0"` | The user-visible version (`CFBundleShortVersionString`, `versionName`). |
 | `build` | number | `1` | The build number (`CFBundleVersion`, `versionCode`). Raise it for every release you upload. |
@@ -861,10 +865,8 @@ nsh package --target windows --run
 
 Writes `.nsh\out\<Name>\` (the executable `<Name>.exe` with the app's icon, `nsh\assets\…`, `nsh\app.json` with the
 window title, the app id, the version, the appearance and nsh.json's window options, and a TSX app's `nsh\bundle.nshc`)
-and the same as `.nsh\out\<Name>.zip`. File and directory names use the app's name without the characters Windows
-forbids in file names, trailing dots and spaces dropped, a device name such as `NUL` prefixed with `_`; display
-metadata keeps the name as written. A TSX app needs no tools; a Rust app's runner is built with Visual Studio
-Build Tools. Package on Windows: the runner is built for the machine it is built on, and only Windows can
+and the same as `.nsh\out\<Name>.zip`. A TSX app needs no tools; a Rust app's runner is built with Visual Studio Build
+Tools. Package on Windows: the runner is built for the machine it is built on, and only Windows can
 embed the icon. The app runs from wherever its directory is copied. `nsh package` also writes the Inno Setup script
 `.nsh\out\<Name>.iss` and, when Inno Setup 6 is installed, compiles it to `.nsh\out\<Name>-setup.exe`: a per-user
 installer (no administrator rights) with a Start menu shortcut, an Installed apps entry, and in-place upgrades. See

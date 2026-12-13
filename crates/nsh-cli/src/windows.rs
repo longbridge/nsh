@@ -117,7 +117,7 @@ struct OutputPaths {
 }
 
 fn output_paths(out: &Path, name: &str) -> OutputPaths {
-    let stem = file_stem(name);
+    let stem = crate::package::output_stem(name);
     let dir = out.join(&stem);
     OutputPaths {
         exe: dir.join(format!("{stem}.exe")),
@@ -415,7 +415,7 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         value.replace('{', "{{").replace('"', "\"\"")
     }
     let name = esc(app.name);
-    let dir_name = esc(&file_stem(app.name));
+    let dir_name = esc(&crate::package::output_stem(app.name));
     let id = esc(app.id);
     let exe = esc(app.exe);
     let mut s = String::new();
@@ -426,7 +426,7 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!("AppVersion={}\n", esc(app.version)));
     s.push_str(&format!("AppVerName={name} {}\n", esc(app.version)));
     s.push_str(&format!("DefaultDirName={{autopf}}\\{dir_name}\n"));
-    s.push_str(&format!("DefaultGroupName={name}\n"));
+    s.push_str(&format!("DefaultGroupName={dir_name}\n"));
     s.push_str("DisableProgramGroupPage=yes\n");
     s.push_str("DisableDirPage=auto\n");
     s.push_str("PrivilegesRequired=lowest\n");
@@ -552,57 +552,6 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "    RegDeleteValue(HKEY_CURRENT_USER, '{run}', '{id}');\nend;\n"
     ));
     s
-}
-
-/// `name` without what Windows does not allow in file names.
-fn file_stem(name: &str) -> String {
-    let stem: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        })
-        .collect();
-    // Nor may a name end in a dot or a space.
-    let stem = stem.trim_end_matches(['.', ' ']).trim_start();
-    if stem.is_empty() {
-        "App".to_owned()
-    } else if is_reserved_device(stem) {
-        format!("_{stem}")
-    } else {
-        stem.to_owned()
-    }
-}
-
-/// Whether Windows treats `stem` as a device (`CON`, `NUL`, `COM1`, ...):
-/// the part before the first dot, ignoring case and trailing spaces, names
-/// the device whatever extension follows, so `NUL.exe` cannot be created.
-fn is_reserved_device(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
-    let base = base.to_ascii_uppercase();
-    if matches!(
-        base.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    ["COM", "LPT"].iter().any(|prefix| {
-        base.strip_prefix(prefix).is_some_and(|digit| {
-            matches!(
-                digit,
-                "1" | "2"
-                    | "3"
-                    | "4"
-                    | "5"
-                    | "6"
-                    | "7"
-                    | "8"
-                    | "9"
-                    | "\u{b9}"
-                    | "\u{b2}"
-                    | "\u{b3}"
-            )
-        })
-    })
 }
 
 /// The development host's arguments for the app `entry`: its name
@@ -1098,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn package_paths_use_the_windows_file_stem() {
+    fn package_paths_use_the_output_stem() {
         for (name, stem) in [
             ("NUL", "_NUL"),
             ("NUL.txt", "_NUL.txt"),
@@ -1141,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_scripts_keep_the_display_name_and_use_the_file_stem() {
+    fn installer_scripts_keep_the_display_name_and_use_the_output_stem() {
         let script = inno_script(&InnoApp {
             name: "My?App",
             id: "com.example.myapp",
@@ -1153,6 +1102,7 @@ mod tests {
         });
         assert!(script.contains("AppName=My?App\n"));
         assert!(script.contains("UninstallDisplayName=My?App\n"));
+        assert!(script.contains("DefaultGroupName=MyApp\n"));
         assert!(script.contains(r"DefaultDirName={autopf}\MyApp"));
         assert!(script.contains(r#"Source: "MyApp\*""#));
         assert!(script.contains("OutputBaseFilename=MyApp-setup\n"));
@@ -1225,27 +1175,6 @@ mod tests {
         assert!(code.contains(&format!(
             "RegDeleteValue(HKEY_CURRENT_USER, '{run}', 'com.example.o''hare');"
         )));
-    }
-
-    #[test]
-    fn file_names_drop_what_windows_forbids() {
-        assert_eq!(file_stem("Hopper Lab"), "Hopper Lab");
-        assert_eq!(file_stem("A/B: C?"), "AB C");
-        assert_eq!(file_stem("Dots..."), "Dots");
-        assert_eq!(file_stem("<>"), "App");
-        assert_eq!(file_stem("My?App"), "MyApp");
-        assert_eq!(file_stem("App."), "App");
-        assert_eq!(file_stem("App "), "App");
-        assert_eq!(file_stem("C:escape"), "Cescape");
-        assert_eq!(file_stem("foo<bar>"), "foobar");
-        // A device name cannot be a file name, `.exe` or not.
-        assert_eq!(file_stem("NUL"), "_NUL");
-        assert_eq!(file_stem("NUL.txt"), "_NUL.txt");
-        assert_eq!(file_stem("con"), "_con");
-        assert_eq!(file_stem("Com1"), "_Com1");
-        assert_eq!(file_stem("aux.v2"), "_aux.v2");
-        assert_eq!(file_stem("Console"), "Console");
-        assert_eq!(file_stem("COM10"), "COM10");
     }
 
     #[test]
