@@ -227,9 +227,7 @@ impl DisplayMap {
     /// The fonts the app's decorations set (`fonts`, their measures made
     /// by `measure` unless kept from before) and the stretches in them
     /// (`runs`, sorted, not overlapping): the lines whose fonts changed are
-    /// laid out again.
-    /// Sets the decorations' fonts and runs, laying out again only the lines
-    /// whose fonts changed. Returns whether any lines were laid out again.
+    /// laid out again. Returns whether any lines were laid out again.
     pub(crate) fn set_fonts(
         &mut self,
         buffer: &Buffer,
