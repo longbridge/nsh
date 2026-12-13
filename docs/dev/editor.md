@@ -417,7 +417,10 @@ either end), worked out again when the selections, the text, the decorations or 
 no other label costs a search per selection. The caret then moves through the text as through any other, rather than
 skipping the range as one atomic unit: the labels stand for text the user edits (a date, a link's source in a Markdown
 notes app), and every command, edit and position stays the buffer's, so copying, undo, search and accessibility read
-the text. Ranges over a line break, empty ones and ones overlapping an earlier label show their text.
+the text. An empty range (`start == end`) inserts its label inline without hiding any text (parameter hints,
+end-of-line diagnostics): touching it with a selection keeps it shown, carets at that offset sit before it, and it is
+skipped only while strictly inside an active replacing label. Non-empty ranges over a line break and ones overlapping
+an earlier replacing label show their text.
 
 A diagnostic is LSP's `Diagnostic` with names for its enums: `codeDescription` and `relatedInformation` are data the
 hover hands back (related ranges as the app gave them, as they may be in other documents), and `tags` style its text.
