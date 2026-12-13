@@ -1010,7 +1010,10 @@ fn main() -> ExitCode {
 /// left behind runs the sources as they were built and nothing says so.
 /// Only a build from a checkout knows a revision (the build script's
 /// stamp), and only a checkout answers for its current one; anything else
-/// (an installed build, no git) stays silent.
+/// (an installed build, no git) stays silent. The comparison is of the
+/// committed revisions: sources edited without a commit leave `HEAD` where
+/// it was, and the stamp cannot carry a worktree's dirt (it refreshes only
+/// when cargo rebuilds the crate), so those stay silent too.
 fn warn_of_stale_checkout() {
     const BUILT: &str = env!("NSH_GIT_SHA_FULL");
     let exe = std::env::current_exe().ok();
@@ -1031,7 +1034,7 @@ fn warn_of_stale_checkout() {
     let now = now.trim();
     if stale(BUILT, now) {
         ui::warn(format!(
-            "this nsh was built from {} but its checkout is at {}: a TSX app's components are the CLI's own, so this command runs them as they were built; rebuild it (cargo build -p nsh-cli)",
+            "this nsh was built from {} but its checkout is at {}: a TSX app's components are the CLI's own, so this command runs them as they were built; rebuild nsh-cli",
             &BUILT[..7],
             &now[..7]
         ));
