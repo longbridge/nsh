@@ -294,6 +294,47 @@ fn the_search_field_names_the_highlighted_row_as_its_active_descendant() {
     assert_ne!(next, listbox);
 }
 
+/// When filtering removes the previously highlighted row and recycles its
+/// cell as unbound, `active_descendant` must clear rather than pointing at
+/// the unbound recycled cell, and then follow the live bound row when items
+/// return.
+#[test]
+fn unbound_recycled_cells_do_not_hold_active_descendant() {
+    let mut app = start(HarnessProps {
+        search_label: true,
+        ..props()
+    });
+    let field = "label:Search commands";
+    app.wait_for("role:option[New File]").unwrap();
+    key(&mut app, "down");
+    let before = app
+        .wait_until("initial active descendant", Duration::from_secs(5), |s| {
+            s.active_descendant(field).ok().flatten().is_some()
+        })
+        .map(|_| app.screen().active_descendant(field).unwrap().unwrap())
+        .unwrap();
+    // Filter down to zero rows so live cells become unbound recycled slots.
+    app.type_text(field, "zzzz-no-match").unwrap();
+    app.wait_until(
+        "empty filtered list clears active descendant",
+        Duration::from_secs(5),
+        |s| s.count("role:option") == Ok(0) && s.active_descendant(field) == Ok(None),
+    )
+    .unwrap();
+    // Narrowing back to a single match must bind active_descendant to that live row.
+    key(&mut app, "escape");
+    app.type_text(field, "Calendar").unwrap();
+    app.wait_for("role:option[Calendar]").unwrap();
+    let cal = app.screen().id("role:option[Calendar]").unwrap();
+    app.wait_until(
+        "active descendant moves to live Calendar row",
+        Duration::from_secs(5),
+        |s| s.active_descendant(field) == Ok(Some(cal)),
+    )
+    .unwrap();
+    assert_ne!(before, 0);
+}
+
 #[test]
 fn the_first_enabled_item_is_highlighted_at_first() {
     let mut app = start(HarnessProps {
