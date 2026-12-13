@@ -154,7 +154,7 @@ chevron turns with a transition.
 | `onSelectedChange` | `.on_selected_change(..)` | `{ selected: string }` | The user selected another item (a press, the arrow keys, Home, End, typeahead). |
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | The user expanded the item of `id`, after `onExpandedChange`. |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | The user collapsed the item of `id`, after `onExpandedChange`. |
-| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
+| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), a double click or double tap on any item, or a single click or tap on a leaf when `singleClickAction` is set, after the press's own events. Disabled items and a disabled tree never report it. |
 
 The selection follows the arrow keys, so a file explorer opens a file in `onAction`, not in `onSelectedChange`:
 moving through the files previews them one by one, Return or a double click opens the one the user wants.
@@ -239,8 +239,8 @@ expands a folder and enters it, Right collapses it and selects the parent. Up, D
 
 ## Platform notes
 
-- iOS, Android and Mac Catalyst: a tap selects a row and expands or collapses a folder; a double tap acts on the item
-  (`onAction`).
-- Desktops (macOS, Windows, Linux, GPUI) and the web: a click does the same and gives the tree the keyboard focus, and
-  the keys above move in it; a double click acts on the item.
+- iOS, Android and Mac Catalyst: a tap selects a row and expands or collapses a folder (and acts on a leaf when
+  `singleClickAction` is set); a double tap acts on any item (`onAction`).
+- Desktops (macOS, Windows, Linux, GPUI) and the web: a click does the same (acting on a leaf when `singleClickAction`
+  is set) and gives the tree the keyboard focus, and the keys above move in it; a double click acts on any item.
 - Every platform draws what the app styles: the tree, its rows and their content.

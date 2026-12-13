@@ -463,7 +463,8 @@ pub struct TreeProps {
     /// leave at once. Off by default, and with reduced motion.
     #[prop(default)]
     pub reveal: Prop<bool>,
-    /// Activate leaves with one click or tap. Arrow keys still only select.
+    /// Activate leaves with one click or tap. Folders still toggle on a single
+    /// click or tap and require a double press to act. Arrow keys still only select.
     #[prop(default)]
     pub single_click_action: Prop<bool>,
     /// What screen readers call the tree.
