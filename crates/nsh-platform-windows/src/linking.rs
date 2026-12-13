@@ -211,8 +211,11 @@ pub(crate) fn attach(surface: &Rc<Surface>) {
     // itself at `WM_NCDESTROY`.
     unsafe {
         let window = GetAncestor(surface.hwnd(), GA_ROOT);
-        let _ = SetPropW(window, &property, Some(HANDLE(std::ptr::dangling_mut())));
-        let _ = SetWindowSubclass(window, Some(link_proc), SUBCLASS, 0);
+        if SetWindowSubclass(window, Some(link_proc), SUBCLASS, 0).as_bool()
+            && SetPropW(window, &property, Some(HANDLE(std::ptr::dangling_mut()))).is_err()
+        {
+            let _ = RemoveWindowSubclass(window, Some(link_proc), SUBCLASS);
+        }
     }
 }
 
@@ -340,11 +343,11 @@ fn forward(property: &HSTRING, kind: usize, data: &[u8]) -> bool {
             let mut result = 0usize;
             // SAFETY: plain calls; `copy` and `data` outlive the synchronous
             // send.
-            unsafe {
+            let sent = unsafe {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(window, Some(&mut pid as *mut u32));
                 let _ = AllowSetForegroundWindow(pid);
-                let _ = SendMessageTimeoutW(
+                SendMessageTimeoutW(
                     window,
                     WM_COPYDATA,
                     WPARAM(0),
@@ -352,9 +355,9 @@ fn forward(property: &HSTRING, kind: usize, data: &[u8]) -> bool {
                     SMTO_ABORTIFHUNG,
                     5000,
                     Some(&mut result as *mut usize),
-                );
-            }
-            return result == 1;
+                )
+            };
+            return sent.0 != 0 && result == 1;
         }
         if step + 1 < WAIT_STEPS {
             std::thread::sleep(std::time::Duration::from_millis(WAIT_STEP_MS));
