@@ -1704,7 +1704,7 @@ pub(crate) fn draw_offscreen(
         unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd, scale).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
@@ -2652,7 +2652,7 @@ impl<'a> DrawSession<'a> {
         let opaque = unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd, scale).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             if let Some(bg) = clear {
@@ -5778,7 +5778,7 @@ mod tests {
     }
 
     fn cleartype_enabled_on_host() -> bool {
-        crate::text::rendering_params(Default::default())
+        crate::text::rendering_params(Default::default(), 1.0)
             // SAFETY: COM call on live rendering params.
             .is_some_and(|p| unsafe {
                 use windows::Win32::Graphics::DirectWrite::{

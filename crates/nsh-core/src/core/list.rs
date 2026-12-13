@@ -81,6 +81,7 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 
 use crate::{
+    geometry::{Points, Size},
     list_diff::ListDiff,
     ops::{CellSlot, ListAlignment, ListContentStyle, Viewability},
 };
@@ -859,6 +860,10 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
+    /// Last laid-out content size computed for `onContentSizeChange`.
+    pub(super) content_size: Option<Size<Points>>,
+    /// Last size `onContentSizeChange` reported.
+    pub(super) reported_content_size: Option<Size<Points>>,
 }
 
 impl ListState {
@@ -924,6 +929,8 @@ impl ListState {
             set_aside: None,
             ignored: 0,
             warned: 0,
+            content_size: None,
+            reported_content_size: None,
         }
     }
 

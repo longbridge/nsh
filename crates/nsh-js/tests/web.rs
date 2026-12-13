@@ -1198,6 +1198,166 @@ fn response_json_reads_init_headers_once() {
 }
 
 #[test]
+fn request_and_fetch_reject_locked_inherited_body() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const dec = new TextDecoder();
+        const readAll = async (reader) => {
+            let text = "";
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                text += dec.decode(value, { stream: true });
+            }
+            return text + dec.decode();
+        };
+
+        // 1. Bytes-backed Request locked by a reader (unread).
+        const req = new Request("https://example.com/locked", { method: "POST", body: "hello" });
+        const origStream = req.body;
+        const reader = origStream.getReader();
+        log.push(req.bodyUsed, origStream.locked);
+
+        // Inheriting a locked body must throw/reject TypeError without disturbing or stealing it.
+        for (const call of [
+            () => new Request(req),
+            () => new Request(req, {}),
+            () => new Request(req, { body: undefined }),
+            () => new Request(req, { body: null }),
+        ]) {
+            try {
+                call();
+                log.push("no throw");
+            } catch (e) {
+                log.push(e instanceof TypeError);
+            }
+        }
+        for (const p of [fetch(req), fetch(req, { body: null })]) {
+            try {
+                await p;
+                log.push("no reject");
+            } catch (e) {
+                log.push(e instanceof TypeError);
+            }
+        }
+        log.push(req.bodyUsed, req.body === origStream, req.body.locked);
+
+        // Replacing the body in init must still succeed and leave the locked input untouched.
+        const replacedWithMethod = new Request(req, { method: "POST", body: "new" });
+        const replacedKeepMethod = new Request(req, { body: "replaced" });
+        const replacedEmpty = new Request(req, { body: "" });
+        log.push(
+            await replacedWithMethod.text(),
+            replacedKeepMethod.method,
+            await replacedKeepMethod.text(),
+            await replacedEmpty.text(),
+            req.bodyUsed,
+            req.body === origStream,
+        );
+
+        // The existing reader still reads the original body intact.
+        log.push(await readAll(reader), req.bodyUsed);
+
+        // 2. Local data: Request with a locked body must also reject in fetch(),
+        //    while replacing init.body still succeeds without touching the locked body.
+        const dataReq = new Request("data:text/plain,ok", { method: "POST", body: "secret" });
+        const dataReader = dataReq.body.getReader();
+        try {
+            await fetch(dataReq);
+            log.push("no reject");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        const dataReplaced = await fetch(dataReq, { body: "override" });
+        log.push(await dataReplaced.text(), dataReq.bodyUsed, await readAll(dataReader), dataReq.bodyUsed);
+
+        // 3. Stream-backed Request with a locked body.
+        const stream = new ReadableStream({
+            start(c) {
+                c.enqueue(new TextEncoder().encode("streamed"));
+                c.close();
+            },
+        });
+        const streamReq = new Request("https://example.com/stream", {
+            method: "POST",
+            body: stream,
+            duplex: "half",
+        });
+        const streamReader = streamReq.body.getReader();
+        log.push(streamReq.bodyUsed);
+        try {
+            new Request(streamReq);
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        try {
+            await fetch(streamReq);
+            log.push("no reject");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        log.push(streamReq.bodyUsed, streamReq.body === stream, await readAll(streamReader), streamReq.bodyUsed);
+
+        // 4. BYOB reader lock on a byte-stream Request body also blocks inheritance.
+        const byobReq = new Request("https://example.com/byob", { method: "POST", body: "byob" });
+        const byobReader = byobReq.body.getReader({ mode: "byob" });
+        try {
+            new Request(byobReq);
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        log.push(byobReq.bodyUsed, dec.decode((await byobReader.read(new Uint8Array(8))).value), byobReq.bodyUsed);
+
+        // 5. Releasing a lock without reading leaves the body usable again.
+        const unlockedReq = new Request("https://example.com/released", { method: "POST", body: "released" });
+        unlockedReq.body.getReader().releaseLock();
+        log.push(unlockedReq.bodyUsed, unlockedReq.body.locked);
+        const fromUnlocked = new Request(unlockedReq);
+        log.push(unlockedReq.bodyUsed, await fromUnlocked.text());
+
+        // 6. init.body: null does not clear inputBody (Fetch Standard §5.4).
+        const keepReq = new Request("https://example.com/keep", { method: "POST", body: "keep" });
+        try {
+            new Request(keepReq, { method: "GET", body: null });
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        log.push(keepReq.bodyUsed);
+        const fromNullInit = new Request(keepReq, { body: null });
+        log.push(keepReq.bodyUsed, await fromNullInit.text());
+
+        return log;
+        "#,
+    );
+    assert!(
+        take(&host).is_empty(),
+        "rejected fetches must not reach the network"
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"[false,true,"#,
+            r#"true,true,true,true,"#,
+            r#"true,true,"#,
+            r#"false,true,true,"#,
+            r#""new","POST","replaced","",false,true,"#,
+            r#""hello",true,"#,
+            r#"true,"ok",false,"secret",true,"#,
+            r#"false,true,true,false,true,"streamed",true,"#,
+            r#"true,false,"byob",true,"#,
+            r#"false,false,true,"released","#,
+            r#"true,false,true,"keep"]"#,
+        )
+    );
+}
+
+#[test]
 fn abandoned_responses_cancel_their_requests() {
     let host = Host::new().unwrap();
     host.eval_source(r#"fetch("https://example.com/ignored").then((r) => r.status);"#)

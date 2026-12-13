@@ -1146,6 +1146,12 @@ impl JsHost for CallHost<'_> {
         Some(new_callback(self.cx, from_raw(v)))
     }
 
+    fn owns_retained(&self, handle: &dyn CallbackHandle) -> bool {
+        (handle as &dyn Any)
+            .downcast_ref::<JsCallback>()
+            .is_some_and(|callback| Rc::ptr_eq(&callback.functions, &classes(self.cx).functions))
+    }
+
     fn free(&self, v: JsRaw) {
         // SAFETY: an owned value.
         unsafe { qjs::JS_FreeValue(self.cx, from_raw(v)) };
@@ -1486,7 +1492,10 @@ impl JsCallback {
 }
 
 impl CallbackHandle for JsCallback {
-    fn value(&self, _host: &dyn nsh_core::element::JsHost) -> Option<JsRaw> {
+    fn value(&self, host: &dyn nsh_core::element::JsHost) -> Option<JsRaw> {
+        if !host.owns_retained(self) {
+            return None;
+        }
         let (cx, v) = JsCallback::value(self)?;
         // SAFETY: a new reference for the caller, of a value the table owns.
         Some(to_raw(unsafe { qjs::JS_DupValue(cx, v) }))
@@ -2453,6 +2462,69 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect())
+    }
+
+    fn retained_test_rows(host: &Host) -> nsh_core::element::Rows {
+        use nsh_core::element::{JsOwned, JsValue};
+
+        host.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            // SAFETY: this closure owns access to the host's live context;
+            // JsOwned releases the global's reference through that same host.
+            let global = JsOwned::new(
+                &call,
+                super::to_raw(unsafe { rquickjs::qjs::JS_GetGlobalObject(cx) }),
+            );
+            let value = global.get().field("retainedRows").unwrap();
+            nsh_core::element::Rows::from_js(value.get()).unwrap()
+        })
+    }
+
+    fn retained_row_label(host: &Host, row: nsh_core::element::RowRef) -> Option<String> {
+        use nsh_core::element::Ret;
+
+        host.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            row.into_js(&call)
+                .unwrap()
+                .get()
+                .field("label")
+                .unwrap()
+                .get()
+                .as_string()
+        })
+    }
+
+    #[test]
+    fn retained_rows_reject_other_hosts_and_outlive_their_vm_harmlessly() {
+        use nsh_core::element::{JsKind, Ret};
+
+        let source = host();
+        let destination = host();
+        source
+            .eval_source("globalThis.retainedRows = [{label: 'source'}];")
+            .unwrap();
+        let row = retained_test_rows(&source).row(0).unwrap();
+        assert_eq!(
+            retained_row_label(&source, row.clone()).as_deref(),
+            Some("source")
+        );
+        destination.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            let rejected = row.clone().into_js(&call).unwrap();
+            assert_eq!(rejected.get().kind(), JsKind::Undefined);
+        });
+        // Rejection neither consumes nor frees the source's retained value.
+        assert_eq!(
+            retained_row_label(&source, row.clone()).as_deref(),
+            Some("source")
+        );
+        drop(source);
+        destination.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            assert_eq!(row.into_js(&call).unwrap().get().kind(), JsKind::Undefined);
+        });
+        destination.collect_garbage();
     }
 
     #[test]

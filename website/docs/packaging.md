@@ -11,6 +11,10 @@ group: publishing
 devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
 `--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
 
+The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
+app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
+prefixed with `_`); the name as written stays the app's display name.
+
 - **A Rust app** (`nsh.json` names its `"root"`) is packaged from its directory. `nsh` builds the target's runner in
   release mode with your crate compiled in and the root mounted, with no QuickJS: Cargo, the Rust target of the
   platform (`rustup target add …`), and for Android the NDK.
@@ -64,7 +68,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
-[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
+[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `screenOrientation`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
 of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
@@ -263,6 +267,27 @@ The value is an API level from 26 up to the level the app targets (`android.targ
 error that names the bounds. The package declares it, so the app does not install on older devices, and its Java
 libraries may need up to that level: their dex is built for it. `nsh run --target android` installs the development
 host with the same minimum. The runtime and the app's Rust code are built for API 26, which runs on every later level.
+
+### Screen orientation
+
+Android lets the system choose the screen orientation by default. Set `android.screenOrientation` to declare
+[`android:screenOrientation`](https://developer.android.com/guide/topics/manifest/activity-element#screen) on the app's
+main `<activity>`:
+
+```json
+{
+  "android": { "screenOrientation": "sensorLandscape" }
+}
+```
+
+The value must be one of Android's `<activity android:screenOrientation>` names, such as `landscape`, `portrait`,
+`sensorLandscape`, `sensorPortrait`, `reverseLandscape`, `reversePortrait`, `userLandscape`, `userPortrait`, `sensor`,
+`fullSensor`, `nosensor`, `user`, `fullUser`, or `locked` (`unspecified` and `behind` are also accepted, though omitting
+the key already gives Android's default behavior). Any other string is an error that lists the allowed values.
+
+Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
+setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
+overrides the activity's orientation while that page is shown and restores it on exit.
 
 ### Plain HTTP
 

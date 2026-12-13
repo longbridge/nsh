@@ -227,26 +227,27 @@ impl DisplayMap {
     /// The fonts the app's decorations set (`fonts`, their measures made
     /// by `measure` unless kept from before) and the stretches in them
     /// (`runs`, sorted, not overlapping): the lines whose fonts changed are
-    /// laid out again.
+    /// laid out again. Returns whether any lines were laid out again.
     pub(crate) fn set_fonts(
         &mut self,
         buffer: &Buffer,
         fonts: Vec<Font>,
         runs: Vec<FontRun>,
         measure: impl Fn(&Font) -> Rc<dyn Fn(&str) -> Points>,
-    ) {
+    ) -> bool {
         let old_fonts = self.install_faces(fonts, measure);
         let old_runs = std::mem::replace(&mut self.fonts.runs, runs);
         let Some(changed) = changed_bytes(&old_runs, &old_fonts, &self.fonts) else {
-            return;
+            return false;
         };
         if self.dirty {
             self.rebuild(buffer);
-            return;
+            return true;
         }
         let first = buffer.line_of(changed.start);
         let last = buffer.line_of(changed.end);
         self.relayout_lines(buffer, first..last + 1);
+        true
     }
 
     /// The fonts and runs the next [`Self::rebuild`] lays everything out

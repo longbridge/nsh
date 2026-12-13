@@ -3693,3 +3693,52 @@ fn inline_custom_render_flattens_text_spans_and_keeps_view_attachments() {
     assert!(app.screen().matches("id:custom-chip").unwrap());
     assert!(app.screen().view_style("id:custom-chip").unwrap().is_some());
 }
+
+#[test]
+fn a_list_marker_sits_in_the_indent_on_the_leading_side_of_a_local_rtl_layout() {
+    #[derive(Clone, PartialEq, Props)]
+    struct DirectionProps {
+        rtl: bool,
+    }
+    #[component]
+    fn DirectedList(props: DirectionProps) -> impl IntoElement {
+        view()
+            // Room on both sides, so a marker on the wrong side stays on screen.
+            .px(px(64.0))
+            .w(px(320.0))
+            .direction(if props.rtl {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            })
+            .child(text_view().markdown("- Point one\n\n1. Step one"))
+    }
+    for rtl in [false, true] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<DirectedList>(
+            move || DirectionProps { rtl },
+        ));
+        config.environment.os = Os::MacOs;
+        // The root lays out left to right: only the list's container is RTL.
+        config.environment.rtl = false;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Step one").unwrap();
+        let bounds = |app: &mut Headless, selector: &str| {
+            app.screen().layout(selector).unwrap().unwrap().bounds
+        };
+        for (marker, item) in [("text:•", "text:Point one"), ("text:1.", "text:Step one")] {
+            let marker = bounds(&mut app, marker);
+            let item = bounds(&mut app, item);
+            if rtl {
+                assert!(
+                    marker.left() >= item.right(),
+                    "RTL marker {marker:?} must be after the item's text {item:?}"
+                );
+            } else {
+                assert!(
+                    marker.right() <= item.left(),
+                    "LTR marker {marker:?} must be before the item's text {item:?}"
+                );
+            }
+        }
+    }
+}
