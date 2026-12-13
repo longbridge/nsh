@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
+    geometry::{COMPOSITION_SIDE, DOC, HARD_BREAKS, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -1788,11 +1788,11 @@ fn inline_of(
         .rev()
         .find(|p| !matches!(p, Piece::Widget { .. }));
     let ends_in_break = match last {
-        Some(Piece::Text { text, .. }) => text.ends_with('\n'),
+        Some(Piece::Text { text, .. }) => text.ends_with(HARD_BREAKS),
         Some(Piece::Leaf { node, text, .. }) => text
             .as_deref()
             .or(node.ty().spec().leaf_text.as_deref())
-            .is_some_and(|t| t.ends_with('\n')),
+            .is_some_and(|t| t.ends_with(HARD_BREAKS)),
         _ => false,
     };
     if text_at == 0 || ends_in_break {
@@ -3497,6 +3497,24 @@ mod tests {
         assert!(!inline.pieces.contains(&Piece::Filler));
         assert_eq!(inline.map.len, 4);
         assert_eq!(inline.map.to_text(4), 4);
+    }
+
+    #[test]
+    fn trailing_unicode_breaks_leave_a_caret_line() {
+        let schema = starter::schema();
+        for separator in [
+            "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let doc = schema.node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": format!("a{separator}")}]}
+            ]})).unwrap();
+            let inline = inline_of(doc.child(0), 1, &[], None, &[], |_| None);
+            assert!(
+                matches!(inline.pieces.last(), Some(Piece::Filler)),
+                "{separator:?}"
+            );
+            assert_eq!(inline.map.to_text(inline.map.size), inline.map.len);
+        }
     }
 
     #[test]
