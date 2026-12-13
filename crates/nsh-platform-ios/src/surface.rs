@@ -656,8 +656,9 @@ impl RootView {
         let Some(running) = running.as_ref() else {
             return;
         };
-        let env = self.environment();
-        if self.ivars().environment.get() != Some(env) {
+        let previous = self.ivars().environment.get();
+        let env = published_environment(self.environment(), previous);
+        if previous != Some(env) {
             self.ivars().environment.set(Some(env));
             running.engine.control().set_environment(env);
         }
@@ -1565,4 +1566,48 @@ pub(crate) fn os_version(mtm: MainThreadMarker) -> (u16, u16) {
         let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0));
         (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
     })
+}
+
+/// UIKit samples both appearances for background snapshots. An asynchronous
+/// restyle can land after UIKit has already switched back, so keep the last
+/// foreground color scheme while backgrounded.
+fn published_environment(mut env: Environment, previous: Option<Environment>) -> Environment {
+    if env.lifecycle == Lifecycle::Background
+        && let Some(previous) = previous
+    {
+        env.color_scheme = previous.color_scheme;
+    }
+    env
+}
+
+#[cfg(test)]
+mod background_color_tests {
+    use super::*;
+
+    #[test]
+    fn background_snapshot_retains_previous_color_scheme_until_foreground() {
+        let light_active = Environment {
+            lifecycle: Lifecycle::Active,
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        };
+        let dark_bg = Environment {
+            lifecycle: Lifecycle::Background,
+            color_scheme: ColorScheme::Dark,
+            ..Environment::default()
+        };
+        assert_eq!(
+            published_environment(dark_bg, Some(light_active)).color_scheme,
+            ColorScheme::Light
+        );
+        let dark_active = Environment {
+            lifecycle: Lifecycle::Active,
+            color_scheme: ColorScheme::Dark,
+            ..Environment::default()
+        };
+        assert_eq!(
+            published_environment(dark_active, Some(light_active)).color_scheme,
+            ColorScheme::Dark
+        );
+    }
 }
