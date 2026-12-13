@@ -8117,7 +8117,12 @@ impl<M: TextEngine> Core<M> {
                                 },
                             ));
                         }
-                        ScrollProp::EventThrottle(ms) => scroll.event_throttle_ms = ms.max(0.0),
+                        ScrollProp::EventThrottle(ms) => {
+                            // A throttle is a length of time: NaN, an
+                            // infinity and a negative one count as none.
+                            scroll.event_throttle_ms =
+                                if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+                        }
                         ScrollProp::ContentOffset(offset) => {
                             // Where it starts: scrolled there after layout.
                             let id = node.id;

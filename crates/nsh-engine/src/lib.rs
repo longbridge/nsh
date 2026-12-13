@@ -4093,10 +4093,30 @@ struct ScrollEvent {
     viewport: Size<Points>,
     /// The zoom scale.
     zoom: f32,
-    throttle: Duration,
+    /// The throttle, when a `Duration` can hold it (`None`: never due).
+    throttle: Option<Duration>,
     last: Option<Instant>,
     /// An offset not reported yet.
     pending: bool,
+}
+
+impl ScrollEvent {
+    /// When this pending event is due; `None` when its throttle or deadline
+    /// is unrepresentable, a time that never comes.
+    fn due(&self) -> Option<Instant> {
+        self.last?.checked_add(self.throttle?)
+    }
+}
+
+/// A scroll event throttle in milliseconds as a duration. Non-positive and
+/// non-finite values count as none, as the core's prop sanitizes them;
+/// finite values keep their exact length unless no `Duration` can hold
+/// them, in which case no later event comes due.
+fn scroll_throttle(ms: f32) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f32(ms / 1000.0).ok()
 }
 
 /// Fonts the engine registered for the app that waited for a web runtime's
@@ -4824,7 +4844,7 @@ impl<M: TextEngine> State<M> {
         self.scroll_events
             .values()
             .filter(|e| e.pending)
-            .filter_map(|e| e.last.map(|t| t + e.throttle))
+            .filter_map(|e| e.due())
             .min()
     }
 
@@ -4839,7 +4859,10 @@ impl<M: TextEngine> State<M> {
         self.scroll_events
             .retain(|&id, _| core.scroll_listener(id).is_some());
         for (&id, e) in &mut self.scroll_events {
-            if !e.pending || e.last.is_some_and(|t| now < t + e.throttle) {
+            if !e.pending {
+                continue;
+            }
+            if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
             e.pending = false;
@@ -5605,13 +5628,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     content,
                     viewport,
                     zoom,
-                    throttle: Duration::from_secs_f32(throttle_ms / 1000.0),
+                    throttle: scroll_throttle(throttle_ms),
                     last: None,
                     pending: true,
                 });
                 (event.x, event.y, event.content, event.viewport, event.zoom) =
                     (x, y, content, viewport, zoom);
-                event.throttle = Duration::from_secs_f32(throttle_ms / 1000.0);
+                event.throttle = scroll_throttle(throttle_ms);
                 event.pending = true;
             }
         }
