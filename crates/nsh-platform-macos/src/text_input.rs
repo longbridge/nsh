@@ -2207,13 +2207,25 @@ define_text_view!(
             let rect: NSRect = unsafe {
                 msg_send![super(self), firstRectForCharacterRange: range, actualRange: actual]
             };
-            if rect != NSRect::ZERO {
+            let length = self.string().length();
+            if rect.size.height != 0.0
+                || range.location > length
+                || range.length > length - range.location
+            {
                 return rect;
             }
+            let visible = self.visibleRect();
             let Some(window) = self.window() else {
                 return rect;
             };
-            window.convertRectToScreen(self.convertRect_toView(self.visibleRect(), None))
+            if visible.size.width <= 0.0 || visible.size.height <= 0.0 {
+                return rect;
+            }
+            if !actual.is_null() {
+                // SAFETY: the caller supplies a writable range pointer or null.
+                unsafe { actual.write(range) };
+            }
+            window.convertRectToScreen(self.convertRect_toView(visible, None))
         }
 
         /// A paste (Edit > Paste, Command+V, the context menu): reported,
