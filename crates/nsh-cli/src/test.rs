@@ -1060,7 +1060,7 @@ pub(crate) fn app_entry(path: &Path) -> anyhow::Result<PathBuf> {
     }
     let mut dir = path.parent();
     while let Some(d) = dir {
-        if d.join("nsh.json").is_file() || crate::entry::resolve(d).is_ok() {
+        if d.join("nsh.json").exists() || crate::entry::resolve(d).is_ok() {
             return crate::entry::resolve(d);
         }
         dir = d.parent();

@@ -1638,9 +1638,12 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     let watched = watched(&[], nsh.source());
     // A TSX app packaged from flags alone has no `nsh.json`: the runtime's.
     let manifest: Option<serde_json::Value> =
-        match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
-            Ok(text) => Some(serde_json::from_str(&text).context("nsh.json is not JSON")?),
-            Err(_) => None,
+        match nsh_bundler::app_dir::read_optional(&dir.join("nsh.json")) {
+            Ok(Some(text)) => Some(serde_json::from_str(&text).context("nsh.json is not JSON")?),
+            Ok(None) => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read {}", dir.join("nsh.json").display()));
+            }
         };
     let minimums = match &manifest {
         Some(config) => AppleMinimums::of(config)?,
@@ -1681,7 +1684,9 @@ pub(crate) fn of(
         .with_context(|| format!("entry not found: {}", entry.display()))?;
     // The app's directory: its `nsh.json`'s (`entry` may be below it).
     let dir = &nsh_bundler::app_dir::app_dir_of(&entry);
-    let Ok(text) = nsh_bundler::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+    else {
         return Ok(None);
     };
     let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
@@ -1888,7 +1893,9 @@ pub(crate) fn spawn_prebuild(exe: &Path, app_dir: &Path) {
     {
         return;
     }
-    let Ok(text) = nsh_bundler::app_dir::read(&app_dir.join("nsh.json")) else {
+    // A prebuild is a best-effort background optimization; the command that
+    // builds or runs the app reports an unreadable manifest.
+    let Ok(Some(text)) = nsh_bundler::app_dir::read_optional(&app_dir.join("nsh.json")) else {
         return;
     };
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2915,6 +2922,8 @@ fn root_config(
         component,
         theme,
         appearance,
+        // The already-read `config` above is authoritative; this re-read is
+        // only a fallback for the id, so a race leaves it out as before.
         app_id: android_id.or_else(|| crate::package::app_id(&entry).ok()),
         status_bar,
         url_schemes,
@@ -6861,6 +6870,22 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unreadable_config_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-app-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = super::of(&entry, false, None).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        let error = super::runner_only(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn retargeted_dependency_keeps_library_name() {
         let dep = serde_json::json!({

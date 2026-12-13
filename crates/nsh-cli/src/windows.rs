@@ -588,8 +588,8 @@ fn is_reserved_device(stem: &str) -> bool {
 /// (`--name`) and its icon (`--icon`), `nsh.json` `"icon"` made an `.ico`
 /// in `work` (`.nsh`). A broken icon
 /// warns and leaves the host's.
-pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
-    let config = crate::package::read_config(entry).unwrap_or_default();
+pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsString>> {
+    let config = crate::package::read_config_or_default_on_parse_error(entry)?;
     let (name, _) = crate::package::name_and_id(entry, &config);
     let mut args = vec!["--name".into(), name.into()];
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
@@ -599,7 +599,7 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
             Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
     }
-    args
+    Ok(args)
 }
 
 /// Writes the currently selected `icon` as the `.ico` file `ico`.
@@ -1000,6 +1000,22 @@ fn update_platform() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_json_syntax_gives_the_host_default_arguments() {
+        let dir = std::env::temp_dir().join(format!("nsh-windows-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        let args = host_args(&entry, &dir.join(".nsh")).unwrap();
+        assert_eq!(args.first().and_then(|a| a.to_str()), Some("--name"));
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = host_args(&entry, &dir.join(".nsh")).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A minimal PE32+ image with one `.rsrc` section whose root directory
     /// lists `types`.
