@@ -3333,21 +3333,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_overlapping_label_does_not_show() {
+    fn overlapping_labels_do_not_show_and_empty_labels_insert_inline() {
         let mut st = state(DUE);
         decorate(
             &mut st,
             vec![
                 labeled(0, 4, 15, "A"),
                 labeled(0, 8, 12, "B"),
+                labeled(0, 10, 10, "InsideA"),
                 labeled(0, 16, 16, "C"),
                 labeled(0, 16, 18, "D"),
                 labeled(0, 17, 24, "E"),
             ],
         );
-        assert_eq!(replaced(&st), vec![4..15, 16..18]);
+        assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
         let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
-        assert_eq!(items, vec![0, 3]);
+        assert_eq!(items, vec![0, 3, 4]);
     }
 
     #[test]
