@@ -1825,8 +1825,14 @@ pub(crate) fn of(
     };
     // Only the app's own crates contribute roots. Installed modules alone
     // have none, and retargeted crates use rewritten dependencies.
-    if !retargeted && let Some(root) = &app_root {
-        seed_lock(&app.workspace, root)?;
+    // Seed before write_workspace invokes Cargo for patches and feature
+    // unification. If staging or publishing fails, Cargo can still resolve
+    // the workspace from scratch.
+    if !retargeted
+        && let Some(root) = &app_root
+        && let Err(error) = seed_lock(&app.workspace, root)
+    {
+        ui::debug(format!("could not seed the generated Cargo.lock: {error}"));
     }
     app.write_workspace()?;
     Ok(Some(app))
@@ -3555,7 +3561,7 @@ fn bin_name(packages: &[&str], what: &str) -> String {
 /// Start Cargo from versions the app already built. Once the workspace
 /// has its own lock, even a changed app lock must leave the runner's
 /// additional dependencies alone.
-fn seed_lock(workspace: &Path, root: &Path) -> anyhow::Result<()> {
+fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     use std::io::{ErrorKind, Write as _};
 
     let lock = workspace.join("Cargo.lock");
@@ -3566,7 +3572,7 @@ fn seed_lock(workspace: &Path, root: &Path) -> anyhow::Result<()> {
     let contents = match fs::read(&source) {
         Ok(contents) => contents,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", source.display())),
+        Err(e) => return Err(e),
     };
     fs::create_dir_all(workspace)?;
     // Publish a complete, independent copy without replacing a lock a
@@ -3575,21 +3581,9 @@ fn seed_lock(workspace: &Path, root: &Path) -> anyhow::Result<()> {
     let mut file = fs::File::create_new(&partial)?;
     let written = file.write_all(&contents);
     drop(file);
-    let result = written.and_then(|()| match fs::hard_link(&partial, &lock) {
-        // A concurrent writer won, or links are unavailable (some file
-        // systems report EPERM). Cargo can still create an ordinary lock.
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::AlreadyExists | ErrorKind::Unsupported | ErrorKind::PermissionDenied
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
-    });
+    let result = written.and_then(|()| fs::hard_link(&partial, &lock));
     let _ = fs::remove_file(partial);
-    result.with_context(|| format!("initialize {}", lock.display()))
+    result
 }
 
 /// Writes `path` when its contents differ (Cargo rebuilds on changes).
