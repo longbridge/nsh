@@ -591,6 +591,9 @@ fn a_selection_across_a_lists_rows_names_the_items_of_its_ends() {
 #[test]
 fn an_input_that_asks_for_the_focus_has_it_once_it_mounts() {
     let run = TestRun {
+        // The app runs `nsh/base`'s Input and Combobox: the registry is
+        // the engine's too, not only the bundler's.
+        ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),
         ..test_run(None)
     };
@@ -598,7 +601,7 @@ fn an_input_that_asks_for_the_focus_has_it_once_it_mounts() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
 }
 
 #[test]
