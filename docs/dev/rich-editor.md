@@ -258,7 +258,9 @@ menu of a read-only editor offers no Paste. A hardware Return is a bound key too
 reports. A change that replaces sink text (autocorrect, a picked suggestion) reports again. Keys: the view binds, while focused, every keystroke a keymap could use (`keys.rs`)
 and offers each as a `KeyEvent` to the selected node's view, the plugins' `handle_key_down`, the base keymap, then
 copy / cut / select all and the caret movement (graphemes, words, line ends, lines and pages by geometry, keeping the
-goal x, the document's ends). Left or Right onto a selectable inline atom a node view draws selects it as a node
+goal x, the document's ends). A hard line ends after its spaces and before the break (both units of a CRLF).
+On an empty line its end is its start, with downstream affinity, so moving to the end and deleting back to the
+start stays on that line. Left or Right onto a selectable inline atom a node view draws selects it as a node
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
