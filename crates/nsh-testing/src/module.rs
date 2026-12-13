@@ -1251,6 +1251,18 @@ pub struct DragBy {
     pub y: Points,
 }
 
+/// How far a mouse wheel turns ([`App::wheel`]), in points, with DOM's
+/// signs: positive `y` moves the content up (`deltaY`), positive `x` left.
+#[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
+pub struct WheelBy {
+    /// Horizontal turn (`deltaX`).
+    #[prop(default)]
+    pub x: Points,
+    /// Vertical turn (`deltaY`).
+    #[prop(default)]
+    pub y: Points,
+}
+
 /// Timing for a finger or mouse drag: [`crate::DragOptions`] as a test
 /// writes it, in milliseconds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
@@ -2516,6 +2528,17 @@ impl App {
             app.scroll(&selector, nsh_core::geometry::px(distance as f32))
         })
         .await
+    }
+
+    /// Turns a mouse wheel over the middle of what `selector` names by `by`
+    /// points (positive `y`: content moves up, as DOM's `deltaY`). The
+    /// nearest view there listening hears `onWheel`, with the modifier keys
+    /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
+    /// the platform's rule picks moves. Headless only for now; elsewhere it
+    /// rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
+        let delta = nsh_core::geometry::point(by.x, by.y);
+        step(&this, move |app| app.wheel(&selector, delta)).await
     }
 
     /// Drags what `selector` names: a finger lands on its middle, rests for
