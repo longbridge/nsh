@@ -1294,10 +1294,7 @@ impl<M: TextEngine> Core<M> {
         inst.handlers.retain_nodes(live);
         let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.retain(|(id, _)| live(id));
-        for id in heard {
-            let listened = inst.event_handlers.iter().any(|(n, _)| *n == id);
-            self.components.runtime.set_listened(id, listened);
-        }
+        self.sync_listened(inst, &heard);
         inst.responders.retain(|(id, _)| live(id));
         inst.bound.retain(|id, _| live(id));
         inst.regions
