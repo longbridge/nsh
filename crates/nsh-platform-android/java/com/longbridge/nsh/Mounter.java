@@ -1115,8 +1115,15 @@ final class Mounter {
         ViewGroup group = container(parent);
         if (group == null || child == null) return;
         Animator running = layoutAnimators.get(childId);
-        if (running != null) {
-            // Back before its removal finished animating.
+        // Back before its removal finished animating: the fade stops. A
+        // move of its frame goes on, since moving it among its siblings
+        // leaves its frame as it is: a shared element lifted above them,
+        // and the views of a layout-only parent with no Android view of its
+        // own (`nsh_core::flatten`) moving or restacking, are inserted again
+        // mid-move.
+        ViewGroup.LayoutParams params = child.getLayoutParams();
+        boolean moving = params instanceof Box.Frame && ((Box.Frame) params).mover == running;
+        if (running != null && !moving) {
             running.cancel();
             Dynamic d = statics.get(childId);
             if (d != null) applyDynamic(child, d);
