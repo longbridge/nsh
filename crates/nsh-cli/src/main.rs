@@ -2223,7 +2223,7 @@ mod command_tests {
         for (flag, expected) in [
             ("all", Precompress::All),
             ("gzip", Precompress::Gzip),
-            ("none", Precompress::None),
+            ("none", Precompress::Off),
         ] {
             let parsed =
                 Cli::try_parse_from(["nsh", "package", "--target", "web", "--precompress", flag])

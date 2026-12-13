@@ -42,7 +42,8 @@ pub(crate) enum Precompress {
     /// Only `.gz` (gzip 9), skipping Brotli 11 when the host serves gzip only.
     Gzip,
     /// No precompressed sidecars.
-    None,
+    #[value(name = "none")]
+    Off,
 }
 
 /// Writes precompressed sidecars next to each compressible file in `dir`,
@@ -51,7 +52,7 @@ pub(crate) fn precompress(dir: &Path, mode: Precompress) -> anyhow::Result<()> {
     let include_brotli = match mode {
         Precompress::All => true,
         Precompress::Gzip => false,
-        Precompress::None => return Ok(()),
+        Precompress::Off => return Ok(()),
     };
     let mut files = Vec::new();
     collect(dir, &mut files)?;
@@ -173,7 +174,7 @@ mod tests {
         let text = "const answer = 42;\n".repeat(200);
         fs::write(dir.join("app.js"), &text).unwrap();
 
-        precompress(&dir, Precompress::None).unwrap();
+        precompress(&dir, Precompress::Off).unwrap();
         assert!(!dir.join("app.js.br").exists());
         assert!(!dir.join("app.js.gz").exists());
 
