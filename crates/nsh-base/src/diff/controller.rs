@@ -129,6 +129,22 @@ impl Side {
     }
 }
 
+/// Adds joined line `line` to its segment's visible lines. The entries stay
+/// ordered by segment index, with at most one range for each.
+fn touch_segment_line(lines: &mut Vec<(usize, Range<usize>)>, segments: &[Segment], line: usize) {
+    let Some(index) = files::segment_at(segments, line) else {
+        return;
+    };
+    match lines.binary_search_by_key(&index, |(segment, _)| *segment) {
+        Ok(at) => {
+            let lines = &mut lines[at].1;
+            lines.start = lines.start.min(line);
+            lines.end = lines.end.max(line + 1);
+        }
+        Err(at) => lines.insert(at, (index, line..line + 1)),
+    }
+}
+
 /// What a side of a row shows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowCell {
@@ -1384,31 +1400,53 @@ impl Dv {
                     let rows = untracked(|| dv.visible_rows());
                     let mut st = dv.st.borrow_mut();
                     let st = &mut *st;
-                    // The first and last line of each side in view.
+                    // The first and last line of each side in view and, for
+                    // a patch's files, of each of its visible segments. The
+                    // segment ranges stay separate: joining them into one
+                    // range would reach through every collapsed file between
+                    // two visible files.
                     let (mut old_lines, mut new_lines) = ((usize::MAX, 0), (usize::MAX, 0));
+                    let (mut old_segment_lines, mut new_segment_lines) = (Vec::new(), Vec::new());
                     for row in &st.rows[rows.start.min(st.rows.len())..rows.end.min(st.rows.len())]
                     {
                         if let Row::Line { old, new, .. } = row {
-                            for (line, lines) in [(old, &mut old_lines), (new, &mut new_lines)] {
+                            for (line, lines, segments, segment_lines) in [
+                                (
+                                    old,
+                                    &mut old_lines,
+                                    &st.old.segments,
+                                    &mut old_segment_lines,
+                                ),
+                                (
+                                    new,
+                                    &mut new_lines,
+                                    &st.new.segments,
+                                    &mut new_segment_lines,
+                                ),
+                            ] {
                                 if let Some(line) = *line {
                                     lines.0 = lines.0.min(line);
                                     lines.1 = lines.1.max(line);
+                                    if !segments.is_empty() {
+                                        touch_segment_line(segment_lines, segments, line);
+                                    }
                                 }
                             }
                         }
                     }
                     // By side and, for a patch's files, segment.
                     let mut work = Vec::new();
-                    for (index, (side, lines)) in
-                        [(&mut st.old, old_lines), (&mut st.new, new_lines)]
-                            .into_iter()
-                            .enumerate()
+                    for (index, (side, lines, segment_lines)) in [
+                        (&mut st.old, old_lines, old_segment_lines),
+                        (&mut st.new, new_lines, new_segment_lines),
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
                         if !side.segments.is_empty() {
-                            // No line of this side in view: nothing to do.
-                            if lines.0 <= lines.1 {
+                            if !segment_lines.is_empty() {
                                 for (segment, guess, job) in
-                                    files::work(&mut side.segments, lines.0..lines.1 + 1)
+                                    files::work(&mut side.segments, &segment_lines)
                                 {
                                     work.push((index, Some(segment), guess, job));
                                 }
