@@ -1674,16 +1674,82 @@ test("a browser-cancelled pan reports cancellation rather than a release", () =>
     const { player } = fakePlayer();
     const sent = [];
     player.pointers = new Map([[7, {
-      mode: "pan", pan: { _id: 12 }, touchPath: [], states: [],
+      mode: "pan", pan: { _id: 12 }, touchPath: [], states: [], layer: null,
       startX: 10, startY: 20, x: 10, y: 120,
     }]]);
     player.track = () => {};
     player.velocity = () => [0, 400];
+    player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+    player.cssZoom = () => 1;
     player.call = (f) => f({ nsh_pan: (...args) => sent.push(args) });
-    player.pointerUp({ pointerId: 7 }, cancelled);
+    player.pointerUp({ pointerId: 7, clientX: 10, clientY: 120 }, cancelled);
     assert.deepEqual(sent, [[12, phase, 0, 100, 0, 400, 10, 20]]);
     assert.equal(player.pointers.size, 0);
   }
+});
+
+test("a touch end reports where it lifted, a cancel where it last was", (t) => {
+  const savedGetSelection = Object.getOwnPropertyDescriptor(globalThis, "getSelection");
+  t.after(() => {
+    if (savedGetSelection) Object.defineProperty(globalThis, "getSelection", savedGetSelection);
+    else delete globalThis.getSelection;
+  });
+  globalThis.getSelection = () => null;
+  const { player } = fakePlayer();
+  const touches = [];
+  player.wasm.nsh_touch = (ptr, len) => {
+    const json = new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
+    touches.push(JSON.parse(json));
+  };
+  player.pointers = new Map();
+  player.root = {
+    clientWidth: 390,
+    clientHeight: 844,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    contains: () => true,
+  };
+  player.cssZoom = () => 1;
+  const target = {
+    _id: 5,
+    _kind: "view",
+    _events: new Set(["onTouch"]),
+    _tracked: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    closest: () => null,
+  };
+  player.views = new Map([[5, target]]);
+  player.viewOf = () => target;
+  player.ancestors = () => [target];
+  player.dropFieldPress = () => {};
+  player.areaOf = () => null;
+  player.areaSelects = () => false;
+  player.editable = () => false;
+  player.linkPress = () => null;
+  player.pickPress = () => ({ press: null, longPress: null });
+  player.zooms = () => false;
+  player.setState = () => {};
+  const event = (x, y, buttons) => ({
+    pointerId: 7,
+    pointerType: "touch",
+    button: 0,
+    buttons,
+    clientX: x,
+    clientY: y,
+    target,
+    pressure: 0.5,
+    tiltX: 0,
+    tiltY: 0,
+    preventDefault() {},
+  });
+  const drag = (cancelled) => {
+    touches.length = 0;
+    player.pointerDown(event(10, 20, 1));
+    player.pointerMove(event(30, 40, 1));
+    player.pointerUp(event(60, 80, 0), cancelled);
+    return touches.map((t) => [t.phase, t.points[0].pageX, t.points[0].pageY]);
+  };
+  assert.deepEqual(drag(false), [[0, 10, 20], [1, 30, 40], [2, 60, 80]]);
+  assert.deepEqual(drag(true), [[0, 10, 20], [1, 30, 40], [3, 30, 40]]);
 });
 
 test("a pan activation with a way or an edge decides as PanActivation does", () => {
