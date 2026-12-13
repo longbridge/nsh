@@ -702,6 +702,22 @@ impl State {
         hunks
     }
 
+    /// One hunk by index, localized to its file (for visible hunk actions,
+    /// avoiding building and localizing every hunk on each scroll).
+    pub(crate) fn hunk(&self, index: usize) -> Option<DiffHunk> {
+        let h = self.model.hunks.get(index)?;
+        let mut hunk = DiffHunk {
+            index: index as u32,
+            old_start: h.old.start as u32,
+            old_lines: h.old.len() as u32,
+            new_start: h.new.start as u32,
+            new_lines: h.new.len() as u32,
+            ..Default::default()
+        };
+        self.files.localize(std::slice::from_mut(&mut hunk));
+        Some(hunk)
+    }
+
     /// The width of a side's text box.
     pub(crate) fn text_width(&self, side: DiffSide) -> Points {
         let columns = match side {
@@ -2105,6 +2121,81 @@ mod tests {
             "diff annotation_laid_out (N={}, A={a_count}): old_cascade={old_ann_dt:?}, incremental_coalesced={new_ann_dt:?}, speedup={:.1}x",
             new_st.rows.len(),
             old_ann_dt.as_secs_f64() / new_ann_dt.as_secs_f64().max(1e-12)
+        );
+    }
+
+    #[test]
+    fn single_hunk_matches_hunks() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..80 {
+            old.push_str(&format!("old line {i}\n"));
+            if i % 10 == 3 {
+                new.push_str(&format!("changed line {i}\n"));
+            } else {
+                new.push_str(&format!("old line {i}\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        let mut st = State::new(font, px(8.0));
+        st.set_texts(&old, &new, false);
+        let all = st.hunks();
+        for (i, expected) in all.iter().enumerate() {
+            assert_eq!(st.hunk(i), Some(*expected));
+        }
+        assert_eq!(st.hunk(all.len()), None);
+    }
+
+    /// Run with `cargo test --release -p nsh-base --lib diff::controller::tests::bench_diff_hunk_actions -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_diff_hunk_actions() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..10_000 {
+            old.push_str(&format!("line {i} unchanged content\n"));
+            if i % 10 == 5 {
+                new.push_str(&format!("line {i} MODIFIED content\n"));
+            } else {
+                new.push_str(&format!("line {i} unchanged content\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        let mut st = State::new(font, px(8.0));
+        st.set_texts(&old, &new, false);
+        let h_count = st.model.hunks.len();
+
+        let t0 = Instant::now();
+        for frame in 0..200 {
+            let hunks = st.hunks();
+            let base = (frame * 3) % h_count;
+            for k in 0..3 {
+                black_box(hunks.get((base + k) % h_count).copied());
+            }
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        for frame in 0..200 {
+            let base = (frame * 3) % h_count;
+            for k in 0..3 {
+                black_box(st.hunk((base + k) % h_count));
+            }
+        }
+        let new_dt = t1.elapsed();
+        println!(
+            "diff hunk_actions (H={h_count}, 200 scrolls): full_hunks={old_dt:?}, single_hunk={new_dt:?}, speedup={:.1}x",
+            old_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-12)
         );
     }
 }

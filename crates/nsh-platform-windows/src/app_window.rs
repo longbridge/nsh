@@ -1407,7 +1407,7 @@ pub(crate) fn handle(
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
-            if !crate::window::is_full_screen(hwnd) {
+            if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: plain call on this window.
@@ -2310,6 +2310,31 @@ mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(!visible, "Hide processed during drain must not show window");
+    }
+
+    /// A settings change reads the system again: `pixelRatio()` stays the
+    /// scale of the window the app shows, not the hidden host window's
+    /// (#5849).
+    #[test]
+    fn a_settings_change_keeps_the_app_windows_pixel_ratio() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = open_test_window(surface, 7, None);
+        let window = get(surface, 7).unwrap();
+        let host = crate::window::dpi(app.hwnd()) as f32 / 96.0;
+        let scale = host * 1.5;
+        window
+            .reported
+            .set(Some(Size::new(Points(800.0), Points(600.0))));
+        window.scale.set(scale);
+        surface.window_environment();
+        assert_eq!(surface.environment.get().pixel_ratio, scale);
+        crate::system::host_environment_changed(surface);
+        let after = surface.environment.get().pixel_ratio;
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert_eq!(after, scale, "the host window's scale is {host}");
     }
 
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {

@@ -440,6 +440,18 @@ fn body_used(cx: Ctx, owner: Raw) -> R<bool> {
     Ok(used || (!stream.is_undefined() && readable::is_disturbed(cx, stream.raw())?))
 }
 
+/// Whether the body is disturbed or locked (Fetch Standard "unusable").
+fn body_unusable(cx: Ctx, owner: Raw) -> R<bool> {
+    let (used, stream) = {
+        let b = body(cx, owner)?;
+        (b.used, b.stream.clone_ref())
+    };
+    Ok(used
+        || (!stream.is_undefined()
+            && (readable::is_disturbed(cx, stream.raw())?
+                || readable::is_locked(cx, stream.raw())?)))
+}
+
 /// The body's bytes (a promise of a Uint8Array); it is used afterwards.
 fn consume(cx: Ctx, owner: Raw) -> R<V> {
     let (bytes, stream, used) = {
@@ -860,9 +872,7 @@ fn construct_request(cx: Ctx, new_target: Raw, input: Raw, init: Raw) -> R<V> {
         None => false,
     };
     let body_given = !init_body.is_nullish();
-    if (body_given || (has_input_body && init_body.is_undefined()))
-        && matches!(method.as_str(), "GET" | "HEAD")
-    {
+    if (body_given || has_input_body) && matches!(method.as_str(), "GET" | "HEAD") {
         return Err(js::type_error(
             cx,
             "Request with GET/HEAD method cannot have body",
@@ -889,11 +899,12 @@ fn construct_request(cx: Ctx, new_target: Raw, input: Raw, init: Raw) -> R<V> {
             }
         }
         b
-    } else if init_body.is_undefined()
-        && let Some(b) = &base
-    {
-        if body_used(cx, b.raw())? {
-            return Err(js::type_error(cx, "the input request's body was used"));
+    } else if let Some(b) = &base {
+        if body_unusable(cx, b.raw())? {
+            return Err(js::type_error(
+                cx,
+                "the input request's body is disturbed or locked",
+            ));
         }
         // The input's body moves here (the input is used).
         let taken = std::mem::take(&mut *body(cx, b.raw())?);

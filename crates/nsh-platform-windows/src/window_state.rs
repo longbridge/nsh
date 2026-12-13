@@ -10,7 +10,7 @@
 
 mod screens;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use nsh_core::{
     desktop::{Display, DisplayId, WindowFrame, WindowMode, WindowPlacement, WindowState},
@@ -28,6 +28,17 @@ use crate::{surface::Surface, window};
 thread_local! {
     /// The monitors, read once and again when they change ([`refresh`]).
     static SCREENS: RefCell<Option<Screens>> = const { RefCell::new(None) };
+    /// The window [`set_bounds`] is placing: its `WM_DPICHANGED` keeps the
+    /// size it was given instead of taking the suggested one.
+    static PLACING: Cell<isize> = const { Cell::new(0) };
+}
+
+/// [`set_bounds`] is placing `hwnd`. Moved onto a monitor of another scale,
+/// the window gets `WM_DPICHANGED` during the move, with a rectangle that is
+/// the size it was just given scaled once more by the change of scale: that
+/// size is already in the new monitor's pixels, so it is kept.
+pub(crate) fn placing(hwnd: HWND) -> bool {
+    hwnd.0 as isize != 0 && PLACING.with(Cell::get) == hwnd.0 as isize
 }
 
 /// Runs `f` with the monitors.
@@ -472,19 +483,52 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
     };
     let margins = margins(hwnd, rect);
     let visible = inset(rect, margins);
-    let target = with_screens(|screens| {
+    let native = with_screens(|screens| {
         let current = screen_of(screens, hwnd, visible)?;
         let bounds = moved(current.bounds(visible), frame);
         let target = screens.logical_screen(bounds).unwrap_or(&current);
-        Some(outset(target.native_bounds(bounds), margins))
+        Some(target.native_bounds(bounds))
     });
-    let Some(target) = target else {
+    let Some(native) = native else {
         return;
     };
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
     if frame.x.is_none() && frame.y.is_none() {
         flags |= SWP_NOMOVE;
     }
+    let dpi = window::dpi(hwnd);
+    place_at(hwnd, outset(native, margins), flags);
+    // Moved onto a monitor of another scale: the frame around the content
+    // is drawn at the new scale, so it is placed again with its margins
+    // scaled (the compositor's frame bounds follow a moment later).
+    let now = window::dpi(hwnd);
+    if now != dpi
+        && let Some(rect) = window_rect(hwnd)
+    {
+        let scale = |v: i32| (v as f32 * now as f32 / dpi as f32).round() as i32;
+        let (l, t, r, b) = margins;
+        let target = outset(native, (scale(l), scale(t), scale(r), scale(b)));
+        if target != rect {
+            place_at(hwnd, target, flags);
+        }
+    }
+    if hidden(hwnd)
+        && let Some(placement) = window::held_placement(hwnd)
+    {
+        window::hold_placement(
+            hwnd,
+            Some(WindowPlacement::new(
+                placement.mode,
+                moved(placement.bounds, frame),
+            )),
+        );
+    }
+}
+
+/// `SetWindowPos` to `target`, keeping that size through a change of scale
+/// ([`placing`]).
+fn place_at(hwnd: HWND, target: RECT, flags: SET_WINDOW_POS_FLAGS) {
+    let previous = PLACING.with(|p| p.replace(hwnd.0 as isize));
     // SAFETY: a plain call on a live window; SWP_NOZORDER keeps its level.
     let _ = unsafe {
         SetWindowPos(
@@ -497,17 +541,7 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
             flags,
         )
     };
-    if hidden(hwnd)
-        && let Some(placement) = window::held_placement(hwnd)
-    {
-        window::hold_placement(
-            hwnd,
-            Some(WindowPlacement::new(
-                placement.mode,
-                moved(placement.bounds, frame),
-            )),
-        );
-    }
+    PLACING.with(|p| p.set(previous));
 }
 
 /// `bounds` with what `frame` gives.
@@ -855,6 +889,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(moved(start, &frame).size.width, px(300.0));
+    }
+
+    /// While `set_bounds` places a window, the rectangle `WM_DPICHANGED`
+    /// suggests (the size it was given, scaled once more) is not taken
+    /// (#5850); a change of scale of the system's own keeps taking it.
+    #[test]
+    fn a_window_being_placed_keeps_its_size_through_a_change_of_scale() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            window::create(&surface, "NSH dpi change test", (300, 200), None, false).unwrap();
+        let before = window_rect(hwnd).unwrap();
+        let suggested = RECT {
+            left: before.left,
+            top: before.top,
+            right: before.left + (before.right - before.left) * 3 / 2,
+            bottom: before.top + (before.bottom - before.top) * 3 / 2,
+        };
+        let send = || {
+            // SAFETY: the test's own window; `lparam` points at a live RECT.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(windows::Win32::Foundation::WPARAM(144 | (144 << 16))),
+                    Some(windows::Win32::Foundation::LPARAM(
+                        &suggested as *const RECT as isize,
+                    )),
+                )
+            };
+        };
+        PLACING.with(|p| p.set(hwnd.0 as isize));
+        send();
+        PLACING.with(|p| p.set(0));
+        let placed = window_rect(hwnd).unwrap();
+        send();
+        let system = window_rect(hwnd).unwrap();
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert_eq!(placed, before, "kept the size it was placed at");
+        assert_eq!(
+            system, suggested,
+            "a move of the system's takes the suggestion"
+        );
     }
 
     /// An unshown window's compositor frame is its whole rectangle, not

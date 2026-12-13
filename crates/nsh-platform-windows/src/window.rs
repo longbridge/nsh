@@ -1740,7 +1740,7 @@ fn handle(
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
-            if !is_full_screen(hwnd) {
+            if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: plain call on this window.

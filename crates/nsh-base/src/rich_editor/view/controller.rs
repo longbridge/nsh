@@ -974,40 +974,7 @@ impl Rv {
                 let (from, to) = (sel.from(), sel.to());
                 let doc = state.doc();
                 let mode = self.props.focus_mode.get_untracked();
-                if from == to {
-                    if let Ok(rp) = doc.resolve(from) {
-                        let deepest = rp.depth.max(1);
-                        for d in 1..=rp.depth {
-                            let keep = match mode.as_deref() {
-                                Some("shallowest") => d == 1,
-                                Some("deepest") => d == deepest,
-                                _ => true,
-                            };
-                            if keep && let Some(id) = tree.id_at(rp.before(d)) {
-                                new_focused.insert(id);
-                            }
-                        }
-                    }
-                } else {
-                    let depth = |pos: usize| doc.resolve(pos).map(|r| r.depth).unwrap_or(0);
-                    let from_depth = depth(from).max(1);
-                    doc.nodes_between(from, to, &mut |n, pos, _, _| {
-                        if n.is_inline() {
-                            return false;
-                        }
-                        if let Some(id) = tree.id_at(pos) {
-                            let keep = match mode.as_deref() {
-                                Some("shallowest") => depth(pos) == 0,
-                                Some("deepest") => depth(pos) + 1 == from_depth,
-                                _ => true,
-                            };
-                            if keep {
-                                new_focused.insert(id);
-                            }
-                        }
-                        true
-                    });
-                }
+                focused_blocks_in(doc, &tree, from, to, mode.as_deref(), &mut new_focused);
             }
             (new_selected, new_focused, sel_pos)
         };
@@ -6490,6 +6457,257 @@ mod tests {
         let after_time = at.elapsed() / 5;
         assert_eq!(before, after);
         eprintln!("4,000 words: counted per word {before_time:?}, counted once {after_time:?}");
+    }
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_cmd_a_active_blocks() {
+        use std::{hint::black_box, time::Instant};
+
+        use crate::rich_editor::extensions::starter;
+
+        let schema = starter::schema();
+        let para_blocks: Vec<Node> = (0..2000)
+            .map(|i| {
+                schema
+                    .node(
+                        "paragraph",
+                        None,
+                        Fragment::from(vec![
+                            schema.text(&format!("paragraph {i} content"), vec![]),
+                        ]),
+                        vec![],
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let doc = schema
+            .node("doc", None, Fragment::from(para_blocks), vec![])
+            .unwrap();
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        sync_blocks(&mut tree, &mut geo, &NodeViews::default(), &doc);
+        let size = doc.content().size();
+
+        let rounds = 30u32;
+        for mode in [Some("shallowest"), Some("deepest"), None] {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                let mut out = FxHashSet::default();
+                focused_blocks_in(&doc, &tree, 0, size, mode, &mut out);
+                black_box(out);
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+            eprintln!("Cmd+A focused_blocks_in (2000 paragraphs, mode={mode:?}): {us:.1} us");
+        }
+    }
+
+    #[test]
+    fn focused_blocks_in_matches_nodes_between_reference() {
+        use crate::rich_editor::extensions::starter;
+
+        let schema = starter::schema();
+        let p = |s: &str| {
+            schema
+                .node(
+                    "paragraph",
+                    None,
+                    Fragment::from(vec![schema.text(s, vec![])]),
+                    vec![],
+                )
+                .unwrap()
+        };
+        let bq = |children: Vec<Node>| {
+            schema
+                .node("blockquote", None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let li = |children: Vec<Node>| {
+            schema
+                .node("listItem", None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let ul = |items: Vec<Node>| {
+            schema
+                .node("bulletList", None, Fragment::from(items), vec![])
+                .unwrap()
+        };
+        let doc = schema
+            .node(
+                "doc",
+                None,
+                Fragment::from(vec![
+                    p("first"),
+                    bq(vec![p("quoted one"), bq(vec![p("deep")])]),
+                    ul(vec![li(vec![p("a")]), li(vec![p("b")])]),
+                    p("last"),
+                ]),
+                vec![],
+            )
+            .unwrap();
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        sync_blocks(&mut tree, &mut geo, &NodeViews::default(), &doc);
+        let size = doc.content().size();
+
+        let reference = |from: usize, to: usize, mode: Option<&str>| -> FxHashSet<u64> {
+            let mut out = FxHashSet::default();
+            let depth = |pos: usize| doc.resolve(pos).map(|r| r.depth).unwrap_or(0);
+            let from_depth = depth(from).max(1);
+            doc.nodes_between(from, to, &mut |n, pos, _, _| {
+                if n.is_inline() {
+                    return false;
+                }
+                if let Some(id) = tree.id_at(pos) {
+                    let keep = match mode {
+                        Some("shallowest") => depth(pos) == 0,
+                        Some("deepest") => depth(pos) + 1 == from_depth,
+                        _ => true,
+                    };
+                    if keep {
+                        out.insert(id);
+                    }
+                }
+                true
+            });
+            out
+        };
+
+        for mode in [None, Some("shallowest"), Some("deepest")] {
+            for from in (0..size).step_by(3) {
+                for to in ((from + 1)..=size).step_by(5) {
+                    let mut got = FxHashSet::default();
+                    focused_blocks_in(&doc, &tree, from, to, mode, &mut got);
+                    assert_eq!(got, reference(from, to, mode), "{from}..{to} mode={mode:?}");
+                }
+            }
+            let mut all = FxHashSet::default();
+            focused_blocks_in(&doc, &tree, 0, size, mode, &mut all);
+            assert_eq!(all, reference(0, size, mode), "all mode={mode:?}");
+        }
+    }
+}
+
+fn focused_blocks_in(
+    doc: &Node,
+    tree: &Tree,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    out: &mut FxHashSet<u64>,
+) {
+    if from == to {
+        if let Ok(rp) = doc.resolve(from) {
+            let deepest = rp.depth.max(1);
+            for d in 1..=rp.depth {
+                let keep = match mode {
+                    Some("shallowest") => d == 1,
+                    Some("deepest") => d == deepest,
+                    _ => true,
+                };
+                if keep && let Some(id) = tree.id_at(rp.before(d)) {
+                    out.insert(id);
+                }
+            }
+        }
+    } else {
+        let from_depth = if mode == Some("deepest") {
+            doc.resolve(from).map(|r| r.depth).unwrap_or(0).max(1)
+        } else {
+            1
+        };
+        let mut by_pos_idx = None;
+        collect_focused_blocks(
+            doc,
+            0,
+            0,
+            from,
+            to,
+            mode,
+            from_depth,
+            &tree.by_pos,
+            &mut by_pos_idx,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "recursive tree walk state")]
+fn collect_focused_blocks(
+    node: &Node,
+    node_start: usize,
+    depth: usize,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    from_depth: usize,
+    by_pos: &[(usize, u64)],
+    by_pos_idx: &mut Option<usize>,
+    out: &mut FxHashSet<u64>,
+) {
+    if node.is_leaf() || node.is_textblock() {
+        return;
+    }
+    let content = node.content();
+    let child_count = content.child_count();
+    if child_count == 0 {
+        return;
+    }
+    let rel_from = from.saturating_sub(node_start);
+    let (mut i, mut off) = if rel_from > 0 {
+        content.find_index(rel_from, -1)
+    } else {
+        (0, 0)
+    };
+    let keep_level = match mode {
+        Some("shallowest") => depth == 0,
+        Some("deepest") => depth + 1 == from_depth,
+        _ => true,
+    };
+    let descend = match mode {
+        Some("shallowest") => false,
+        Some("deepest") => depth + 1 < from_depth,
+        _ => true,
+    };
+    while i < child_count {
+        let child = content.child(i);
+        let pos = node_start + off;
+        if pos >= to {
+            break;
+        }
+        let size = child.node_size();
+        let end = pos + size;
+        if end > from && !child.is_inline() {
+            if keep_level {
+                let idx = match *by_pos_idx {
+                    Some(idx) if by_pos.get(idx).is_some_and(|&(p, _)| p <= pos) => idx,
+                    _ => by_pos.partition_point(|&(p, _)| p < pos),
+                };
+                let mut cur = idx;
+                while cur < by_pos.len() && by_pos[cur].0 < pos {
+                    cur += 1;
+                }
+                *by_pos_idx = Some(cur);
+                if let Some(&(p, id)) = by_pos.get(cur)
+                    && p == pos
+                {
+                    out.insert(id);
+                }
+            }
+            if descend {
+                collect_focused_blocks(
+                    child,
+                    pos + 1,
+                    depth + 1,
+                    from,
+                    to,
+                    mode,
+                    from_depth,
+                    by_pos,
+                    by_pos_idx,
+                    out,
+                );
+            }
+        }
+        off += size;
+        i += 1;
     }
 }
 

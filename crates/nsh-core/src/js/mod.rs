@@ -280,6 +280,10 @@ mod tests {
                 "  onScroll?: (e: ScrollEvent) => void;",
             ),
             ("ListHostProps", "  contentStyle?: ListContentStyle;"),
+            (
+                "ListHostProps",
+                "  onContentSizeChange?: (e: { size: Size }) => void;",
+            ),
             ("DialogHostProps", "  presentation?: ModalPresentation;"),
             ("DialogHostProps", "  closeOnEscape?: boolean;"),
             ("NavPageHostProps", "  headerBackTitle?: string;"),

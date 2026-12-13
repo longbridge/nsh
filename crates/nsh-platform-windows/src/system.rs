@@ -511,7 +511,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.screen_reader = settings.screen_reader;
     env.keyboard_cues = settings.keyboard_cues;
     if !surface.hwnd().is_invalid() {
-        env.pixel_ratio = surface.scale();
+        env.pixel_ratio = surface.app_scale();
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
