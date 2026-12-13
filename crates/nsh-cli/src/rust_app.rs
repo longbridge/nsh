@@ -1745,7 +1745,10 @@ pub(crate) fn of(
     // The nshm the app's own crates depend on through Cargo: linked after
     // those `nsh.json` lists, so their entries run as an installed nshm's
     // do.
-    let found = cargo_nshm(&crates)?;
+    let CargoModules {
+        modules: found,
+        app_root,
+    } = cargo_nshm(&crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
             .iter()
@@ -1820,6 +1823,11 @@ pub(crate) fn of(
         ios_simulator,
         shared,
     };
+    // Only the app's own crates contribute roots. Installed modules alone
+    // have none, and retargeted crates use rewritten dependencies.
+    if !retargeted && let Some(root) = &app_root {
+        seed_lock(&app.workspace, root)?;
+    }
     app.write_workspace()?;
     Ok(Some(app))
 }
@@ -2427,6 +2435,11 @@ fn closing_bracket(attr: &str) -> Option<usize> {
     None
 }
 
+struct CargoModules {
+    modules: Vec<(String, AppCrate)>,
+    app_root: Option<PathBuf>,
+}
+
 /// The nshm the app's `crates` depend on through Cargo, transitively,
 /// each with how errors name it: the packages of their dependency graph
 /// (normal dependencies, on any target; not nsh's own crates) that depend
@@ -2434,9 +2447,10 @@ fn closing_bracket(attr: &str) -> Option<usize> {
 /// how `nsh add` tells an nshm ([`specifier_of`]). Each package once, in
 /// the order of their names (then of Cargo's ids: versions and sources),
 /// linked from where Cargo takes it for the app's crates ([`Link::Cargo`]).
-fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
+fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
+    let mut app_root = None;
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
-    for c in crates {
+    for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
         let output = Command::new(cargo())
             .args(["metadata", "--format-version", "1", "--manifest-path"])
@@ -2455,6 +2469,13 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
         if let Some(message) = stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION")) {
             bail!("{message}");
         }
+        // A missing root or any disagreement rules out sharing the lock.
+        let root = metadata["workspace_root"].as_str().map(Path::new);
+        if i == 0 {
+            app_root = root.filter(|path| path.is_absolute()).map(Path::to_owned);
+        } else if root != app_root.as_deref() {
+            app_root = None;
+        }
         for (id, label, krate) in nshm_in(&metadata, &manifest)? {
             if !found.iter().any(|(seen, ..)| *seen == id) {
                 found.push((id, label, krate));
@@ -2462,10 +2483,11 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
         }
     }
     found.sort_by(|(a, _, x), (b, _, y)| (&x.package, a).cmp(&(&y.package, b)));
-    Ok(found
+    let modules = found
         .into_iter()
         .map(|(_, label, krate)| (label, krate))
-        .collect())
+        .collect();
+    Ok(CargoModules { modules, app_root })
 }
 
 /// [`stale_nsh_core`] for the workspace at `workspace`, `None` when Cargo
@@ -3528,6 +3550,38 @@ fn bin_name(packages: &[&str], what: &str) -> String {
             format!("nsh-app-{first}-{hex}-{what}")
         }
     }
+}
+
+/// Start Cargo from versions the app already built. Once the workspace
+/// has its own lock, even a changed app lock must leave the runner's
+/// additional dependencies alone.
+fn seed_lock(workspace: &Path, root: &Path) -> anyhow::Result<()> {
+    use std::io::{ErrorKind, Write as _};
+
+    let lock = workspace.join("Cargo.lock");
+    if lock.try_exists()? {
+        return Ok(());
+    }
+    let source = root.join("Cargo.lock");
+    let contents = match fs::read(&source) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", source.display())),
+    };
+    fs::create_dir_all(workspace)?;
+    // Publish a complete, independent copy without replacing a lock a
+    // concurrent build has already created. Never link the app lock itself.
+    let partial = partial_path(&lock);
+    let mut file = fs::File::create_new(&partial)?;
+    let written = file.write_all(&contents);
+    drop(file);
+    let result = written.and_then(|()| match fs::hard_link(&partial, &lock) {
+        // On filesystems without links, let Cargo create the lock as usual.
+        Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::Unsupported) => Ok(()),
+        result => result,
+    });
+    let _ = fs::remove_file(partial);
+    result.with_context(|| format!("initialize {}", lock.display()))
 }
 
 /// Writes `path` when its contents differ (Cargo rebuilds on changes).
@@ -6959,6 +7013,51 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_new_workspace_starts_from_the_app_lock() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("nsh-app-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        let entry = app.join("App.tsx");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(&entry, "").unwrap();
+        fs::write(app.join("nsh.json"), r#"{"rust":["../a","../b"]}"#).unwrap();
+        write_crate(&dir.join("a"), "a", "", "");
+        write_crate(&dir.join("b"), "b", "", "");
+        let generate = || {
+            super::of(&entry, false, None)
+                .unwrap()
+                .unwrap()
+                .workspace
+                .join("Cargo.lock")
+        };
+
+        // No root lock to inherit, then two crates with separate locks.
+        super::seed_lock(&app, &dir).unwrap();
+        assert!(!app.join("Cargo.lock").exists());
+        assert!(!generate().exists());
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        let generated = generate();
+        let source = dir.join("Cargo.lock");
+        let initial = fs::read(&source).unwrap();
+        assert_eq!(fs::read(&generated).unwrap(), initial);
+
+        // A later app change must not discard the runner's own resolution.
+        let runner = "version = 4\n\n[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n";
+        fs::write(&generated, runner).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), initial);
+        write_crate(&dir.join("a"), "a", "", "b = { path = \"../b\" }\n");
+        assert_eq!(fs::read_to_string(generate()).unwrap(), runner);
+        assert_ne!(fs::read(&source).unwrap(), initial);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn an_unreadable_config_is_an_error() {
         let dir =
@@ -11171,7 +11270,7 @@ panic = \"abort\"
         let mut zeta = AppCrate::new("zeta".into(), canonical("zeta"));
         zeta.link = Link::Cargo(None);
         assert_eq!(
-            found,
+            found.modules,
             vec![
                 ("probe 0.1.0 (a Cargo dependency of app)".to_owned(), probe),
                 ("zeta 0.1.0 (a Cargo dependency of app)".to_owned(), zeta),
@@ -11179,7 +11278,7 @@ panic = \"abort\"
         );
         // A crate whose graph has no nshm links nothing more.
         let shared = AppCrate::new("probe".into(), canonical("probe"));
-        assert_eq!(super::cargo_nshm(&[shared]).unwrap(), Vec::new());
+        assert!(super::cargo_nshm(&[shared]).unwrap().modules.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
