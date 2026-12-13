@@ -1059,6 +1059,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
+    /// The web: which precompressed sidecars to emit (`--precompress`; `None` defaults to `All`).
+    pub(crate) precompress: Option<crate::web::Precompress>,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -1700,6 +1702,9 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
 pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
+    }
+    if options.precompress.is_some() && options.target != PackageTarget::Web {
+        bail!("--precompress only applies to --target web");
     }
     // `--shared-runtime` only means something for the web; other targets ignore it.
     if options.target != PackageTarget::Web {
@@ -4273,6 +4278,7 @@ mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
+                precompress: None,
                 development: false,
             })
             .unwrap_err();
@@ -4315,6 +4321,7 @@ mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
+            precompress: None,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -4405,6 +4412,7 @@ mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
+            precompress: None,
             development: false,
         };
         for target in [
@@ -5267,8 +5275,7 @@ mod tests {
         // links to `UrlScheme.on("open", ...)` only when app.json has them
         // (#5217).
         let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
-                .unwrap();
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
         let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
         assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
         assert_eq!(info["singleInstance"], serde_json::json!(true));
@@ -6385,6 +6392,36 @@ mod tests {
         assert!(
             error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn package_rejects_precompress_for_non_web_targets() {
+        let err = package(PackageOptions {
+            entry: Path::new("App.tsx"),
+            target: PackageTarget::Macos,
+            out: Path::new(".nsh/out"),
+            config: AppConfig::default(),
+            id: None,
+            sign: None,
+            profiles: &[],
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Apk,
+            arch: None,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            precompress: Some(crate::web::Precompress::None),
+            development: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--precompress only applies to --target web"),
+            "{err}"
         );
     }
 }

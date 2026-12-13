@@ -886,6 +886,9 @@ struct PackageArgs {
     /// Not for an app with Rust components or wasm-bindgen glue.
     #[arg(long)]
     shared_runtime: bool,
+    /// Web only: which precompressed sidecars to write (`all`, `gzip`, or `none`).
+    #[arg(long, value_enum)]
+    precompress: Option<web::Precompress>,
 }
 
 /// `nsh component`'s actions.
@@ -1503,6 +1506,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device,
                 asset_url,
                 shared_runtime,
+                precompress,
             } = *args;
             check::advise(&entry);
             let mut config = package::read_config(&entry)?;
@@ -1533,6 +1537,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device: device.as_deref(),
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
+                precompress,
                 development: false,
             })
         }
@@ -2206,5 +2211,26 @@ mod command_tests {
         assert!(!super::shares_dev_build(&run_web.command));
         let server_only = Cli::try_parse_from(["nsh", "dev", "--server-only"]).unwrap();
         assert!(!super::shares_dev_build(&server_only.command));
+    }
+
+    #[test]
+    fn package_precompress_flag_defaults_to_none_and_accepts_all_gzip_and_none() {
+        use crate::web::Precompress;
+        let default = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
+        assert!(
+            matches!(default.command, Command::Package(ref args) if args.precompress.is_none())
+        );
+        for (flag, expected) in [
+            ("all", Precompress::All),
+            ("gzip", Precompress::Gzip),
+            ("none", Precompress::None),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["nsh", "package", "--target", "web", "--precompress", flag])
+                    .unwrap();
+            assert!(
+                matches!(parsed.command, Command::Package(ref args) if args.precompress == Some(expected))
+            );
+        }
     }
 }
