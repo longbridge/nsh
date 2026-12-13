@@ -1207,6 +1207,7 @@ impl State {
         cuts.sort_unstable();
         cuts.dedup();
         let mut spans: Vec<Span> = Vec::new();
+        let mut inline_labels = labels.iter().filter(|(r, _)| r.is_empty()).peekable();
         for pair in cuts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
             if start >= end {
@@ -1217,6 +1218,21 @@ impl State {
             // after it.
             if let Some((_, span)) = composed.take_if(|(at, _)| *at <= start) {
                 spans.push(span);
+            }
+            // Empty-range (inline) labels at `start` appear before the text
+            // or replacing label starting there.
+            while let Some((r, item)) = inline_labels.next_if(|(r, _)| r.start <= start) {
+                let font = self.label_font(r.start);
+                let key = self.label_key(*item, font.as_ref());
+                spans.push(Span {
+                    text: String::new(),
+                    token: None,
+                    font,
+                    decorations: Vec::new(),
+                    tags: SpanTags::default(),
+                    label: Some(SpanLabel { item: *item, key }),
+                    composition: false,
+                });
             }
             // A replaced range is one span, its label, whatever styles its
             // text.
@@ -1292,6 +1308,19 @@ impl State {
             }
         }
         spans.extend(composed.map(|(_, span)| span));
+        for (r, item) in inline_labels {
+            let font = self.label_font(r.start);
+            let key = self.label_key(*item, font.as_ref());
+            spans.push(Span {
+                text: String::new(),
+                token: None,
+                font,
+                decorations: Vec::new(),
+                tags: SpanTags::default(),
+                label: Some(SpanLabel { item: *item, key }),
+                composition: false,
+            });
+        }
         let folded = info.first
             && self
                 .display
@@ -1547,18 +1576,41 @@ impl State {
         }
         self.labels_dirty = false;
         let mut shown = Vec::new();
-        // The end of the last range kept: one overlapping it is not.
+        // The end of the last non-empty range kept: another non-empty range
+        // overlapping it is skipped; `last_shown_end` tracks an actively
+        // replaced range so empty-range labels strictly inside it are skipped.
         let mut last_end = None;
+        let mut last_shown_end = None;
         for (i, m) in self.labeled.iter().enumerate() {
             let range = &m.range;
-            if range.is_empty()
-                || last_end.is_some_and(|end| range.start < end)
+            if range.is_empty() {
+                // Only decorations declared with an empty range act as inline
+                // labels; a non-empty replacing decoration collapsed to empty
+                // by an edit stays hidden until the app updates decorations.
+                let inline = self
+                    .decoration_items
+                    .get(m.item)
+                    .is_some_and(|d| d.range.start == d.range.end);
+                if !inline || last_shown_end.is_some_and(|end| range.start < end) {
+                    continue;
+                }
+                shown.push(Mark {
+                    range: range.clone(),
+                    item: Label {
+                        item: m.item,
+                        width: self.label_width(m.item, range.start),
+                    },
+                });
+                continue;
+            }
+            if last_end.is_some_and(|end| range.start < end)
                 || self.buffer.line_of(range.start) != self.buffer.line_of(range.end)
             {
                 continue;
             }
             last_end = Some(range.end);
             if touched.binary_search(&i).is_err() {
+                last_shown_end = Some(range.end);
                 shown.push(Mark {
                     range: range.clone(),
                     item: Label {
@@ -1574,6 +1626,7 @@ impl State {
 
     /// The labeled decorations (indexes into `labeled`) a selection
     /// touches, inside or at either end, while the editor has the focus.
+    /// Empty-range labels hide no text and stay shown under a selection.
     fn touched_labels(&self) -> Vec<usize> {
         if !self.focused || self.labeled.is_empty() {
             return Vec::new();
@@ -1583,7 +1636,9 @@ impl State {
             let (start, end) = (s.start(), s.end());
             touched.extend(
                 app_highlight::near(&self.labeled, &self.label_reach, start, end)
-                    .filter(|(_, m)| m.range.start <= end && m.range.end >= start)
+                    .filter(|(_, m)| {
+                        !m.range.is_empty() && m.range.start <= end && m.range.end >= start
+                    })
                     .map(|(i, _)| i),
             );
         }
@@ -3284,21 +3339,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_overlapping_label_does_not_show() {
+    fn overlapping_labels_do_not_show_and_empty_labels_insert_inline() {
         let mut st = state(DUE);
         decorate(
             &mut st,
             vec![
                 labeled(0, 4, 15, "A"),
                 labeled(0, 8, 12, "B"),
+                labeled(0, 10, 10, "InsideA"),
                 labeled(0, 16, 16, "C"),
                 labeled(0, 16, 18, "D"),
                 labeled(0, 17, 24, "E"),
             ],
         );
-        assert_eq!(replaced(&st), vec![4..15, 16..18]);
+        assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
         let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
-        assert_eq!(items, vec![0, 3]);
+        assert_eq!(items, vec![0, 3, 4]);
     }
 
     #[test]
