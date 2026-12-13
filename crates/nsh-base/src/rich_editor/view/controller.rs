@@ -712,7 +712,7 @@ impl Rv {
         });
         let rv = self.clone();
         effect(move || {
-            if !rv.focused.get() {
+            if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
             for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
@@ -751,7 +751,7 @@ impl Rv {
             })
         };
         effect(move || {
-            if !rv.focused.get() {
+            if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
             let empty = empty.get();
