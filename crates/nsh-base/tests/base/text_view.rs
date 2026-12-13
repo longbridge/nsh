@@ -3232,8 +3232,18 @@ fn no_items_leave_a_links_right_click_to_the_platform() {
 }
 
 #[component]
-fn NestedAndBlankLinkMenu() -> impl IntoElement {
+fn DynamicLinkMenu() -> impl IntoElement {
     let heard = signal(Vec::<String>::new());
+    let outer_hits = signal(0u32);
+    let mode = signal(0u8);
+    let menu = move || match mode.get() {
+        0 => vec![
+            TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open link"),
+            TextViewMenuItem::new(TextViewMenuItem::COPY_LINK).with_label("Copy link"),
+        ],
+        1 => Vec::new(),
+        _ => vec![TextViewMenuItem::new(TextViewMenuItem::COPY_LINK)],
+    };
     let markdown = concat!(
         "Visit [**bold** and `code` link](https://example.com/nested?a=1&b=2), ",
         "[blank link](<>), and ",
@@ -3241,30 +3251,39 @@ fn NestedAndBlankLinkMenu() -> impl IntoElement {
     );
     let doc = text_view()
         .markdown(markdown)
-        .context_menu(vec![
-            TextViewMenuItem::new("copySelection")
-                .with_label("Copy selection")
-                .link_only(),
-            TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open link"),
-            TextViewMenuItem::new(TextViewMenuItem::COPY_LINK).with_label("Copy link"),
-        ])
+        .context_menu(menu)
         .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
             let line = format!("{} {}", e.id, e.url.as_deref().unwrap_or("-"));
             heard.update(|h| h.push(line));
         });
     view()
-        .child(doc)
+        .child(
+            view()
+                .on_context_menu(move |_: &ContextMenuEvent| outer_hits.update(|n| *n += 1))
+                .child(doc),
+        )
+        .child(
+            view()
+                .on_press(move |_: &PressEvent| mode.set(1))
+                .child(text("clear menu")),
+        )
+        .child(
+            view()
+                .on_press(move |_: &PressEvent| mode.set(2))
+                .child(text("restore menu")),
+        )
+        .child(text(move || format!("Mode: {} Outer: {}", mode.get(), outer_hits.get())))
         .child(text(move || format!("Heard: {}", heard.get().join(", "))))
 }
 
 #[test]
-fn link_context_menu_handles_nested_formatting_link_only_items_and_ignores_blank_hrefs() {
-    let mut app = desktop::<NestedAndBlankLinkMenu>();
+fn link_context_menu_handles_nested_formatting_blank_hrefs_linked_images_and_toggle() {
+    let mut app = desktop::<DynamicLinkMenu>();
     app.wait_for("bold and code link").unwrap();
 
-    // Right-clicking a link containing nested strong/code spans offers link-only items and copies the URL.
+    // Right-clicking a link with nested strong/code spans opens the link menu and copies the URL.
     app.right_click("bold and code link").unwrap();
-    assert_eq!(labels(&app), ["Copy selection", "Open link", "Copy link"]);
+    assert_eq!(labels(&app), ["Open link", "Copy link"]);
     app.choose_menu_item("Copy link").unwrap();
     app.wait_for("Heard: copyLink https://example.com/nested?a=1&b=2")
         .unwrap();
@@ -3273,29 +3292,40 @@ fn link_context_menu_handles_nested_formatting_link_only_items_and_ignores_blank
         Some("https://example.com/nested?a=1&b=2")
     );
 
-    // Empty hrefs must not open a link context menu.
+    // Empty hrefs must not open a link context menu and must fall through without consuming.
     app.right_click("blank link").unwrap();
     assert!(
         app.menu().is_none(),
         "empty href links must not open a link context menu"
     );
-
-    // Plain text outside links must not be hijacked by link_only items.
-    app.right_click("text:/Visit bold and code link/").unwrap();
-    assert!(
-        app.menu().is_none(),
-        "link_only items must not intercept non-link text"
-    );
+    app.wait_for("Mode: 0 Outer: 1").unwrap();
 
     // Linked image exposes the link context menu too.
     app.right_click("linked logo").unwrap();
-    assert_eq!(labels(&app), ["Copy selection", "Open link", "Copy link"]);
+    assert_eq!(labels(&app), ["Open link", "Copy link"]);
     app.choose_menu_item("Copy link").unwrap();
     app.wait_for(
         "Heard: copyLink https://example.com/nested?a=1&b=2, copyLink https://example.com/home",
     )
     .unwrap();
     assert_eq!(app.screen().clipboard(), Some("https://example.com/home"));
+
+    // Clearing contextMenu at runtime detaches link handlers instead of swallowing right-clicks.
+    app.press("clear menu").unwrap();
+    app.wait_for("Mode: 1 Outer: 1").unwrap();
+    app.right_click("bold and code link").unwrap();
+    assert!(
+        app.menu().is_none(),
+        "clearing contextMenu must leave link right-clicks to the platform"
+    );
+    app.wait_for("Mode: 1 Outer: 2").unwrap();
+
+    // Restoring contextMenu at runtime re-attaches link handlers with the updated items.
+    app.press("restore menu").unwrap();
+    app.wait_for("Mode: 2 Outer: 2").unwrap();
+    app.right_click("bold and code link").unwrap();
+    assert_eq!(labels(&app), ["Copy Link"]);
+    app.wait_for("Mode: 2 Outer: 2").unwrap();
 }
 
 #[component]
@@ -3781,10 +3811,9 @@ fn a_list_marker_sits_in_the_indent_on_the_leading_side_of_a_local_rtl_layout() 
             .child(text_view().markdown("- Point one\n\n1. Step one"))
     }
     for rtl in [false, true] {
-        let mut config =
-            EngineConfig::new(nsh_testing::windowed_root_with::<DirectedList>(move || {
-                DirectionProps { rtl }
-            }));
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<DirectedList>(
+            move || DirectionProps { rtl },
+        ));
         config.environment.os = Os::MacOs;
         // The root lays out left to right: only the list's container is RTL.
         config.environment.rtl = false;

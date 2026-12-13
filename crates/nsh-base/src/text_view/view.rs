@@ -196,11 +196,6 @@ pub struct TextViewMenuItem {
     /// What it shows; a built-in item has its own.
     #[prop(skip_none)]
     pub label: Option<SharedString>,
-    /// Show this item only when opening the menu over a link (never on plain
-    /// text outside links). Built-in `"openLink"` and `"copyLink"` are always
-    /// link-only.
-    #[prop(default)]
-    pub link_only: bool,
 }
 
 impl TextViewMenuItem {
@@ -216,7 +211,6 @@ impl TextViewMenuItem {
         Self {
             id: id.into(),
             label: None,
-            link_only: false,
         }
     }
 
@@ -226,16 +220,9 @@ impl TextViewMenuItem {
         self
     }
 
-    /// Restrict this item to link context menus so it never intercepts right
-    /// clicks on non-link text.
-    pub fn link_only(mut self) -> Self {
-        self.link_only = true;
-        self
-    }
-
-    /// Whether this item appears only when right-clicking a link.
+    /// Whether it is one of the link's built-in items.
     fn of_link(&self) -> bool {
-        self.link_only || self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
     }
 }
 
@@ -603,7 +590,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there.
-    let text_menu = context_menu(props.context_menu, None, cx, TextViewLinks::Report);
+    let text_menu = context_menu(
+        &props.context_menu.get_untracked(),
+        None,
+        cx,
+        TextViewLinks::Report,
+    );
     view()
         .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
@@ -886,8 +878,7 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
-    context_menu: Prop<Vec<TextViewMenuItem>>,
-    has_context_menu: bool,
+    context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
     found: Found,
@@ -927,8 +918,7 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
-            context_menu: props.context_menu,
-            has_context_menu: !props.context_menu.get_untracked().is_empty(),
+            context_menu: props.context_menu.get(),
             scope,
             found,
         }
@@ -955,15 +945,12 @@ impl Cx {
         &self,
         url: Option<SharedString>,
     ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-        if !self.has_context_menu {
-            return None;
-        }
         if let Some(ref href) = url
             && !has_link_url(href)
         {
             return None;
         }
-        context_menu(self.context_menu, url, self.scope, self.links)
+        context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -3124,32 +3111,24 @@ fn has_link_url(url: &str) -> bool {
     !url.trim().is_empty()
 }
 
-/// What a right click shows of `items_prop`: over the link to `url`, every
+/// What a right click shows of `items`: over the link to `url`, every
 /// item; outside links, all but the link's. None when that is nothing, so
-/// the platform's own menu shows. Items are read untracked at click time so
-/// reactive label or selection changes never re-render the document.
+/// the platform's own menu shows.
 fn context_menu(
-    items_prop: Prop<Vec<TextViewMenuItem>>,
+    items: &[TextViewMenuItem],
     url: Option<SharedString>,
     scope: Scope<TextViewEvent>,
     links: TextViewLinks,
 ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-    let has_any = items_prop
-        .get_untracked()
+    let items: Vec<TextViewMenuItem> = items
         .iter()
-        .any(|item| url.is_some() || !item.of_link());
-    if !has_any {
+        .filter(|item| url.is_some() || !item.of_link())
+        .cloned()
+        .collect();
+    if items.is_empty() {
         return None;
     }
     Some(move |e: &ContextMenuEvent| {
-        let items: Vec<TextViewMenuItem> = items_prop
-            .get_untracked()
-            .into_iter()
-            .filter(|item| url.is_some() || !item.of_link())
-            .collect();
-        if items.is_empty() {
-            return;
-        }
         let menu = items
             .iter()
             .map(|item| {
