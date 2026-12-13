@@ -4451,6 +4451,30 @@ style id:themed borderRadius 10
 style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
+# base-token-steps
+# `rounded-<step>` and `text-<step>` read the theme's `radius-<step>` and
+# `text-<step>`; without them, Tailwind's steps.
+tap id:case-base-token-steps
+expect A step's size
+style id:step-md borderRadius 6
+style id:step-bare borderRadius 4
+style id:step-top borderTopLeftRadius 6
+style id:step-lg borderRadius 8
+style id:step-text fontSize 14
+style id:step-text-line fontSize 14
+# A theme that sets them (shadcn's, from `radius`): the steps it names
+# follow, the others stay Tailwind's.
+tap id:set-steps
+style id:step-md borderRadius 8
+style id:step-bare borderRadius 6
+style id:step-top borderTopLeftRadius 8
+style id:step-lg borderRadius 8
+style id:step-text fontSize 13
+style id:step-text-line fontSize 13
+tap id:unset-steps
+style id:step-md borderRadius 6
+style id:step-text fontSize 14
+
 # base-resizable
 tap id:case-base-resizable
 # The sidebar starts at its `size`, the main panel takes the rest; the

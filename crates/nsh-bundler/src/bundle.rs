@@ -228,11 +228,17 @@ pub struct Chunk {
     pub imports: Vec<String>,
 }
 
+/// The text of `dir`'s `nsh.json`: `None` only when it is absent.
+fn config_text(dir: &std::path::Path) -> Result<Option<String>, BundleError> {
+    crate::app_dir::read_optional(&dir.join("nsh.json"))
+        .map_err(|e| BundleError::other(format!("nsh.json: {e}")))
+}
+
 /// The `"capabilities"` of the `nsh.json` in `dir` (the app's), checked.
 pub fn capabilities(
     dir: &std::path::Path,
 ) -> Result<Option<nsh_core::access::Capabilities>, BundleError> {
-    let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = config_text(dir)? else {
         return Ok(None);
     };
     let config: serde_json::Value =
@@ -259,7 +265,7 @@ pub fn capabilities(
 /// The schemes of the `"schemes"` of the `nsh.json` in `dir` (the app's),
 /// checked ([`nsh_core::url_scheme::schemes_from_json`]).
 pub fn url_schemes(dir: &std::path::Path) -> Result<Vec<String>, BundleError> {
-    let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = config_text(dir)? else {
         return Ok(Vec::new());
     };
     let config: serde_json::Value =
@@ -281,7 +287,7 @@ pub fn url_schemes(dir: &std::path::Path) -> Result<Vec<String>, BundleError> {
 /// `file:` when it opens files, as [`url_schemes`]) and its `"links"`,
 /// checked ([`nsh_core::url_scheme::AppLinks::from_json`]).
 pub fn app_links(dir: &std::path::Path) -> Result<nsh_core::url_scheme::AppLinks, BundleError> {
-    let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = config_text(dir)? else {
         return Ok(Default::default());
     };
     let config: serde_json::Value =
@@ -299,7 +305,7 @@ pub fn app_links(dir: &std::path::Path) -> Result<nsh_core::url_scheme::AppLinks
 /// `read_config` warns of it).
 #[doc(hidden)]
 pub fn main_window(dir: &std::path::Path) -> Result<Option<String>, BundleError> {
-    let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = config_text(dir)? else {
         return Ok(None);
     };
     let config: serde_json::Value =
@@ -315,7 +321,7 @@ pub fn main_window(dir: &std::path::Path) -> Result<Option<String>, BundleError>
 /// ([`nsh_core::desktop::ApplicationOptions::from_json`]).
 #[doc(hidden)]
 pub fn application(dir: &std::path::Path) -> Result<Option<String>, BundleError> {
-    let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = config_text(dir)? else {
         return Ok(None);
     };
     let config: serde_json::Value =
@@ -342,7 +348,7 @@ struct ResolveSetup {
 
 impl ResolveSetup {
     fn read(dir: &std::path::Path) -> Result<Self, BundleError> {
-        let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+        let Some(text) = config_text(dir)? else {
             return Ok(Self::default());
         };
         let config: serde_json::Value = serde_json::from_str(&text)
@@ -490,7 +496,7 @@ impl ResolveSetup {
 /// The design tokens of the app in `dir`: its `nsh.json` `"theme"` over
 /// the default's (`nsh_base::Theme`), or the default's when it has none.
 pub fn theme_tokens(dir: &std::path::Path) -> Result<nsh_core::element::Tokens, BundleError> {
-    let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = config_text(dir)? else {
         return Ok(nsh_base::Theme::default().into_tokens());
     };
     let config: serde_json::Value =
@@ -509,7 +515,7 @@ pub fn theme_tokens(dir: &std::path::Path) -> Result<nsh_core::element::Tokens, 
 pub(crate) fn class_theme(dir: &std::path::Path) -> Result<nsh_core::tailwind::Theme, BundleError> {
     let mut theme = nsh_core::tailwind::Theme::default();
     let mut tokens = nsh_base::Theme::default().into_tokens();
-    if let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) {
+    if let Some(text) = config_text(dir)? {
         let config: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| BundleError::other(format!("nsh.json: {e}")))?;
         if let Some(tailwind) = config.get("tailwind") {
@@ -557,8 +563,7 @@ fn tailwind_setup(
     // The theme's tokens are classes (`bg-primary`): the default's unless
     // the app sets its own.
     let mut tokens = nsh_base::Theme::default().into_tokens();
-    let path = dir.join("nsh.json");
-    let Ok(text) = crate::app_dir::read(&path) else {
+    let Some(text) = config_text(dir)? else {
         setup.theme.set_tokens(&tokens);
         setup.i18n = i18n_json(dir, None)?;
         setup.app = app_json(&serde_json::Value::Null, development, info);
@@ -1050,7 +1055,9 @@ fn watch_files(
     if let Ok(path) = dunce::canonicalize(dir.join(crate::nshm::LOCK)) {
         files.push(path);
     }
-    if let Ok(config) = crate::app_dir::read(&dir.join("nsh.json"))
+    // The build has already read and checked `nsh.json`; this lookup only
+    // adds the theme file it names to the watch list.
+    if let Ok(Some(config)) = crate::app_dir::read_optional(&dir.join("nsh.json"))
         && let Ok(config) = serde_json::from_str::<serde_json::Value>(&config)
         && let Some(theme) = config.get("theme").and_then(|v| v.as_str())
         && let Ok(path) = dunce::canonicalize(dir.join(theme))
@@ -1639,6 +1646,62 @@ mod tests {
     }
 
     use super::*;
+
+    fn config_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-config-read-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_error<T>(result: Result<T, BundleError>) -> BundleError {
+        match result {
+            Err(error) => error,
+            Ok(_) => panic!("an unreadable nsh.json read as absent"),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_nsh_json_is_an_error_to_every_reader() {
+        for directory in [false, true] {
+            let dir = config_dir(if directory { "directory" } else { "utf8" });
+            if directory {
+                std::fs::create_dir(dir.join("nsh.json")).unwrap();
+            } else {
+                std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+            }
+            for error in [
+                read_error(capabilities(&dir)),
+                read_error(url_schemes(&dir)),
+                read_error(app_links(&dir)),
+                read_error(main_window(&dir)),
+                read_error(application(&dir)),
+                read_error(theme_tokens(&dir)),
+                read_error(class_theme(&dir)),
+                read_error(tailwind_setup(&dir, false, &AppInfo::default())),
+                read_error(ResolveSetup::read(&dir)),
+            ] {
+                assert!(error.plain.contains("nsh.json"), "{}", error.plain);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        let dir = config_dir("absent");
+        assert!(matches!(capabilities(&dir), Ok(None)));
+        assert_eq!(url_schemes(&dir).unwrap(), Vec::<String>::new());
+        assert!(app_links(&dir).is_ok());
+        assert!(matches!(main_window(&dir), Ok(None)));
+        assert!(matches!(application(&dir), Ok(None)));
+        assert!(theme_tokens(&dir).is_ok());
+        assert!(class_theme(&dir).is_ok());
+        assert!(tailwind_setup(&dir, false, &AppInfo::default()).is_ok());
+        let setup = ResolveSetup::read(&dir).unwrap();
+        assert!(setup.conditions.is_none());
+        assert!(setup.alias.is_empty());
+        assert!(setup.nshm_modules.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// An app whose screens are imported on demand: the first imports what
     /// only the screens share, the second is also imported by the first.

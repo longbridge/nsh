@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use super::{Core, Key, Kind, NO_KEY, list::ListState};
+use super::{Core, Key, Kind, NO_KEY, list::ListState, scroll_axis_range, scroll_end_offset};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
     chunked_slab::Slab,
@@ -731,18 +731,24 @@ impl<M: TextEngine> Core<M> {
                     let viewport = parent.frame.size;
                     let inset = scroll.behavior.content_inset;
                     // The range the platforms scroll over: the zoomed content and its insets.
-                    let range =
-                        |content: Option<Points>, viewport: Points, lead: Points, trail: Points| {
-                            let most = content
-                                .map_or(f32::INFINITY, |c| (c * scroll.zoom + trail - viewport).0);
-                            (-lead.0, most.max(-lead.0))
-                        };
                     let content = (
                         scroll.content.map(|c| c.width),
                         scroll.content.map(|c| c.height),
                     );
-                    let x_range = range(content.0, viewport.width, inset.left, inset.right);
-                    let y_range = range(content.1, viewport.height, inset.top, inset.bottom);
+                    let x_range = scroll_axis_range(
+                        content.0,
+                        viewport.width,
+                        inset.left,
+                        inset.right,
+                        scroll.zoom,
+                    );
+                    let y_range = scroll_axis_range(
+                        content.1,
+                        viewport.height,
+                        inset.top,
+                        inset.bottom,
+                        scroll.zoom,
+                    );
                     let issued = projected
                         .iter()
                         .rfind(|(s, _)| *s == parent.id)
@@ -790,18 +796,10 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::Scroll {
             return None;
         }
-        let scroll = node.scroll.as_deref()?;
+        node.scroll.as_ref()?;
         match *command {
             Command::ScrollTo { x, y, .. } => Some((x.0, y.0)),
-            Command::ScrollToEnd { .. } => {
-                let content = scroll.content?;
-                let viewport = node.frame.size;
-                Some(if scroll.horizontal {
-                    ((content.width - viewport.width).0.max(0.0), 0.0)
-                } else {
-                    (0.0, (content.height - viewport.height).0.max(0.0))
-                })
-            }
+            Command::ScrollToEnd { .. } => scroll_end_offset(node),
             _ => None,
         }
     }

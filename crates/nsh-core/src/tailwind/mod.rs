@@ -1142,10 +1142,12 @@ impl TokenCache {
     /// be substitutions whose old values did not parse.
     fn retain_token_independent(&mut self) {
         self.entries.retain(|_, parsed| {
-            matches!(
-                parsed,
-                Some(Token::Rule(_) | Token::Group(_) | Token::Ignored)
-            )
+            match parsed {
+                // `rounded-md` read a `radius-md` token.
+                Some(Token::Rule(rule)) => !rule.theme,
+                Some(Token::Group(_) | Token::Ignored) => true,
+                _ => false,
+            }
         });
     }
 }
@@ -1402,7 +1404,9 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         decls: Rc::from(decls),
         rank,
         important,
-        theme: false,
+        // `rounded-md` with a `radius-md` token: one rule, since numbers
+        // are the same in both appearances, that follows the tokens.
+        theme: utilities::reads_token(theme, utility),
     }))
 }
 

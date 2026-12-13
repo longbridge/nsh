@@ -28,7 +28,7 @@ use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
     ROOT_ID,
     desktop::{MenuItem, Shortcut},
-    element::SharedString,
+    element::{PropEnum, SharedString},
     geometry::Points,
     keymap::{self, KeyFocus, KeyMatch, Keystroke},
     platform::Os,
@@ -778,6 +778,64 @@ impl Headless {
         }
         self.move_focus(None);
         false
+    }
+
+    /// Like iOS selectAll: and deleteBackward, without a hardware key event.
+    pub(super) fn software_edit(&mut self, id: NodeId, key: &str) -> Result<(), String> {
+        if !self.screen.in_focus_scope(id) {
+            return Ok(());
+        }
+        if key == "mod+a"
+            && self
+                .screen
+                .edit_menu()
+                .is_some_and(|(target, _)| target == id)
+        {
+            self.send(
+                id,
+                EventKind::EditAction,
+                EventPayload::Map(vec![(
+                    "action",
+                    PayloadValue::Str(nsh_core::EditAction::SelectAll.js_name().into()),
+                )]),
+            );
+        } else if !self.soft_edit_binding(key)? {
+            match key {
+                "mod+a" => self.select_all(id),
+                "backspace" => self.backspace(id),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    /// A component with its own document (Editor) registers its editing
+    /// actions while focused. Its soft Select All and Delete act there too,
+    /// without delivering hardware keys to application shortcuts.
+    fn soft_edit_binding(&self, keys: &str) -> Result<bool, String> {
+        let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
+        let window = self
+            .windows
+            .as_ref()
+            .and_then(|w| w.focused())
+            .unwrap_or(ROOT_ID);
+        let binding = self.screen.keymap().and_then(|map| {
+            map.bindings().iter().rev().find(|binding| {
+                binding.for_focus
+                    && binding.in_text
+                    && binding.keystroke == stroke
+                    && binding.window.is_none_or(|w| w == window)
+            })
+        });
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        self.engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(f64::from(binding.id))),
+        );
+        Ok(!binding.pass_through)
     }
 
     /// Backspace in input `id`: its last character goes.

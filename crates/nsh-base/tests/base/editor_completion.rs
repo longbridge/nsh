@@ -105,9 +105,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let requests = signal(0u32);
     let last = signal(String::from("-"));
     let last_id = signal(0u32);
+    let last_inline_id = signal(0u32);
     let accepted = signal(String::from("-"));
     let inline = signal(String::from("-"));
     let inline_delay = signal(props.inline_delay);
+    let read_only = signal(false);
     let selected = signal(String::from("0:0"));
     let suggested = props.items.clone();
     let ed = component_ref::<Editor>();
@@ -147,6 +149,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .completion(true)
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(move || inline_delay.get())
+        .read_only(move || read_only.get())
         .on_change(move |text: &SharedString| value.set(text.to_string()))
         .on_selection_change(move |all: &Vec<EditorSelection>| selected.set(selections_text(all)))
         .on_completion_request(move |e: &EditorCompletionRequest| {
@@ -171,6 +174,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             accepted.set(e.item.label.to_string())
         })
         .on_inline_completion_request(move |e: &EditorInlineCompletionRequest| {
+            last_inline_id.set(e.id);
             inline.set(format!("{} at {}", e.id, e.offset));
             if let Some(text) = ghost.clone() {
                 let id = e.id;
@@ -187,6 +191,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Accepted {}", accepted.get())))
         .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
+        .child(text(move || format!("ReadOnly {}", read_only.get())))
         .child(
             view()
                 .flex_row()
@@ -229,6 +234,61 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .h(px(20.0))
                         .focusable(false)
                         .on_press(move || inline_delay.set(50.0)),
+                )
+                .child(
+                    view()
+                        .test_id("read-only-on")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || read_only.set(true)),
+                )
+                .child(
+                    view()
+                        .test_id("read-only-off")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || read_only.set(false)),
+                )
+                .child(button(
+                    "answer-inline",
+                    Box::new(move |a| {
+                        a.present_inline_completion(last_inline_id.get_untracked(), "ln!()".into())
+                    }),
+                ))
+                .child(
+                    view()
+                        .test_id("ro-answer")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || {
+                            batch(|| {
+                                read_only.set(true);
+                                api(&move |a| {
+                                    a.present_completions(last_id.get_untracked(), items(), None)
+                                });
+                            });
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("ro-answer-inline")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || {
+                            batch(|| {
+                                read_only.set(true);
+                                api(&move |a| {
+                                    a.present_inline_completion(
+                                        last_inline_id.get_untracked(),
+                                        "ln!()".into(),
+                                    )
+                                });
+                            });
+                        }),
                 ),
         )
 }
@@ -909,4 +969,171 @@ fn switching_inline_completion_delay_to_infinity_cancels_pending_wait_and_recove
     assert_eq!(panics.load(Ordering::SeqCst) - before, 0);
     assert!(app.shows("Inline 1 at 3"));
     assert!(app.shows("ln!()"));
+}
+
+#[test]
+fn making_editor_read_only_closes_completion_menu_and_ends_snippet() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    see(&mut app, "Selected 0:3");
+    // Flipping read_only closes the open menu immediately.
+    app.press("id:read-only-on").unwrap();
+    see(&mut app, "ReadOnly true");
+    gone(&mut app, "fn");
+    // Pressing Enter/Tab does not emit CompletionAccept, alter the text or
+    // selection, or activate a snippet.
+    app.press_key("enter").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .")));
+    assert!(app.shows("Selected 0:3"));
+    assert!(app.shows("Accepted -"));
+    assert!(!app.shows("fn"));
+
+    // Re-enabling editing restores completion and snippet expansion; flipping
+    // read_only mid-snippet ends the placeholder walk so Tab does not jump.
+    app.press("id:read-only-off").unwrap();
+    see(&mut app, "ReadOnly false");
+    app.press("id:show").unwrap();
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Accepted fn");
+    see(&mut app, "Selected 0:6-0:10");
+    app.press("id:read-only-on").unwrap();
+    see(&mut app, "ReadOnly true");
+    app.press_key("tab").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .fn name(arg) {}")));
+    assert!(app.shows("Selected 0:6-0:10"));
+}
+
+#[test]
+fn in_flight_completion_answer_is_ignored_when_read_only() {
+    let mut app = start(HarnessProps {
+        answer: false,
+        ..props("")
+    });
+    typed(&mut app, "pr");
+    see(&mut app, "Requests 1");
+    // An in-flight answer arriving after read_only flips true is ignored.
+    app.press("id:read-only-on").unwrap();
+    see(&mut app, "ReadOnly true");
+    app.press("id:answer").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.shows("process"));
+    assert!(!app.shows("print"));
+    app.press_key("enter").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("pr")));
+    assert!(app.shows("Accepted -"));
+
+    // Even when present_completions runs in the same batch as read_only
+    // flipping true (before the prop effect runs), the menu stays closed.
+    app.press("id:read-only-off").unwrap();
+    see(&mut app, "ReadOnly false");
+    app.press("id:show").unwrap();
+    see(&mut app, "Requests 2");
+    app.press("id:ro-answer").unwrap();
+    see(&mut app, "ReadOnly true");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.shows("process"));
+    assert!(!app.shows("print"));
+
+    // Switching read_only back to false restores completion normally.
+    app.press("id:read-only-off").unwrap();
+    see(&mut app, "ReadOnly false");
+    app.press("id:show").unwrap();
+    see(&mut app, "Requests 3");
+    app.press("id:answer").unwrap();
+    see(&mut app, "process");
+    see(&mut app, "print");
+}
+
+#[test]
+fn read_only_blocks_pending_and_active_inline_completions_and_recovers() {
+    // Pending inline_completion_delay timer is cancelled when read_only flips
+    // true, recovers when flipped back, and active ghost text is dismissed
+    // immediately without accepting on Tab.
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: Some("ln!()".into()),
+        inline_delay: 50.0,
+        ..props("")
+    });
+    typed(&mut app, "p");
+    app.press("id:read-only-on").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("ReadOnly true"));
+    assert!(app.shows("Inline -"));
+    assert!(!app.shows("ln!()"));
+
+    app.press("id:read-only-off").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows("ReadOnly false"));
+    typed(&mut app, "r");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 1 at 2"));
+    assert!(app.shows("ln!()"));
+
+    app.press("id:read-only-on").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows("ReadOnly true"));
+    assert!(!app.shows("ln!()"));
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("pr")));
+    assert!(app.shows("Selected 0:2"));
+
+    // In-flight present_inline_completion arriving after (or in the same batch
+    // as) read_only flipping true is ignored; switching back to writable works
+    // normally again.
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: None,
+        inline_delay: 50.0,
+        ..props("")
+    });
+    typed(&mut app, "p");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 1 at 1"));
+
+    app.press("id:read-only-on").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    app.press("id:answer-inline").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(!app.shows("ln!()"));
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("p")));
+
+    app.press("id:read-only-off").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    typed(&mut app, "r");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 2 at 2"));
+
+    app.press("id:ro-answer-inline").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows("ReadOnly true"));
+    assert!(!app.shows("ln!()"));
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("pr")));
+
+    app.press("id:read-only-off").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    typed(&mut app, "i");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 3 at 3"));
+    app.press("id:answer-inline").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows("ln!()"));
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("priln!()")));
 }
