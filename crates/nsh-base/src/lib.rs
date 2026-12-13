@@ -62,6 +62,8 @@ mod resizable;
 pub mod rich_editor;
 mod roving;
 mod scrollbar;
+#[cfg(feature = "editor")]
+mod search;
 mod select;
 mod sheet;
 #[cfg(any(feature = "editor", feature = "rich-editor"))]

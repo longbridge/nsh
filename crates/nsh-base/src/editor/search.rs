@@ -10,7 +10,7 @@
 //! at its limit of matches without reading the rest of the text.
 //!
 //! An active search runs again after every edit. When no match can hold a
-//! line break (told once per query from the regex's syntax tree,
+//! line break (checked in the literal text or, for a regex, by
 //! [`holds_line_break`]), each match lies on one line and depends on that
 //! line alone, so after an edit only the lines it changed are searched
 //! again: the matches before them stay, those after them move by the edit's
@@ -21,19 +21,16 @@ use std::ops::Range;
 use nsh_core::prelude::SharedString;
 use regex_cursor::{
     Input, RopeyCursor,
-    engines::meta::{Cache, Regex},
     regex_automata::{
         Anchored,
         util::{captures::Captures, interpolate},
     },
 };
-use regex_syntax::{
-    ParserBuilder,
-    hir::{Class, Hir, HirKind, Visitor, visit},
-};
+use regex_syntax::hir::{Class, Hir, HirKind, Visitor, visit};
 use ropey::Rope;
 
 use super::{buffer::Buffer, data::EditorSearch};
+use crate::search::{Matcher, next_char};
 
 /// A search kept from one find to the next: the regular expression of its
 /// query, compiled once per query (an active search runs again after every
@@ -53,12 +50,10 @@ type Query = (SharedString, bool, bool);
 
 /// A query's regex, with what its searches reuse.
 struct Pattern {
-    regex: Regex,
-    /// The regex's scratch space.
-    cache: Cache,
+    matcher: Matcher,
     /// The groups of the match a replacement expands.
     captures: Captures,
-    /// Whether no match can hold a line break ([`holds_line_break`]).
+    /// Whether no match can hold a line break.
     line_local: bool,
 }
 
@@ -224,33 +219,20 @@ fn compile(search: &EditorSearch) -> Result<Option<Pattern>, String> {
     if query.is_empty() {
         return Ok(None);
     }
-    let pattern = if search.regex {
-        query.to_owned()
+    let (matcher, line_local) = if search.regex {
+        let (matcher, hir) = Matcher::regex(query, search.case_sensitive)?;
+        (matcher, !holds_line_break(&hir))
     } else {
         // The text's lines end with '\n' only: a pasted "\r\n" still finds
         // the line breaks it was copied from.
-        regex::escape(&query.replace("\r\n", "\n").replace('\r', "\n"))
+        let query = query.replace("\r\n", "\n").replace('\r', "\n");
+        let matcher = Matcher::literal(&query, search.case_sensitive)?;
+        (matcher, !query.contains('\n'))
     };
-    // Parsed as `regex` parses it (its syntax errors read the same), once
-    // for the regex and for telling whether a match can hold a line break.
-    let hir = ParserBuilder::new()
-        .case_insensitive(!search.case_sensitive)
-        .multi_line(true)
-        .build()
-        .parse(&pattern)
-        .map_err(|error| error.to_string())?;
-    let regex = Regex::builder()
-        .build_many_from_hir(&[&hir])
-        .map_err(|error| match error.size_limit() {
-            // `regex`'s message for it, as before.
-            Some(limit) => regex::Error::CompiledTooBig(limit).to_string(),
-            None => error.to_string(),
-        })?;
     Ok(Some(Pattern {
-        cache: regex.create_cache(),
-        captures: regex.create_captures(),
-        line_local: !holds_line_break(&hir),
-        regex,
+        captures: matcher.regex.create_captures(),
+        matcher,
+        line_local,
     }))
 }
 
@@ -317,12 +299,10 @@ impl Found {
             && self.edited(pattern, buffer, key.whole_word, key.limit);
         if !edited {
             self.ranges.clear();
-            self.complete = scan(
-                pattern,
+            self.complete = pattern.matcher.scan(
                 buffer.rope(),
+                0..buffer.len(),
                 key.whole_word,
-                0,
-                buffer.len(),
                 key.limit,
                 &mut self.ranges,
             );
@@ -358,15 +338,9 @@ impl Found {
         let first = self.ranges.partition_point(|m| m.start < start);
         let after = self.ranges.partition_point(|m| m.start <= old_end);
         let mut lines = Vec::new();
-        let reached = scan(
-            pattern,
-            rope,
-            whole_word,
-            start,
-            end,
-            limit - first,
-            &mut lines,
-        );
+        let reached = pattern
+            .matcher
+            .scan(rope, start..end, whole_word, limit - first, &mut lines);
         for m in &mut self.ranges[after..] {
             *m = m.start - old_end + end..m.end - old_end + end;
         }
@@ -384,69 +358,13 @@ impl Found {
                     m.end
                 }
             });
-            self.complete = scan(pattern, rope, whole_word, at, len, limit, &mut self.ranges);
+            self.complete =
+                pattern
+                    .matcher
+                    .scan(rope, at..len, whole_word, limit, &mut self.ranges);
         }
         true
     }
-}
-
-/// Appends to `found` the matches of `pattern` in `rope` that start in
-/// `at..=end`, until `found` holds `limit`; the last match in `found` is the one
-/// before them. Whether it got to `end` rather than to the limit.
-fn scan(
-    pattern: &mut Pattern,
-    rope: &Rope,
-    whole_word: bool,
-    mut at: usize,
-    end: usize,
-    limit: usize,
-    found: &mut Vec<Range<usize>>,
-) -> bool {
-    let Pattern { regex, cache, .. } = pattern;
-    // Where the last match ended: an empty match right there is the empty
-    // rest of that match, not one of its own (as `find_iter` skips it).
-    let mut last_end = found.last().map(|m| m.end);
-    let mut input = input_at(rope, at, end);
-    while at <= end {
-        if found.len() >= limit {
-            return false;
-        }
-        // A literal's search goes on from where the last search left the
-        // cursor, which can be a chunk past `at`: one that read a literal
-        // across a seam, or a rejected match retried one char in. The cursor
-        // starts at `at` again then; forward, the search moves it.
-        if at < input.chunk_offset() {
-            input = input_at(rope, at, end);
-        }
-        input.set_start(at);
-        let Some(m) = regex.search_with(cache, &mut input) else {
-            break;
-        };
-        let range = m.range();
-        let accepted = !(range.is_empty() && last_end == Some(range.start))
-            && (!whole_word || is_whole_word(rope, &range));
-        if accepted {
-            last_end = Some(range.end);
-            found.push(range.clone());
-            at = if range.is_empty() {
-                next_char(rope, range.end)
-            } else {
-                range.end
-            };
-        } else {
-            // A rejected match may hide one starting inside it (`ab` in
-            // "xab ab" for the word "ab"): try again one char further.
-            at = next_char(rope, range.start);
-        }
-    }
-    true
-}
-
-/// A search of `rope` from `at` to `end`, reading the chunks from the one `at`
-/// is in (and before and past them, for `^`, `$`, `\b` and the like).
-fn input_at(rope: &Rope, at: usize, end: usize) -> Input<RopeyCursor<'_>> {
-    let at = at.min(end);
-    Input::new(RopeyCursor::at(rope.slice(..), at)).range(at..end)
 }
 
 /// `with` expanded with the captures of the match of `pattern` at `start` in
@@ -454,14 +372,13 @@ fn input_at(rope: &Rope, at: usize, end: usize) -> Input<RopeyCursor<'_>> {
 /// longer matches there.
 fn expand(pattern: &mut Pattern, rope: &Rope, start: usize, with: &str) -> String {
     let Pattern {
-        regex,
-        cache,
-        captures,
-        ..
+        matcher, captures, ..
     } = pattern;
     let mut input = Input::new(RopeyCursor::at(rope.slice(..), start)).range(start..);
     input.set_anchored(Anchored::Yes);
-    regex.search_captures_with(cache, &mut input, captures);
+    matcher
+        .regex
+        .search_captures_with(&mut matcher.cache, &mut input, captures);
     if !captures.is_match() {
         return with.to_owned();
     }
@@ -479,54 +396,17 @@ fn expand(pattern: &mut Pattern, rope: &Rope, start: usize, with: &str) -> Strin
     out
 }
 
-/// Whether `range` starts and ends at a word boundary: a non-word char (or
-/// the text's edge) on at least one side of each end, so a query starting or
-/// ending with punctuation (`.len`, `foo(`) still finds whole-word matches.
-fn is_whole_word(rope: &Rope, range: &Range<usize>) -> bool {
-    let (first, last) = if range.is_empty() {
-        (None, None)
-    } else {
-        (char_at(rope, range.start), char_before(rope, range.end))
-    };
-    let left = !char_before(rope, range.start).is_some_and(is_word) || !first.is_some_and(is_word);
-    let right = !char_at(rope, range.end).is_some_and(is_word) || !last.is_some_and(is_word);
-    left && right
-}
-
-/// A word character, for every language: letters, digits and `_`.
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// The offset after the char at `offset` (past the text's end at its end).
-fn next_char(rope: &Rope, offset: usize) -> usize {
-    char_at(rope, offset).map_or(offset + 1, |c| offset + c.len_utf8())
-}
-
-/// The char starting at `offset`, a char boundary (None at the end).
-fn char_at(rope: &Rope, offset: usize) -> Option<char> {
-    if offset >= rope.len_bytes() {
-        return None;
-    }
-    let (chunk, start, _, _) = rope.chunk_at_byte(offset);
-    chunk[offset - start..].chars().next()
-}
-
-/// The char ending at `offset`, a char boundary (None at the start).
-fn char_before(rope: &Rope, offset: usize) -> Option<char> {
-    let before = offset.checked_sub(1)?;
-    // Chunks hold whole chars: the one with the byte before `offset` holds
-    // the char that ends there.
-    let (chunk, start, _, _) = rope.chunk_at_byte(before);
-    chunk[..offset - start].chars().next_back()
-}
-
 #[cfg(test)]
 mod tests {
+    use regex_syntax::ParserBuilder;
+
     use super::*;
-    use crate::editor::{
-        buffer::EditKind,
-        types::{Selection, Selections},
+    use crate::{
+        editor::{
+            buffer::EditKind,
+            types::{Selection, Selections},
+        },
+        search::is_word,
     };
 
     fn search(query: &str) -> EditorSearch {
@@ -895,6 +775,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bounded_literal_scans_are_independent_across_ropes() {
+        let old = Buffer::new("é.é\n_é.É.é éXé\né.é");
+        let new = Buffer::new("é.é\né.é É.é é.é");
+        let chunked = Rope::from_str(&"É.".repeat(1024));
+        let start = chunked.chunks().next().unwrap().rfind('É').unwrap();
+        let across = start..start + "É.É".len();
+
+        let mut matcher = crate::search::Matcher::literal("é.é", false).unwrap();
+        let mut ranges = Vec::new();
+        let single = |range| vec![range];
+        for (rope, range, whole_word, limit, expected) in [
+            (old.rope(), 6..21, true, 3, single(10..15)),
+            (new.rope(), 6..21, true, 3, vec![6..11, 12..17]),
+            (old.rope(), 6..21, false, 3, single(7..12)),
+            (new.rope(), 6..new.len(), true, 1, single(6..11)),
+            (new.rope(), 6..new.len(), true, 0, vec![]),
+            (&chunked, across.clone(), true, 1, single(across)),
+        ] {
+            ranges.clear();
+            matcher.scan(rope, range, whole_word, limit, &mut ranges);
+            assert_eq!(ranges, expected);
+        }
+
+        let crlf = Rope::from_str("É.é\r\né.é");
+        let mut sensitive = crate::search::Matcher::literal("é.é", true).unwrap();
+        ranges.clear();
+        sensitive.scan(&crlf, 0..crlf.len_bytes(), true, 2, &mut ranges);
+        assert_eq!(ranges, single(7..12));
     }
 
     /// After each change list (edits at one or two places, undo, redo, an
