@@ -255,6 +255,10 @@
   for any source) or `onError`, then `onLoadEnd`. `Image.getSize` / `Image.prefetch` pick the same way, so a prefetch
   warms the bytes the views load; `getSize` returns the imported dimensions after a successful load, including when a variant has mismatched
   dimensions. Without imported dimensions it divides the variant's pixels by its scale.
+  Every layer reads an `@<n>x` suffix by the same rule: ASCII digits with at most one decimal point (digits on both
+  sides of it), a positive finite `f32` whose division of the largest bitmap dimension stays finite. Anything else
+  (a sign, exponent, hexadecimal number, whitespace, `inf` or `NaN`, zero, or a tiny number that can overflow the
+  division) is no density: the file is its pixels at 1x and does not suppress density variants of its own stem.
   The bundler finds the variants: its image `load` hook (`plugin.rs`) stats the fixed names `<stem>@<s>x.<ext>` for the
   scales of `IMAGE_SCALES` above 1 (no directory listing), only for bitmap imports without a density suffix
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones

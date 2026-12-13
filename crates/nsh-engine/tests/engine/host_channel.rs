@@ -14,8 +14,10 @@ use std::{
 };
 
 use crossbeam_channel::Receiver;
-use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px};
-use nsh_engine::{Bundle, Engine, EngineConfig, HostChannel, JsonValue, perf::PerfMonitor};
+use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px, time::Clock};
+use nsh_engine::{
+    Bundle, Engine, EngineConfig, EngineControl, HostChannel, JsonValue, perf::PerfMonitor,
+};
 use serde_json::json;
 
 use crate::ChannelSink;
@@ -49,16 +51,36 @@ fn bundle(app: &str) -> Bundle {
 }
 
 fn start(bundle: Bundle, host: &HostChannel) -> (Engine, Receiver<MountBatch>) {
+    start_with_clock(bundle, host, Clock::system())
+}
+
+fn start_with_clock(
+    bundle: Bundle,
+    host: &HostChannel,
+    clock: Clock,
+) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         viewport: Size::new(px(400.0), px(600.0)),
         host: host.clone(),
+        clock,
         ..EngineConfig::new(bundle)
     };
     (
         Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
         rx,
     )
+}
+
+/// Moves `engine`'s manual clock by `ms` and waits until it got there.
+fn advance(engine: &Engine, ms: u64) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    engine
+        .control()
+        .advance_clock(Duration::from_millis(ms), move || {
+            let _ = tx.send(());
+        });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
 }
 
 /// Waits for a shown text containing every one of `parts` and returns it;
@@ -315,6 +337,79 @@ const OPENED: &str = r#"import { host, mount, Text } from "nsh";
 host.on("open", (id: number) => host.post("opened", id));
 mount(() => <Text>opened</Text>);
 "#;
+
+/// A channel whose quitting app runs `step` and sends two `open` events as
+/// its quit listener starts; its `late` post sends the quitting turn's
+/// event. The returned slot holds the engine's control once it starts.
+fn host_queueing_during_quit(
+    step: impl Fn(&EngineControl) + Send + Sync + 'static,
+) -> (HostChannel, Arc<std::sync::OnceLock<EngineControl>>) {
+    let host = HostChannel::new();
+    let control = Arc::new(std::sync::OnceLock::<EngineControl>::new());
+    let quitting = control.clone();
+    let opens = host.clone();
+    host.handle("quit", move |call| {
+        if call.data().as_str() == Some("started") {
+            step(quitting.get().unwrap());
+            opens.send("open", json!(1)).unwrap();
+            opens.send("open", json!(2)).unwrap();
+        }
+    });
+    let late = host.clone();
+    host.handle("late", move |_| {
+        late.send("open", json!(3)).unwrap();
+    });
+    (host, control)
+}
+
+/// The `open` events the next app hears, in order.
+fn opens_heard_by_the_next_app(host: &HostChannel, count: usize) -> Vec<JsonValue> {
+    let (opened_tx, opened) = crossbeam_channel::unbounded();
+    host.handle("opened", move |call| {
+        let _ = opened_tx.send(call.data().clone());
+    });
+    let (engine, _rx) = start(bundle(OPENED), host);
+    let mut heard = Vec::new();
+    while heard.len() < count {
+        let Ok(data) = opened.recv_timeout(Duration::from_secs(5)) else {
+            break;
+        };
+        heard.push(data);
+    }
+    drop(engine);
+    heard
+}
+
+#[test]
+fn events_sent_after_a_flush_while_the_app_quits_reach_the_next_app_in_order() {
+    let (host, control) = host_queueing_during_quit(|control| control.flush(|_| {}));
+    let (engine, rx) = start(bundle(LATE_QUITTER), &host);
+    assert!(control.set(engine.control()).is_ok());
+    wait_for(&rx, &["ready"]);
+    drop(engine);
+
+    assert_eq!(
+        opens_heard_by_the_next_app(&host, 3),
+        [json!(1), json!(2), json!(3)]
+    );
+}
+
+#[test]
+fn events_sent_after_a_clock_advance_while_the_app_quits_reach_the_next_app_in_order() {
+    let (host, control) = host_queueing_during_quit(|control| {
+        control.advance_clock(Duration::from_millis(50), || {})
+    });
+    let (engine, rx) = start_with_clock(bundle(LATE_QUITTER), &host, Clock::manual(UNIX_EPOCH));
+    assert!(control.set(engine.control()).is_ok());
+    advance(&engine, 40);
+    wait_for(&rx, &["ready"]);
+    drop(engine);
+
+    assert_eq!(
+        opens_heard_by_the_next_app(&host, 3),
+        [json!(1), json!(2), json!(3)]
+    );
+}
 
 #[test]
 fn events_sent_while_the_app_quits_reach_the_next_app_in_order() {

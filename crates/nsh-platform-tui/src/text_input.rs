@@ -581,7 +581,7 @@ impl Field {
             config
                 .placeholder
                 .lines()
-                .map(|line| Line::styled(line, style))
+                .map(|line| Line::styled(crate::control::cell_string(line), style))
                 .collect()
         } else {
             self.rows

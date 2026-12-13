@@ -276,7 +276,9 @@ Packaged apps make requests over HTTPS. For servers without TLS, such as one on 
 }
 ```
 
-Development builds (`nsh run --target android`) always allow plain HTTP: they load the app from the dev server over it.
+`nsh run --target android` follows this setting too. By default, the development host allows plain HTTP only to
+`127.0.0.1` for the dev server. Set `android.usesCleartextTraffic` to `true` to allow plain HTTP to other hosts in
+development as well.
 
 ### Backups
 
@@ -337,6 +339,9 @@ Gradle plugin makes them. A dex file goes in as it is, without `d8`, so a class 
 when packaging. A file listed twice, or by two
 crates, goes in once; a class that two different files define stops the build, naming both files. An app that lists
 no libraries is packaged as before, without `d8`.
+
+If a library uses Java records and `d8` needs to adapt them for your minimum Android version, use SDK Build Tools
+whose `d8 --help` lists both `--globals-output` and `--globals`. NSH includes the shared class the records need.
 
 The libraries are local files: NSH does not download them or resolve Maven dependencies, so list the libraries an SDK
 depends on as well. The third-party tool [nsh-maven](https://github.com/SuperNSH/maven) resolves a library from Maven

@@ -372,6 +372,44 @@ fn describe_hooks_skip_only_todo_and_timeouts_behave_as_jest_s() {
     );
 }
 
+fn durations(filter: &str, file: &str, tests: usize) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/durations");
+    let run = TestRun {
+        page_host: (file == "Host.test.tsx").then(|| dir.join("host.js")),
+        ..test_run(Some(filter))
+    };
+    let results = run_file(&run, &dir.join(file), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{file}: {failed:#?}");
+    assert_eq!(results.len(), tests, "{file}");
+}
+
+#[test]
+fn test_timeout_durations_that_are_no_length_of_time_reject() {
+    durations("test and hook timeouts", "Timeouts.test.ts", 1);
+}
+
+#[test]
+fn clock_durations_that_are_no_length_of_time_reject() {
+    durations("clock moves", "Clock.test.tsx", 1);
+    durations("clock start time", "Clock.test.tsx", 1);
+}
+
+#[test]
+fn network_delay_durations_that_are_no_length_of_time_reject() {
+    durations("network delays", "Network.test.tsx", 1);
+}
+
+#[test]
+fn long_press_delay_durations_that_are_no_length_of_time_reject() {
+    durations("long-press delay", "LongPress.test.tsx", 1);
+}
+
+#[test]
+fn page_host_timer_durations_too_far_out_do_not_stop_the_host() {
+    durations("page-host timers", "Host.test.tsx", 1);
+}
+
 #[test]
 fn a_manual_clock_moves_as_the_test_says() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/clock");
@@ -919,7 +957,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/input-target");
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 9);
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }

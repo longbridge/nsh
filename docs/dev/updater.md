@@ -44,7 +44,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256`, `size`, `minRuntime`
    (`PackageAsset`). `platforms` may be empty: a release can be a package alone.
 3. `checkForPackage` offers it when its build is newer than the running one (the running package's, else
-   `Config::build`) and `minRuntime` is at most this runtime (`Config::check_package`).
+   `Config::build`) and `minRuntime` is at most this runtime (`Config::check_package`). A `minRuntime` the
+   runtime cannot read as a version is not met, so the package is not offered.
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
    the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime; nothing

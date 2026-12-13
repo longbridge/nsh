@@ -1674,16 +1674,82 @@ test("a browser-cancelled pan reports cancellation rather than a release", () =>
     const { player } = fakePlayer();
     const sent = [];
     player.pointers = new Map([[7, {
-      mode: "pan", pan: { _id: 12 }, touchPath: [], states: [],
+      mode: "pan", pan: { _id: 12 }, touchPath: [], states: [], layer: null,
       startX: 10, startY: 20, x: 10, y: 120,
     }]]);
     player.track = () => {};
     player.velocity = () => [0, 400];
+    player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+    player.cssZoom = () => 1;
     player.call = (f) => f({ nsh_pan: (...args) => sent.push(args) });
-    player.pointerUp({ pointerId: 7 }, cancelled);
+    player.pointerUp({ pointerId: 7, clientX: 10, clientY: 120 }, cancelled);
     assert.deepEqual(sent, [[12, phase, 0, 100, 0, 400, 10, 20]]);
     assert.equal(player.pointers.size, 0);
   }
+});
+
+test("a touch end reports where it lifted, a cancel where it last was", (t) => {
+  const savedGetSelection = Object.getOwnPropertyDescriptor(globalThis, "getSelection");
+  t.after(() => {
+    if (savedGetSelection) Object.defineProperty(globalThis, "getSelection", savedGetSelection);
+    else delete globalThis.getSelection;
+  });
+  globalThis.getSelection = () => null;
+  const { player } = fakePlayer();
+  const touches = [];
+  player.wasm.nsh_touch = (ptr, len) => {
+    const json = new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
+    touches.push(JSON.parse(json));
+  };
+  player.pointers = new Map();
+  player.root = {
+    clientWidth: 390,
+    clientHeight: 844,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    contains: () => true,
+  };
+  player.cssZoom = () => 1;
+  const target = {
+    _id: 5,
+    _kind: "view",
+    _events: new Set(["onTouch"]),
+    _tracked: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    closest: () => null,
+  };
+  player.views = new Map([[5, target]]);
+  player.viewOf = () => target;
+  player.ancestors = () => [target];
+  player.dropFieldPress = () => {};
+  player.areaOf = () => null;
+  player.areaSelects = () => false;
+  player.editable = () => false;
+  player.linkPress = () => null;
+  player.pickPress = () => ({ press: null, longPress: null });
+  player.zooms = () => false;
+  player.setState = () => {};
+  const event = (x, y, buttons) => ({
+    pointerId: 7,
+    pointerType: "touch",
+    button: 0,
+    buttons,
+    clientX: x,
+    clientY: y,
+    target,
+    pressure: 0.5,
+    tiltX: 0,
+    tiltY: 0,
+    preventDefault() {},
+  });
+  const drag = (cancelled) => {
+    touches.length = 0;
+    player.pointerDown(event(10, 20, 1));
+    player.pointerMove(event(30, 40, 1));
+    player.pointerUp(event(60, 80, 0), cancelled);
+    return touches.map((t) => [t.phase, t.points[0].pageX, t.points[0].pageY]);
+  };
+  assert.deepEqual(drag(false), [[0, 10, 20], [1, 30, 40], [2, 60, 80]]);
+  assert.deepEqual(drag(true), [[0, 10, 20], [1, 30, 40], [3, 30, 40]]);
 });
 
 test("a pan activation with a way or an edge decides as PanActivation does", () => {
@@ -2599,6 +2665,94 @@ test("an autoFocus input is focused as the batch that shows it is applied, not a
   player.apply([]);
   assert.deepEqual(focused, [1, 2]);
   assert.equal(player.autoFocusing.size, 0);
+});
+
+test("an autoFocus input that cannot take the keyboard focus is not focused as it appears", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    views: new Map(),
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const focused = [];
+  const input = (id) => {
+    const field = {
+      tagName: "INPUT",
+      classList: { toggle() {} },
+      getAttribute: () => null,
+      setAttribute() {},
+      removeAttribute() {},
+      focus: () => focused.push(id),
+    };
+    const el = {
+      _id: id,
+      _field: field,
+      _props: {},
+      parentElement: null,
+      isConnected: false,
+      getAttribute: () => null,
+    };
+    player.views.set(id, el);
+    return el;
+  };
+  // The input asks before it is in the page, then appears disabled itself
+  // or in a disabled view, or no keyboard stop: appearing does not focus it
+  // (a one-shot autoFocus is forgotten, not deferred).
+  for (const [id, props, parent] of [
+    [1, { disabled: true }, null],
+    [2, {}, { _props: { disabled: true } }],
+    [3, { focusable: false }, null],
+  ]) {
+    const el = input(id);
+    player.apply([["in", id, { multiline: false, autoFocus: true }, null]]);
+    el._props = props;
+    el.parentElement = parent;
+    el.isConnected = true;
+    player.apply([]);
+  }
+  assert.deepEqual(focused, []);
+  assert.equal(player.autoFocusing.size, 0);
+  // Enabled and focusable, it focuses as before.
+  const enabled = input(4);
+  enabled.isConnected = true;
+  player.apply([["in", 4, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, [4]);
+  // Inert content cannot take the browser's focus; its no-op call is not
+  // remembered as the press's focus.
+  const inert = input(5);
+  inert.isConnected = true;
+  inert.closest = (selector) => (selector === "[inert]" ? inert : null);
+  player.apply([["in", 5, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, [4]);
+  assert.equal(player.pressFocus, enabled._field);
+});
+
+test("autoFocus is read only from an input's first configuration", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    views: new Map(),
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const focused = [];
+  const field = {
+    tagName: "INPUT",
+    classList: { toggle() {} },
+    getAttribute: () => null,
+    setAttribute() {},
+    removeAttribute() {},
+    focus: () => focused.push(1),
+  };
+  const el = { _id: 1, _field: field, isConnected: true, getAttribute: () => null };
+  player.views.set(1, el);
+  // Masked as the input mounted (disabled then), the prop's later true
+  // value is no new autoFocus: only the first configuration is one.
+  player.apply([["in", 1, { multiline: false, autoFocus: false }, null]]);
+  player.apply([["in", 1, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, []);
+  assert.equal(player.autoFocusing?.size ?? 0, 0);
 });
 
 test("Return presses a focused pressable, not a focused stop that takes no presses", () => {
@@ -7004,6 +7158,34 @@ test("imageDensity ignores query and fragment on remote URLs only", () => {
   // Local paths and asset URIs may contain `?` or `#` in file names.
   assert.equal(imageDensity("/a/b#1@2x.png"), 2);
   assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
+});
+
+test("imageDensity accepts only strict positive finite decimal suffixes", () => {
+  for (const [suffix, want] of [["0.5", 0.5], ["1.5", 1.5], ["2", 2], ["2.5", 2.5], ["3", 3]]) {
+    assert.equal(imageDensity(`asset:/logo@${suffix}x.png`), want);
+  }
+  for (const suffix of [
+    "",
+    ".",
+    ".5",
+    "2.",
+    "0",
+    "-2",
+    "+2",
+    "nan",
+    "inf",
+    "infinity",
+    "1e40",
+    "1e-45",
+    "1e-308",
+    "0x10",
+    " 2 ",
+    "1..2",
+    "999999999999999999999999999999999999999999",
+    "0.000000000000000000000000000001",
+  ]) {
+    assert.equal(imageDensity(`asset:/logo@${suffix}x.png`), 1, `@${suffix}x`);
+  }
 });
 
 test("an SVG whose text failed to load gets its color when it is shown again", async (t) => {

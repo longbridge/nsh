@@ -63,6 +63,9 @@
   `NSUserActivity` (`nsh_platform_apple::handoff::Activity`) and hand an activity the system continues to the app as a
   link (`continued_url`, the root's `UrlScheme` event); web pages go to the other device's browser, since the core
   takes no web links. The other native platforms ignore the command.
+- For `android.libraries`, the CLI checks `d8 --help` on the first jar cache miss. When both `--globals-output` and
+  `--globals` are available, it caches each jar's optional `classes.globals` alongside its intermediate dex files.
+  The merge reads each such file once, including on cache hits, so Java records keep their shared support class.
 - Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
   (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
   the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
