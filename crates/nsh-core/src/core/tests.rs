@@ -41853,6 +41853,88 @@ mod renders {
     }
 
     #[test]
+    fn js_rendered_rust_list_rows_defer_content_size_change_until_holders_arrive() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Picker>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Picker>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderItem",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderItem",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: rust_prop::<PickerProps>("items", Some(json!(["a:Apple", "b:Banana"]))),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let _ = batch;
+        let list_id = c
+            .nodes
+            .iter()
+            .find_map(|(_, n)| n.list.as_ref().map(|_| n.id))
+            .expect("the list");
+        // Attach `onContentSizeChange` to the parent-viewport list while the
+        // render-slot holders are still pending.
+        apply(
+            &mut c,
+            vec![Op::Listen {
+                id: list_id,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            }],
+        );
+        let content_sizes = |c: &mut Core<FakeEngine>| {
+            js_events(c)
+                .into_iter()
+                .filter_map(|(id, kind, p)| match (kind, p) {
+                    (EventKind::ContentSizeChange, EventPayload::Map(fields)) => fields
+                        .iter()
+                        .find(|(k, _)| *k == "height")
+                        .and_then(|(_, v)| match v {
+                            PayloadValue::Number(h) => Some((id, *h)),
+                            _ => None,
+                        }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Still awaiting JS holders: the list does not leak the transient 100 pt estimate.
+        c.commit();
+        assert!(content_sizes(&mut c).is_empty());
+
+        // JS holders arrive (16 pt each): the list reports the exact 32 pt height.
+        apply(&mut c, holder(10, "a", "Apple"));
+        apply(&mut c, holder(20, "b", "Banana"));
+        c.commit().unwrap();
+        let reported = content_sizes(&mut c);
+        assert_eq!(reported, vec![(list_id, 32.0)]);
+    }
+
+    #[test]
     fn a_row_drawn_by_js_stays_in_its_cell_when_rows_before_it_go() {
         let mut c = core();
         let mut registry = Registry::new();
@@ -82532,4 +82614,335 @@ fn shared_element_duration_overflowing_delay_does_not_panic() {
 fn shared_element_instant_overflowing_delay_does_not_panic() {
     let (_c, batch) = shared_move_with_delay(1e22);
     assert!(animated_frames(&batch).iter().any(|(id, _)| *id == 10));
+}
+
+#[test]
+fn list_reports_measured_content_size_change_after_binds() {
+    let mut c = core();
+    let mut next_id = 10u32;
+    let mut cells = Vec::new();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ]),
+                patch: Default::default(),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 0, 1),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let sizes = |c: &mut Core<FakeEngine>| {
+        js_events(c)
+            .into_iter()
+            .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::ContentSizeChange)
+            .map(|(_, _, p)| p)
+            .collect::<Vec<_>>()
+    };
+    let size = |width: f64, height: f64| {
+        EventPayload::Map(vec![
+            ("width", PayloadValue::Number(width)),
+            ("height", PayloadValue::Number(height)),
+        ])
+    };
+
+    // Round 1 still has immediate `list_binds` queued: hold the transient
+    // 80 pt estimate instead of emitting it to JS.
+    c.commit().unwrap();
+    assert!(sizes(&mut c).is_empty());
+
+    // Round 2 binds the real 36 pt row and emits the exact measured height.
+    assert_eq!(
+        render_list_binds(&mut c, &mut next_id, &mut cells, 36.0, usize::MAX),
+        1
+    );
+    c.commit().unwrap();
+    assert_eq!(sizes(&mut c), vec![size(300.0, 36.0)]);
+
+    // Growing the already-bound row in small 20 pt steps emits each new size immediately.
+    let cell_id = cells[0];
+    for height in [56.0f32, 76.0, 96.0] {
+        apply(
+            &mut c,
+            vec![Op::SetStyle {
+                id: cell_id,
+                style: style(&[("height", StyleValue::Number(height))]),
+                patch: Default::default(),
+            }],
+        );
+        c.commit().unwrap();
+        assert_eq!(sizes(&mut c), vec![size(300.0, f64::from(height))]);
+    }
+
+    // Re-committing the same height emits nothing.
+    apply(
+        &mut c,
+        vec![Op::SetStyle {
+            id: cell_id,
+            style: style(&[("height", StyleValue::Number(96.0))]),
+            patch: Default::default(),
+        }],
+    );
+    c.commit();
+    assert!(sizes(&mut c).is_empty());
+
+    // Detaching and re-attaching the listener reports the current size once.
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 2,
+            event: EventKind::ContentSizeChange,
+            enabled: false,
+        }],
+    );
+    c.commit();
+    assert!(sizes(&mut c).is_empty());
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 2,
+            event: EventKind::ContentSizeChange,
+            enabled: true,
+        }],
+    );
+    c.commit();
+    assert_eq!(sizes(&mut c), vec![size(300.0, 96.0)]);
+}
+
+#[test]
+fn parent_viewport_list_waits_for_binds_before_reporting_content_size() {
+    let mut c = core();
+    let mut next_id = 20u32;
+    let mut cells = Vec::new();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ]),
+                patch: Default::default(),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 3,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Splice(0, 0, 2),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let sizes_for = |c: &mut Core<FakeEngine>| {
+        let mut out: Vec<(NodeId, f64)> = Vec::new();
+        for (id, kind, p) in js_events(c) {
+            if kind == EventKind::ContentSizeChange
+                && let EventPayload::Map(fields) = p
+                && let Some((_, PayloadValue::Number(h))) =
+                    fields.iter().find(|(k, _)| *k == "height")
+            {
+                out.push((id, *h));
+            }
+        }
+        out
+    };
+
+    // Round 1 defers the parent-viewport list while binds are pending so it
+    // does not report the transient 160 pt estimate.
+    c.commit().unwrap();
+    assert!(sizes_for(&mut c).is_empty());
+
+    assert_eq!(
+        render_list_binds(&mut c, &mut next_id, &mut cells, 35.0, usize::MAX),
+        2
+    );
+    c.commit().unwrap();
+    // Only the `<List>` reports `ContentSizeChange`; `<Scroll>` does not.
+    assert_eq!(sizes_for(&mut c), vec![(3, 70.0)]);
+}
+
+#[test]
+fn nested_parent_viewport_list_defers_outer_list_content_size_change() {
+    let mut c = core();
+    let mut next_id = 100u32;
+    let mut inner_cells = Vec::new();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(400.0)),
+                ]),
+                patch: Default::default(),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 0, 1),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let sizes_for = |c: &mut Core<FakeEngine>| {
+        let mut out: Vec<(NodeId, f64)> = Vec::new();
+        for (id, kind, p) in js_events(c) {
+            if kind == EventKind::ContentSizeChange
+                && let EventPayload::Map(fields) = p
+                && let Some((_, PayloadValue::Number(h))) =
+                    fields.iter().find(|(k, _)| *k == "height")
+            {
+                out.push((id, *h));
+            }
+        }
+        out
+    };
+
+    // Round 1: outer list has its own bind pending.
+    c.commit().unwrap();
+    assert!(sizes_for(&mut c).is_empty());
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    assert_eq!(binds.len(), 1);
+    assert_eq!(binds[0].list, 2);
+
+    // Round 2: bind outer cell 50 containing a nested `viewport="parent"` list
+    // with 2 rows (estimated 80 pt each = 160 pt transient spacer).
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 50,
+                tag: Tag::Cell,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::Slot(CellSlot::Item(0)),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 50,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::EstimatedItemSize(px(80.0)),
+            },
+            Op::Listen {
+                id: 4,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Splice(0, 0, 2),
+            },
+            Op::Insert {
+                parent: 50,
+                child: 4,
+                before: None,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::CellIndex(0),
+            },
+        ],
+    );
+    // Inner list still has immediate binds pending: neither outer nor inner
+    // may leak the transient 160 pt estimate.
+    c.commit().unwrap();
+    assert!(sizes_for(&mut c).is_empty());
+
+    // Round 3: bind the two 35 pt inner rows -> both lists settle on 70 pt.
+    assert_eq!(
+        render_list_binds(&mut c, &mut next_id, &mut inner_cells, 35.0, usize::MAX),
+        2
+    );
+    c.commit().unwrap();
+    let reported = sizes_for(&mut c);
+    assert!(reported.contains(&(4, 70.0)), "{reported:?}");
+    assert!(reported.contains(&(2, 70.0)), "{reported:?}");
 }
