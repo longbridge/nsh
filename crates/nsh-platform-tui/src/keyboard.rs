@@ -766,12 +766,9 @@ impl Keyboard {
     pub(crate) fn wheel(
         &mut self,
         mouse: crate::MouseInput,
-        area: ratatui_core::layout::Rect,
-        cells: crate::CellSize,
-        hits: &[crate::render::Hit],
-        tree: &mut Mounter,
-        geometry: &[Geometry],
+        cx: &mut crate::input::PointerContext<'_>,
     ) -> Handled {
+        let (area, cells, tree) = (cx.area, cx.cells, &mut *cx.tree);
         let crate::MouseKind::Wheel { x, y } = mouse.kind else {
             return Handled::Ignored;
         };
@@ -785,7 +782,8 @@ impl Keyboard {
         } else {
             Handled::Yes
         };
-        let Some(hit) = hits
+        let Some(hit) = cx
+            .hits
             .iter()
             .rev()
             .find(|hit| hit.area.contains(position) && contains(tree, scope, hit.node))
@@ -793,18 +791,10 @@ impl Keyboard {
             return unused;
         };
         let (mut x, mut y) = (f32::from(x), f32::from(y));
-        if mouse.modifiers.shift {
-            x += y;
-            y = 0.0;
-        }
-        let delta = Point::new(
-            cells.width() * x * crate::input::WHEEL_COLUMNS,
-            cells.height() * y * crate::input::WHEEL_ROWS,
-        );
         let mut views = Vec::new();
         let mut id = hit.node;
         while let Some(view) = tree.get(id) {
-            if view.scroll.is_some() {
+            if view.scroll.is_some() || view.events.contains(EventKind::Wheel) {
                 views.push(id);
             }
             if id == scope {
@@ -815,6 +805,47 @@ impl Keyboard {
             };
             id = parent;
         }
+        // Keep the original notches and modifiers for the listener. Shift
+        // and the terminal's scroll step only apply to native scrolling.
+        if let Some((id, takes)) = nsh_core::input::wheel_listener(
+            views.iter().copied(),
+            |id| {
+                tree.get(*id).is_some_and(|v| {
+                    v.events.contains(EventKind::Wheel) && !v.props.accessibility.state.disabled
+                })
+            },
+            |id| tree.get(*id).is_some_and(|v| v.scroll.is_some()),
+        ) && let Some(g) = cx.geometry.iter().find(|g| g.id == id)
+        {
+            let page = crate::input::page_point(mouse, area, cells);
+            cx.control.dispatch_event(
+                id,
+                EventKind::Wheel,
+                EventPayload::Wheel(nsh_core::WheelEvent::new(
+                    page - g.frame.origin,
+                    page,
+                    nsh_core::WheelDelta::Lines(Point::new(x, y)),
+                    mouse.modifiers,
+                )),
+            );
+            if takes
+                && nsh_core::input::wheel_along(
+                    tree.get(id).and_then(|v| v.props.pan_activation),
+                    x.abs() > y.abs(),
+                    mouse.modifiers.ctrl,
+                )
+            {
+                return Handled::Yes;
+            }
+        }
+        if mouse.modifiers.shift {
+            x += y;
+            y = 0.0;
+        }
+        let delta = Point::new(
+            cells.width() * x * crate::input::WHEEL_COLUMNS,
+            cells.height() * y * crate::input::WHEEL_ROWS,
+        );
         let target = nsh_core::input::scroll_target(
             views,
             delta.x,
@@ -851,7 +882,6 @@ impl Keyboard {
         };
         // The wheel scrolls the pane under the pointer and leaves the
         // keyboard focus where it is, in sight or not.
-        let _ = geometry;
         move_scroll(tree, id, to);
         Handled::Yes
     }

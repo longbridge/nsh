@@ -735,3 +735,58 @@ fn a_lists_sticky_header_stays_at_the_top_until_the_next_one_pushes_it_out() {
         .collect();
     assert!(!contents.contains("head A"), "{contents}");
 }
+
+#[component]
+fn WheelPage() -> impl IntoElement {
+    let report = signal(String::new());
+    view()
+        .flex_1()
+        .child(text(move || report.get()).h(px(16.0)))
+        .child(
+            scroll()
+                .w(px(120.0))
+                .h(px(32.0))
+                .on_wheel(move |_: &WheelEvent| report.set("observed".into()))
+                .child(
+                    view()
+                        .ml(px(8.0))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .on_wheel(move |e: &WheelEvent| {
+                            if e.delta == WheelDelta::Lines(point(0.0, 1.0))
+                                && e.modifiers.alt
+                                && e.position == point(px(12.0), px(8.0))
+                                && e.page_position == point(px(20.0), px(24.0))
+                            {
+                                report.set("captured".into());
+                            }
+                        })
+                        .child(text("inside")),
+                )
+                .child(text("outside").h(px(16.0)).flex_shrink_0())
+                .child(text("end").h(px(16.0)).flex_shrink_0()),
+        )
+}
+
+#[test]
+fn wheel_listener_takes_the_notch_inside_a_scroll_and_observes_it_on_the_scroll() {
+    use nsh_platform_tui::{MouseInput, MouseKind};
+
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+    view.load(App::Rust(Root::of::<WheelPage>())).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "inside");
+    let mut mouse = MouseInput::default();
+    mouse.column = 2;
+    mouse.row = 1;
+    mouse.kind = MouseKind::Wheel { x: 0, y: 1 };
+    mouse.modifiers.alt = true;
+    assert_eq!(view.handle(Input::Mouse(mouse)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "captured");
+    assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "i");
+
+    mouse.row = 2;
+    assert_eq!(view.handle(Input::Mouse(mouse)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "observed");
+    draw_until(&mut view, &mut terminal, &rx, "end");
+}
