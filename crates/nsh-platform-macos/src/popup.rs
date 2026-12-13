@@ -19,15 +19,16 @@
 //! and the panel the key window while the keyboard is in the window's
 //! group, as a popover's window is; the window stays the main window and
 //! looks active (the panel shares its parent's key state,
-//! `_sharesParentKeyState`, as a popover's window does). [`make_first_responder`] moves the focus within a window
-//! and its panels, [`focus_window`] tells which of them holds it. The host
-//! hands the pointer's events to the window's
-//! root view, which picks among its overlays first ([`overlays_of`]) at the
-//! same point ([`event_point`]). The panel lets the pointer through
-//! where it shows only the overlay's shadow (`ignoresMouseEvents`, as the
-//! pointer moves), and a press elsewhere than the window's root view or
-//! its panels (its title bar, another window, another app) is a press
-//! beyond the root view, which closes the menus that watch presses.
+//! `_sharesParentKeyState`, as a popover's window does).
+//! [`make_first_responder`] moves the focus within a window and its panels,
+//! [`focus_window`] tells which of them holds it. The host hands the
+//! pointer's events to the window's root view, which picks among its
+//! overlays first ([`overlays_of`]) at the same point ([`event_point`]).
+//! The panel lets the pointer through where it shows only the overlay's
+//! shadow (`ignoresMouseEvents`, as the pointer moves), and a press
+//! elsewhere than the window's root view or its panels (its title bar,
+//! another window, another app) is a press beyond the root view, which
+//! closes the menus that watch presses.
 
 use std::{
     cell::{Cell, RefCell},
