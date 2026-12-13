@@ -10,6 +10,8 @@ group: publishing
 `nsh package` 把应用变成可以安装的产物：用于 iOS 模拟器的 `.app`、用于 iOS 真机的已签名 `.ipa`、用于 Android 的已签名
 `.apk` 或 `.aab`（Android App Bundle，用于 Google Play）、用于 macOS 的已签名 `.app`（不带 `--sign` 时为 ad hoc 签名）、用于 Linux 的目录和 `.tar.gz`、用于 Windows 的目录、`.zip` 和安装程序（`<Name>-setup.exe`，需 Inno Setup），或用于 Web 的静态站点。它不需要 Xcode 项目，也不需要 Gradle。
 
+Android、Linux、Windows 和 Web 的文件和目录名在任何机器上打包都相同：应用名去掉 Windows 文件名禁止字符后的形式（末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀）；原始名称仍是应用的显示名。
+
 - **Rust 应用**（`nsh.json` 写明 `"root"`）在自己的目录里打包。`nsh` 以 release 模式为目标构建 runner，编译进你的 crate 并挂载根组件，
   不带 QuickJS：需要 Cargo、该平台的 Rust 目标（`rustup target add …`），Android 还需要 NDK。
 - **TSX 应用**写明入口。它的 release 构建（压缩并编译为 QuickJS 字节码，与 `nsh build --release` 的构建结果完全相同）与 NSH 自带的

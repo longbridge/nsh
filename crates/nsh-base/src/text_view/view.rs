@@ -945,6 +945,11 @@ impl Cx {
         &self,
         url: Option<SharedString>,
     ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        if let Some(ref href) = url
+            && !has_link_url(href)
+        {
+            return None;
+        }
         context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
@@ -2894,6 +2899,9 @@ impl Cx {
                 HintAt::Link,
             ))
         });
+        let link_menu = link
+            .as_ref()
+            .and_then(|(url, _)| self.link_menu(Some(url.clone())));
         let link = link.map(|(url, _)| self.link_press(url));
         // In a link it is the link's; else a press reports the image.
         let press = Some(move |e: &PressEvent| match &link {
@@ -2912,6 +2920,7 @@ impl Cx {
                     .role(role)
                     .label(SharedString::from(image.alt.clone()))
                     .on_press(press)
+                    .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                     // On its own, as wide as the text: the app's image
                     // sizes against this view, so a `w_full()` of its own
                     // fills the column and a `max_w(relative(1.0))` holds
@@ -3003,7 +3012,9 @@ impl Cx {
                     Some(press) => el.role(role).on_press(press),
                     None => el.role(AccessibilityRole::Image),
                 };
-                let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+                let el = el
+                    .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+                    .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
                 return view()
                     .w(box_width)
@@ -3028,7 +3039,9 @@ impl Cx {
             Some(press) => el.role(role).on_press(press),
             None => el.role(AccessibilityRole::Image),
         };
-        let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+        let el = el
+            .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            .when_some(hint, |el, hint| el.tooltip(hint));
         let alt = image.alt.clone();
         view()
             .flex_row()
@@ -3091,6 +3104,13 @@ fn press_link(
     }
 }
 
+/// Only empty or whitespace-only hrefs omit the link context menu; scheme
+/// validation belongs to link opening (`open_url` / host routing), while
+/// copying a link only writes plain text.
+fn has_link_url(url: &str) -> bool {
+    !url.trim().is_empty()
+}
+
 /// What a right click shows of `items`: over the link to `url`, every
 /// item; outside links, all but the link's. None when that is nothing, so
 /// the platform's own menu shows.
@@ -3116,10 +3136,10 @@ fn context_menu(
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
                             press_link(scope, links, url, Modifiers::default())
                         }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
                             drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}

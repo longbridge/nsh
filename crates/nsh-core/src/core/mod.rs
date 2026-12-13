@@ -40,7 +40,7 @@ const CANVAS_IMAGES: usize = 1024;
 /// capability that would grant it follows (`network`, `fs`).
 pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabilities.";
 
-use std::{rc::Rc, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
@@ -2205,10 +2205,9 @@ pub struct Core<M: TextEngine> {
     /// region's whole subtree was walked for each view inserted in it (an
     /// editor's highlighted rows: 1600 spans, 2500 views, 10 ms a commit).
     pointer_pending: Vec<Key>,
-    /// Views whose hit slop changed since the last round: the areas of the
-    /// views around them are worked out again after the layout
-    /// ([`Self::update_slop_overflow`]).
-    slop_moved: Vec<Key>,
+    /// Parents whose children's hit areas changed outside the frame walk.
+    /// Lowest subtree height first, with the id to detect a reused slot.
+    pending_overflow: BinaryHeap<Reverse<(u32, Key, NodeId)>>,
     /// The view with the keyboard focus, by key and id (keys are reused),
     /// as the platform reports it (`classes::focus_reported`).
     focus: Option<(Key, NodeId)>,
@@ -2602,7 +2601,7 @@ impl<M: TextEngine> Core<M> {
             orientations_shown: 0,
             pointer_none_classes: 0,
             pointer_pending: Vec::new(),
-            slop_moved: Vec::new(),
+            pending_overflow: BinaryHeap::new(),
             focus: None,
             focus_chain: Vec::new(),
             focus_scratch: Vec::new(),
@@ -4818,6 +4817,8 @@ impl<M: TextEngine> Core<M> {
         if quit {
             self.commit_round();
         }
+        // Commands too can make culled views after layout.
+        self.flush_overflow();
         self.flush_list_content_sizes();
         // Settle relations after late culling, list parking, or overlay unmounts.
         if !self.relators.is_empty() {
@@ -5050,9 +5051,6 @@ impl<M: TextEngine> Core<M> {
             self.sync_culled();
         }
         self.lap(Phase::Cull);
-        if !self.slop_moved.is_empty() {
-            self.update_slop_overflow();
-        }
         // Views that waited for the budget, once lists placed their cells
         // (`pace.rs`).
         if !self.pace.waiting.is_empty() {
@@ -9288,7 +9286,7 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, flags);
         }
         if slop_moved {
-            self.slop_moved.push(key);
+            self.queue_parent_overflow(key);
         }
         if rebuild_span {
             self.mark_text_block(key);
@@ -11539,6 +11537,11 @@ impl<M: TextEngine> Core<M> {
                 self.adjust_reclaim_ancestors(parent, u, n);
             }
             self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        // The frame walk skipped this child when it measured its parent's
+        // hit area. It may never walk that parent again.
+        if self.nodes[key as usize].culled {
+            self.queue_parent_overflow(key);
         }
         let node = &mut self.nodes[key as usize];
         // The frame it was given while culled, its view's first.

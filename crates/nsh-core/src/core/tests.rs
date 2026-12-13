@@ -28904,6 +28904,119 @@ mod painter {
     }
 }
 
+fn overflow(batch: &MountBatch, id: NodeId) -> Option<Option<Bounds<Points>>> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Overflow { id: i, extent } if *i == id => Some(*extent),
+        _ => None,
+    })
+}
+
+#[test]
+fn paced_list_buttons_mount_overflow_through_their_ancestors() {
+    let (mut c, _, _) = paced_cells();
+    let cell = cell_showing(&c, 2, 7);
+    // A row outside the viewport gets its layout before its views.
+    c.begin_mount_turn();
+    c.hold_paced_mounts();
+    views(
+        &mut c,
+        &[
+            (3, cell, "absolute left-0 top-0 w-[100px] h-10"),
+            (4, 3, "relative h-10"),
+            (5, 4, "absolute top-0 -right-8 size-8"),
+            (6, 4, "absolute top-0 -right-16 size-8"),
+        ],
+    );
+    c.commit();
+    assert!(!c.nodes[c.key(6).unwrap() as usize].created);
+
+    // Scrolling it into sight makes both buttons without a new layout.
+    c.begin_mount_turn();
+    c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6), Some(rect(132.0, 0.0, 32.0, 32.0)));
+    for id in [3, 4] {
+        assert_eq!(
+            overflow(&batch, id),
+            Some(Some(rect(0.0, 0.0, 164.0, 40.0)))
+        );
+    }
+    assert_eq!(overflow(&batch, cell), None);
+
+    // Resizing used to be the first time these hit areas were sent.
+    c.set_viewport(size_pt(321.0, 480.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 3), None);
+    assert_eq!(overflow(&batch, 4), None);
+}
+
+#[test]
+fn scroll_overflow_shrinks_on_reclaim_and_returns_with_the_row() {
+    let mut c = core();
+    apply(&mut c, add_root_node(2, Tag::Scroll));
+    c.apply(class_op(2, "h-[100px]")).unwrap();
+    views(
+        &mut c,
+        &[
+            (3, 2, "w-[100px] h-[4000px]"),
+            (4, 3, "h-10"),
+            (5, 4, "absolute left-0 top-1 size-8"),
+        ],
+    );
+    c.apply(prop_op(5, Prop::HitSlop(EdgeInsets::all(px(4.0)))))
+        .unwrap();
+    let check = |batch: &MountBatch| {
+        assert_eq!(overflow(batch, 4), Some(Some(rect(-4.0, 0.0, 104.0, 40.0))));
+        assert_eq!(
+            overflow(batch, 3),
+            Some(Some(rect(-4.0, 0.0, 104.0, 4000.0)))
+        );
+        assert_eq!(overflow(batch, 2), None);
+    };
+    check(&c.commit().unwrap());
+    // The column stays mounted while its only row leaves the window.
+    c.set_scroll_offset(2, point(px(0.0), px(3000.0)), 0);
+    let away = c.commit().unwrap();
+    assert!(
+        away.items
+            .iter()
+            .any(|m| matches!(m, MountItem::Delete { id: 4 }))
+    );
+    assert_eq!(overflow(&away, 3), Some(None));
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    check(&c.commit().unwrap());
+}
+
+#[test]
+fn commands_unculling_buttons_extend_overflow_up_to_the_clip() {
+    let mut c = core();
+    apply(&mut c, add_root_node(2, Tag::Scroll));
+    c.apply(class_op(2, "h-[100px]")).unwrap();
+    views(
+        &mut c,
+        &[
+            (3, 2, "h-[250px]"),
+            (4, 2, "w-[140px] h-10 overflow-hidden"),
+            (5, 4, "w-[100px] h-10"),
+            (6, 5, "absolute top-0 -right-8 size-8"),
+            (7, 5, "absolute top-0 -right-16 size-8"),
+        ],
+    );
+    assert!(!created_in(&c.commit().unwrap()).contains(&5));
+    // Inside the reclaim margin, each button stays made after its command.
+    for (id, width) in [(6, 132.0), (7, 164.0)] {
+        c.apply(Op::Command {
+            id,
+            command: Command::Focus,
+        })
+        .unwrap();
+        let batch = c.commit().unwrap();
+        assert!(created_in(&batch).contains(&id));
+        assert_eq!(overflow(&batch, 5), Some(Some(rect(0.0, 0.0, width, 40.0))));
+        assert_eq!(overflow(&batch, 4), None);
+    }
+}
+
 /// A row (2) holding a field (3) whose absolutely placed menu (4) hangs
 /// below it, inside a card (5): row and card get the menu's area, the
 /// field does not reach out of the card, a clipping card stops it.
@@ -28940,12 +29053,6 @@ fn overflowing_children_mount_their_area() {
         ],
     );
     let batch = c.commit().unwrap();
-    let overflow = |batch: &MountBatch, id: NodeId| {
-        batch.items.iter().rev().find_map(|i| match i {
-            MountItem::Overflow { id: i, extent } if *i == id => Some(*extent),
-            _ => None,
-        })
-    };
     // The row is 300 wide (the card's padding), 40 tall: the menu reaches
     // 120 below it.
     assert_eq!(
@@ -29027,12 +29134,6 @@ fn hit_slop_outside_the_parent_reaches_the_child() {
         ],
     );
     let batch = c.commit().unwrap();
-    let overflow = |batch: &MountBatch, id: NodeId| {
-        batch.items.iter().rev().find_map(|i| match i {
-            MountItem::Overflow { id: i, extent } if *i == id => Some(*extent),
-            _ => None,
-        })
-    };
     // The row is 280 wide (the card's padding): the button's slop reaches
     // 10 above, left of and below it.
     let row = rect(-10.0, -10.0, 290.0, 44.0);

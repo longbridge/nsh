@@ -703,9 +703,10 @@ impl ScrollState {
             (Offset::new(0.0, top), Offset::new(mx, my))
         } else {
             let zero = Offset::default();
+            let (mx, my) = self.max_f(size);
             (
                 zero.with(self.horizontal, min),
-                zero.with(self.horizontal, max),
+                Offset::new(mx, my).with(self.horizontal, max),
             )
         }
     }
@@ -1469,6 +1470,7 @@ fn tick(host: &impl ScrollHost, now: f64) -> Left {
             end,
         } => {
             let t = (now - start) / duration;
+            let to = to.clamp((min, max));
             moved_to(host, from.lerp(to, ease_out(t)));
             if t >= 1.0 {
                 set_phase(host, Phase::Idle);
@@ -1607,7 +1609,11 @@ pub fn config(
     mirrored: bool,
 ) {
     let changed = host.scroll_mut(|s, _| {
-        let axis = std::mem::replace(&mut s.horizontal, horizontal) != horizontal;
+        let axis_changed = std::mem::replace(&mut s.horizontal, horizontal) != horizontal;
+        if axis_changed {
+            // Motion coordinates belong to the axis on which they began.
+            s.live.phase = Phase::Idle;
+        }
         // The view shows its indicator only when it asks to, on either
         // axis: a mouse without a horizontal wheel still moves a
         // horizontal view with Shift + wheel, with the vertical wheel
@@ -1618,10 +1624,18 @@ pub fn config(
             s.live.alpha = 0.0;
         }
         let mirrored = mirrored && horizontal;
-        axis || std::mem::replace(&mut s.mirrored, mirrored) != mirrored
+        (
+            std::mem::replace(&mut s.mirrored, mirrored) != mirrored,
+            axis_changed,
+        )
     });
-    if changed == Some(true) {
-        host.relayout();
+    if let Some((mirrored, axis)) = changed {
+        if mirrored || axis {
+            host.relayout();
+        }
+        if axis {
+            resized(host);
+        }
     }
 }
 
@@ -1629,9 +1643,9 @@ pub fn config(
 /// the next frame, once the rest of the batch (the `ScrollBy` that keeps
 /// the visible content in place) is applied.
 pub fn content(host: &impl ScrollHost, content: Size<Points>) {
-    let Some((past, zooms)) = host.scroll_mut(|s, size| {
+    let Some(zooms) = host.scroll_mut(|s, _| {
         s.content = content;
-        (past_end(s, size), s.zooms())
+        s.zooms()
     }) else {
         return;
     };
@@ -1639,9 +1653,7 @@ pub fn content(host: &impl ScrollHost, content: Size<Points>) {
         // Centered content moves with its size.
         host.relayout();
     }
-    if past {
-        ensure_ticking(host);
-    }
+    resized(host);
     host.redraw();
 }
 
@@ -1659,7 +1671,17 @@ fn past_end(s: &ScrollState, size: Size<Points>) -> bool {
 /// empty until the next scroll. Waits for the frame rather than clamping
 /// now: a `ScrollContent` later in the batch may grow the content with it.
 pub fn resized(host: &impl ScrollHost) {
-    if host.scroll(past_end) == Some(true) {
+    let past = host.scroll(|s, size| {
+        let (mx, my) = s.max_f(size);
+        let cross = if s.horizontal {
+            s.y.0 < 0.0 || s.y.0 > my
+        } else {
+            s.x.0 < 0.0 || s.x.0 > mx
+        };
+        let (min, _) = s.limits(size);
+        cross || s.offset() < min || past_end(s, size)
+    });
+    if past == Some(true) {
         ensure_ticking(host);
     }
 }
@@ -1729,6 +1751,7 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
     }
     if inset {
         host.relayout();
+        resized(host);
     }
     if refresh {
         host.redraw();
@@ -2629,6 +2652,70 @@ mod tests {
     use super::*;
     use crate::EdgeInsets;
 
+    struct ExtentHost {
+        state: std::cell::RefCell<ScrollState>,
+        size: std::cell::Cell<Size<Points>>,
+        moved: std::cell::RefCell<Vec<Point<Points>>>,
+        pulls: std::cell::RefCell<Vec<Points>>,
+        reports: std::cell::RefCell<Vec<(Point<Points>, u32)>>,
+        ticks: std::cell::Cell<usize>,
+    }
+
+    impl ExtentHost {
+        fn new(x: f32, y: f32) -> Self {
+            Self {
+                state: std::cell::RefCell::new(ScrollState {
+                    x: Points(x),
+                    y: Points(y),
+                    ..scroll_state((900.0, 900.0), true)
+                }),
+                size: std::cell::Cell::new(sz(300.0, 400.0)),
+                moved: Default::default(),
+                pulls: Default::default(),
+                reports: Default::default(),
+                ticks: Default::default(),
+            }
+        }
+    }
+
+    impl ScrollHost for ExtentHost {
+        fn scroll<R>(&self, f: impl FnOnce(&ScrollState, Size<Points>) -> R) -> Option<R> {
+            Some(f(&self.state.borrow(), self.size.get()))
+        }
+        fn scroll_mut<R>(&self, f: impl FnOnce(&mut ScrollState, Size<Points>) -> R) -> Option<R> {
+            Some(f(&mut self.state.borrow_mut(), self.size.get()))
+        }
+        fn now(&self) -> f64 {
+            0.0
+        }
+        fn listens(&self, _: EventKind) -> bool {
+            false
+        }
+        fn event(&self, _: EventKind, _: EventPayload) {
+            panic!("extent changes must not send gesture callbacks")
+        }
+        fn report(&self, offset: Point<Points>, applied: u32) {
+            self.reports.borrow_mut().push((offset, applied));
+        }
+        fn moved(&self, offset: Point<Points>) {
+            self.moved.borrow_mut().push(offset);
+        }
+        fn pulled(&self, distance: Points) {
+            self.pulls.borrow_mut().push(distance);
+        }
+        fn relayout(&self) {}
+        fn redraw(&self) {}
+        fn attached(&self) -> bool {
+            true
+        }
+        fn start_ticking(&self) {
+            self.ticks.set(self.ticks.get() + 1);
+        }
+        fn wake_after(&self, _: u64) -> bool {
+            true
+        }
+    }
+
     #[test]
     fn content_is_read_in_the_order_it_is_on_screen() {
         // Recycled cells: made for rows 0 to 3, rows 0 and 1 scrolled
@@ -2669,6 +2756,140 @@ mod tests {
 
     fn pt(x: f32, y: f32) -> Point<Points> {
         point(Points(x), Points(y))
+    }
+
+    #[test]
+    fn content_shrink_reconciles_the_old_axis_after_the_anchor_scroll() {
+        let host = ExtentHost::new(120.0, 70.0);
+        config(&host, false, false, false, false);
+        frame(&host, 0.0);
+        // Changing the scrolling direction does not discard a valid position.
+        assert_eq!(host.state.borrow().origin(), pt(120.0, 70.0));
+
+        content(&host, sz(300.0, 900.0));
+        scroll_by(&host, pt(0.0, 25.0));
+        assert_eq!(host.state.borrow().origin(), pt(120.0, 95.0));
+        frame(&host, 1.0);
+        assert_eq!(host.state.borrow().origin(), pt(0.0, 95.0));
+        assert_eq!(host.moved.borrow().last(), Some(&pt(0.0, 95.0)));
+        assert_eq!(host.reports.borrow().last(), Some(&(pt(0.0, 95.0), 1)));
+
+        // An old-axis rubber band must not leave the content displaced either.
+        let host = ExtentHost::new(-30.0, 70.0);
+        config(&host, false, false, false, false);
+        assert_eq!(host.ticks.get(), 1);
+        frame(&host, 0.0);
+        assert_eq!(host.state.borrow().origin(), pt(0.0, 70.0));
+        assert_eq!(host.moved.borrow().last(), Some(&pt(0.0, 70.0)));
+        assert_eq!(host.reports.borrow().last(), Some(&(pt(0.0, 70.0), 0)));
+    }
+
+    #[test]
+    fn changing_axis_ends_the_old_animation_without_moving_the_new_axis() {
+        let host = ExtentHost::new(120.0, 70.0);
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(240.0),
+                y: Points(0.0),
+                animated: true,
+            },
+        );
+        // An indicator-only change must preserve the running animation.
+        config(&host, true, false, false, false);
+        frame(&host, 150.0);
+        assert_eq!(host.state.borrow().origin(), pt(225.0, 70.0));
+        assert!(host.pulls.borrow().is_empty());
+
+        // No ScrollContent follows this configuration change.
+        config(&host, false, false, false, false);
+        frame(&host, 200.0);
+        assert_eq!(host.state.borrow().origin(), pt(225.0, 70.0));
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(170.0),
+                animated: true,
+            },
+        );
+        frame(&host, 300.0);
+        assert_eq!(host.state.borrow().origin(), pt(225.0, 170.0));
+    }
+
+    #[test]
+    fn viewport_growth_and_inset_changes_reconcile_the_current_extent() {
+        let host = ExtentHost::new(500.0, 70.0);
+        config(&host, false, false, false, false);
+        frame(&host, 0.0);
+        host.size.set(sz(800.0, 400.0));
+        resized(&host);
+        assert_eq!(host.state.borrow().origin(), pt(500.0, 70.0));
+        frame(&host, 1.0);
+        assert_eq!(host.state.borrow().origin(), pt(100.0, 70.0));
+        assert_eq!(host.moved.borrow().last(), Some(&pt(100.0, 70.0)));
+
+        let mut with_inset = ScrollBehavior::default();
+        with_inset.content_inset.right = Points(80.0);
+        behavior(&host, &with_inset);
+        config(&host, true, false, false, false);
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(170.0),
+                y: Points(0.0),
+                animated: false,
+            },
+        );
+        config(&host, false, false, false, false);
+        frame(&host, 2.0);
+        assert_eq!(host.state.borrow().origin(), pt(170.0, 70.0));
+
+        behavior(&host, &ScrollBehavior::default());
+        assert_eq!(host.state.borrow().origin(), pt(170.0, 70.0));
+        frame(&host, 3.0);
+        assert_eq!(host.state.borrow().origin(), pt(100.0, 70.0));
+        assert_eq!(host.moved.borrow().last(), Some(&pt(100.0, 70.0)));
+        assert_eq!(host.reports.borrow().last(), Some(&(pt(100.0, 70.0), 1)));
+    }
+
+    #[test]
+    fn range_changes_bound_the_last_animation_frame_without_a_scrollbar() {
+        let host = ExtentHost::new(0.0, 70.0);
+        config(&host, false, false, false, false);
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(500.0),
+                animated: true,
+            },
+        );
+        host.size.set(sz(300.0, 800.0));
+        resized(&host);
+        assert!(!frame(&host, 300.0));
+        assert_eq!(host.state.borrow().origin(), pt(0.0, 100.0));
+        assert_eq!(host.moved.borrow().last(), Some(&pt(0.0, 100.0)));
+        assert_eq!(host.reports.borrow().last(), Some(&(pt(0.0, 100.0), 1)));
+        assert!(host.pulls.borrow().is_empty());
+
+        // Retargeting the end keeps the original rubber-band bounce smooth.
+        let host = ExtentHost::new(0.0, -40.0);
+        config(&host, false, false, false, false);
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(0.0),
+                animated: true,
+            },
+        );
+        frame(&host, 150.0);
+        assert_eq!(host.state.borrow().origin(), pt(0.0, -5.0));
+        assert_eq!(*host.pulls.borrow(), vec![Points(5.0)]);
+        frame(&host, 300.0);
+        assert_eq!(host.state.borrow().origin(), pt(0.0, 0.0));
+        assert_eq!(*host.pulls.borrow(), vec![Points(5.0), Points::ZERO]);
     }
 
     #[test]
