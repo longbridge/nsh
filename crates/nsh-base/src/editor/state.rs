@@ -546,12 +546,13 @@ impl State {
     }
 
     /// The decorations' fonts after the decorations or the editor's font
-    /// changed: the lines whose fonts changed are laid out again.
-    fn update_fonts(&mut self) {
+    /// changed: the lines whose fonts changed are laid out again. Returns
+    /// whether the layout changed.
+    fn update_fonts(&mut self) -> bool {
         let (fonts, runs) = self.font_runs();
         let measure = self.measure_font.clone();
         self.display
-            .set_fonts(&self.buffer, fonts, runs, |font| measure(font));
+            .set_fonts(&self.buffer, fonts, runs, |font| measure(font))
     }
 
     /// The decorations' fonts found again before everything is laid out
@@ -1396,7 +1397,8 @@ impl State {
         &mut self,
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
-    ) {
+    ) -> bool {
+        let had_gutter_marks = self.has_gutter_marks();
         self.decoration_reach = app_highlight::Reach::of(&marks);
         // A labeled decoration the app gives again (its range and look)
         // keeps the width its box was laid out at.
@@ -1437,12 +1439,16 @@ impl State {
             .iter()
             .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
         self.decoration_items = items;
-        if self.has_fonts || had_fonts {
-            self.update_fonts();
-        }
+        let fonts_changed = if self.has_fonts || had_fonts {
+            self.update_fonts()
+        } else {
+            false
+        };
         // After the fonts: a label is drawn in the font around it.
         self.labels_dirty = true;
-        self.sync_labels();
+        let labels_changed = self.sync_labels();
+        let gutter_changed = had_gutter_marks != self.has_gutter_marks();
+        fonts_changed || labels_changed || gutter_changed
     }
 
     /// Sets the app's blocks (`blocks`): the first of each id. Whether
