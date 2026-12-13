@@ -165,12 +165,13 @@ pub(crate) fn app_matches(pattern: &str, id: &str) -> bool {
 
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`. Missing parts
 /// count as 0 (`1.2` is `1.2.0`); pre-release and build suffixes are
-/// ignored (`0.2.0-beta.1` is `0.2.0`). A `needs` with a part that is not
+/// ignored (`0.2.0-beta.1` is `0.2.0`). A version with a part that is not
 /// a number a `u64` holds (`abc`, an overflowing one) is not met: reading
-/// it as 0 would let every runtime run a package that asked for more.
-/// A `needs` with more than three parts (`1.2.3.4`) is not met either:
-/// dropping the fourth would read it as `1.2.3`.
-pub(crate) fn version_at_least(have: &str, needs: &str) -> bool {
+/// `needs` as 0 would let every runtime run a package that asked for more,
+/// and an unreadable `have` cannot prove it meets anything. A version with
+/// more than three parts (`1.2.3.4`) is not met either: dropping the fourth
+/// would read it as `1.2.3`.
+pub fn version_at_least(have: &str, needs: &str) -> bool {
     let parse = |v: &str| -> Option<[u64; 3]> {
         let mut parts = [0; 3];
         let core = v.split(['-', '+']).next().unwrap_or_default();
@@ -241,6 +242,8 @@ mod tests {
         ] {
             assert!(!version_at_least("999.0.0", needs), "{needs}");
         }
+        assert!(!version_at_least("abc", "0.0.0"));
+        assert!(!version_at_least("0.2.0.1", "0.0.0"));
     }
 
     #[test]

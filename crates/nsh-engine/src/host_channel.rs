@@ -524,11 +524,12 @@ pub(crate) struct HostAttachment {
 }
 
 impl HostAttachment {
-    /// Keeps `events`, which the engine read from its queue while the app
-    /// quit, for the next app: they came before whatever is still queued.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn keep(&mut self, events: Vec<Message>) {
-        self.kept.extend(events);
+    /// Keeps `event`, which the engine read from its queue while the app
+    /// quit, for the next app: it came before whatever is still queued.
+    /// Keeping it as soon as it is read also covers events a nested flush or
+    /// clock move drains, whatever makes the quit loop leave.
+    pub(crate) fn keep(&mut self, event: Message) {
+        self.kept.push(event);
     }
 }
 

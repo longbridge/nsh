@@ -2079,6 +2079,7 @@ impl Rv {
         let target = if apple && event.meta {
             let geo = self.geo.borrow();
             geo.line_edge(head, sel.affinity(), dir > 0)
+                .map(|(pos, _)| pos)
         } else if (apple && event.alt) || (!apple && event.ctrl) {
             self.word_step(&doc, head, dir)
         } else {
@@ -2205,17 +2206,11 @@ impl Rv {
             Unit::Word => self
                 .word_step(&doc, head, m.dir)
                 .map(|p| (p, Affinity::Downstream, None)),
-            Unit::LineEdge => {
-                let geo = self.geo.borrow();
-                geo.line_edge(head, affinity, m.dir > 0).map(|p| {
-                    let side = if m.dir > 0 {
-                        Affinity::Upstream
-                    } else {
-                        Affinity::Downstream
-                    };
-                    (p, side, None)
-                })
-            }
+            Unit::LineEdge => self
+                .geo
+                .borrow()
+                .line_edge(head, affinity, m.dir > 0)
+                .map(|(p, side)| (p, side, None)),
             Unit::Doc => {
                 let s = if m.dir < 0 {
                     Selection::at_start(&doc)
