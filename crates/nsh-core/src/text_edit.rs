@@ -5,9 +5,7 @@
 //! always on character boundaries; JS sees UTF-16 units (converted by the
 //! helpers at the end).
 
-use std::iter::Peekable;
-
-use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 /// How far a caret movement or a deletion goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,46 +490,292 @@ fn is_ideograph(c: char) -> bool {
         | 0xF900..=0xFAFF | 0x20000..=0x3134F)
 }
 
-/// The clusters word movement steps over. Unicode segmentation keeps every
-/// combining sequence, keycap, modifier pair, flag and line break together;
-/// a cluster ending in a zero-width joiner takes the next cluster too, as
-/// `next_cluster` joins what follows a joiner even outside an emoji sequence.
-struct Clusters<'a> {
-    s: &'a str,
-    iter: Peekable<GraphemeIndices<'a>>,
+/// True when a boundary starts a line break cluster. CR and LF are the
+/// only characters the conservative joiner rule never pulls into the
+/// cluster before them.
+fn starts_line_break(s: &str, at: usize) -> bool {
+    matches!(s.as_bytes().get(at).copied(), Some(b'\r' | b'\n'))
 }
 
-impl<'a> Clusters<'a> {
-    fn new(s: &'a str) -> Self {
-        Clusters {
-            s,
-            iter: s.grapheme_indices(true).peekable(),
+#[cfg(test)]
+thread_local! {
+    static CLUSTER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UAX_CURSOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn count_cluster_step() {
+    #[cfg(test)]
+    CLUSTER_STEPS.with(|count| count.set(count.get() + 1));
+}
+
+#[inline(always)]
+fn count_uax_cursor_call() {
+    #[cfg(test)]
+    UAX_CURSOR_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_step_counts() {
+    CLUSTER_STEPS.with(|count| count.set(0));
+    UAX_CURSOR_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn step_counts() -> (usize, usize) {
+    (
+        CLUSTER_STEPS.with(std::cell::Cell::get),
+        UAX_CURSOR_CALLS.with(std::cell::Cell::get),
+    )
+}
+
+/// Gives the cursor the context ending at `at`; false when the offset the
+/// cursor reports is not a position in the string (it cannot be one for the
+/// whole-string chunks used here, so the callers fall back instead of
+/// panicking).
+fn provide_context(cursor: &mut GraphemeCursor, s: &str, at: usize) -> bool {
+    if at == 0 || at > s.len() || !s.is_char_boundary(at) {
+        return false;
+    }
+    cursor.provide_context(&s[..at], 0);
+    true
+}
+
+/// The next extended grapheme boundary after `at`, or None at the end.
+fn uax_next_boundary(s: &str, at: usize) -> Option<usize> {
+    count_uax_cursor_call();
+    let at = floor(s, at);
+    if at >= s.len() {
+        return None;
+    }
+    let mut cursor = GraphemeCursor::new(at, s.len(), true);
+    loop {
+        match cursor.next_boundary(s, 0) {
+            Ok(boundary) => return boundary,
+            Err(GraphemeIncomplete::PreContext(context))
+                if provide_context(&mut cursor, s, context) => {}
+            // A whole-string chunk never asks for another chunk or context.
+            // Keep even an inconsistent reply from panicking: moving by one
+            // scalar is only a fallback for that impossible case.
+            Err(_) => return s[at..].chars().next().map(|c| at + c.len_utf8()),
         }
     }
 }
 
-impl Iterator for Clusters<'_> {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (start, first) = self.iter.next()?;
-        let mut end = start + first.len();
-        while self.s[start..end].ends_with('\u{200D}') {
-            let Some(&(_, next)) = self.iter.peek() else {
-                break;
-            };
-            // UAX #29 keeps CR and LF out of what precedes them (GB4/GB5):
-            // a joiner never carries a line break into the word before it.
-            if next.starts_with('\r') || next.starts_with('\n') {
-                break;
-            }
-            let Some((next_start, next)) = self.iter.next() else {
-                break;
-            };
-            end = next_start + next.len();
-        }
-        Some((start, end))
+/// The extended grapheme boundary before `at`, or None at the start.
+fn uax_prev_boundary(s: &str, at: usize) -> Option<usize> {
+    count_uax_cursor_call();
+    let at = floor(s, at);
+    if at == 0 {
+        return None;
     }
+    let mut cursor = GraphemeCursor::new(at, s.len(), true);
+    loop {
+        match cursor.prev_boundary(s, 0) {
+            Ok(boundary) => return boundary,
+            Err(GraphemeIncomplete::PreContext(context))
+                if provide_context(&mut cursor, s, context) => {}
+            // See `uax_next_boundary`: this fallback is for an impossible
+            // inconsistent reply, never for valid cursor use.
+            Err(_) => return Some(prev_char(s, at)),
+        }
+    }
+}
+
+/// True when `at` is an extended grapheme boundary.
+fn uax_is_boundary(s: &str, at: usize) -> bool {
+    count_uax_cursor_call();
+    let at = floor(s, at);
+    if at == 0 || at == s.len() {
+        return true;
+    }
+    let mut cursor = GraphemeCursor::new(at, s.len(), true);
+    loop {
+        match cursor.is_boundary(s, 0) {
+            Ok(boundary) => return boundary,
+            Err(GraphemeIncomplete::PreContext(context))
+                if provide_context(&mut cursor, s, context) => {}
+            // The conservative fallback treats an impossible cursor error as
+            // a boundary rather than slicing or looping forever.
+            Err(_) => return true,
+        }
+    }
+}
+
+/// The extended grapheme cluster containing `at`, or the one starting at
+/// `at` when it is a boundary.
+fn uax_cluster_around(s: &str, at: usize) -> Option<(usize, usize)> {
+    let at = floor(s, at);
+    if at >= s.len() {
+        return None;
+    }
+    let start = if uax_is_boundary(s, at) {
+        at
+    } else {
+        uax_prev_boundary(s, at)?
+    };
+    let end = uax_next_boundary(s, at)?;
+    Some((start, end))
+}
+
+/// The start of the conservative word-movement cluster whose first extended
+/// grapheme cluster starts at `start`: preceding clusters ending in a
+/// zero-width joiner join it, except across CR or LF.
+fn word_cluster_start(s: &str, mut start: usize) -> usize {
+    while start > 0 && !starts_line_break(s, start) {
+        let Some(prev) = uax_prev_boundary(s, start) else {
+            break;
+        };
+        if !s[prev..start].ends_with('\u{200D}') {
+            break;
+        }
+        start = prev;
+    }
+    start
+}
+
+/// The end of the conservative word-movement cluster starting at `start`,
+/// whose extended grapheme end is initially `end`.
+fn word_cluster_end(s: &str, start: usize, mut end: usize) -> usize {
+    while s[start..end].ends_with('\u{200D}') {
+        // UAX #29 keeps CR and LF out of what precedes them (GB4/GB5): a
+        // joiner never carries a line break into the word before it.
+        if starts_line_break(s, end) {
+            break;
+        }
+        let Some(next) = uax_next_boundary(s, end) else {
+            break;
+        };
+        end = next;
+    }
+    end
+}
+
+/// The ASCII cluster starting at `start`, when it can be decided without
+/// the Unicode tables. Every ASCII scalar except CR before LF is a whole
+/// extended grapheme cluster unless a non-ASCII extension follows it.
+fn ascii_cluster_starting_at(s: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let first = bytes.get(start).copied()?;
+    if !first.is_ascii() {
+        return None;
+    }
+    if first == b'\r' {
+        return if bytes.get(start + 1).copied() == Some(b'\n') {
+            Some((start, start + 2))
+        } else {
+            Some((start, start + 1))
+        };
+    }
+    if first == b'\n' || first.is_ascii_control() {
+        return Some((start, start + 1));
+    }
+    if bytes.get(start + 1).is_none_or(|byte| byte.is_ascii()) {
+        Some((start, start + 1))
+    } else {
+        None
+    }
+}
+
+/// The ASCII cluster ending at `end`, when it can be decided locally. A
+/// Prepend character (GB9b) or zero-width joiner (the conservative rule)
+/// immediately before it can join it backward. The byte test cannot tell
+/// those from other non-ASCII scalars, so that case needs the Unicode cursor.
+fn ascii_cluster_ending_at(s: &str, end: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let last = bytes.get(end.checked_sub(1)?).copied()?;
+    if !last.is_ascii() {
+        return None;
+    }
+    if last == b'\n' && end >= 2 && bytes[end - 2] == b'\r' {
+        return Some((end - 2, end));
+    }
+    let start = end - 1;
+    if start > 0 && !bytes[start - 1].is_ascii() {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// The ASCII cluster containing `at`, when the cluster and its joining
+/// behavior are visible without the Unicode tables.
+fn ascii_cluster_around(s: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let first = bytes.get(at).copied()?;
+    if !first.is_ascii() {
+        return None;
+    }
+    if first == b'\n' && at > 0 && bytes[at - 1] == b'\r' {
+        return Some((at - 1, at + 1));
+    }
+    if first == b'\r' {
+        return if bytes.get(at + 1).copied() == Some(b'\n') {
+            Some((at, at + 2))
+        } else {
+            Some((at, at + 1))
+        };
+    }
+    if first == b'\n' {
+        return Some((at, at + 1));
+    }
+    // Other controls are single extended grapheme clusters whatever follows;
+    // printable ASCII is one when no non-ASCII mark can follow it.
+    if !first.is_ascii_control() && !bytes.get(at + 1).is_none_or(|byte| byte.is_ascii()) {
+        return None;
+    }
+    // A Prepend character (GB9b) or zero-width joiner (the conservative
+    // rule) immediately before the cluster can join it backward. Combining
+    // marks extend what precedes them instead, but this byte test cannot
+    // tell the scalars apart. CR and LF were handled above.
+    if at > 0 && !bytes[at - 1].is_ascii() {
+        return None;
+    }
+    Some((at, at + 1))
+}
+
+/// The conservative cluster word movement steps over, containing `at` or
+/// starting there. Unicode segmentation keeps every combining sequence,
+/// keycap, modifier pair, flag and line break together; a cluster ending in
+/// a zero-width joiner takes the next cluster too, except across CR or LF.
+fn word_cluster_around(s: &str, at: usize) -> Option<(usize, usize)> {
+    count_cluster_step();
+    let at = floor(s, at);
+    if at >= s.len() {
+        return None;
+    }
+    if let Some(cluster) = ascii_cluster_around(s, at) {
+        return Some(cluster);
+    }
+    let (grapheme_start, grapheme_end) = uax_cluster_around(s, at)?;
+    let start = word_cluster_start(s, grapheme_start);
+    let end = word_cluster_end(s, start, grapheme_end);
+    Some((start, end))
+}
+
+/// The next conservative cluster after one ending at `end`.
+fn next_word_cluster(s: &str, end: usize) -> Option<(usize, usize)> {
+    count_cluster_step();
+    if end >= s.len() {
+        return None;
+    }
+    if let Some(cluster) = ascii_cluster_starting_at(s, end) {
+        return Some(cluster);
+    }
+    let grapheme_end = uax_next_boundary(s, end)?;
+    Some((end, word_cluster_end(s, end, grapheme_end)))
+}
+
+/// The conservative cluster ending at `end`.
+fn prev_word_cluster(s: &str, end: usize) -> Option<(usize, usize)> {
+    count_cluster_step();
+    if end == 0 {
+        return None;
+    }
+    if let Some(cluster) = ascii_cluster_ending_at(s, end) {
+        return Some(cluster);
+    }
+    let grapheme_start = uax_prev_boundary(s, end)?;
+    Some((word_cluster_start(s, grapheme_start), end))
 }
 
 /// The class of a whole cluster: its marks and modifiers go with its first
@@ -543,27 +787,20 @@ fn cluster_class(cluster: &str) -> Class {
 /// Ctrl+Right: past the word at `at` and the spaces after it.
 pub fn word_right(s: &str, at: usize) -> usize {
     let at = floor(s, at);
-    let mut clusters = Clusters::new(s);
-    let Some(first_cluster) = clusters.by_ref().find(|&(_, end)| end > at) else {
+    let Some(mut current) = word_cluster_around(s, at) else {
         return s.len();
     };
-    let first = cluster_class(&s[first_cluster.0..first_cluster.1]);
-    let mut current = Some(first_cluster);
+    let first = cluster_class(&s[current.0..current.1]);
     if first != Class::Space {
-        current = None;
-        let mut cursor = first_cluster;
-        loop {
-            if cluster_class(&s[cursor.0..cursor.1]) != first {
-                current = Some(cursor);
-                break;
-            }
-            let Some(next) = clusters.next() else {
-                break;
+        while cluster_class(&s[current.0..current.1]) == first {
+            let Some(next) = next_word_cluster(s, current.1) else {
+                return s.len();
             };
-            cursor = next;
+            current = next;
         }
     }
-    while let Some((start, end)) = current {
+    loop {
+        let (start, end) = current;
         let cluster = &s[start..end];
         if cluster.contains('\n') && first != Class::Space {
             return start;
@@ -571,31 +808,39 @@ pub fn word_right(s: &str, at: usize) -> usize {
         if cluster_class(cluster) != Class::Space {
             return start;
         }
-        current = clusters.next();
+        let Some(next) = next_word_cluster(s, end) else {
+            return s.len();
+        };
+        current = next;
     }
-    s.len()
 }
 
 /// Ctrl+Left: back over spaces, then to the start of the word before.
 pub fn word_left(s: &str, at: usize) -> usize {
     let at = floor(s, at);
-    let mut run_start = 0;
-    let mut run_class = None;
-    let mut separated = true;
-    for (start, end) in Clusters::new(s) {
-        if start >= at {
+    if at == 0 {
+        return 0;
+    }
+    // The cluster with `start < at` is the one containing the byte before
+    // `at`, even when `at - 1` is inside a multibyte scalar.
+    let probe = floor(s, at - 1);
+    let Some(mut current) = word_cluster_around(s, probe) else {
+        return 0;
+    };
+    while cluster_class(&s[current.0..current.1]) == Class::Space {
+        let Some(prev) = prev_word_cluster(s, current.0) else {
+            return 0;
+        };
+        current = prev;
+    }
+    let kind = cluster_class(&s[current.0..current.1]);
+    while let Some(prev) = prev_word_cluster(s, current.0) {
+        if cluster_class(&s[prev.0..prev.1]) != kind {
             break;
         }
-        let kind = cluster_class(&s[start..end]);
-        if kind == Class::Space {
-            separated = true;
-        } else if separated || run_class != Some(kind) {
-            run_start = start;
-            run_class = Some(kind);
-            separated = false;
-        }
+        current = prev;
     }
-    if run_class.is_some() { run_start } else { 0 }
+    current.0
 }
 
 /// The run of one class of characters around `at` (a double click).
@@ -604,41 +849,42 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
     if s.is_empty() {
         return (at, at);
     }
-    // The cluster after the point, or the one before it at the end. The end
-    // probe is numeric only: it is never used to slice inside a character.
-    let probe = if at < s.len() { at } else { s.len() - 1 };
-    let mut clusters = Clusters::new(s);
-    let mut run: Option<(usize, Class)> = None;
-    while let Some((start, end)) = clusters.next() {
-        let cluster = &s[start..end];
-        let kind = cluster_class(cluster);
-        if cluster.contains('\n') {
-            if (start..end).contains(&probe) {
-                // At the end of its line, or on the empty line past a
-                // trailing line break (`at` is the break's end then).
-                let empty = if at < end { start } else { at };
-                return (empty, empty);
-            }
-            run = None;
-            continue;
-        }
-        if !matches!(run, Some((_, run_kind)) if run_kind == kind) {
-            run = Some((start, kind));
-        }
-        if (start..end).contains(&probe) {
-            let word_start = run.map_or(start, |(start, _)| start);
-            let mut word_end = end;
-            for (next_start, next_end) in clusters {
-                let cluster = &s[next_start..next_end];
-                if cluster.contains('\n') || cluster_class(cluster) != kind {
-                    break;
-                }
-                word_end = next_end;
-            }
-            return (word_start, word_end);
-        }
+    // The cluster after the point, or the final cluster at the end. `floor`
+    // puts the end probe on a scalar boundary inside that final cluster, and
+    // `word_cluster_around` resolves the whole cluster containing it.
+    let probe = if at < s.len() {
+        at
+    } else {
+        floor(s, s.len() - 1)
+    };
+    let Some((start, end)) = word_cluster_around(s, probe) else {
+        return (at, at);
+    };
+    let cluster = &s[start..end];
+    let kind = cluster_class(cluster);
+    if cluster.contains('\n') {
+        // At the end of its line, or on the empty line past a trailing line
+        // break (`at` is the break's end then).
+        let empty = if at < end { start } else { at };
+        return (empty, empty);
     }
-    (at, at)
+    let mut word_start = start;
+    while let Some((prev_start, prev_end)) = prev_word_cluster(s, word_start) {
+        let cluster = &s[prev_start..prev_end];
+        if cluster.contains('\n') || cluster_class(cluster) != kind {
+            break;
+        }
+        word_start = prev_start;
+    }
+    let mut word_end = end;
+    while let Some((next_start, next_end)) = next_word_cluster(s, word_end) {
+        let cluster = &s[next_start..next_end];
+        if cluster.contains('\n') || cluster_class(cluster) != kind {
+            break;
+        }
+        word_end = next_end;
+    }
+    (word_start, word_end)
 }
 
 /// Length of `s` in UTF-16 units.
@@ -709,6 +955,14 @@ pub fn pasted(text: &str, multiline: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        hint::black_box,
+        iter::Peekable,
+        time::{Duration, Instant},
+    };
+
+    use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+
     use super::*;
 
     fn model(text: &str) -> Model {
@@ -1119,6 +1373,365 @@ mod tests {
         assert_eq!(word_right(&s, 0), s.len());
         assert_eq!(word_left(&s, s.len()), 0);
         assert_eq!(word_at(&s, 2), (0, s.len()));
+    }
+
+    /// The forward-scanning cluster partition the local steppers must match.
+    struct ReferenceClusters<'a> {
+        s: &'a str,
+        iter: Peekable<GraphemeIndices<'a>>,
+    }
+
+    impl<'a> ReferenceClusters<'a> {
+        fn new(s: &'a str) -> Self {
+            ReferenceClusters {
+                s,
+                iter: s.grapheme_indices(true).peekable(),
+            }
+        }
+    }
+
+    impl Iterator for ReferenceClusters<'_> {
+        type Item = (usize, usize);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let (start, first) = self.iter.next()?;
+            let mut end = start + first.len();
+            while self.s[start..end].ends_with('\u{200D}') {
+                let Some(&(_, next)) = self.iter.peek() else {
+                    break;
+                };
+                if next.starts_with('\r') || next.starts_with('\n') {
+                    break;
+                }
+                let Some((next_start, next)) = self.iter.next() else {
+                    break;
+                };
+                end = next_start + next.len();
+            }
+            Some((start, end))
+        }
+    }
+
+    fn reference_word_right(s: &str, at: usize) -> usize {
+        let at = floor(s, at);
+        let mut clusters = ReferenceClusters::new(s);
+        let Some(first_cluster) = clusters.by_ref().find(|&(_, end)| end > at) else {
+            return s.len();
+        };
+        let first = cluster_class(&s[first_cluster.0..first_cluster.1]);
+        let mut current = Some(first_cluster);
+        if first != Class::Space {
+            current = None;
+            let mut cursor = first_cluster;
+            loop {
+                if cluster_class(&s[cursor.0..cursor.1]) != first {
+                    current = Some(cursor);
+                    break;
+                }
+                let Some(next) = clusters.next() else {
+                    break;
+                };
+                cursor = next;
+            }
+        }
+        while let Some((start, end)) = current {
+            let cluster = &s[start..end];
+            if cluster.contains('\n') && first != Class::Space {
+                return start;
+            }
+            if cluster_class(cluster) != Class::Space {
+                return start;
+            }
+            current = clusters.next();
+        }
+        s.len()
+    }
+
+    fn reference_word_left(s: &str, at: usize) -> usize {
+        let at = floor(s, at);
+        let mut run_start = 0;
+        let mut run_class = None;
+        let mut separated = true;
+        for (start, end) in ReferenceClusters::new(s) {
+            if start >= at {
+                break;
+            }
+            let kind = cluster_class(&s[start..end]);
+            if kind == Class::Space {
+                separated = true;
+            } else if separated || run_class != Some(kind) {
+                run_start = start;
+                run_class = Some(kind);
+                separated = false;
+            }
+        }
+        if run_class.is_some() { run_start } else { 0 }
+    }
+
+    fn reference_word_at(s: &str, at: usize) -> (usize, usize) {
+        let at = floor(s, at);
+        if s.is_empty() {
+            return (at, at);
+        }
+        let probe = if at < s.len() { at } else { s.len() - 1 };
+        let mut clusters = ReferenceClusters::new(s);
+        let mut run: Option<(usize, Class)> = None;
+        while let Some((start, end)) = clusters.next() {
+            let cluster = &s[start..end];
+            let kind = cluster_class(cluster);
+            if cluster.contains('\n') {
+                if (start..end).contains(&probe) {
+                    let empty = if at < end { start } else { at };
+                    return (empty, empty);
+                }
+                run = None;
+                continue;
+            }
+            if !matches!(run, Some((_, run_kind)) if run_kind == kind) {
+                run = Some((start, kind));
+            }
+            if (start..end).contains(&probe) {
+                let word_start = run.map_or(start, |(start, _)| start);
+                let mut word_end = end;
+                for (next_start, next_end) in clusters {
+                    let cluster = &s[next_start..next_end];
+                    if cluster.contains('\n') || cluster_class(cluster) != kind {
+                        break;
+                    }
+                    word_end = next_end;
+                }
+                return (word_start, word_end);
+            }
+        }
+        (at, at)
+    }
+
+    fn assert_cluster_steppers_match_reference(s: &str) {
+        let reference: Vec<_> = ReferenceClusters::new(s).collect();
+        let mut forward = Vec::new();
+        let mut end = 0;
+        while let Some((start, next_end)) = next_word_cluster(s, end) {
+            assert_eq!(start, end, "forward step of {s:?} moved off its boundary");
+            assert!(next_end > end, "forward step of {s:?} did not advance");
+            forward.push((start, next_end));
+            end = next_end;
+        }
+        assert_eq!(forward, reference, "forward clusters of {s:?}");
+
+        let mut backward = Vec::new();
+        let mut end = s.len();
+        while let Some((start, prev_end)) = prev_word_cluster(s, end) {
+            assert_eq!(
+                prev_end, end,
+                "backward step of {s:?} moved off its boundary"
+            );
+            assert!(start < end, "backward step of {s:?} did not retreat");
+            backward.push((start, prev_end));
+            end = start;
+        }
+        backward.reverse();
+        assert_eq!(backward, reference, "backward clusters of {s:?}");
+
+        for &(start, end) in &reference {
+            for at in start..end {
+                assert_eq!(
+                    word_cluster_around(s, at),
+                    Some((start, end)),
+                    "cluster around byte {at} of {s:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_word_movement_matches_reference(s: &str) {
+        assert_cluster_steppers_match_reference(s);
+        for at in 0..=s.len() {
+            assert_eq!(
+                word_right(s, at),
+                reference_word_right(s, at),
+                "word_right({at}) of {s:?}"
+            );
+            assert_eq!(
+                word_left(s, at),
+                reference_word_left(s, at),
+                "word_left({at}) of {s:?}"
+            );
+            assert_eq!(
+                word_at(s, at),
+                reference_word_at(s, at),
+                "word_at({at}) of {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_word_movement_matches_the_forward_reference() {
+        for s in [
+            "",
+            "hello world ",
+            "hello, world  foo",
+            "你好world",
+            "don't stop",
+            "one \r\ntwo",
+            "one\r\n\r\ntwo",
+            "abc\r\n",
+            "\u{301}\u{301} hello",
+            "cafe\u{301} au",
+            "क\u{93C}",
+            "\u{600}a",
+            "x \u{600}a y",
+            "\u{110BD}1 !",
+            "\u{600}a\u{200D}😀",
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦",
+            "1\u{FE0F}\u{20E3}",
+            "👋🏽",
+            "🇺🇸🇨🇳🇯🇵",
+            "a\u{200D}😀",
+            "😀\u{200D}a",
+            "a\u{200D}😀\u{200D}b",
+            "a\u{200D}\u{200D}b",
+            "a\u{200D}\nb",
+            "foo\u{200D}\nbar",
+            "a\u{200D}\r\nb",
+            "\u{200D}a",
+            "a\u{200D}",
+            "a\u{200D}\u{301}😀",
+            "😀\u{200D}\u{301}a",
+            "a\u{200D}😀\u{301}b",
+            "❤\u{FE0F} x",
+        ] {
+            assert_word_movement_matches_reference(s);
+        }
+
+        let alphabet = [
+            'a',
+            'b',
+            'z',
+            'A',
+            '0',
+            '1',
+            '_',
+            '\'',
+            ' ',
+            '\t',
+            '.',
+            '!',
+            '#',
+            '\n',
+            '\r',
+            '中',
+            'あ',
+            '가',
+            'é',
+            '\u{301}',
+            '\u{93C}',
+            '\u{200D}',
+            '\u{200C}',
+            '😀',
+            '👨',
+            '👩',
+            '👧',
+            '👦',
+            '👋',
+            '❤',
+            '\u{FE0F}',
+            '\u{20E3}',
+            '🏽',
+            '🇺',
+            '🇸',
+            '🇨',
+            '🇳',
+            'क',
+            'ि',
+            '्',
+            '\u{600}',
+            '\u{110BD}',
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..1_024 {
+            let len = (random() % 49) as usize;
+            let s: String = (0..len)
+                .map(|_| alphabet[(random() as usize) % alphabet.len()])
+                .collect();
+            assert_word_movement_matches_reference(&s);
+        }
+    }
+
+    fn counted_word_op<T>(s: &str, at: usize, f: impl Fn(&str, usize) -> T) -> (usize, usize) {
+        reset_step_counts();
+        black_box(f(black_box(s), black_box(at)));
+        step_counts()
+    }
+
+    fn assert_word_ops_stay_local(s: &str, near_start: usize, near_end: usize) {
+        macro_rules! assert_local_steps {
+            ($name:literal, $op:expr, $uax:expr) => {{
+                let start = counted_word_op(s, near_start, $op);
+                let end = counted_word_op(s, near_end, $op);
+                assert_eq!(end, start, "{} step counts differ", $name);
+                assert!(
+                    start.0 <= 32 && start.1 <= $uax,
+                    "{} used {:?} cluster steps and UAX cursor calls",
+                    $name,
+                    start
+                );
+            }};
+        }
+        assert_local_steps!("word_right", word_right, 32);
+        assert_local_steps!("word_left", word_left, 32);
+        assert_local_steps!("word_at", word_at, 32);
+    }
+
+    #[test]
+    fn word_movement_near_the_end_of_long_plain_text_stays_local() {
+        let s = "hello world ".repeat(83_334);
+        assert_eq!(s.len(), 1_000_008);
+        // Both positions are the start of a `hello`, so the local work is
+        // identical. Plain ASCII must not construct a Unicode cursor at all.
+        macro_rules! assert_ascii_steps {
+            ($name:literal, $op:expr) => {{
+                let start = counted_word_op(&s, 12, $op);
+                let end = counted_word_op(&s, s.len() - 24, $op);
+                assert_eq!(end, start, "{} step counts differ", $name);
+                assert_eq!(start.1, 0, "{} used Unicode cursors", $name);
+                assert!(start.0 <= 32, "{} used {:?}", $name, start);
+            }};
+        }
+        assert_ascii_steps!("word_right", word_right);
+        assert_ascii_steps!("word_left", word_left);
+        assert_ascii_steps!("word_at", word_at);
+    }
+
+    #[test]
+    fn word_movement_near_the_end_of_long_combining_text_stays_local() {
+        let s = "e\u{301} ".repeat(100_000);
+        assert_eq!(s.len(), 400_000);
+        // Both positions are the start of the same combining-mark cluster:
+        // the Unicode cursor path must use the same small number of lookups.
+        assert_word_ops_stay_local(&s, 8, s.len() - 8);
+    }
+
+    #[test]
+    fn word_movement_near_the_end_of_long_plain_text_is_fast() {
+        let s = "hello world ".repeat(83_334);
+        let at = s.len() - 24;
+        let start = Instant::now();
+        for _ in 0..200 {
+            black_box(word_right(black_box(&s), black_box(at)));
+            black_box(word_left(black_box(&s), black_box(at)));
+            black_box(word_at(black_box(&s), black_box(at)));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
