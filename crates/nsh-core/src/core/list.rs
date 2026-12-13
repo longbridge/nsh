@@ -2604,7 +2604,15 @@ impl ListState {
         if end < body || start > body + self.items_len() {
             return None;
         }
-        let first_row = self.find_row((start - body).max(0.0) as f64);
+        // At the list's start the window begins with the first row:
+        // `find_row` takes the last row at an offset, and a leading row
+        // first measured at 0 shares offset 0 with the next one. Without
+        // its cell it would never learn it grew (#5905).
+        let first_row = if start <= body {
+            0
+        } else {
+            self.find_row((start - body) as f64)
+        };
         let last_row = self
             .find_row((end - body).max(0.0) as f64)
             .min(self.row_count() - 1);
@@ -3090,6 +3098,26 @@ mod tests {
                 check(&mut l);
             }
         }
+    }
+
+    /// A row first measured at 0 tall shares its offset with the next
+    /// one; it stays bound so it can grow and push that row down (#5905).
+    #[test]
+    fn a_row_measured_at_zero_stays_bound_and_grows() {
+        let mut l = list(20, 32.0, 120.0);
+        for i in 0..20 {
+            l.measured(i, if i == 0 { 0.0 } else { 32.0 });
+        }
+        // In a page (the issue's `viewport="parent"`) and on its own.
+        for parent in [true, false] {
+            l.parent = parent;
+            let mut binds = Vec::new();
+            l.update_window(&mut binds);
+            let bound: Vec<u32> = l.slots.iter().filter_map(|s| s.index).collect();
+            assert!(bound.contains(&0), "parent {parent}: {bound:?} {binds:?}");
+        }
+        l.measured(0, 32.0);
+        assert_eq!(l.row_prefix(1), 32.0);
     }
 
     #[test]
