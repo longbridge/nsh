@@ -790,7 +790,12 @@ impl Headless {
     pub fn fast_forward(&mut self, time: Duration) -> Result<(), String> {
         self.manual_clock("fastForward")?;
         self.step(format!("clock.fastForward({})", time.as_millis()));
-        self.clock.advance_to(self.clock.now() + time);
+        let at = self
+            .clock
+            .now()
+            .checked_add(time)
+            .ok_or_else(crate::duration::clock_range)?;
+        self.clock.advance_to(at);
         if self.clock_paused {
             self.frame(Duration::ZERO);
         } else {
@@ -1057,16 +1062,17 @@ impl Headless {
             self.pass_real_time(time);
             return;
         }
-        let end = self.clock.now() + time;
+        let mut left = time;
         let mut patient = true;
-        while !self.exited && !self.clock_failed() && self.clock.now() < end {
+        while !self.exited && !self.clock_failed() && !left.is_zero() {
             // A route function's answer to a request made in the last frame
             // runs before the clock moves on, however long the function
             // takes in real time (`SETTLE` at most, once per move).
             patient = patient && self.await_route_answers(Instant::now() + SETTLE);
-            let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
+            let by = left.min(FRAME);
             self.frame(by);
             self.drain();
+            left = left.saturating_sub(by);
         }
     }
 
@@ -1901,9 +1907,7 @@ impl Headless {
         if self.exited {
             return None;
         }
-        let deadline = Instant::now() + timeout;
-        let wait = deadline.saturating_duration_since(Instant::now());
-        let batch = self.batches.recv_timeout(wait).ok()?;
+        let batch = self.batches.recv_timeout(timeout).ok()?;
         self.apply(&batch);
         Some(batch)
     }
@@ -2405,9 +2409,11 @@ impl Headless {
 
     /// Applies batches as they come for `time` of real time.
     fn pass_real_time(&mut self, time: Duration) {
-        let end = Instant::now() + time;
-        while Instant::now() < end && !self.engine_stopped() {
-            if let Pumped::Exited = self.pump(end) {
+        let started = Instant::now();
+        while started.elapsed() < time && !self.engine_stopped() {
+            let left = time.saturating_sub(started.elapsed());
+            let deadline = Instant::now() + left.min(SETTLE);
+            if let Pumped::Exited = self.pump(deadline) {
                 return;
             }
         }
@@ -2441,10 +2447,20 @@ impl Headless {
         timeout: Duration,
         done: impl Fn(&Screen) -> bool,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(crate::duration::clock_range)?;
         // A paused clock does not move: the wait is in real time only.
-        let clock_end =
-            (self.clock.is_manual() && !self.clock_paused).then(|| self.clock.now() + timeout);
+        let clock_end = if self.clock.is_manual() && !self.clock_paused {
+            Some(
+                self.clock
+                    .now()
+                    .checked_add(timeout)
+                    .ok_or_else(crate::duration::clock_range)?,
+            )
+        } else {
+            None
+        };
         self.drain();
         self.check()?;
         while !done(&self.screen) {
@@ -2513,7 +2529,10 @@ impl Headless {
     /// Applies the next batch, or runs the native animations, for `timeout`
     /// at most: what a test polling a condition waits for between looks.
     pub fn next_change(&mut self, timeout: Duration) -> Result<(), String> {
-        if let Pumped::Error = self.pump(Instant::now() + timeout) {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(crate::duration::clock_range)?;
+        if let Pumped::Error = self.pump(deadline) {
             self.check()?;
         }
         self.check()
@@ -2862,7 +2881,10 @@ impl Headless {
         self.input_with(InputModality::Pointer);
         let pick = self.screen.long_pressable(&parsed);
         let id = self.picked(pick, selector, "pressable view")?;
-        let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
+        let delay = self.screen.long_press_delay(id).map_or(
+            Ok(Duration::from_millis(500)),
+            crate::duration::long_press_delay,
+        )?;
         let named = match self.screen.resolve(&parsed)[..] {
             [named] => named,
             _ => id,
@@ -2883,7 +2905,7 @@ impl Headless {
         }
         let payload = self.press_payload(id, Some(at));
         self.send(id, EventKind::PressDown, payload.clone());
-        self.elapse(Duration::from_secs_f64(f64::from(delay) / 1000.0));
+        self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
@@ -2902,7 +2924,10 @@ impl Headless {
         self.input_with(InputModality::Pointer);
         let pick = self.screen.long_pressable(&parsed);
         let id = self.picked(pick, selector, "pressable view")?;
-        let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
+        let delay = self.screen.long_press_delay(id).map_or(
+            Ok(Duration::from_millis(500)),
+            crate::duration::long_press_delay,
+        )?;
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
@@ -2912,7 +2937,7 @@ impl Headless {
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
         self.send(id, EventKind::PressDown, payload.clone());
-        self.elapse(Duration::from_secs_f64(f64::from(delay) / 1000.0));
+        self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
