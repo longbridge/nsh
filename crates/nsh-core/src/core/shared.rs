@@ -45,7 +45,7 @@ use crate::{
     LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
     TransitionProps,
     element::task::{Action, Task, act_after},
-    geometry::{Bounds, Points, point, px, size},
+    geometry::{Bounds, Point, Points, point, px, size},
     style::ViewStyle,
     text::TextEngine,
 };
@@ -133,6 +133,19 @@ struct Move {
     /// when it settles.
     fading: Vec<NodeId>,
     _settled: Task<()>,
+}
+
+/// How a parent's children project into the window: their own scroll
+/// offset and zoom first (when it scrolls), then the zoom of every scroll
+/// view strictly above it. The parent frame's window origin is the
+/// translation of that projection; ancestor offsets and origins cancel in
+/// its inverse.
+#[derive(Clone, Copy)]
+struct ParentTransform {
+    origin: Point<Points>,
+    outer_zoom: f32,
+    scroll_offset: (f32, f32),
+    zoom: f32,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -324,19 +337,11 @@ impl<M: TextEngine> Core<M> {
             if !node.created || !valid(&target) {
                 continue;
             }
-            let parent = node.parent;
-            let Some(origin) = (if parent == NO_KEY || parent == self.root {
-                Some(point(px(0.0), px(0.0)))
-            } else {
-                self.window_frame_unclipped(parent).map(|b| b.origin)
-            }) else {
+            let Some(transform) = self.parent_transform(node.parent) else {
                 continue;
             };
-            let start = Bounds {
-                origin: point(from.origin.x - origin.x, from.origin.y - origin.y),
-                size: from.size,
-            };
-            if start == target {
+            let start = window_to_parent(transform, from);
+            if !finite(&start) || same_frame(&start, &target) {
                 continue;
             }
             // Its frames in the batch give way to the move: it starts at
@@ -357,10 +362,9 @@ impl<M: TextEngine> Core<M> {
             ]);
             // The window area it crosses: from its pair's frame to its own
             // (through its parent's scroll offset and zoom).
-            let to = self.window_frame_unclipped(key).unwrap_or(Bounds {
-                origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
-                size: target.size,
-            });
+            let to = self
+                .window_frame_unclipped(key)
+                .unwrap_or_else(|| parent_to_window(transform, target));
             // Its pair's old view moves onto its bounds while it fades.
             let fading = if bounds {
                 self.crossfade(key, id, &old, to, transition)
@@ -632,12 +636,14 @@ impl<M: TextEngine> Core<M> {
         else {
             return Vec::new();
         };
-        let (Some(start), Some(end)) = (
-            self.in_parent(host, old.frame),
-            self.in_parent(host, bounds),
-        ) else {
+        let Some(transform) = self.parent_transform(host.0) else {
             return Vec::new();
         };
+        let start = window_to_parent(transform, old.frame);
+        let end = window_to_parent(transform, bounds);
+        if !finite(&start) || !finite(&end) {
+            return Vec::new();
+        }
         let mut inside = old.subtree.clone();
         inside.sort_unstable();
         let mut fading = Vec::new();
@@ -807,36 +813,46 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// `frame`, in the window, in the coordinates of `parent`'s children
-    /// (its key and id: through its scroll offset and zoom when it
-    /// scrolls): `None` once it is released or not laid out.
-    fn in_parent(
-        &self,
-        (parent, id): (Key, NodeId),
-        frame: Bounds<Points>,
-    ) -> Option<Bounds<Points>> {
+    /// (through its scroll offset and zoom when it scrolls): `None` once
+    /// it is not laid out. Tests cover the inverse directly; production
+    /// callers project through [`Core::parent_transform`].
+    #[cfg(test)]
+    pub(super) fn in_parent(&self, parent: Key, frame: Bounds<Points>) -> Option<Bounds<Points>> {
+        let transform = self.parent_transform(parent)?;
+        Some(window_to_parent(transform, frame))
+    }
+
+    /// How `parent` projects its children's frames into the window,
+    /// exactly as [`Core::window_frame_in`] applies them.
+    fn parent_transform(&self, parent: Key) -> Option<ParentTransform> {
         if parent == NO_KEY || parent == self.root {
-            return Some(frame);
+            return Some(ParentTransform {
+                origin: point(px(0.0), px(0.0)),
+                outer_zoom: 1.0,
+                scroll_offset: (0.0, 0.0),
+                zoom: 1.0,
+            });
         }
         let node = self.nodes.get(parent as usize)?;
-        if node.id != id {
+        let (frame, outer_zoom) = self.window_frame_with_zoom(parent, false)?;
+        if !(outer_zoom.is_finite() && outer_zoom > 0.0) {
             return None;
         }
-        let o = self.window_frame_unclipped(parent)?.origin;
-        let (mut x, mut y) = (frame.origin.x.0 - o.x.0, frame.origin.y.0 - o.y.0);
-        let mut size = frame.size;
-        if let Some(scroll) = node.scroll.as_deref()
+        let (scroll_offset, zoom) = if let Some(scroll) = node.scroll.as_deref()
             && !node.list.as_ref().is_some_and(|l| l.parent)
         {
-            let (dx, dy) = self.content_offset(node, scroll);
-            let z = if scroll.zoom > 0.0 { scroll.zoom } else { 1.0 };
-            x = (x + dx) / z;
-            y = (y + dy) / z;
-            size.width = px(size.width.0 / z);
-            size.height = px(size.height.0 / z);
+            (self.content_offset(node, scroll), scroll.zoom)
+        } else {
+            ((0.0, 0.0), 1.0)
+        };
+        if !(zoom.is_finite() && zoom > 0.0) {
+            return None;
         }
-        Some(Bounds {
-            origin: point(px(x), px(y)),
-            size,
+        Some(ParentTransform {
+            origin: frame.origin,
+            outer_zoom,
+            scroll_offset,
+            zoom,
         })
     }
 
@@ -847,11 +863,20 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn window_frame_in(&self, key: Key, clip: bool) -> Option<Bounds<Points>> {
+        self.window_frame_with_zoom(key, clip)
+            .map(|(frame, _)| frame)
+    }
+
+    /// [`Core::window_frame_in`], with the product of the zoom scales it
+    /// applied (those of the scroll views around `key`, `key` itself not
+    /// included: its children's coordinates are inside it).
+    fn window_frame_with_zoom(&self, key: Key, clip: bool) -> Option<(Bounds<Points>, f32)> {
         let node = &self.nodes[key as usize];
         if !node.created || node.spare || !valid(&node.frame) {
             return None;
         }
         let mut frame = node.frame;
+        let mut zoom = 1.0;
         let mut k = node.parent;
         // The window's root is at its origin.
         while k != NO_KEY && k != self.root {
@@ -864,6 +889,7 @@ impl<M: TextEngine> Core<M> {
             {
                 let (x, y) = self.content_offset(n, scroll);
                 let z = scroll.zoom;
+                zoom *= z;
                 frame.origin = point(px(frame.origin.x.0 * z - x), px(frame.origin.y.0 * z - y));
                 frame.size.width = px(frame.size.width.0 * z);
                 frame.size.height = px(frame.size.height.0 * z);
@@ -880,7 +906,46 @@ impl<M: TextEngine> Core<M> {
             frame.origin += n.frame.origin;
             k = n.parent;
         }
-        Some(frame)
+        Some((frame, zoom))
+    }
+}
+
+/// `frame` of a child, projected through `transform` into the window.
+fn parent_to_window(transform: ParentTransform, frame: Bounds<Points>) -> Bounds<Points> {
+    let (dx, dy) = transform.scroll_offset;
+    let z = transform.zoom;
+    let x = frame.origin.x.0 * z - dx;
+    let y = frame.origin.y.0 * z - dy;
+    let width = frame.size.width.0 * z;
+    let height = frame.size.height.0 * z;
+    let outer = transform.outer_zoom;
+    Bounds {
+        origin: point(
+            px(transform.origin.x.0 + x * outer),
+            px(transform.origin.y.0 + y * outer),
+        ),
+        size: size(px(width * outer), px(height * outer)),
+    }
+}
+
+/// `frame` in the window, projected back through `transform` into the
+/// parent's children's coordinates: the exact inverse of
+/// [`parent_to_window`].
+fn window_to_parent(transform: ParentTransform, frame: Bounds<Points>) -> Bounds<Points> {
+    let outer = transform.outer_zoom;
+    let mut x = (frame.origin.x.0 - transform.origin.x.0) / outer;
+    let mut y = (frame.origin.y.0 - transform.origin.y.0) / outer;
+    let mut width = frame.size.width.0 / outer;
+    let mut height = frame.size.height.0 / outer;
+    let (dx, dy) = transform.scroll_offset;
+    let z = transform.zoom;
+    x = (x + dx) / z;
+    y = (y + dy) / z;
+    width /= z;
+    height /= z;
+    Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(width), px(height)),
     }
 }
 
@@ -917,6 +982,28 @@ fn settle_ms(transition: &LayoutTransition) -> f32 {
         1000.0
     };
     transition.delay_ms.max(0.0) + run.min(10_000.0)
+}
+
+/// A frame inversion produced finite coordinates. `valid` is only the
+/// not-yet-laid-out NaN check; an affine inversion can also overflow to
+/// infinity, which must not reach the platform.
+fn finite(r: &Bounds<Points>) -> bool {
+    valid(r)
+        && r.origin.x.0.is_finite()
+        && r.origin.y.0.is_finite()
+        && r.size.width.0.is_finite()
+        && r.size.height.0.is_finite()
+}
+
+/// Whether two frames are the same within the rounding a zoomed window
+/// round trip can carry. Beyond it the move is real; below it native
+/// interpolation could not show a difference.
+fn same_frame(a: &Bounds<Points>, b: &Bounds<Points>) -> bool {
+    const EPSILON: f32 = 0.001;
+    (a.origin.x.0 - b.origin.x.0).abs() <= EPSILON
+        && (a.origin.y.0 - b.origin.y.0).abs() <= EPSILON
+        && (a.size.width.0 - b.size.width.0).abs() <= EPSILON
+        && (a.size.height.0 - b.size.height.0).abs() <= EPSILON
 }
 
 /// The smallest bounds holding `a` and `b`.

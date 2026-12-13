@@ -3341,8 +3341,13 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The platform zoomed scroll view `id` to `scale`.
+    /// The platform zoomed scroll view `id` to `scale`: positive and
+    /// finite, as a scale. Invalid reports are rejected.
     pub fn set_zoom(&mut self, id: NodeId, scale: f32) {
+        if !(scale.is_finite() && scale > 0.0) {
+            log::warn!("ignoring invalid zoom scale {scale} reported for {id}");
+            return;
+        }
         let Ok(key) = self.key(id) else { return };
         if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
             scroll.zoom = scale;
