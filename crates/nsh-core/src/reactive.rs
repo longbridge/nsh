@@ -481,7 +481,7 @@ impl<H: Host> Graph<H> {
     /// owner that re-makes its root in place, as a region does, is found
     /// through it again).
     pub fn parent(&self, id: u32) -> u32 {
-        self.nodes[id as usize].owner
+        self.owner_of(id)
     }
 
     /// Node `id`'s owner for `runTop`, or [`NONE`] once the slot it named
