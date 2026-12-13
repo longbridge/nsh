@@ -30671,42 +30671,6 @@ mod views {
         );
     }
 
-    /// Emits deferred and synchronous events interleaved on a press.
-    #[component]
-    fn Deferrer(cx: Scope<ChooserEvent>) -> impl IntoElement {
-        view().child(text("defer")).on_press(move || {
-            cx.emit_deferred(ChooserEvent::Pick(1));
-            cx.emit(ChooserEvent::Press);
-            cx.emit_deferred(ChooserEvent::Pick(2));
-        })
-    }
-
-    /// A [`Deferrer`] heard, its events noted in the order they arrive.
-    #[component]
-    fn Deferred() -> impl IntoElement {
-        let log = signal(String::new());
-        let note = move |s: String| log.update(|l| l.push_str(&s));
-        view()
-            .child(
-                deferrer()
-                    .on_press(move || note("press ".into()))
-                    .on_pick(move |index: &u32| note(format!("pick {index} "))),
-            )
-            .child(text(move || format!("log {}", log.get())))
-    }
-
-    #[test]
-    fn deferred_events_follow_the_batch_and_keep_their_order() {
-        let mut c = core();
-        c.mount_root(&Root::new::<Deferred>(|| ()));
-        let batch = c.commit().unwrap();
-        let deferrer = native_parent(&c, text_node(&batch, "defer")).unwrap();
-        assert!(c.component_event(deferrer, EventKind::Press, &EventPayload::None));
-        // The synchronous press goes with its batch; the two deferred picks
-        // follow it, in the order they were emitted.
-        assert_eq!(texts(&c.commit().unwrap()), ["log press pick 1 pick 2 "]);
-    }
-
     #[derive(Event)]
     enum WatchedEvent {
         Heard(bool),

@@ -57,9 +57,6 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
-    /// Events deferred to after the current batch (see
-    /// [`super::Scope::emit_deferred`]).
-    deferred: Vec<super::once::Emitted>,
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
@@ -158,12 +155,6 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
-}
-
-/// Queues `event` of the component on `host` for the core, after the
-/// current batch (see [`super::Scope::emit_deferred`]).
-pub(crate) fn emit_deferred(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
-    graph().data.deferred.push((host, event));
 }
 
 /// Whether any handler is registered for the component on `host` (the core
@@ -363,12 +354,6 @@ impl Runtime {
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
         std::mem::take(&mut graph().data.emits)
-    }
-
-    /// The events components deferred since the last call.
-    pub(crate) fn take_deferred(&self) -> Vec<super::once::Emitted> {
-        let _entered = self.enter();
-        std::mem::take(&mut graph().data.deferred)
     }
 
     /// Records whether the component on `host` has any handler, as the

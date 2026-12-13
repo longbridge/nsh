@@ -45,11 +45,13 @@ impl<E> Scope<E> {
         self.host
     }
 
-    /// Whether at least one handler is registered for this component's
-    /// events (by a Rust `.on_(…)` builder or a TSX `on…` prop). Check it
-    /// once when a gesture's per-frame reporting starts, so hosts with no
-    /// readout pay nothing for it: geometry inside the component follows
-    /// either way, only the reporting is skipped.
+    /// Whether at least one handler is registered for any of this
+    /// component's events (by a Rust `.on_(…)` builder or a TSX `on…`
+    /// prop): whole event type, not one variant — a host hearing only
+    /// `onChangeEnd`, say, still counts. Check it once when a gesture's
+    /// per-frame reporting starts, so hosts with no readout pay nothing
+    /// for it: geometry inside the component follows either way, only
+    /// the reporting is skipped.
     pub fn has_listeners(&self) -> bool {
         super::reactive::has_listeners(self.host)
     }
@@ -60,16 +62,6 @@ impl<E: Event> Scope<E> {
     /// component whose view has this one.
     pub fn emit(&self, event: E) {
         super::reactive::emit(self.host, Box::new(event));
-    }
-
-    /// Sends `event` after the current batch of the core's work completes,
-    /// instead of with the batch's other events: deferred events keep
-    /// their emit order among themselves, and the synchronous events of a
-    /// batch all go first. Use it when a follow-up must observe the
-    /// settled batch (a commit's own events included) rather than
-    /// coalescing with its last one.
-    pub fn emit_deferred(&self, event: E) {
-        super::reactive::emit_deferred(self.host, Box::new(event));
     }
 
     /// Makes `api` what the component's ref does in JS (its methods) for as
