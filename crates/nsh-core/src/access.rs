@@ -1133,10 +1133,17 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     let (authority, path) = rest.split_at(end);
     // User info ends at the last `@`: `https://good.com@evil.com/` is evil.com.
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        format!("[{}]", v6.split_once(']').ok_or(Unread::NotUrl)?.0)
+    let (host, v6_tail) = if let Some(v6) = host_port.strip_prefix('[') {
+        let (inner, tail) = v6.split_once(']').ok_or(Unread::NotUrl)?;
+        if inner.is_empty() {
+            return Err(Unread::NotUrl);
+        }
+        (format!("[{inner}]"), Some(tail))
     } else {
-        host_port.split(':').next().unwrap_or_default().to_owned()
+        (
+            host_port.split(':').next().unwrap_or_default().to_owned(),
+            None,
+        )
     };
     if host.is_empty() {
         return Err(Unread::NotUrl);
@@ -1148,19 +1155,20 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     {
         return Err(Unread::Ambiguous(scheme));
     }
-    let port = if host_port.starts_with('[') {
-        host_port
-            .split_once(']')
-            .and_then(|(_, rest)| rest.strip_prefix(':'))
-            .map(str::parse::<u16>)
-            .transpose()
-    } else {
-        host_port
+    let port = match v6_tail {
+        Some("") => None,
+        Some(tail) => Some(
+            tail.strip_prefix(':')
+                .ok_or(Unread::NotUrl)?
+                .parse::<u16>()
+                .map_err(|_| Unread::NotUrl)?,
+        ),
+        None => host_port
             .split_once(':')
             .map(|(_, port)| port.parse::<u16>())
             .transpose()
-    }
-    .map_err(|_| Unread::NotUrl)?;
+            .map_err(|_| Unread::NotUrl)?,
+    };
     Ok(UrlParts {
         scheme,
         host: host.to_ascii_lowercase().trim_end_matches('.').to_owned(),
@@ -4034,6 +4042,47 @@ mod tests {
         // User info does not fool the host check.
         assert!(!a.allows_http("GET", "https://api.example.org@evil.io/"));
         assert!(a.allows_http("GET", "https://user:pw@api.example.org:8443/"));
+    }
+
+    #[test]
+    fn ipv6_hosts_end_at_their_closing_bracket() {
+        fn not_url(url: &str) -> bool {
+            matches!(read_url(url), Err(Unread::NotUrl)) && parse_url(url).is_none()
+        }
+        let wrongly_read: Vec<_> = [
+            "http://[::1]evil.com/a",
+            "https://[::1]evil.com/a",
+            "http://[]/a",
+            "http://[::1]80/a",
+            "http://[::1]:/a",
+            "http://[::1]:80:90/a",
+        ]
+        .into_iter()
+        .filter(|url| !not_url(url))
+        .collect();
+        assert!(wrongly_read.is_empty(), "{wrongly_read:?}");
+        for url in ["http://[::1]", "http://[::1]?q=1", "http://[::1]#frag"] {
+            assert!(read_url(url).is_ok(), "{url}");
+            assert!(parse_url(url).is_some(), "{url}");
+        }
+        for (url, scheme, host, path, port) in [
+            ("http://[::1]/a", "http", "[::1]", "/a", None),
+            ("http://[::1]:8080/a", "http", "[::1]", "/a", Some(8080)),
+            (
+                "https://[2001:db8::1]:443/path",
+                "https",
+                "[2001:db8::1]",
+                "/path",
+                Some(443),
+            ),
+        ] {
+            assert!(read_url(url).is_ok(), "{url}");
+            let parts = parse_url(url).unwrap();
+            assert_eq!(parts.scheme, scheme);
+            assert_eq!(parts.host, host);
+            assert_eq!(parts.path, path);
+            assert_eq!(parts.port, port);
+        }
     }
 
     /// URLs that parsers read differently: WHATWG's (the web views') ends the
