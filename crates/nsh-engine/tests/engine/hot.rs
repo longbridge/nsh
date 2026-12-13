@@ -714,17 +714,17 @@ export function B() {
     ),
 ];
 
-/// An import cycle through a module that awaits at its top level starts,
-/// as an ES module graph does: the member still evaluating its imports
-/// counts as evaluated for the one importing it back, which waits for
-/// nothing more.
-#[test]
-fn an_import_cycle_through_a_module_that_awaits_starts() {
-    let dir = std::env::temp_dir().join(format!("nsh-hot-await-cycle-{}", std::process::id()));
+/// The engine running a hot bundle of `files`, as `nsh dev` compiles and
+/// starts it, with what it mounted and the errors it reported.
+fn start_hot(
+    name: &str,
+    files: &[(&str, &str)],
+) -> (Engine, Screen, crossbeam_channel::Receiver<String>) {
+    let dir = std::env::temp_dir().join(format!("nsh-hot-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, source) in CYCLE_FILES {
-        std::fs::write(dir.join(name), source).unwrap();
+    for (file, source) in files {
+        std::fs::write(dir.join(file), source).unwrap();
     }
     let bundle =
         nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
@@ -742,7 +742,7 @@ fn an_import_cycle_through_a_module_that_awaits_starts() {
             unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
         ))
     };
-    let _engine = Engine::start(
+    let engine = Engine::start(
         config,
         || ApproxTextEngine,
         ChannelSink(tx, failed_tx, errors_tx),
@@ -750,7 +750,29 @@ fn an_import_cycle_through_a_module_that_awaits_starts() {
     .unwrap();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
+    let _ = std::fs::remove_dir_all(&dir);
+    (engine, screen, errors)
+}
+
+/// An import cycle through a module that awaits at its top level starts,
+/// as an ES module graph does: the member still evaluating its imports
+/// counts as evaluated for the one importing it back, which waits for
+/// nothing more.
+#[test]
+fn an_import_cycle_through_a_module_that_awaits_starts() {
+    let (_engine, screen, errors) = start_hot("await-cycle", &CYCLE_FILES);
     assert_eq!(screen.texts(), ["A ready B after A"]);
     assert!(errors.try_recv().is_err(), "no errors");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import that fails after its `await` fails the cycle's run: the
+/// failure is reported, and nothing waits for it forever.
+#[test]
+fn a_failing_import_in_a_cycle_reports_its_failure() {
+    let mut files = CYCLE_FILES;
+    files[3].1 = "await Promise.resolve();\nthrow new Error(\"store failed\");\nexport const value = \"never\";";
+    let (_engine, screen, errors) = start_hot("await-cycle-failed", &files);
+    assert!(screen.texts().is_empty(), "{:?}", screen.texts());
+    let error = errors.try_recv().expect("the failure is reported");
+    assert!(error.contains("store failed"), "{error}");
 }

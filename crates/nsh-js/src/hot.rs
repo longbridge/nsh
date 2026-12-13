@@ -507,11 +507,22 @@ fn after(cx: Ctx, id: String, waits: Rc<[String]>, from: usize) -> R<V> {
             continue;
         }
         if let Some(running) = ready(cx, dep) {
-            let (id, waits) = (id.clone(), waits.clone());
-            let next = closure(cx, Vec::new(), move |cx, _, _| {
-                after(cx, id.clone(), waits.clone(), at + 1)
-            })?;
-            return js::then(cx, running.raw(), next.raw(), UNDEFINED);
+            let next = {
+                let (id, waits) = (id.clone(), waits.clone());
+                closure(cx, Vec::new(), move |cx, _, _| {
+                    after(cx, id.clone(), waits.clone(), at + 1)
+                })?
+            };
+            // An import that fails ends `id`'s run: it waits for nothing
+            // more, and its failure goes on to whoever waits for it.
+            let failed = {
+                let id = id.clone();
+                closure(cx, Vec::new(), move |cx, _, args| {
+                    with(cx, |h| h.evaluating.remove(&id));
+                    Err(js::throw(cx, V::dup(cx, args.get(0))))
+                })?
+            };
+            return js::then(cx, running.raw(), next.raw(), failed.raw());
         }
     }
     with(cx, |h| h.evaluating.remove(&id));
