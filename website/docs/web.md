@@ -376,7 +376,7 @@ The [Playground](/playground) edits and runs an app in the browser: the page com
 
 The link carries the source code. Values from the running preview stay in that preview. For example, a counter written to start at zero starts at zero for the reader, even if you clicked it before sharing.
 
-Opening a share link shows its code ahead of any draft in that browser. The draft stays available from the plain Playground URL until you edit the shared code. If a reader reports seeing different code, open the exact link from a fresh profile. A private window or a [separate Chrome profile in a browser tab](https://cloudbrowser.tv/browser-in-browser#browser-profiles) works for this check.
+Opening a share link shows its code ahead of any draft in that browser. The draft stays available from the plain Playground URL until you edit the shared code.
 
 A playground app is one module: it imports NSH's modules (`nsh` and `nsh/*`) but no other files or packages. `console.log` output and errors appear below the phone.
 
