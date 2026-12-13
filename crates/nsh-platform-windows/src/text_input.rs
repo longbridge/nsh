@@ -2019,9 +2019,33 @@ fn window_active(surface: &Surface) -> bool {
     FOCUS.with(|f| f.borrow().get(&surface.key()).is_none_or(|f| !f.inactive))
 }
 
+fn can_focus(surface: &Surface, view: &NshView) -> bool {
+    if !view.attached()
+        || view.state().input.is_none()
+        || !crate::navigation::in_focus_scope(surface, view)
+    {
+        return false;
+    }
+    let mut current = Some(view.clone());
+    while let Some(node) = current {
+        let state = node.state();
+        if state.style.hidden || state.concealed {
+            return false;
+        }
+        drop(state);
+        current = node.parent_view();
+    }
+    true
+}
+
 /// Moves the surface's focus to `view` (or nowhere), reporting the blur of
 /// the field that had it, then the focus of the new one.
 fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
+    if let Some(target) = view
+        && !can_focus(surface, target)
+    {
+        return;
+    }
     let old = focused(surface);
     if old.as_ref() == view {
         return;
