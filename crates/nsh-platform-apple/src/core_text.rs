@@ -3085,9 +3085,10 @@ mod tests {
 
     #[test]
     fn near_natural_line_height_and_last_line_deficit_detect_cjk_shortfall() {
+        use objc2_core_foundation::{CFArray, CFDictionary, CFType};
         use objc2_core_text::{
-            CTFontUIFontType, CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier,
-            kCTParagraphStyleAttributeName,
+            CTFontDescriptor, CTFontUIFontType, CTParagraphStyle, CTParagraphStyleSetting,
+            CTParagraphStyleSpecifier, kCTFontCascadeListAttribute, kCTParagraphStyleAttributeName,
         };
 
         let sys_font = |size: CGFloat| {
@@ -3210,12 +3211,40 @@ mod tests {
             }
         };
 
-        // Check 13/16, 22/26, and 28/33. On newer macOS (where 13pt PingFang
-        // matches SFNS metrics), 22/26 and 28/33 still reliably undermeasure,
-        // so asserting deficit > 0.0 whenever sug < expected (and requiring at
-        // least one size to undermeasure) prevents a vacuous pass.
+        // Pin a system-bundled CJK fallback (STHeitiSC-Light) in the cascade
+        // list alongside the default system UI fonts so English-locale runners
+        // (whose default Han fallback can match SFNS metrics) still exercise
+        // the non-zero CoreText last-line shortfall path deterministically.
+        let with_cjk_fallback = |font: &CTFont, size: CGFloat| {
+            let fb_name = CFString::from_static_str("STHeitiSC-Light");
+            // SAFETY: valid system font name and positive size.
+            let fb = unsafe { CTFont::with_name(&fb_name, size, std::ptr::null()) };
+            // SAFETY: valid font reference.
+            let descriptors = [unsafe { fb.font_descriptor() }];
+            let list = CFArray::from_retained_objects(&descriptors);
+            // SAFETY: immutable CoreText attribute constant.
+            let key = unsafe { kCTFontCascadeListAttribute };
+            let attributes =
+                CFDictionary::<CFString, CFType>::from_slices(&[key], &[list.as_ref()]);
+            // SAFETY: cascade-list attribute has documented type; size 0 keeps primary size.
+            unsafe {
+                let descriptor = CTFontDescriptor::with_attributes(attributes.as_opaque());
+                font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor))
+            }
+        };
+        let sys13_cjk = with_cjk_fallback(&sys13, 13.0);
+        let sys22_cjk = with_cjk_fallback(&sys22, 22.0);
+        let sys28_cjk = with_cjk_fallback(&sys28, 28.0);
+
         let mut observed_shortfall = false;
-        for (font, lh) in [(&sys13, 16.0), (&sys22, 26.0), (&sys28, 33.0)] {
+        for (font, lh) in [
+            (&sys13, 16.0),
+            (&sys22, 26.0),
+            (&sys28, 33.0),
+            (&sys13_cjk, 16.0),
+            (&sys22_cjk, 26.0),
+            (&sys28_cjk, 33.0),
+        ] {
             let (sug_cjk, deficit_cjk) =
                 measure_with_deficit(&make_attr("用于新对话。", font, lh, lh), lh, lh);
             assert!(
