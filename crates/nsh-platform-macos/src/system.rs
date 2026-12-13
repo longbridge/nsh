@@ -1685,16 +1685,20 @@ fn paste_item(item: &objc2_app_kit::NSPasteboardItem, paste: &mut nsh_core::Past
         // the file when this item offers a possible image fallback.
         if types.containsObject(ns_string!("com.apple.finder.node"))
             || types.containsObject(ns_string!("com.apple.finder.noderef"))
-            || !IMAGE_TYPES
-                .iter()
-                .any(|(_, kind)| types.containsObject(&NSString::from_str(kind)))
+            || !IMAGE_TYPES.iter().any(|(mime, kind)| {
+                *mime != "image/tiff" && types.containsObject(&NSString::from_str(kind))
+            })
             || nsh_core::access::file_url_path(uri).is_none_or(|path| prefer_file_url(&path))
         {
             paste.uris.push(uri.clone());
             return;
         }
     }
+    let allow_tiff = uri.is_none();
     let image = IMAGE_TYPES.iter().find_map(|(mime, kind)| {
+        if !allow_tiff && *mime == "image/tiff" {
+            return None;
+        }
         item.dataForType(&NSString::from_str(kind))
             .filter(|data| data.length() > 0)
             .map(|data| (*mime, data.to_vec()))
@@ -1920,15 +1924,17 @@ fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
 mod tests {
     use std::cell::Cell;
 
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::NSPasteboard;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
     use objc2_foundation::{
-        NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+        NSArray, NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+        NSURL,
     };
 
     use super::{
         MemoryPressureWatcher, Shows, answered_index, has_pasted_types, next_alone,
-        on_memory_pressure, paste_item, pasted_html, sync_background_trim, trim_background_caches,
+        on_memory_pressure, paste_item, pasted, pasted_html, sync_background_trim,
+        trim_background_caches,
     };
 
     #[test]
@@ -2092,6 +2098,59 @@ mod tests {
     fn no_formatted_content() {
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
+    }
+
+    #[test]
+    fn pasted_falls_back_to_inline_image_when_file_url_is_unreadable() {
+        let board_of = |entries: &[(&str, &[u8])]| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            board.clearContents();
+            let item = NSPasteboardItem::new();
+            for (kind, bytes) in entries {
+                let _ = item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
+            }
+            let objects = NSArray::from_retained_slice(&[
+                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item),
+            ]);
+            let _ = board.writeObjects(&objects);
+            board
+        };
+        let uri_of = |path: &std::path::Path| {
+            NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()))
+                .absoluteString()
+                .unwrap()
+                .to_string()
+        };
+
+        let existing =
+            std::env::temp_dir().join(format!("nsh-paste-ok-{}.png", std::process::id()));
+        std::fs::write(&existing, b"png").unwrap();
+        let existing_uri = uri_of(&existing);
+        let missing_uri = uri_of(&std::env::temp_dir().join("nsh-paste-missing-image.png"));
+
+        let ok = pasted(&board_of(&[
+            ("public.file-url", existing_uri.as_bytes()),
+            ("public.png", b"inline"),
+        ]));
+        assert_eq!(ok.uris, vec![existing_uri]);
+        assert!(ok.files.is_empty());
+
+        let fallback = pasted(&board_of(&[
+            ("public.file-url", missing_uri.as_bytes()),
+            ("public.png", b"inline"),
+        ]));
+        assert!(fallback.uris.is_empty());
+        assert_eq!(fallback.files.len(), 1);
+        assert_eq!(fallback.files[0].data, b"inline");
+
+        let icon_only = pasted(&board_of(&[
+            ("public.file-url", missing_uri.as_bytes()),
+            ("public.tiff", b"icon"),
+        ]));
+        assert_eq!(icon_only.uris, vec![missing_uri]);
+        assert!(icon_only.files.is_empty());
+
+        let _ = std::fs::remove_file(existing);
     }
 
     #[test]
