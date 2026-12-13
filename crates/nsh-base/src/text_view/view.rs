@@ -945,6 +945,11 @@ impl Cx {
         &self,
         url: Option<SharedString>,
     ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        if let Some(ref href) = url
+            && !has_link_url(href)
+        {
+            return None;
+        }
         context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
@@ -1193,7 +1198,7 @@ impl Cx {
                     false => self.blocks(
                         column
                             .text_color(move || theme().foreground.opacity(0.8))
-                            .border_l(px(2.0))
+                            .border_s(px(2.0))
                             .border_color(strong_border)
                             .ps(px(BODY_SIZE * 0.9)),
                         children,
@@ -1510,7 +1515,8 @@ impl Cx {
                 };
                 // In the indent before the content, its end against
                 // it, as a browser places CSS `::marker`: wider numbers
-                // reach further left and the content stays in line. Kept
+                // reach further into the indent and the content stays in
+                // line, on the right in a right-to-left layout. Kept
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
@@ -1518,10 +1524,10 @@ impl Cx {
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
-                    .right(relative(1.0))
+                    .end(relative(1.0))
                     .w(px(MARKER_BOX))
                     .pe(px(6.0))
-                    .text_right()
+                    .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
                 self.part(marker, Part::ListMarker).into_element()
@@ -1888,8 +1894,12 @@ impl Cx {
         // The padding is the code's, inside the scroll view: the code
         // scrolls to the edges, and the scroll bar sits in the bottom
         // padding rather than over the last line.
+        // Code reads left to right in every language, as a browser shows
+        // `<pre>` in an RTL page with `dir="ltr"`: unpinned, the bidi
+        // algorithm moves a line's trailing punctuation to its other end.
         let body = self.caret_after(
             body.font_family(mono_font)
+                .writing_direction(WritingDirection::Ltr)
                 .px(px(16.0))
                 .py(px(14.0))
                 .when(self.selectable, |t| t.select_text()),
@@ -1897,6 +1907,7 @@ impl Cx {
         );
         let block = view()
             .flex_col()
+            .direction(LayoutDirection::Ltr)
             .when(hover, |b| b.group())
             .rounded(px(8.0))
             .border_1()
@@ -2888,6 +2899,9 @@ impl Cx {
                 HintAt::Link,
             ))
         });
+        let link_menu = link
+            .as_ref()
+            .and_then(|(url, _)| self.link_menu(Some(url.clone())));
         let link = link.map(|(url, _)| self.link_press(url));
         // In a link it is the link's; else a press reports the image.
         let press = Some(move |e: &PressEvent| match &link {
@@ -2906,6 +2920,7 @@ impl Cx {
                     .role(role)
                     .label(SharedString::from(image.alt.clone()))
                     .on_press(press)
+                    .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                     // On its own, as wide as the text: the app's image
                     // sizes against this view, so a `w_full()` of its own
                     // fills the column and a `max_w(relative(1.0))` holds
@@ -2997,7 +3012,9 @@ impl Cx {
                     Some(press) => el.role(role).on_press(press),
                     None => el.role(AccessibilityRole::Image),
                 };
-                let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+                let el = el
+                    .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+                    .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
                 return view()
                     .w(box_width)
@@ -3022,7 +3039,9 @@ impl Cx {
             Some(press) => el.role(role).on_press(press),
             None => el.role(AccessibilityRole::Image),
         };
-        let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+        let el = el
+            .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            .when_some(hint, |el, hint| el.tooltip(hint));
         let alt = image.alt.clone();
         view()
             .flex_row()
@@ -3085,6 +3104,13 @@ fn press_link(
     }
 }
 
+/// Only empty or whitespace-only hrefs omit the link context menu; scheme
+/// validation belongs to link opening (`open_url` / host routing), while
+/// copying a link only writes plain text.
+fn has_link_url(url: &str) -> bool {
+    !url.trim().is_empty()
+}
+
 /// What a right click shows of `items`: over the link to `url`, every
 /// item; outside links, all but the link's. None when that is nothing, so
 /// the platform's own menu shows.
@@ -3110,10 +3136,10 @@ fn context_menu(
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
                             press_link(scope, links, url, Modifiers::default())
                         }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
                             drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}

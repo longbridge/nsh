@@ -11,6 +11,10 @@ group: publishing
 devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
 `--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
 
+The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
+app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
+prefixed with `_`); the name as written stays the app's display name.
+
 - **A Rust app** (`nsh.json` names its `"root"`) is packaged from its directory. `nsh` builds the target's runner in
   release mode with your crate compiled in and the root mounted, with no QuickJS: Cargo, the Rust target of the
   platform (`rustup target add …`), and for Android the NDK.

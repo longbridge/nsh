@@ -414,6 +414,9 @@ views that report it:
   (`headless/selection.rs`: `nsh_core::selection::SelectionModel`, the backends' own, over `Screen::area_texts` laid
   out as `ApproxTextEngine` lays them; `SelectionChange` with `text`, `start` and `bounds` as the backends report it),
   and one that starts elsewhere clears the selection;
+- `wheel` (`headless/mod.rs`, `app.wheel`): a mouse wheel over the match's middle, its delta in DOM signs; the
+  nearest enabled `onWheel` listener hears it with the modifiers `hold_keys` holds, else the scroll view the platform's
+  rule picks moves. Headless only; the other drivers reject it.
 - `hover` (`headless/pointer.rs`): on a desktop environment the mouse comes over the match's middle: the views from it
   out that hovering matters to (`input::hoverable`: `hover:` styles or hover events) replace those hovered before
   (`Screen::set_hovered`), `input::hover_changes` says which hear `MouseLeave` and `MouseEnter` (with their `HOVERED`
@@ -1130,7 +1133,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   Requirements of another version, or crates taking nsh from two places, stop the command with what to change, rather
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
-  CI jobs share), and Cargo resolves and keeps the workspace's own `Cargo.lock`. Every crate those workspaces depend on
+  CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
+  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
+  versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  Every crate those workspaces depend on
   is published by `release-crate.yml`, the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256
   of all their packages, sorted, `nsh-app-charts-ef5aa537-test`, so the names stay short for Windows' 260-character

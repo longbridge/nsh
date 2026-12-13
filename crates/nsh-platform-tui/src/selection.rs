@@ -198,6 +198,11 @@ impl Selection {
         self.root.is_some()
     }
 
+    /// Whether the active page selection covers a non-empty text range.
+    pub(crate) fn has_selection(&self) -> bool {
+        self.root.is_some() && !self.model.is_empty()
+    }
+
     /// `ref.clearSelection()` on view `id`: clears the selection when its
     /// selectable view is `id`, inside it or around it.
     pub(crate) fn clear_in(&mut self, tree: &Mounter, id: NodeId) {
@@ -535,6 +540,51 @@ impl Selection {
         false
     }
 
+    /// Runs before app shortcuts for a non-empty page selection:
+    /// - bare Ctrl+C always copies (beating app-level `ctrl+c` interrupt),
+    /// - Escape / Ctrl+G clears the selection when an input without its own
+    ///   selection holds focus,
+    /// - other Copy aliases (Ctrl+Shift+C, Cmd+C, Ctrl+Insert, Alt+W) are left
+    ///   intact so explicit app shortcuts run first and `copy_key` copies if
+    ///   none match,
+    /// - any other key clears the selection while editing so bursts such as
+    ///   Ctrl+A -> Ctrl+C reach the editor cleanly.
+    pub(crate) fn pre_shortcut_key(
+        &mut self,
+        key: &str,
+        modifiers: crate::Modifiers,
+        editing: bool,
+        tree: &Mounter,
+        geometry: &[Geometry],
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        if is_bare_ctrl_c(key, modifiers) || (editing && is_cancel_key(key, modifiers)) {
+            return self.key(key, modifiers, tree, geometry, clipboard);
+        }
+        if editing && !is_copy_key(key, modifiers) {
+            self.clear();
+        }
+        false
+    }
+
+    /// Copies a still-active page selection on any Copy alias after explicit
+    /// app shortcuts have had a chance to handle the keystroke.
+    pub(crate) fn copy_key(
+        &mut self,
+        key: &str,
+        modifiers: crate::Modifiers,
+        tree: &Mounter,
+        geometry: &[Geometry],
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> bool {
+        self.has_selection()
+            && is_copy_key(key, modifiers)
+            && self.key(key, modifiers, tree, geometry, clipboard)
+    }
+
     pub(crate) fn draw(&mut self, scene: Scene<'_>, buffer: &mut Buffer) {
         let Scene {
             area,
@@ -586,4 +636,29 @@ impl Selection {
             }
         }
     }
+}
+
+fn is_bare_ctrl_c(key: &str, modifiers: crate::Modifiers) -> bool {
+    modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.cmd
+        && key.eq_ignore_ascii_case("c")
+}
+
+fn is_cancel_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    key == "Escape"
+        || (modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.cmd && key == "g")
+}
+
+fn is_copy_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    (((modifiers.ctrl && !modifiers.cmd) || (modifiers.cmd && !modifiers.ctrl))
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("c"))
+        || (modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.cmd
+            && key == "Insert")
+        || (modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.cmd && key == "w")
 }
