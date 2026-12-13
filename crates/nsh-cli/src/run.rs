@@ -1147,6 +1147,7 @@ pub(crate) fn install_android_host(
             &Apk {
                 package,
                 label: APP_NAME,
+                localized_labels: &Default::default(),
                 version_name: "0.1.0",
                 version_code: 1,
                 target_sdk,

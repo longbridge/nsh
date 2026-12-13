@@ -202,6 +202,18 @@ fn macos_update_platforms(archs: &[String]) -> Vec<String> {
 pub(crate) struct AppConfig {
     /// Display name.
     pub(crate) name: Option<String>,
+    /// The display name in other languages (`"localizedNames": { "zh-Hans":
+    /// "示例" }`), by language as Xcode names them
+    /// ([`crate::apple::check_language`]); `name` stays the name of every
+    /// other language. iOS and macOS packages translate it in
+    /// `InfoPlist.strings`, through `<platform>.infoPlistStrings`, whose own
+    /// `CFBundleDisplayName` and `CFBundleName` win ([`add_localized_names`]);
+    /// Android packages in string resources
+    /// ([`android::Apk::localized_labels`]); Linux packages in the `.desktop`
+    /// entry and the AppStream metainfo ([`desktop_names`]). [`read_config`]
+    /// leaves out (warning) an entry it cannot use.
+    #[serde(default)]
+    pub(crate) localized_names: std::collections::BTreeMap<String, String>,
     /// Bundle identifier (`com.example.app`).
     pub(crate) id: Option<String>,
     /// User-visible version (`1.2.0`).
@@ -400,6 +412,10 @@ pub(crate) fn linux_desktop_entry(
     executable: &str,
     icon: bool,
 ) -> String {
+    let localized: String = desktop_names(&config.localized_names)
+        .iter()
+        .map(|(locale, name)| format!("Name[{locale}]={name}\n"))
+        .collect();
     desktop_entry(
         name,
         id,
@@ -411,6 +427,11 @@ pub(crate) fn linux_desktop_entry(
     .replace(
         "Categories=Utility;",
         &crate::linux_store::desktop_categories(store),
+    )
+    .replacen(
+        &format!("\nName={name}\n"),
+        &format!("\nName={name}\n{localized}"),
+        1,
     )
 }
 
@@ -1247,6 +1268,13 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
             *value = None;
         }
     }
+    config.localized_names.retain(|language, name| {
+        let Err(why) = check_localized_name(language, name) else {
+            return true;
+        };
+        ignored.push(format!("localizedNames.{language}: {why}"));
+        false
+    });
     // The runner resolves it again on the user's machine, with their home.
     if let Some(dir) = &config.data_dir
         && nsh_engine::resolve_data_dir(dir).is_none()
@@ -1326,11 +1354,120 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         .android
         .launch_screen
         .map(|screen| screen.relative_to(dir));
+    add_localized_names(&mut config.ios.info_plist_strings, &config.localized_names);
+    add_localized_names(
+        &mut config.macos.info_plist_strings,
+        &config.localized_names,
+    );
     config.ios.check(ApplePlatform::Ios)?;
     config.macos.check()?;
     config.web.host = config.web.host.map(|host| dir.join(host));
     config.localizations = app_localizations(dir, config.locales.as_ref());
     Ok(config)
+}
+
+/// Checks an entry of `nsh.json` `localizedNames`: a language as Xcode
+/// names it ([`crate::apple::check_language`]), the one spelling every
+/// platform's form is made from, and a name of one line.
+fn check_localized_name(language: &str, name: &str) -> Result<(), String> {
+    crate::apple::check_language(language)?;
+    if name.trim().is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "{name:?} has a control character; the name is one line of text"
+        ));
+    }
+    Ok(())
+}
+
+/// Adds `names` (`nsh.json` `localizedNames`) to an Apple platform's
+/// `infoPlistStrings` as each language's `CFBundleDisplayName` and
+/// `CFBundleName`, which the app's own translations of them replace. The
+/// languages are then the bundle's as any of `infoPlistStrings`
+/// ([`bundle_languages`]); an entry of another form stays as it is, for
+/// the platform's check to report.
+fn add_localized_names(
+    strings: &mut serde_json::Map<String, serde_json::Value>,
+    names: &std::collections::BTreeMap<String, String>,
+) {
+    for (language, name) in names {
+        let texts = strings
+            .entry(language.clone())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        let Some(texts) = texts.as_object_mut() else {
+            continue;
+        };
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            texts
+                .entry(key)
+                .or_insert_with(|| serde_json::Value::String(name.clone()));
+        }
+    }
+}
+
+/// The locale the localized keys of a `.desktop` entry (`Name[zh_CN]`)
+/// and of AppStream metainfo name for a language as Xcode names it:
+/// gettext's `lang_COUNTRY@MODIFIER`. A Chinese script stands for the
+/// region of its usual locale (`zh-Hans` is `zh_CN`, `zh-Hant` `zh_TW`), a
+/// region given beside it wins (`zh-Hant-HK` is `zh_HK`); Latin and
+/// Cyrillic are modifiers (`sr-Latn` is `sr@latin`). `None` for a language
+/// these locales do not name: another script, a numeric region (`es-419`).
+pub(crate) fn desktop_locale(language: &str) -> Option<String> {
+    let mut parts = language.split('-');
+    let lang = parts.next()?;
+    let (mut script, mut region) = (None, None);
+    for part in parts {
+        if part.len() == 4 {
+            script = Some(part);
+        } else {
+            region = Some(part);
+        }
+    }
+    if region.is_some_and(|region| region.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let modifier = match (lang, script) {
+        (_, None) | ("zh", Some("Hans" | "Hant")) => None,
+        (_, Some("Latn")) => Some("latin"),
+        (_, Some("Cyrl")) => Some("cyrillic"),
+        (_, Some(_)) => return None,
+    };
+    let region = region.or(match (lang, script) {
+        ("zh", Some("Hans")) => Some("CN"),
+        ("zh", Some("Hant")) => Some("TW"),
+        _ => None,
+    });
+    let mut locale = lang.to_owned();
+    if let Some(region) = region {
+        locale.push('_');
+        locale.push_str(region);
+    }
+    if let Some(modifier) = modifier {
+        locale.push('@');
+        locale.push_str(modifier);
+    }
+    Some(locale)
+}
+
+/// `names` (`nsh.json` `localizedNames`) by the locale of a `.desktop`
+/// entry ([`desktop_locale`]): a language without one is left out, and of
+/// two languages with one locale (`zh-CN`, `zh-Hans`) the first in
+/// `nsh.json`'s order of keys, sorted, is kept.
+pub(crate) fn desktop_names(
+    names: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, &str)> {
+    let mut out: Vec<(String, &str)> = Vec::new();
+    for (language, name) in names {
+        let Some(locale) = desktop_locale(language) else {
+            continue;
+        };
+        if !out.iter().any(|(known, _)| *known == locale) {
+            out.push((locale, name));
+        }
+    }
+    out
 }
 
 /// The locales of the app in `dir` ([`nsh_i18n::app_locales`]), from
@@ -2250,6 +2387,7 @@ fn package_android(
         &Apk {
             package: id,
             label: name,
+            localized_labels: &config.localized_names,
             version_name: version,
             version_code: config.build.unwrap_or(1),
             target_sdk,
@@ -2404,6 +2542,7 @@ fn package_linux(
     )?;
     let store_app = crate::linux_store::LinuxApp {
         name,
+        localized_names: &config.localized_names,
         id,
         executable,
         version,
@@ -5169,14 +5308,111 @@ mod tests {
         );
     }
 
+    /// `localizedNames` translates the app's name on every platform with a
+    /// way to: Apple's through `infoPlistStrings`, whose own translation of
+    /// the name wins; an entry no platform could use is left out.
+    #[test]
+    fn localized_names_translate_the_apps_name() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-cli-localized-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{
+                "name": "Example",
+                "localizedNames": {
+                    "zh-Hans": "示例",
+                    "zh-HK": "示例港",
+                    "zh_TW": "示例台",
+                    "ja": " ",
+                    "ko": "예\n시"
+                },
+                "ios": { "infoPlistStrings": { "zh-HK": { "CFBundleDisplayName": "自訂" } } }
+            }"#,
+        )
+        .unwrap();
+        let config = read_config(&dir.join("App.tsx")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            config.localized_names,
+            [
+                ("zh-HK".into(), "示例港".into()),
+                ("zh-Hans".into(), "示例".into())
+            ]
+            .into()
+        );
+        let ios = info_plist("Example", "com.a", "a", &config, "iphoneos").unwrap();
+        let files = config.ios.localized_info(ApplePlatform::Ios, &ios).unwrap();
+        assert_eq!(
+            files["zh-Hans"],
+            "\"CFBundleDisplayName\" = \"示例\";\n\"CFBundleName\" = \"示例\";\n"
+        );
+        // The app's own translation of a key wins over the name.
+        assert_eq!(
+            files["zh-HK"],
+            "\"CFBundleDisplayName\" = \"自訂\";\n\"CFBundleName\" = \"示例港\";\n"
+        );
+        let macos = macos_info_plist("Example", "com.a", "a", &config, false).unwrap();
+        assert_eq!(
+            config.macos.localized_info(&macos).unwrap()["zh-Hans"],
+            files["zh-Hans"]
+        );
+        assert_eq!(
+            macos.get("LSHasLocalizedDisplayName"),
+            Some(&plist::Value::Boolean(true))
+        );
+        // The languages are the bundle's, as any of `infoPlistStrings`.
+        assert_eq!(
+            bundle_languages(&[], &config.ios.info_plist_strings),
+            ["en", "zh-HK", "zh-Hans"]
+        );
+        // Linux names them by gettext's locales.
+        let entry = linux_desktop_entry(
+            &config,
+            &crate::linux_store::StoreConfig::default(),
+            "Example",
+            "com.a",
+            "Example",
+            false,
+        );
+        assert!(
+            entry.contains("\nName=Example\nName[zh_HK]=示例港\nName[zh_CN]=示例\nExec="),
+            "{entry}"
+        );
+    }
+
+    #[test]
+    fn desktop_locales_follow_gettext() {
+        for (language, locale) in [
+            ("en", Some("en")),
+            ("pt-BR", Some("pt_BR")),
+            ("zh-Hans", Some("zh_CN")),
+            ("zh-Hant", Some("zh_TW")),
+            ("zh-HK", Some("zh_HK")),
+            ("zh-Hant-HK", Some("zh_HK")),
+            ("sr-Latn", Some("sr@latin")),
+            ("sr-Cyrl-RS", Some("sr_RS@cyrillic")),
+            ("es-419", None),
+            ("ja-Jpan", None),
+        ] {
+            assert_eq!(desktop_locale(language).as_deref(), locale, "{language}");
+        }
+        // Of two languages with one locale, the first (sorted) is kept.
+        let names = [
+            ("zh-CN".to_owned(), "a".to_owned()),
+            ("zh-Hans".to_owned(), "b".to_owned()),
+        ]
+        .into();
+        assert_eq!(desktop_names(&names), [("zh_CN".to_owned(), "a")]);
+    }
+
     #[test]
     fn desktop_packages_carry_their_url_schemes() {
         // The Windows and Linux runners register the schemes and hand their
         // links to `UrlScheme.on("open", ...)` only when app.json has them
         // (#5217).
         let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
-                .unwrap();
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
         let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
         assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
         assert_eq!(info["singleInstance"], serde_json::json!(true));
