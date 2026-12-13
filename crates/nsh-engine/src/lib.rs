@@ -1448,6 +1448,9 @@ fn updater_redirect_allowed(from: &str, to: &str) -> bool {
     // that `to` cannot name a host or port other than the one that loads.
     from.get(..7)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        && to
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
         && nsh_core::access::is_same_origin(from, to)
 }
 
@@ -6477,6 +6480,7 @@ mod updater_range_tests {
         assert!(is_updater_url("http://[::1]:8080/a.tar.gz"));
         assert!(!is_updater_url("http://example.com/a.tar.gz"));
         assert!(!is_updater_url("http://localhost.evil.dev/a.tar.gz"));
+        assert!(!is_updater_url("http://[::1]evil.com/a.tar.gz"));
         assert!(!is_updater_url("file:///etc/passwd"));
     }
 
@@ -6504,6 +6508,11 @@ mod updater_range_tests {
             "http://10.0.0.3:8080/latest.json"
         ));
         assert!(!updater_redirect_allowed(feed, "file:///etc/passwd"));
+        let blob_redirects = [
+            updater_redirect_allowed("http://10.0.0.2/a", "blob:http://10.0.0.2/uuid"),
+            updater_redirect_allowed("http://10.0.0.2/a", "BLOB:http://10.0.0.2/uuid"),
+        ];
+        assert_eq!(blob_redirects, [false, false]);
         // An empty port is the scheme's default one.
         assert!(updater_redirect_allowed(
             "http://10.0.0.2/a",
@@ -6512,6 +6521,10 @@ mod updater_range_tests {
         assert!(updater_redirect_allowed(
             "http://10.0.0.2:/a",
             "http://10.0.0.2/b"
+        ));
+        assert!(updater_redirect_allowed(
+            "http://[::1]/a",
+            "http://[::1]:/b"
         ));
         // Never from HTTPS down to plain HTTP, even on the same host.
         assert!(!updater_redirect_allowed(
