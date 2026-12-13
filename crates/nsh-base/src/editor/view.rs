@@ -1488,6 +1488,8 @@ fn label_box(
         .line_height(nsh_core::LineHeight::Multiple(1.0))
         .pointer_events(PointerEvents::None)
         .copy_text(SharedString::from(source.clone()));
+    // Empty-range labels (inline hints) carry no source text and emit no
+    // accessible node, so screen readers skip them (matching Monaco).
     if !source.is_empty() {
         outer = outer.accessible(true).label(SharedString::from(source));
     }

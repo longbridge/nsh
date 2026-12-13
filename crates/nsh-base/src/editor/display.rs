@@ -1652,6 +1652,9 @@ fn wrap<const ASCII: bool>(
             Some(label) => label.width,
             None => faced.advance(start + at, unit, x),
         };
+        // `at < text.len()` keeps end-of-line empty-range labels on the last
+        // visual row: they never soft-wrap, so a long EOL label overflows the
+        // wrap width and triggers horizontal scroll.
         while !blank && at > row_start && at < text.len() && x + advance > available {
             let found = if ascii {
                 break_at.filter(|&(offset, _)| offset > row_start)
