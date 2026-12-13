@@ -470,4 +470,103 @@ pub(super) fn run() {
     println!("ime: a composition is committed and reported when its input loses the focus");
     surface.stop();
     window.close();
+    #[cfg(feature = "js")]
+    reparenting_composing_multiline_commits_and_unfocuses(mtm);
+}
+
+#[cfg(feature = "js")]
+fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let channel = nsh_engine::HostChannel::new();
+    let log: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let log_cb = log.clone();
+    channel.handle("evt", move |mut call| {
+        if let Some(s) = call.take_data().as_str() {
+            log_cb.lock().unwrap().push(s.to_owned());
+        }
+    });
+    let js = r#"
+        import { mount, host } from "nsh";
+        import { element, prop, append } from "nsh:rt";
+        mount(() => {
+            const root = element("view");
+            prop(root, "style", { flex: 1, padding: 16, gap: 8 });
+            const slotA = element("view");
+            prop(slotA, "testID", "slot-a");
+            prop(slotA, "style", { width: 320, height: 60 });
+            const slotB = element("view");
+            prop(slotB, "testID", "slot-b");
+            prop(slotB, "style", { width: 320, height: 60 });
+            const area = element("input");
+            prop(area, "testID", "reparent-area");
+            prop(area, "multiline", true);
+            prop(area, "style", { width: 300, height: 40 });
+            prop(area, "onChange", (e) => host.post("evt", "change " + e.value));
+            prop(area, "onCompositionChange", (c) => host.post("evt", "comp " + c.composing + " " + c.text));
+            prop(area, "onBlur", () => host.post("evt", "blur"));
+            append(slotA, area);
+            append(root, slotA);
+            append(root, slotB);
+            host.on("move", () => append(slotB, area));
+            return root;
+        });
+    "#;
+    let mut bundle = nsh_engine::Bundle::source(js.to_owned());
+    bundle.policy.declared = Some(
+        nsh_core::access::Capabilities::from_json(&serde_json::json!({ "host": true })).unwrap(),
+    );
+    let frame = NSRect::new(NSPoint::new(220.0, 220.0), NSSize::new(400.0, 220.0));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    let options = platform::AppOptions {
+        size: (400, 220),
+        host: channel.clone(),
+        ..Default::default()
+    };
+    let surface = platform::AppView::new(mtm, options);
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Js(bundle));
+    window.makeKeyAndOrderFront(None);
+    let root = surface.view();
+    until("reparent-area mount", || {
+        view_with_id(&root, "reparent-area").is_some()
+    });
+    compose(&window, &root, "reparent-area", &NSString::from_str("かな"));
+    until("reparent-area composition started", || {
+        log.lock().unwrap().iter().any(|e| e == "comp true かな")
+    });
+    channel.send("move", serde_json::Value::Null).unwrap();
+    until("reparent-area moved to slot-b", || {
+        view_with_id(&root, "slot-b").is_some_and(|b| view_with_id(&b, "reparent-area").is_some())
+    });
+    until("reparent-area committed and ended composition", || {
+        let events = log.lock().unwrap();
+        events.iter().any(|e| e == "change かな")
+            && events.iter().any(|e| e == "comp false ")
+            && events.iter().any(|e| e == "blur")
+    });
+    let moved = view_with_id(&root, "reparent-area").expect("moved area");
+    let tv = find(&moved, &|v| v.downcast_ref::<NSTextView>().is_some())
+        .and_then(|v| v.downcast::<NSTextView>().ok())
+        .expect("reparented text view");
+    assert!(
+        !tv.hasMarkedText(),
+        "marked text must be committed before reparenting"
+    );
+    assert!(
+        !tv.isHiddenOrHasHiddenAncestor(),
+        "in-tree pad must stay unhidden after reparenting"
+    );
+    window.close();
 }
