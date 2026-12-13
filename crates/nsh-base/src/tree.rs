@@ -463,6 +463,9 @@ pub struct TreeProps {
     /// leave at once. Off by default, and with reduced motion.
     #[prop(default)]
     pub reveal: Prop<bool>,
+    /// Activate leaves with one click or tap. Arrow keys still only select.
+    #[prop(default)]
+    pub single_click_action: Prop<bool>,
     /// What screen readers call the tree.
     pub accessibility_label: Prop<Option<SharedString>>,
     /// The classes of the list, the scroll view of the rows inside the
@@ -975,8 +978,9 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         if desktop && !focused.get_untracked() {
             root.focus();
         }
-        // The second press of a double press (a triple one acts once).
-        if clicks == 2 {
+        let single =
+            props.single_click_action.get_untracked() && !flat.with_untracked(|f| f.0.folder(node));
+        if (single && clicks <= 1) || (!single && clicks == 2) {
             act(node);
         }
     });

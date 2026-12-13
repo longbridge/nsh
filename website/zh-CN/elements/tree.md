@@ -124,6 +124,7 @@ fn files() -> impl IntoElement {
 | `defaultSelected` | `.default_selected(..)` | `string` | 无 | 未设置 `selected` 时，一开始选中的项目。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 只读的树：不响应点按和按键，不是键盘焦点的一站，每一行都应用 `disabled:`；显示 `expanded` 和 `selected` 所说的状态。 |
 | `reveal` | `.reveal(..)` | `boolean` | `false` | 展开和收起时，项目之后的行以弹簧动画移到新位置，由原生执行。开启“减弱动态效果”时关闭。 |
+| `singleClickAction` | `.single_click_action(..)` | `boolean` | `false` | 单击或轻点即可激活叶子节点；方向键仍只移动选中项。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对树的称呼（“文件”）。 |
 | `renderItem` | `.render_item(..)` | `(entry: TreeEntry) => JSX.Element` | 无 | 可见行的内容；没有它时行显示项目的标签。 |
 | `header` | `.header(..)` | `JSX.Element` | 无 | 显示在行上方的内容，位于树的滚动视图内，随行一起滚动（固定的项目、标题）。 |

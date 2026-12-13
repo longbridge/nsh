@@ -137,6 +137,7 @@ chevron turns with a transition.
 | `defaultSelected` | `.default_selected(..)` | `string` | none | The selected item at first, while `selected` is not set. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | A read-only tree: no presses or keys, no stop of the keyboard focus, `disabled:` on every row; it shows what `expanded` and `selected` say. |
 | `reveal` | `.reveal(..)` | `boolean` | `false` | Expanding and collapsing move the rows after the item to their new places with a spring, run natively. Off with reduced motion. |
+| `singleClickAction` | `.single_click_action(..)` | `boolean` | `false` | Activate leaves on a single click or tap. Arrow keys still only select. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the tree ("Files"). |
 | `renderItem` | `.render_item(..)` | `(entry: TreeEntry) => JSX.Element` | none | A row's content, for the rows in view; without it a row shows the item's label. |
 | `header` | `.header(..)` | `JSX.Element` | none | What shows above the rows, inside the tree's scroll view: it scrolls with them (pinned items, a heading). |
