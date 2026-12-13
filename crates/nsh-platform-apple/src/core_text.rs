@@ -7,7 +7,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTFramesetter, CTLine, CTRun, kCTFontAttributeName,
+    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTLine, CTRun, kCTFontAttributeName,
     kCTRunDelegateAttributeName,
 };
 
@@ -1197,47 +1197,25 @@ pub fn placed_line_ascent(
     }
 }
 
-/// Height CoreText omitted from the last line of `range` when a fixed
-/// `line_height` hit its natural-line-height fast path and the last line
-/// fell back to a font with a smaller descent than the base font.
-///
-/// `max_line_height` is the paragraph style's `MaximumLineHeight` (equal to
-/// `line_height` unless a tall inline attachment raised it). When
-/// `max_line_height <= line_height`, every non-final line advances by exact
-/// `line_height`, so an `height` that is already an integer multiple of
-/// `line_height` cannot have a shortfall and skips `CTFrame` creation in
-/// O(1).
+/// Height CoreText omitted from the last line of `frame` (laid out in a
+/// box `frame_height` tall, with measured total height `measured_height`)
+/// when a fixed `line_height` hit CoreText'''s natural-line-height fast path
+/// and the last line fell back to a font with a smaller descent than the base
+/// font.
 ///
 /// # Safety
 ///
-/// `framesetter` must be valid and `range` must lie within its string.
-pub unsafe fn last_line_height_deficit(
-    framesetter: &CTFramesetter,
-    range: CFRange,
-    width: CGFloat,
-    height: CGFloat,
+/// `frame` must be a live `CTFrame` laid out at `frame_height`.
+unsafe fn last_line_height_deficit_in_frame(
+    frame: &CTFrame,
+    frame_height: CGFloat,
+    measured_height: CGFloat,
     line_height: CGFloat,
     max_line_height: CGFloat,
+    uniform_step: bool,
 ) -> CGFloat {
-    if line_height <= 0.0 || height <= 0.0 || width <= 0.0 {
-        return 0.0;
-    }
-    if height < line_height {
-        return line_height - height;
-    }
-    let uniform_step = max_line_height <= line_height + 1e-4;
-    if uniform_step {
-        let nearest = (height / line_height).round() * line_height;
-        if (height - nearest).abs() < 1e-2 {
-            return 0.0;
-        }
-    }
-    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
-    // SAFETY: caller guarantees `framesetter` and `range` are valid; `rect`
-    // has positive finite dimensions.
+    // SAFETY: caller guarantees `frame` is a live `CTFrame`.
     unsafe {
-        let path = CGPath::with_rect(rect, std::ptr::null());
-        let frame = framesetter.frame(range, &path, None);
         let lines = frame.lines();
         let count = lines.count();
         if count == 0 {
@@ -1250,7 +1228,7 @@ pub unsafe fn last_line_height_deficit(
             return 0.0;
         }
         if uniform_step {
-            return (count as CGFloat * line_height - height).max(0.0);
+            return (count as CGFloat * line_height - measured_height).max(0.0);
         }
         let mut origins = vec![CGPoint::new(0.0, 0.0); count as usize];
         if let Some(ptr) = NonNull::new(origins.as_mut_ptr()) {
@@ -1271,9 +1249,123 @@ pub unsafe fn last_line_height_deficit(
             bounds.push((a, d, l));
         }
         bounds.push((last_a, last_d, last_l));
-        let tops = fixed_line_tops(height, line_height, max_line_height, &origins_y, &bounds);
-        let last_top = tops.last().copied().unwrap_or(height);
-        (line_height - last_top).max(0.0)
+        let tops = fixed_line_tops(
+            frame_height,
+            line_height,
+            max_line_height,
+            &origins_y,
+            &bounds,
+        );
+        let last_top = tops.last().copied().unwrap_or(frame_height);
+        ((frame_height - last_top) + line_height - measured_height).max(0.0)
+    }
+}
+
+/// Height CoreText omitted from the last line when a fixed `line_height` hit
+/// its natural-line-height fast path and the last line fell back to a font
+/// with a smaller descent than the base font.
+///
+/// When `measured_frame` is `Some((frame, frame_height))`, inspects that
+/// already-typeset `CTFrame` directly without building another frame (and in
+/// O(1) with no allocations when `max_line_height <= line_height`). Falls
+/// back to building a `CTFrame` from `framesetter` only when no measuring
+/// frame was built (for example, `numberOfLines`-truncated text).
+///
+/// # Safety
+///
+/// `framesetter` must be valid, `range` must lie within its string, and any
+/// `measured_frame` must be a live `CTFrame` laid out at `frame_height`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn measure_last_line_deficit(
+    framesetter: &CTFramesetter,
+    measured_frame: Option<(&CTFrame, CGFloat)>,
+    range: CFRange,
+    width: CGFloat,
+    size: CGSize,
+    line_height: CGFloat,
+    max_line_height: CGFloat,
+) -> CGFloat {
+    if line_height <= 0.0 || size.height <= 0.0 {
+        return 0.0;
+    }
+    if size.height < line_height {
+        return line_height - size.height;
+    }
+    let uniform_step = max_line_height <= line_height + 1e-4;
+    if uniform_step {
+        let nearest = (size.height / line_height).round() * line_height;
+        if (size.height - nearest).abs() < 1e-2 {
+            return 0.0;
+        }
+    }
+    if let Some((frame, frame_height)) = measured_frame {
+        // SAFETY: caller guarantees `frame` is a live `CTFrame` at `frame_height`.
+        return unsafe {
+            last_line_height_deficit_in_frame(
+                frame,
+                frame_height,
+                size.height,
+                line_height,
+                max_line_height,
+                uniform_step,
+            )
+        };
+    }
+    let frame_width = if width.is_finite() && width > 0.0 && width <= 1.0e6 {
+        width
+    } else {
+        size.width.ceil() + 1.0
+    };
+    if frame_width <= 0.0 {
+        return 0.0;
+    }
+    let rect = CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(frame_width, size.height),
+    );
+    // SAFETY: caller guarantees `framesetter` and `range` are valid; `rect`
+    // has positive finite dimensions.
+    unsafe {
+        let path = CGPath::with_rect(rect, std::ptr::null());
+        let frame = framesetter.frame(range, &path, None);
+        last_line_height_deficit_in_frame(
+            &frame,
+            size.height,
+            size.height,
+            line_height,
+            max_line_height,
+            uniform_step,
+        )
+    }
+}
+
+/// Convenience wrapper for callers without a pre-built measuring `CTFrame`.
+///
+/// # Safety
+///
+/// `framesetter` must be valid and `range` must lie within its string.
+pub unsafe fn last_line_height_deficit(
+    framesetter: &CTFramesetter,
+    range: CFRange,
+    width: CGFloat,
+    height: CGFloat,
+    line_height: CGFloat,
+    max_line_height: CGFloat,
+) -> CGFloat {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    // SAFETY: caller guarantees `framesetter` and `range` are valid.
+    unsafe {
+        measure_last_line_deficit(
+            framesetter,
+            None,
+            range,
+            width,
+            CGSize::new(width, height),
+            line_height,
+            max_line_height,
+        )
     }
 }
 

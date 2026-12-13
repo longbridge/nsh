@@ -11,7 +11,7 @@ use nsh_platform_apple::{
     core_text::{
         TruncationGrowthCache, background_key, decoration_key, ellipsis_key,
         ellipsis_reaching_past, ellipsis_token, fixed_line_tops, is_near_natural_line_height,
-        last_line_height_deficit, line_ends_paragraph, paragraph_is_rtl, placed_line_ascent,
+        line_ends_paragraph, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
         reaches_past, slant_fallbacks, starts_rtl, strikethrough_key, styled_face,
         truncated_line_growth, truncated_line_x, underline_key,
     },
@@ -1586,7 +1586,21 @@ impl TextEngine for CoreTextEngine {
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
         let mut typesetting = prepared.typesetting.borrow_mut();
         let size = match measured {
-            Some((frame, size)) => {
+            Some((frame, mut size)) => {
+                if prepared.may_undermeasure_last_line && size.height > 0.0 {
+                    // SAFETY: `frame` is a live `CTFrame` laid out at `MEASURE_HEIGHT`.
+                    size.height += unsafe {
+                        measure_last_line_deficit(
+                            &prepared.framesetter,
+                            Some((&frame, MEASURE_HEIGHT)),
+                            range,
+                            width,
+                            size,
+                            prepared.line_height,
+                            prepared.max_line_height,
+                        )
+                    };
+                }
                 // The width the frame was typeset at (`frame_size` caps it).
                 typesetting.measured = Some(Measured {
                     frame,
@@ -1599,51 +1613,32 @@ impl TextEngine for CoreTextEngine {
                 typesetting.measured = None;
                 // SAFETY: a range within the string, no frame attributes,
                 // no fit range out-param.
-                unsafe {
+                let mut size = unsafe {
                     prepared.framesetter.suggest_frame_size_with_constraints(
                         range,
                         None,
                         CGSize::new(width, CGFloat::MAX),
                         std::ptr::null_mut(),
                     )
-                }
-            }
-        };
-        let deficit = if prepared.may_undermeasure_last_line && size.height > 0.0 {
-            if prepared.max_line_height <= prepared.line_height + 1e-4
-                && size.height >= prepared.line_height
-                && (size.height
-                    - (size.height / prepared.line_height).round() * prepared.line_height)
-                    .abs()
-                    < 1e-2
-            {
-                0.0
-            } else {
-                let frame_width = if width.is_finite() && width > 0.0 && width <= 1.0e6 {
-                    width
-                } else {
-                    size.width.ceil() + 1.0
                 };
-                // SAFETY: `range` lies within `prepared.string` and `frame_width`
-                // is positive and finite.
-                unsafe {
-                    last_line_height_deficit(
-                        &prepared.framesetter,
-                        range,
-                        frame_width,
-                        size.height,
-                        prepared.line_height,
-                        prepared.max_line_height,
-                    )
+                if prepared.may_undermeasure_last_line && size.height > 0.0 {
+                    // SAFETY: `range` lies within `prepared.string`.
+                    size.height += unsafe {
+                        measure_last_line_deficit(
+                            &prepared.framesetter,
+                            None,
+                            range,
+                            width,
+                            size,
+                            prepared.line_height,
+                            prepared.max_line_height,
+                        )
+                    };
                 }
+                size
             }
-        } else {
-            0.0
         };
-        let size = Size::new(
-            Points(size.width as f32),
-            Points((size.height + deficit) as f32),
-        );
+        let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
         let (up, down) = last.map_or((0.0, 0.0), |last| {
