@@ -2921,6 +2921,12 @@ impl Headless {
         self.done()
     }
 
+    /// Text edits from the on-screen keyboard leave the last input modality
+    /// alone. Explicit hardware presses still go through `send_key`.
+    fn software_keyboard_visible(&self) -> bool {
+        self.environment.keyboard_height > Points::ZERO
+    }
+
     /// The step `clear(<selector>)`: empties the input `selector` names, as
     /// the native drivers do: Select All, then Backspace, both through the
     /// keyboard. A plain input's whole text goes in one `onKeyPress` of
@@ -2929,7 +2935,9 @@ impl Headless {
     /// its bindings of those keys, not just what its keyboard sink holds.
     pub fn clear(&mut self, selector: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("clear({selector})"))?;
-        self.input_with(InputModality::Keyboard);
+        if !self.software_keyboard_visible() {
+            self.input_with(InputModality::Keyboard);
+        }
         // Each key on the screen as the last left it: the focus' own
         // bindings (an `Editor`'s) are mounted once the focus settles.
         for key in ["mod+a", "backspace"] {
@@ -2937,7 +2945,11 @@ impl Headless {
             if self.screen.focused() != Some(id) {
                 break;
             }
-            self.send_key(key)?;
+            if self.software_keyboard_visible() {
+                self.software_edit(id, key)?;
+            } else {
+                self.send_key(key)?;
+            }
         }
         self.done()
     }
@@ -2954,7 +2966,9 @@ impl Headless {
     /// character past `maxLength` is dropped.
     pub fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("type({selector}, {text:?})"))?;
-        self.input_with(InputModality::Keyboard);
+        if !self.software_keyboard_visible() {
+            self.input_with(InputModality::Keyboard);
+        }
         for c in text.chars() {
             let multiline = self.screen.input(id).is_some_and(|i| i.config.multiline);
             if c == '\n' && !multiline {
@@ -3063,7 +3077,9 @@ impl Headless {
     /// break in a multiline input.
     pub fn submit(&mut self, selector: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("submit({selector})"))?;
-        self.input_with(InputModality::Keyboard);
+        if !self.software_keyboard_visible() {
+            self.input_with(InputModality::Keyboard);
+        }
         self.return_key(id);
         self.done()
     }
