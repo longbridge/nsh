@@ -3811,9 +3811,10 @@ fn a_list_marker_sits_in_the_indent_on_the_leading_side_of_a_local_rtl_layout() 
             .child(text_view().markdown("- Point one\n\n1. Step one"))
     }
     for rtl in [false, true] {
-        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<DirectedList>(
-            move || DirectionProps { rtl },
-        ));
+        let mut config =
+            EngineConfig::new(nsh_testing::windowed_root_with::<DirectedList>(move || {
+                DirectionProps { rtl }
+            }));
         config.environment.os = Os::MacOs;
         // The root lays out left to right: only the list's container is RTL.
         config.environment.rtl = false;
