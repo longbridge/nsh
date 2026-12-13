@@ -21,7 +21,7 @@
   are named `<stem>`, the app's name without what Windows forbids in file names (trailing dots and spaces dropped, a
   device name such as `NUL` prefixed with `_`), since they are written wherever `nsh package` runs and copied anywhere
   (`package.rs` `output_stem`); display metadata keeps the name as written.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles unless `android.extractNativeLibs` overrides it — in App Bundles, `true` also disables `uncompress_native_libraries` in `BundleConfig.pb`, `apksigner`;
   the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<stem>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`
