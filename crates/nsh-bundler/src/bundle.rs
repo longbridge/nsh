@@ -2189,6 +2189,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An import cycle through a module that awaits: both members wait for
+    /// each other in the bundle, in their import order, and the hot runtime
+    /// (`nsh-js` `hot.rs` `after`) counts the member still evaluating as
+    /// evaluated, as an ES module graph does (`nsh-engine`'s hot tests run
+    /// it).
+    #[test]
+    fn development_bundles_keep_an_import_cycle_through_an_await() {
+        let dir = single(
+            "hot-await-cycle",
+            "import { mount } from \"nsh\";\n\
+             import { A } from \"./a\";\n\
+             mount(A);\n",
+        );
+        std::fs::write(
+            dir.join("store.ts"),
+            "export const value: string = await Promise.resolve(\"ready\");\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a.tsx"),
+            "import { Text } from \"nsh\";\n\
+             import { value } from \"./store\";\n\
+             import { B } from \"./b\";\n\
+             export const label = \"A\";\n\
+             export const A = () => <Text>{label}{value}<B /></Text>;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.tsx"),
+            "import { Text } from \"nsh\";\n\
+             import { label } from \"./a\";\n\
+             export const B = () => <Text>{label}</Text>;\n",
+        )
+        .unwrap();
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let (code, _) = hot.script();
+        let waits = |id: &str| {
+            hot.modules
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.waits.clone())
+                .unwrap_or_else(|| panic!("{id} waits: {code}"))
+        };
+        assert!(waits("a.js").ends_with(&["store.js".to_owned(), "b.js".to_owned()]));
+        assert!(waits("b.js").ends_with(&["a.js".to_owned()]));
+        assert!(waits("App.js").ends_with(&["a.js".to_owned()]));
+        assert!(code.contains("await __nsh_hot.start(\"App.js\""), "{code}");
+    }
+
     #[test]
     fn development_bundles_await_a_long_argument_spread_over_lines() {
         let dir = single(
