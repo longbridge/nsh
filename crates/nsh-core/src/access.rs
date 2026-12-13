@@ -434,20 +434,47 @@ pub(crate) fn resolved(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    if let (Component::Prefix(a), Component::Prefix(b)) = (left, right) {
+        use std::path::Prefix;
+        return match (a.kind(), b.kind()) {
+            (
+                Prefix::Disk(x) | Prefix::VerbatimDisk(x),
+                Prefix::Disk(y) | Prefix::VerbatimDisk(y),
+            ) => x.eq_ignore_ascii_case(&y),
+            (
+                Prefix::UNC(sx, shx) | Prefix::VerbatimUNC(sx, shx),
+                Prefix::UNC(sy, shy) | Prefix::VerbatimUNC(sy, shy),
+            ) => {
+                sx.to_string_lossy()
+                    .eq_ignore_ascii_case(&sy.to_string_lossy())
+                    && shx
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&shy.to_string_lossy())
+            }
+            _ => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        };
+    }
+    if cfg!(windows) {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
 /// The rest of `path` past `root`, when `path` is in it (component by
 /// component; ignoring ASCII case on Windows, as its file systems do).
 pub(crate) fn inside(path: &Path, root: &Path) -> Option<PathBuf> {
     let mut rest = path.components();
     for part in root.components() {
         let next = rest.next()?;
-        let same = if cfg!(windows) {
-            next.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&part.as_os_str().to_string_lossy())
-        } else {
-            next == part
-        };
-        if !same {
+        if !same_component(next, part) {
             return None;
         }
     }
@@ -2148,9 +2175,9 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
             .iter()
             .any(|d| stem.eq_ignore_ascii_case(d))
             || (stem.len() == 4
-                && ["COM", "LPT"]
+                && [b"COM", b"LPT"]
                     .iter()
-                    .any(|d| stem[..3].eq_ignore_ascii_case(d))
+                    .any(|d| stem.as_bytes()[..3].eq_ignore_ascii_case(*d))
                 && matches!(stem.as_bytes()[3], b'1'..=b'9'))
     };
     let plain_component = |c: &str| {
@@ -3039,10 +3066,71 @@ mod tests {
         assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inside_matches_plain_and_verbatim_windows_prefixes() {
+        use super::inside;
+        // Disk vs VerbatimDisk (case-insensitive drive letter).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\c:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"C:\Users\a\docs\note.txt"),
+                Path::new(r"\\?\C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\D:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            None,
+        );
+        // UNC vs VerbatimUNC (case-insensitive server and share).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\SERVER\Share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\server\share\root\docs\note.txt"),
+                Path::new(r"\\?\UNC\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\other\share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\server\other\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
         assert_eq!(plain(r"\\?\C:\Users\a").as_deref(), Some(r"C:\Users\a"));
+        assert_eq!(
+            plain(r"\\?\C:\Users\a李\data").as_deref(),
+            Some(r"C:\Users\a李\data")
+        );
         assert_eq!(plain(r"\\?\d:\").as_deref(), Some(r"d:\"));
         assert_eq!(plain(r"\\?\C:\app\").as_deref(), Some(r"C:\app\"));
         assert_eq!(
