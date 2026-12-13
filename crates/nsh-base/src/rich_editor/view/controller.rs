@@ -2173,11 +2173,38 @@ impl Rv {
             Unit::Word => self
                 .word_step(&doc, head, m.dir)
                 .map(|p| (p, Affinity::Downstream, None)),
-            Unit::LineEdge => self
-                .geo
-                .borrow()
-                .line_edge(head, affinity, m.dir > 0)
-                .map(|(p, side)| (p, side, None)),
+            Unit::LineEdge => {
+                let head = if sel.as_text().is_none() {
+                    let (edge, bias) = if m.extend {
+                        (head, -m.dir)
+                    } else if sel.is_all() {
+                        if m.dir < 0 {
+                            (sel.from(), 1)
+                        } else {
+                            (sel.to(), -1)
+                        }
+                    } else if m.dir < 0 {
+                        (sel.from(), -1)
+                    } else {
+                        (sel.to(), 1)
+                    };
+                    let Ok(pos) = doc.resolve(edge) else {
+                        return;
+                    };
+                    match Selection::find_from(&pos, bias, true)
+                        .or_else(|| Selection::find_from(&pos, -bias, true))
+                    {
+                        Some(text_sel) => text_sel.head(),
+                        None => return,
+                    }
+                } else {
+                    head
+                };
+                self.geo
+                    .borrow()
+                    .line_edge(head, affinity, m.dir > 0)
+                    .map(|(p, side)| (p, side, None))
+            }
             Unit::Doc => {
                 let s = if m.dir < 0 {
                     Selection::at_start(&doc)
