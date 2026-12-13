@@ -805,9 +805,9 @@ fn rust_changed_until(
     false
 }
 
-/// Normalizes an event path so deletions and renames match canonical entries in
-/// `watch_files` even when the leaf path no longer exists on disk.
-fn normalize_event_path(path: &Path) -> PathBuf {
+/// Match canonical watcher paths even when an ignored directory does not
+/// exist yet or an event reports a file that was deleted or renamed.
+fn normalize_watch_path(path: &Path) -> PathBuf {
     if let Ok(canonical) = dunce::canonicalize(path) {
         return canonical;
     }
@@ -888,7 +888,7 @@ fn should_rebuild(
 ) -> bool {
     let filter_by_inputs = !build_failed && !watch_files.is_empty();
     event.paths.iter().any(|raw| {
-        let path = normalize_event_path(raw);
+        let path = normalize_watch_path(raw);
         if is_excluded_path(raw, src_dir, app_dir, ignored)
             || is_excluded_path(&path, src_dir, app_dir, ignored)
         {
@@ -910,7 +910,8 @@ fn should_rebuild(
 }
 
 /// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):
-/// entries are relative to `dir`, absolute ones as they are.
+/// resolve relative entries against `dir` so `../shared` matches the
+/// canonical paths of imported modules and local Rust dependencies.
 pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
     ignore
         .iter()
@@ -919,7 +920,7 @@ pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
             if path.is_absolute() {
                 path.to_path_buf()
             } else {
-                dir.join(path)
+                normalize_watch_path(&dir.join(path))
             }
         })
         .collect()
@@ -1215,7 +1216,9 @@ mod tests {
             event::{DataChange, ModifyKind},
         };
 
-        let dir = std::env::temp_dir().join(format!("nsh-nested-{}", std::process::id()));
+        let dir = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("nsh-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let nested = dir.join(".worktrees/feature");
         std::fs::create_dir_all(nested.join("src")).unwrap();
@@ -1320,6 +1323,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn watch_ignore_resolves_siblings_of_the_app() {
+        let root = TempDir(
+            std::env::temp_dir().join(format!("nsh-ignore-sibling-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(root.0.join("app")).unwrap();
+        std::fs::create_dir_all(root.0.join("shared")).unwrap();
+        let root_dir = dunce::canonicalize(&root.0).unwrap();
+        let app = root_dir.join("app");
+        let ignored = super::ignored_dirs(&["../shared".into(), "../generated/types".into()], &app);
+
+        assert_eq!(
+            ignored,
+            [root_dir.join("shared"), root_dir.join("generated/types")]
+        );
     }
 
     /// Only `.nsh` and `node_modules` inside the app are left out, not those
