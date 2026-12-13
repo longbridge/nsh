@@ -768,7 +768,13 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             .iter()
             .any(|view| view.state().style().cursor == Cursor::Grabbing)
             && cursor_at(&pointer.target) == Cursor::Grabbing;
+        // A native pan can close the hand once it starts (its view switches
+        // to the closed hand from `onPanStart`). The pan keeps the pointer
+        // wherever it goes, so its view's cursor counts, not the pick's.
+        let pan_hand =
+            matches!(&pointer.mode, Mode::Pan(view) if cursor_at(view) == Cursor::Grabbing);
         if pressed_hand
+            || pan_hand
             || (surface.input.js_block.get()
                 && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
         {
