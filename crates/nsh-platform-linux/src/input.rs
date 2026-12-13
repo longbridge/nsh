@@ -2430,9 +2430,12 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                 if cancelled {
                     press_out(surface, &mut press, false, at);
                 } else {
-                    // A quick tap inside a scroll view: the press in now.
-                    press_in(surface, &mut press, at);
-                    let inside = released_inside(surface, &press.view, p.x, p.y);
+                    let can_release = can_release_press(surface, &press.view);
+                    if can_release {
+                        // A quick tap inside a scroll view: the press in now.
+                        press_in(surface, &mut press, at);
+                    }
+                    let inside = can_release && released_inside(surface, &press.view, p.x, p.y);
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2738,6 +2741,35 @@ fn click_count(input: &Input, x: f32, y: f32, time: f64) -> u32 {
     };
     input.click.set(Some((time, x, y, count)));
     count
+}
+
+/// Whether `view` is still eligible to complete a press at pointer release:
+/// enabled, attached under the active event root, and neither itself nor any
+/// ancestor hidden or blocking pointer events.
+fn can_release_press(surface: &Surface, view: &NshView) -> bool {
+    if view.state().props.accessibility.state.disabled {
+        return false;
+    }
+    let root = event_root(surface);
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if !takes_pointer(v.upcast_ref()) {
+            return false;
+        }
+        let s = v.state();
+        if s.style.hidden || s.props.pointer_events == PointerEvents::None {
+            return false;
+        }
+        if v != *view && s.props.pointer_events == PointerEvents::BoxOnly {
+            return false;
+        }
+        drop(s);
+        if v == root {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Whether a release at `(x, y)` (root coordinates) is on `view`, its hit
@@ -4187,6 +4219,83 @@ mod tests {
             assert_eq!(hidden, Some(v(2)), "hidden, the page under it does");
             assert!(!dragged_hidden, "and the press is not a window drag");
             assert_eq!(rects_hidden, 1, "only the shown page takes the pointer");
+        });
+    }
+
+    #[test]
+    fn release_suppresses_press_when_target_becomes_disabled_hidden_non_interactive_or_detached() {
+        use nsh_core::MountItem;
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 40,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 50,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 40,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 40,
+                        child: 50,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 40,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Frame {
+                        id: 50,
+                        frame: frame(10.0, 10.0, 80.0, 40.0),
+                    },
+                ],
+            );
+            let container = view(&surface, 40);
+            let button = view(&surface, 50);
+
+            assert!(can_release_press(&surface, &button));
+
+            // pointerEvents="box-none" on the pressed container itself remains eligible.
+            button.state_mut().props.pointer_events = PointerEvents::BoxNone;
+            assert!(can_release_press(&surface, &button));
+            button.state_mut().props.pointer_events = PointerEvents::Auto;
+
+            // Disabled blocks release.
+            button.state_mut().props.accessibility.state.disabled = true;
+            assert!(!can_release_press(&surface, &button));
+            button.state_mut().props.accessibility.state.disabled = false;
+
+            // Hidden style or GTK child-visible off on an ancestor blocks release.
+            container.state_mut().style.hidden = true;
+            assert!(!can_release_press(&surface, &button));
+            container.state_mut().style.hidden = false;
+            container.set_child_visible(false);
+            assert!(!can_release_press(&surface, &button));
+            container.set_child_visible(true);
+
+            // pointerEvents="none" on self or "box-only" on ancestor blocks release.
+            button.state_mut().props.pointer_events = PointerEvents::None;
+            assert!(!can_release_press(&surface, &button));
+            button.state_mut().props.pointer_events = PointerEvents::Auto;
+            container.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            assert!(!can_release_press(&surface, &button));
+            container.state_mut().props.pointer_events = PointerEvents::Auto;
+            assert!(can_release_press(&surface, &button));
+
+            // Detaching before release blocks release.
+            apply(&surface, &[MountItem::Remove { id: 50 }]);
+            assert!(!can_release_press(&surface, &button));
         });
     }
 }
