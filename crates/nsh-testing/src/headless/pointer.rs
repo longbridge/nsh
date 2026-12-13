@@ -224,10 +224,14 @@ impl Headless {
             .then_some(press.as_ref())
             .flatten()
             .filter(|press| press.events.contains(EventKind::LongPress))
-            .and_then(|press| {
-                Duration::try_from_secs_f64(f64::from(press.long_delay.max(0.0)) / 1000.0).ok()
+            .map(|press| {
+                let delay = crate::duration::long_press_delay(press.long_delay)?;
+                self.clock
+                    .now()
+                    .checked_add(delay)
+                    .ok_or_else(crate::duration::clock_range)
             })
-            .map(|delay| self.clock.now() + delay);
+            .transpose()?;
 
         let mut finger = Finger {
             pointer,

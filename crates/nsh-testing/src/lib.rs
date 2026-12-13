@@ -34,6 +34,7 @@ pub mod agent;
 mod drag;
 #[cfg(feature = "js")]
 mod driver;
+mod duration;
 mod failure;
 // An engine on a thread of its own: not in WebAssembly, where only the
 // agent's model runs (the web's page).
