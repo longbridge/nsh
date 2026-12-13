@@ -1006,3 +1006,16 @@ fn a_list_s_sticky_cells_stay_pinned_as_it_scrolls() {
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
 }
+
+#[test]
+fn a_test_turns_a_mouse_wheel_with_the_keys_it_holds() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/wheel");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
