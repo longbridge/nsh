@@ -3576,8 +3576,16 @@ fn seed_lock(workspace: &Path, root: &Path) -> anyhow::Result<()> {
     let written = file.write_all(&contents);
     drop(file);
     let result = written.and_then(|()| match fs::hard_link(&partial, &lock) {
-        // On filesystems without links, let Cargo create the lock as usual.
-        Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::Unsupported) => Ok(()),
+        // A concurrent writer won, or links are unavailable (some file
+        // systems report EPERM). Cargo can still create an ordinary lock.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
         result => result,
     });
     let _ = fs::remove_file(partial);
