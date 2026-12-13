@@ -521,7 +521,12 @@ screen when the next line runs; use `waitFor` for what comes later (a response, 
 does not wait for those 100 ms: it resolves as soon as the app has run everything the step and the clock's time made
 due (timers due now, promises, a stubbed response answered at once) and wants no frame, unless a request is still in
 flight, so tests on a manual clock run without pauses between their steps. A bundled file the app is reading
-(`fetch("asset:/…")`) is waited for, 2 s at most. What another thread answers (an `nsh/host` call, the app's own
+(`fetch("asset:/…")`) is waited for, 2 s at most. Headless `nsh test` on a manual clock also waits for
+the answers of route functions from `open`'s routes. While a step settles, the driver checks for an owed answer before
+each frame. The clock stays still during the wait. The answer then runs at the clock's current time, before the next
+frame. These waits share 2 s of real time
+from the start of settling, on top of the usual time. After that, frames go on without waiting for answers.
+What another thread answers (an `nsh/host` call, the app's own
 file I/O, a Rust task's work on a thread) arrives after the step resolves: `waitFor` what it shows.
 An animation that loops
 forever, such as a loading spinner, keeps running in the background while steps and `waitFor` go on, as an infinite
