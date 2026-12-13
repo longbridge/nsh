@@ -4166,7 +4166,11 @@ impl<M: TextEngine> Core<M> {
             self.bind_parts(host, host, bound, &mut el);
         });
         inst.handlers.clear();
+        let listened: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.clear();
+        for id in listened {
+            self.components.runtime.set_listened(id, false);
+        }
         inst.responders.clear();
         let old = inst.root.take();
         let first = old.is_none();
@@ -4299,7 +4303,11 @@ impl<M: TextEngine> Core<M> {
         };
         let part = Part::Component(c.name);
         inst.handlers.clear();
+        let listened: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.clear();
+        for id in listened {
+            self.components.runtime.set_listened(id, false);
+        }
         inst.responders.clear();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         let prev = match inst.root.take() {
@@ -6511,13 +6519,19 @@ impl<M: TextEngine> Core<M> {
             // Made again, it hears this run's listeners only.
             if kept {
                 inst.event_handlers.retain(|(n, _)| *n != id);
+                let listened = inst.event_handlers.iter().any(|(n, _)| *n == id);
+                self.components.runtime.set_listened(id, listened);
             }
             // The view's listeners of its node's events, after its root's.
             if self.is_host(id) {
                 self.set_given_handlers(id, std::mem::take(&mut el.handlers));
             }
+            let heard = !c.on_event.is_empty();
             inst.event_handlers
                 .extend(c.on_event.into_iter().map(|listener| (id, listener)));
+            if heard {
+                self.components.runtime.set_listened(id, true);
+            }
             // Its `ComponentRef`.
             let element_ref = el.attrs.take_element_ref();
             if old_attrs.element_ref() != element_ref.as_ref()

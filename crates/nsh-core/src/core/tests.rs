@@ -30671,6 +30671,125 @@ mod views {
         );
     }
 
+    /// Emits deferred and synchronous events interleaved on a press.
+    #[component]
+    fn Deferrer(cx: Scope<ChooserEvent>) -> impl IntoElement {
+        view().child(text("defer")).on_press(move || {
+            cx.emit_deferred(ChooserEvent::Pick(1));
+            cx.emit(ChooserEvent::Press);
+            cx.emit_deferred(ChooserEvent::Pick(2));
+        })
+    }
+
+    /// A [`Deferrer`] heard, its events noted in the order they arrive.
+    #[component]
+    fn Deferred() -> impl IntoElement {
+        let log = signal(String::new());
+        let note = move |s: String| log.update(|l| l.push_str(&s));
+        view()
+            .child(
+                deferrer()
+                    .on_press(move || note("press ".into()))
+                    .on_pick(move |index: &u32| note(format!("pick {index} "))),
+            )
+            .child(text(move || format!("log {}", log.get())))
+    }
+
+    #[test]
+    fn deferred_events_follow_the_batch_and_keep_their_order() {
+        let mut c = core();
+        c.mount_root(&Root::new::<Deferred>(|| ()));
+        let batch = c.commit().unwrap();
+        let deferrer = native_parent(&c, text_node(&batch, "defer")).unwrap();
+        assert!(c.component_event(deferrer, EventKind::Press, &EventPayload::None));
+        // The synchronous press goes with its batch; the two deferred picks
+        // follow it, in the order they were emitted.
+        assert_eq!(texts(&c.commit().unwrap()), ["log press pick 1 pick 2 "]);
+    }
+
+    #[derive(Event)]
+    enum WatchedEvent {
+        Heard(bool),
+    }
+
+    /// Reports on a press whether anyone hears it, and shows it.
+    #[component]
+    fn Watcher(cx: Scope<WatchedEvent>) -> impl IntoElement {
+        let heard = signal(None::<bool>);
+        view()
+            .child(text("watch"))
+            .on_press(move || {
+                let listened = cx.has_listeners();
+                heard.set(Some(listened));
+                cx.emit(WatchedEvent::Heard(listened));
+            })
+            .child(text(move || match heard.get() {
+                Some(listened) => format!("listened {listened}"),
+                None => "listened ?".to_owned(),
+            }))
+    }
+
+    /// A [`Watcher`] with a listener on its event.
+    #[component]
+    fn Heard() -> impl IntoElement {
+        view().child(watcher().on_heard(move |_: &bool| {}))
+    }
+
+    /// A [`Watcher`] nobody listens to, and the same watched again once a
+    /// listener comes and goes ([`ToggleWatched`]).
+    #[component]
+    fn Unheard() -> impl IntoElement {
+        view().child(watcher())
+    }
+
+    #[component]
+    fn ToggleWatched() -> impl IntoElement {
+        let on = signal(true);
+        view()
+            .child(dynamic(move || {
+                if on.get() {
+                    watcher().on_heard(move |_: &bool| {}).into_element()
+                } else {
+                    watcher().into_element()
+                }
+            }))
+            .child(text("toggle").on_press(move || on.update(|v| *v = !*v)))
+    }
+
+    #[test]
+    fn has_listeners_tracks_the_registered_handlers() {
+        let mut c = core();
+        c.mount_root(&Root::new::<Heard>(|| ()));
+        let batch = c.commit().unwrap();
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened true".to_owned()));
+
+        let mut c = core();
+        c.mount_root(&Root::new::<Unheard>(|| ()));
+        let batch = c.commit().unwrap();
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
+
+        let mut c = core();
+        c.mount_root(&Root::new::<ToggleWatched>(|| ()));
+        let batch = c.commit().unwrap();
+        let toggle = text_node(&batch, "toggle");
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened true".to_owned()));
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        // The toggle took the listener away (and remade the watcher): the
+        // new watcher's press now finds none.
+        let watch = match c.commit() {
+            Some(batch) => native_parent(&c, text_node(&batch, "watch")).unwrap_or(watch),
+            None => watch,
+        };
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
+    }
+
     /// A region made again with what it read: its pressable text is kept
     /// (the same node), its listener the new run's.
     #[component]

@@ -572,8 +572,12 @@ impl<M: TextEngine> Core<M> {
                 self.components.runtime.set_insets(host, insets);
             }
             let emits = self.components.runtime.take_emits();
+            // Deferred events ride this pass out: they are routed after the
+            // batch's own events and patches, never with them. Those a
+            // handler defers in turn wait for the next pass.
+            let deferred = self.components.runtime.take_deferred();
             let patches = std::mem::take(&mut *self.components.patches.borrow_mut());
-            if emits.is_empty() && patches.is_empty() {
+            if emits.is_empty() && deferred.is_empty() && patches.is_empty() {
                 return any;
             }
             any = true;
@@ -587,6 +591,9 @@ impl<M: TextEngine> Core<M> {
             // records. Clean each affected host once, after all regions in
             // this batch have reconciled and put their instances back.
             self.forget_released_hosts();
+            for (host, event) in deferred {
+                self.route_emit(host, event);
+            }
         }
     }
 
@@ -1285,7 +1292,12 @@ impl<M: TextEngine> Core<M> {
         // elements in them that take the slots' props).
         let live = |id: &NodeId| self.keeps_view_node(host, *id);
         inst.handlers.retain_nodes(live);
+        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.retain(|(id, _)| live(id));
+        for id in heard {
+            let listened = inst.event_handlers.iter().any(|(n, _)| *n == id);
+            self.components.runtime.set_listened(id, listened);
+        }
         inst.responders.retain(|(id, _)| live(id));
         inst.bound.retain(|id, _| live(id));
         inst.regions
