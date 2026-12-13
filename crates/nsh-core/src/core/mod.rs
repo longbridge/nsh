@@ -17042,6 +17042,12 @@ fn fits_unbroken<M: TextEngine>(
 ) -> bool {
     let known = match cx.cache {
         Some((None, size)) => Some(size),
+        // Measured in a width already (a stretched label is measured in
+        // its box first) and on one line there: no word of it broke, so
+        // that is its size unbroken too, and it is not typeset again.
+        Some((Some(_), size)) if cx.text.max_lines == 0 && single_line(engine, cache, cx, size) => {
+            Some(size)
+        }
         _ => cache.get(cx.layout_hash, None),
     };
     let unbroken = match known {
@@ -17059,6 +17065,19 @@ fn fits_unbroken<M: TextEngine>(
         cache.insert(cx.layout_hash, typed, unbroken);
     }
     true
+}
+
+/// Whether `size`, a measure of `cx`'s text, holds a single line of it:
+/// lower than two of its lines ([`line_height`], typeset once a style
+/// and kept). A text in more than one style is not known to.
+fn single_line<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &TextContext<M::Prepared>,
+    size: Size<Points>,
+) -> bool {
+    !cx.text.text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        && line_height(engine, cache, &cx.text).is_some_and(|line| size.height.0 < line.0 * 1.5)
 }
 
 /// Whether `text`'s estimated width ([`estimate_line`]) is at most
