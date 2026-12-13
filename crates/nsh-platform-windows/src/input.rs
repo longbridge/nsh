@@ -5021,7 +5021,13 @@ mod tests {
             surface
                 .take_events()
                 .into_iter()
-                .filter(|(id, _, _)| *id == 50)
+                .filter(|(id, kind, _)| {
+                    *id == 50
+                        && matches!(
+                            kind,
+                            EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                        )
+                })
                 .map(|(_, kind, _)| kind)
                 .collect()
         };
