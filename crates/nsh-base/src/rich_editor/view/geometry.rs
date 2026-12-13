@@ -794,6 +794,27 @@ mod tests {
             assert_eq!(rects[0].size.width, px(40.0));
             assert_eq!(line_of(&lines, 4, Affinity::Downstream), Some(1));
         }
+        // Wide gap (> 2 UTF-16 units) falls back to `line.start..line.end` instead of failing.
+        let wide_gap = [
+            TextLine {
+                text: "ab".into(),
+                end: 2,
+                width: px(40.0),
+                height: px(20.0),
+                ..Default::default()
+            },
+            TextLine {
+                start: 5,
+                end: 7,
+                y: px(20.0),
+                height: px(20.0),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            fallback_hit(&wide_gap, Point::new(px(80.0), px(10.0))),
+            Some((2, Affinity::Downstream))
+        );
     }
 
     #[test]
@@ -813,6 +834,7 @@ mod tests {
             ("   \n", 0, 3, Upstream),
             ("x\u{2028}", 0, 1, Upstream),
             ("xy  ", 1, 4, Upstream),
+            ("xy  ", 3, 4, Upstream),
             ("xy ", 0, 2, Upstream),
             ("xy", 0, 2, Upstream),
         ] {

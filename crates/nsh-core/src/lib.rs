@@ -123,12 +123,12 @@ pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
-#[doc(hidden)]
-pub use text::ApproxPrepared;
 /// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
 /// of its own.
 #[doc(hidden)]
 pub use text::woff;
+#[doc(hidden)]
+pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
@@ -187,8 +187,8 @@ pub use crate::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
         AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, PrepareRequest,
         ResolvedTextStyle, SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry,
-        TextLayout, TextLine, TextLineBoundary, TextLineBreak, TextLink, TextOptions, TextPosition,
-        TextSpan, font_data, font_family, keep_font,
+        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, font_data,
+        font_family, keep_font,
     },
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,

@@ -1730,9 +1730,9 @@ pub trait TextEngine {
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout;
 
     /// The lines of a final layout (`onTextLayout`); `text` is left empty
-    /// (the core fills it in). Consecutive ranges meet at a soft wrap.
-    /// A hard separator may end its line or occupy the gap before the
-    /// next one; see [`TextGeometry::line_boundary`].
+    /// (the core fills it in). Consecutive ranges meet at a soft wrap; a
+    /// hard separator may end its line or occupy the gap before the next
+    /// one.
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
         let _ = layout;
         Vec::new()
@@ -1907,6 +1907,7 @@ pub struct TextLine {
 }
 
 /// What follows a visual line in [`TextGeometry::lines`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TextLineBreak {
@@ -1920,6 +1921,7 @@ pub enum TextLineBreak {
 
 impl TextLineBreak {
     /// Whether a character forces a line break (Unicode BK, CR, LF or NL).
+    #[doc(hidden)]
     pub const fn is_mandatory(c: char) -> bool {
         matches!(
             c,
@@ -1929,12 +1931,15 @@ impl TextLineBreak {
 }
 
 /// The two logical caret edges of a visual line, in source UTF-16 offsets.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TextLineBoundary {
     /// The first caret on the line.
     pub start: TextPosition,
-    /// The last caret before any separator. Equal to `start` on an empty line.
+    /// The last caret before any separator (equal to `start` on an empty line).
+    /// Trailing spaces on a soft wrap are kept here; callers that want to skip
+    /// them (such as `RichEditor`) strip them themselves.
     pub end: TextPosition,
     /// How the line ends.
     pub kind: TextLineBreak,
@@ -3537,9 +3542,18 @@ mod tests {
         assert_eq!(boundary.end.offset, 1);
         assert!(TextGeometry::line_boundary(&[], 0).is_none());
         for start in [0, 4] {
-            let invalid = [lines[0].clone(), line(start, start, 20.0)];
-            assert!(TextGeometry::line_boundary(&invalid, 0).is_none());
+            let inconsistent = [lines[0].clone(), line(start, start, 20.0)];
+            let boundary = TextGeometry::line_boundary(&inconsistent, 0).unwrap();
+            assert_eq!(boundary.start, TextPosition::new(0, Affinity::Downstream));
+            assert_eq!(boundary.end, TextPosition::new(1, Affinity::Upstream));
+            assert_eq!(boundary.kind, TextLineBreak::End);
         }
+        let mut short = [line(2, 3, 0.0)];
+        short[0].text = "\r\n".into();
+        let boundary = TextGeometry::line_boundary(&short, 0).unwrap();
+        assert_eq!(boundary.start, TextPosition::new(2, Affinity::Downstream));
+        assert_eq!(boundary.end, TextPosition::new(3, Affinity::Upstream));
+        assert_eq!(boundary.kind, TextLineBreak::End);
     }
 
     #[test]
@@ -3916,8 +3930,11 @@ impl TextGeometry {
 
     /// The caret edges of line `index` and what ends it. Takes the lines
     /// returned by [`Self::lines`] so repeated queries need no new layout
-    /// or allocation. Spaces before the break belong to the content.
-    /// Returns `None` for a missing line or inconsistent ranges.
+    /// or allocation. Trailing spaces before the break stay in the line
+    /// (callers strip them on soft wraps if needed). Returns `None` only
+    /// when `index` is out of bounds; inconsistent ranges fall back to
+    /// `line.start..line.end`.
+    #[doc(hidden)]
     pub fn line_boundary(lines: &[TextLine], index: usize) -> Option<TextLineBoundary> {
         let line = lines.get(index)?;
         let next = lines.get(index + 1);
@@ -3926,16 +3943,16 @@ impl TextGeometry {
         } else {
             u32::from(line.text.ends_with(TextLineBreak::is_mandatory))
         };
-        let end = line.end.checked_sub(included)?;
         let after = next.map_or(line.end, |n| n.start);
-        if end < line.start || after < line.end {
-            return None;
-        }
-        let kind = match (after - end, next) {
-            (0, None) => TextLineBreak::End,
-            (0, Some(_)) => TextLineBreak::Soft,
-            (n @ 1..=2, _) => TextLineBreak::Hard(n),
-            _ => return None,
+        let fallback = || (line.end.max(line.start), TextLineBreak::End);
+        let (end, kind) = match line.end.checked_sub(included) {
+            Some(end) if end >= line.start && after >= line.end => match (after - end, next) {
+                (0, None) => (end, TextLineBreak::End),
+                (0, Some(_)) => (end, TextLineBreak::Soft),
+                (n @ 1..=2, _) => (end, TextLineBreak::Hard(n)),
+                _ => fallback(),
+            },
+            _ => fallback(),
         };
         let affinity = if end == line.start {
             Affinity::Downstream
