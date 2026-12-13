@@ -1193,7 +1193,7 @@ impl Cx {
                     false => self.blocks(
                         column
                             .text_color(move || theme().foreground.opacity(0.8))
-                            .border_l(px(2.0))
+                            .border_s(px(2.0))
                             .border_color(strong_border)
                             .ps(px(BODY_SIZE * 0.9)),
                         children,
@@ -1510,7 +1510,8 @@ impl Cx {
                 };
                 // In the indent before the content, its end against
                 // it, as a browser places CSS `::marker`: wider numbers
-                // reach further left and the content stays in line. Kept
+                // reach further into the indent and the content stays in
+                // line, on the right in a right-to-left layout. Kept
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
@@ -1518,10 +1519,10 @@ impl Cx {
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
-                    .right(relative(1.0))
+                    .end(relative(1.0))
                     .w(px(MARKER_BOX))
                     .pe(px(6.0))
-                    .text_right()
+                    .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
                 self.part(marker, Part::ListMarker).into_element()
@@ -1888,8 +1889,12 @@ impl Cx {
         // The padding is the code's, inside the scroll view: the code
         // scrolls to the edges, and the scroll bar sits in the bottom
         // padding rather than over the last line.
+        // Code reads left to right in every language, as a browser shows
+        // `<pre>` in an RTL page with `dir="ltr"`: unpinned, the bidi
+        // algorithm moves a line's trailing punctuation to its other end.
         let body = self.caret_after(
             body.font_family(mono_font)
+                .writing_direction(WritingDirection::Ltr)
                 .px(px(16.0))
                 .py(px(14.0))
                 .when(self.selectable, |t| t.select_text()),
@@ -1897,6 +1902,7 @@ impl Cx {
         );
         let block = view()
             .flex_col()
+            .direction(LayoutDirection::Ltr)
             .when(hover, |b| b.group())
             .rounded(px(8.0))
             .border_1()
