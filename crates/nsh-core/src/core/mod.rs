@@ -15988,11 +15988,24 @@ fn image_size(
     h: Option<f32>,
     limits: &ImageLimits,
 ) -> taffy::Size<f32> {
-    let ratio = if natural.height > Points::ZERO {
-        natural.width / natural.height
-    } else {
-        1.0
-    };
+    if !(natural.width.0.is_finite()
+        && natural.height.0.is_finite()
+        && natural.width > Points::ZERO
+        && natural.height > Points::ZERO)
+    {
+        return taffy::Size {
+            width: w.unwrap_or(0.0),
+            height: h.unwrap_or(0.0),
+        };
+    }
+    // Finite extremes can still overflow or underflow their ratio.
+    let ratio = natural.width / natural.height;
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return taffy::Size {
+            width: w.unwrap_or(0.0),
+            height: h.unwrap_or(0.0),
+        };
+    }
     let (width, height) = match (w, h) {
         (Some(w), None) => (w, limits.height(w / ratio)),
         (None, Some(h)) => (limits.width(h * ratio), h),
