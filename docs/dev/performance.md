@@ -1311,6 +1311,27 @@ A separate `nsh test --target macos --release --trace --fps` run of the 800-row 
 median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
 contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
 
+Streaming tables and lists with `streamingCaret` (2026-12-13, macOS arm64, release, LTO off,
+against `a0cb025ec`; `bench_text_view_streaming_phases`, 24-byte updates, 390 × 844): the caret
+used to opt both renderers out of their incremental row/item caches, so every token rendered the
+whole table or list again. The stable table's first row is wider than anything its tail adds, so
+column resizing does not hide the row cache's cost. Totals over the stream / p50 / p95 commit
+times are milliseconds; layouts are misses with cache hits in parentheses.
+
+| Reply | Before | After | Mount items before → after | Layouts before → after |
+|---|---|---|---|---|
+| Stable 400-row table, no caret | 81.1 / 0.19 / 0.28 | 81.9 / 0.19 / 0.29 | 16,771 → 16,771 | 20,372 (148,378) → 20,372 (148,378) |
+| Stable 400-row table, caret | 1,754.0 / 3.21 / 9.83 | 92.0 / 0.21 / 0.32 | 15,652 → 16,890 | 24,211 (3,357,999) → 27,879 (285,032) |
+| 400-item list, no caret | 100.1 / 0.15 / 0.25 | 98.6 / 0.15 / 0.26 | 10,156 → 10,156 | 6,752 (242,573) → 6,752 (242,573) |
+| 400-item list, caret | 873.3 / 1.25 / 2.69 | 107.1 / 0.16 / 0.27 | 11,349 → 11,349 | 10,387 (414,732) → 10,387 (414,732) |
+
+Reconciliation already reused many of the nodes the whole-block render made again, so mount items
+do not measure the wasted renders by themselves (the table's caret case also relaid out fewer wide
+columns before). The regression tests count renders of content in settled rows/items directly; the
+benchmark's commit and component times show the end-to-end cost. With a caret the table is now
+close to its no-caret control rather than 17–35× slower at p50/p95, and the list within
+about 9% rather than 8–10× slower; both no-caret controls are unchanged.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
