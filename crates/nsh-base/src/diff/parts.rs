@@ -76,6 +76,10 @@ parts! {
     word_added => WordAdded,
     /// The words changed within a deleted line (a stronger red).
     word_deleted => WordDeleted,
+    /// A search match, after any inline change.
+    search_match => SearchMatch,
+    /// The current match, after `searchMatch`.
+    current_search_match => CurrentSearchMatch,
     /// The bar at the gutter's edge of an added line (`indicators="bars"`),
     /// or its `+` (`"classic"`).
     indicator_added => IndicatorAdded,

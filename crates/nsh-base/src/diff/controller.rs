@@ -14,11 +14,12 @@ use rustc_hash::FxHashMap;
 
 use super::{
     DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffInline, DiffLayout,
-    DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps,
+    DiffLineRange, DiffSearch, DiffSide, DiffStats, DiffViewEvent, DiffViewProps,
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Layout, Options, Row},
     model::{self, DiffModel, InlineMode},
+    search::Search,
 };
 use crate::{
     editor::{
@@ -39,7 +40,7 @@ const TAB: usize = 4;
 /// numbered.
 pub(crate) struct Side {
     pub(crate) text: String,
-    rope: Rope,
+    pub(super) rope: Rope,
     /// The start of every line.
     starts: Vec<usize>,
     pub(crate) highlighter: Option<Highlighter>,
@@ -54,7 +55,7 @@ pub(crate) struct Side {
 }
 
 impl Side {
-    fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
+    pub(super) fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
             rope: Rope::new(),
             text: String::new(),
@@ -79,7 +80,7 @@ impl Side {
         }
         self.text.clear();
         self.text.push_str(text);
-        self.starts = starts(text);
+        self.starts = model::line_starts(text);
         self.columns = (0..self.starts.len())
             .map(|line| display_columns(self.line(line)))
             .max()
@@ -94,6 +95,14 @@ impl Side {
     /// Line `line`, without its line break.
     pub(crate) fn line(&self, line: usize) -> &str {
         line_of(&self.text, &self.starts, line)
+    }
+
+    pub(super) fn line_at_byte(&self, byte: usize) -> (usize, Range<usize>) {
+        let line = self.starts.partition_point(|&start| start <= byte) - 1;
+        (
+            line,
+            model::lines_span(&self.text, &self.starts, line..line + 1),
+        )
     }
 
     /// The number line `line` shows (from 1, as in the file).
@@ -173,13 +182,21 @@ fn tints(kind: layout::Kind) -> (Tint, Tint) {
     }
 }
 
-/// A run of a line's text with one token and whether it changed within
-/// the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Mark {
+    #[default]
+    Plain,
+    Match,
+    Current,
+}
+
+/// A run with one syntax token, inline change state and search highlight.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Span {
     pub(crate) text: String,
     pub(crate) token: Option<Token>,
     pub(crate) changed: bool,
+    pub(super) mark: Mark,
 }
 
 /// The changed ranges within a paired old line and new line.
@@ -218,15 +235,22 @@ impl HunkPairs {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScrollTarget {
+    pub(super) offset: Points,
+    pub(super) animated: bool,
+}
+
 /// The view's state.
 pub(crate) struct State {
     pub(crate) old: Side,
     pub(crate) new: Side,
     pub(crate) model: DiffModel,
+    pub(super) search: Search,
     pub(crate) rows: Vec<Row>,
     pub(crate) expansions: Expansions,
-    /// Whether the texts are a patch's (only its hunks' lines).
-    pub(crate) patch: bool,
+    /// The installed patch, shared with the prop across language changes.
+    patch: Option<SharedString>,
     pub(crate) font: Font,
     /// The width of a column.
     pub(crate) column: Points,
@@ -246,6 +270,11 @@ pub(crate) struct State {
     pub(crate) split: bool,
     /// The width of a side's text box (`softWrap` wraps in it).
     pub(crate) text_box: Points,
+    /// Layout can still move a destination after the first scroll, e.g. when
+    /// a JS annotation replaces its placeholder.
+    pub(super) follow_match: Cell<bool>,
+    pub(super) target_x: Cell<Option<ScrollTarget>>,
+    pub(super) target_y: Cell<Option<ScrollTarget>>,
     /// Columns a line wraps at, `None` while lines do not wrap.
     pub(crate) wrap_columns: Option<usize>,
     /// Each row's wrapped lines.
@@ -272,9 +301,10 @@ impl State {
             old: Side::new(String::new(), Vec::new()),
             new: Side::new(String::new(), Vec::new()),
             model: DiffModel::compute("", ""),
+            search: Search::default(),
             rows: Vec::new(),
             expansions: Expansions::default(),
-            patch: false,
+            patch: None,
             font,
             column,
             syntax: Syntax::Plain,
@@ -284,6 +314,9 @@ impl State {
             geometry: Geometry::default(),
             split: true,
             text_box: Points::ZERO,
+            follow_match: Cell::default(),
+            target_x: Cell::default(),
+            target_y: Cell::default(),
             wrap_columns: None,
             row_lines: Vec::new(),
             annotations: Vec::new(),
@@ -297,14 +330,14 @@ impl State {
 
     /// Updates the texts and model when either text or the comparison changes.
     fn set_texts(&mut self, old: &str, new: &str, ignore_whitespace: bool) -> bool {
-        if !self.patch
+        if self.patch.is_none()
             && self.ignore_whitespace == ignore_whitespace
             && self.old.text == old
             && self.new.text == new
         {
             return false;
         }
-        if self.patch {
+        if self.patch.is_some() {
             for side in [&mut self.old, &mut self.new] {
                 side.highlighter = None;
                 side.numbers.clear();
@@ -313,18 +346,24 @@ impl State {
         }
         self.old.replace_text(old);
         self.new.replace_text(new);
-        self.model = DiffModel::compute_with(old, new, ignore_whitespace);
-        self.ignore_whitespace = ignore_whitespace;
-        self.patch = false;
-        self.expansions.clear();
-        self.inline.clear();
-        self.pairs.clear();
+        self.patch = None;
         self.files.set(Vec::new());
+        self.compare_texts(ignore_whitespace);
         true
     }
 
+    fn compare_texts(&mut self, ignore_whitespace: bool) {
+        self.model = DiffModel::compute_with(&self.old.text, &self.new.text, ignore_whitespace);
+        self.ignore_whitespace = ignore_whitespace;
+        self.expansions.clear();
+        self.inline.clear();
+        self.pairs.clear();
+    }
+
     /// Shows a patch's files, joined.
-    fn set_patch(&mut self, joined: Joined, ignore_whitespace: bool) {
+    fn set_patch(&mut self, patch: SharedString, joined: Joined, ignore_whitespace: bool) -> bool {
+        let changed =
+            self.patch.as_ref() != Some(&patch) || self.ignore_whitespace != ignore_whitespace;
         let Joined {
             old,
             new,
@@ -346,11 +385,12 @@ impl State {
             side.segments = segments;
         }
         self.ignore_whitespace = ignore_whitespace;
-        self.patch = true;
+        self.patch = Some(patch);
         self.expansions.clear();
         self.inline.clear();
         self.pairs.clear();
         self.files.set(sections);
+        changed
     }
 
     fn set_syntax(&mut self, syntax: Syntax) -> bool {
@@ -542,6 +582,7 @@ impl State {
         row: usize,
         side: Option<DiffSide>,
         inline: DiffInline,
+        current: Option<usize>,
     ) -> Option<RowCell> {
         let Row::Line {
             old,
@@ -573,9 +614,21 @@ impl State {
         } else {
             DiffSide::New
         });
-        Some(match side {
-            DiffSide::Old => cell(&self.old, old, old_tint, &changed.0),
-            DiffSide::New => cell(&self.new, new, new_tint, &changed.1),
+        let (source, line, tint, changed) = match side {
+            DiffSide::Old => (&self.old, old, old_tint, changed.0),
+            DiffSide::New => (&self.new, new, new_tint, changed.1),
+        };
+        Some(RowCell {
+            kind: tint,
+            spans: line.map_or_else(Vec::new, |line| {
+                spans(
+                    source.line(line),
+                    &source.tokens(line),
+                    &changed,
+                    self.search.line(side, line),
+                    current,
+                )
+            }),
         })
     }
 
@@ -651,13 +704,10 @@ impl State {
         Some(hunk)
     }
 
-    /// The width of a side's text box.
-    pub(crate) fn text_width(&self, side: DiffSide) -> Points {
-        let columns = match side {
-            DiffSide::Old => self.old.columns,
-            DiffSide::New => self.new.columns,
-        };
-        self.column * (columns + 2) as f32
+    /// The unwrapped content of either pane, including its padding.
+    pub(super) fn content_width(&self) -> Points {
+        let columns = self.old.columns.max(self.new.columns);
+        self.column * (columns + 2) as f32 + px(2.0 * super::view::PAD)
     }
 
     /// The width of a number column.
@@ -710,37 +760,33 @@ fn number_column(column: Points, last: usize) -> Points {
     (column * digits as f32 + px(0.5)).ceil()
 }
 
-/// The cell of `line` of `side`.
-fn cell(side: &Side, line: Option<usize>, tint: Tint, changed: &[Range<usize>]) -> RowCell {
-    let Some(line) = line else {
-        return RowCell {
-            kind: Tint::Filler,
-            spans: Vec::new(),
-        };
-    };
-    let text = side.line(line);
-    RowCell {
-        kind: tint,
-        spans: spans(text, &side.tokens(line), changed),
-    }
+/// Interleave two ordered streams of span boundaries.
+fn merge_cuts(
+    left: impl Iterator<Item = usize>,
+    right: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = usize> {
+    let mut left = left.peekable();
+    let mut right = right.peekable();
+    std::iter::from_fn(move || match (left.peek(), right.peek()) {
+        (Some(first), Some(second)) if first <= second => left.next(),
+        (_, Some(_)) => right.next(),
+        _ => left.next(),
+    })
 }
 
-/// `text` cut where its tokens or its changed ranges begin or end, tabs
-/// expanded.
+/// `text` cut at token, inline change and search boundaries before expanding tabs.
 pub(crate) fn spans(
     text: &str,
     tokens: &[(Range<usize>, Token)],
     changed: &[Range<usize>],
+    matches: impl Iterator<Item = Range<usize>> + Clone,
+    current: Option<usize>,
 ) -> Vec<Span> {
-    // Both sources give sorted, non-overlapping ranges. Merge their
-    // boundaries, advancing each range only when it runs out.
-    let mut token_cuts = tokens.iter().flat_map(|(r, _)| [r.start, r.end]).peekable();
-    let mut change_cuts = changed.iter().flat_map(|r| [r.start, r.end]).peekable();
-    let cuts = std::iter::from_fn(|| match (token_cuts.peek(), change_cuts.peek()) {
-        (Some(a), Some(b)) if a <= b => token_cuts.next(),
-        (_, Some(_)) => change_cuts.next(),
-        _ => token_cuts.next(),
-    });
+    let token_cuts = tokens.iter().flat_map(|(r, _)| [r.start, r.end]);
+    let change_cuts = changed.iter().flat_map(|r| [r.start, r.end]);
+    let match_cuts = matches.clone().flat_map(|range| [range.start, range.end]);
+    let cuts = merge_cuts(merge_cuts(token_cuts, change_cuts), match_cuts);
+    let mut matches = matches.peekable();
     let (mut tokens, mut changed) = (tokens, changed);
     let mut out: Vec<Span> = Vec::new();
     let (mut start, mut column) = (0, 0);
@@ -754,6 +800,14 @@ pub(crate) fn spans(
         while changed.first().is_some_and(|r| r.end <= start) {
             changed = &changed[1..];
         }
+        while matches.peek().is_some_and(|range| range.end <= start) {
+            matches.next();
+        }
+        let mark = match matches.peek() {
+            Some(range) if range.start <= start && Some(range.start) == current => Mark::Current,
+            Some(range) if range.start <= start => Mark::Match,
+            _ => Mark::Plain,
+        };
         let token = tokens
             .first()
             .filter(|(r, _)| r.start <= start && end <= r.end)
@@ -761,43 +815,31 @@ pub(crate) fn spans(
         let is_changed = changed
             .first()
             .is_some_and(|r| r.start <= start && end <= r.end);
-        let mut piece = String::with_capacity(end - start);
-        for c in text[start..end].chars() {
-            if c == '\t' {
-                let n = TAB - column % TAB;
-                piece.extend(std::iter::repeat_n(' ', n));
-                column += n;
-            } else {
-                piece.push(c);
-                column += char_columns(c);
+        let span = match out.last_mut() {
+            Some(last)
+                if last.token == token && last.changed == is_changed && last.mark == mark =>
+            {
+                last
             }
-        }
-        match out.last_mut() {
-            Some(last) if last.token == token && last.changed == is_changed => {
-                last.text.push_str(&piece)
-            }
-            _ => out.push(Span {
-                text: piece,
+            _ => out.push_mut(Span {
+                text: String::with_capacity(end - start),
                 token,
                 changed: is_changed,
+                mark,
             }),
+        };
+        for character in text[start..end].chars() {
+            if character == '\t' {
+                let spaces = TAB - column % TAB;
+                span.text.extend(std::iter::repeat_n(' ', spaces));
+                column += spaces;
+            } else {
+                span.text.push(character);
+                column += char_columns(character);
+            }
         }
         start = end;
     }
-    out
-}
-
-/// The start of every line of `text` (a final line break starts none).
-fn starts(text: &str) -> Vec<usize> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![0];
-    out.extend(
-        text.match_indices('\n')
-            .map(|(i, _)| i + 1)
-            .filter(|i| *i < text.len()),
-    );
     out
 }
 
@@ -833,26 +875,37 @@ pub(crate) fn wrap_columns(soft_wrap: bool, width: Points, column: Points) -> Op
 
 /// `line` with its tabs expanded, as its spans show it.
 pub(crate) fn expand_tabs(line: &str) -> std::borrow::Cow<'_, str> {
+    expand_tabs_at(line, 0).0
+}
+
+fn expand_tabs_at(line: &str, at: usize) -> (std::borrow::Cow<'_, str>, usize) {
     if !line.contains('\t') {
-        return line.into();
+        return (line.into(), at);
     }
     let mut out = String::with_capacity(line.len() + TAB);
+    let mut expanded = at;
     let mut column = 0;
-    for c in line.chars() {
+    for (byte, c) in line.char_indices() {
         if c == '\t' {
             let n = TAB - column % TAB;
             out.extend(std::iter::repeat_n(' ', n));
+            if byte < at {
+                expanded += n - 1;
+            }
             column += n;
         } else {
             out.push(c);
             column += char_columns(c);
         }
     }
-    out.into()
+    (out.into(), expanded)
 }
 
 fn display_columns(line: &str) -> usize {
-    let mut column = 0;
+    advance_columns(line, 0)
+}
+
+fn advance_columns(line: &str, mut column: usize) -> usize {
     for c in line.chars() {
         column += if c == '\t' {
             TAB - column % TAB
@@ -883,6 +936,8 @@ pub(crate) struct Dv {
     pub(crate) rev: Signal<u64>,
     /// Highlighting progressed.
     pub(crate) hl_rev: Signal<u64>,
+    pub(crate) search_rev: Signal<u64>,
+    pub(super) cursor_rev: Signal<u64>,
     pub(crate) content_scroll_y: Signal<Points>,
     pub(crate) viewport: Signal<Size<Points>>,
     highlighting: Rc<Cell<bool>>,
@@ -902,7 +957,7 @@ pub(crate) struct Dv {
     /// What the pointer is in, by row and part (gutter, text, the add
     /// control): it leaves one before or after it enters the next.
     pub(crate) hover_keys: Rc<RefCell<Vec<(usize, super::review::HoverPart)>>>,
-    /// The sides' horizontal scroll views (split): old, new.
+    /// Horizontal scroll views: old and new in split, the latter in unified.
     pub(crate) hscroll: [ElementRef; 2],
     /// Where the sides scrolled to last, horizontally.
     pub(crate) hscroll_x: Rc<Cell<Points>>,
@@ -910,16 +965,16 @@ pub(crate) struct Dv {
     pub(crate) nav: Rc<Cell<Option<super::review::Nav>>>,
     /// The rows made last.
     rows_window: crate::window::RowWindow,
-    /// A jump the ref asked for before the first layout, made once the
-    /// view has a size and its rows their wrapped heights.
+    /// A destination waiting for the current layout.
     pending_jump: Rc<RefCell<Option<Jump>>>,
 }
 
-/// Where the ref asked to scroll before the first layout.
+/// Where the ref asked to scroll.
 #[derive(Debug, Clone)]
 enum Jump {
     File(String),
     Hunk(usize),
+    Search,
 }
 
 impl Dv {
@@ -940,6 +995,8 @@ impl Dv {
             owner: Owner::current(),
             rev: signal(0),
             hl_rev: signal(0),
+            search_rev: signal(0),
+            cursor_rev: signal(0),
             content_scroll_y: signal(px(0.0)),
             viewport: signal(Size::default()),
             highlighting: Rc::new(Cell::new(false)),
@@ -1016,72 +1073,113 @@ impl Dv {
         effect(move || {
             let old = dv.props.old_value.get();
             let new = dv.props.new_value.get();
-            let patch_text = dv.props.patch.get();
-            let language = dv.props.language.get();
-            let ignore_whitespace = dv.props.ignore_whitespace.get();
-            let (model_changed, syntax_changed) = {
+            let patch = if old.is_none() && new.is_none() {
+                dv.props.patch.get()
+            } else {
+                None
+            };
+            let (model_changed, source_changed) = {
                 let mut st = dv.st.borrow_mut();
-                let (model_changed, syntax_changed) = match (old, new, patch_text) {
-                    (None, None, Some(text)) => {
-                        let joined = files::join(
-                            &text,
-                            language.as_ref().map(|l| l.as_str()),
-                            ignore_whitespace,
+                if let Some(text) = patch {
+                    let language = dv.props.language.get();
+                    let ignore = dv.props.ignore_whitespace.get();
+                    let name = language.as_ref().map(|name| name.as_str());
+                    let joined = files::join(&text, name, ignore);
+                    let name = name.or(joined.path.as_deref()).unwrap_or("");
+                    st.set_syntax(languages::resolve(name).1);
+                    (true, st.set_patch(text, joined, ignore))
+                } else {
+                    if st.patch.is_some() {
+                        let language = dv.props.language.get_untracked();
+                        st.set_syntax(
+                            languages::resolve(language.as_ref().map_or("", |name| name.as_str()))
+                                .1,
                         );
-                        let name = language.map(|l| l.to_string()).or(joined.path.clone());
-                        let syntax_changed =
-                            st.set_syntax(languages::resolve(name.as_deref().unwrap_or("")).1);
-                        st.set_patch(joined, ignore_whitespace);
-                        (true, syntax_changed)
                     }
-                    (old, new, _) => {
-                        let name = language.as_ref().map_or("", |l| l.as_str());
-                        let syntax_changed = st.set_syntax(languages::resolve(name).1);
-                        let model_changed = st.set_texts(
-                            old.as_ref().map_or("", |text| text.as_str()),
-                            new.as_ref().map_or("", |text| text.as_str()),
-                            ignore_whitespace,
-                        );
-                        (model_changed, syntax_changed)
-                    }
-                };
-                if model_changed {
-                    st.relayout(&dv.props);
+                    let changed = st.set_texts(
+                        old.as_ref().map_or("", |text| text.as_str()),
+                        new.as_ref().map_or("", |text| text.as_str()),
+                        dv.props.ignore_whitespace.get_untracked(),
+                    );
+                    (changed, changed)
                 }
-                (model_changed, syntax_changed)
             };
             if model_changed {
-                dv.bump();
-                untracked(|| dv.texts_changed());
-            } else if syntax_changed {
-                dv.hl_rev.update(|r| *r += 1);
-            }
-            if model_changed || dv.reported.get().is_none() {
+                dv.model_changed(source_changed);
+            } else if dv.reported.get().is_none() {
                 dv.report_stats();
             }
-            if model_changed || syntax_changed {
+        });
+        let dv = self.clone();
+        effect(move || {
+            let language = dv.props.language.get();
+            let ignore = dv.props.ignore_whitespace.get();
+            let name = language.as_ref().map_or("", |name| name.as_str());
+            let syntax = languages::resolve(name).1;
+            let mut st = dv.st.borrow_mut();
+            if st.patch.is_some() {
+                return;
+            }
+            let syntax_changed = st.set_syntax(syntax);
+            if ignore != st.ignore_whitespace {
+                st.compare_texts(ignore);
+                drop(st);
+                dv.model_changed(true);
+            } else if syntax_changed {
+                drop(st);
+                dv.hl_rev.update(|r| *r += 1);
                 dv.load_syntaxes();
             }
         });
         let dv = self.clone();
+        effect(move || dv.refresh_search(dv.props.search.get(), false));
+        let dv = self.clone();
         effect(move || {
-            dv.props.layout.get();
+            let split = dv.props.layout.get() == DiffLayout::Split;
             dv.props.context_lines.get();
             dv.props.expand_all.get();
-            dv.props.soft_wrap.get();
+            let wrap = dv.props.soft_wrap.get();
             dv.props.render_file_header.get();
-            dv.st.borrow_mut().relayout(&dv.props);
+            let reposition = {
+                let mut st = dv.st.borrow_mut();
+                let switched = split != st.split;
+                let reflow = st.text_box > Points::ZERO && wrap != st.wrap_columns.is_some();
+                if switched {
+                    st.text_box = Points::ZERO;
+                }
+                if (switched || reflow)
+                    && (st.target_x.take().is_some() || dv.hscroll_x.get() != Points::ZERO)
+                {
+                    dv.hscroll_x.set(Points::ZERO);
+                    let panes = dv.hscroll;
+                    nsh_core::element::after_render(move || {
+                        for pane in panes {
+                            pane.scroll_to(Point::default(), false);
+                        }
+                    });
+                }
+                st.relayout(&dv.props);
+                switched || reflow
+            };
             dv.bump();
+            if reposition {
+                dv.geometry_changed();
+            }
         });
         let dv = self.clone();
         effect(move || {
-            let annotations = dv.props.annotations.get();
+            let annotations = if dv.props.render_annotation.get().is_some() {
+                dv.props.annotations.get()
+            } else {
+                Vec::new()
+            };
             {
                 let mut st = dv.st.borrow_mut();
                 st.annotations = annotations;
                 st.place();
             }
             dv.bump();
+            dv.geometry_changed();
         });
     }
 
@@ -1149,6 +1247,134 @@ impl Dv {
         has
     }
 
+    fn refresh_model(&self, source_changed: bool) {
+        self.st.borrow_mut().relayout(&self.props);
+        if source_changed {
+            self.refresh_search(self.props.search.get_untracked(), true);
+        }
+        self.bump();
+    }
+
+    fn model_changed(&self, source_changed: bool) {
+        self.refresh_model(source_changed);
+        untracked(|| self.texts_changed());
+        self.report_stats();
+        self.load_syntaxes();
+    }
+
+    fn refresh_search(&self, query: Option<DiffSearch>, source_changed: bool) {
+        let result = {
+            let mut state = self.st.borrow_mut();
+            let State {
+                search,
+                model,
+                old,
+                new,
+                ..
+            } = &mut *state;
+            search.sync(query, source_changed, model, old, new)
+        };
+        if let Some(result) = result {
+            self.cancel_search_scroll();
+            self.search_rev.update(|rev| *rev += 1);
+            self.emit(DiffViewEvent::SearchChange(result));
+        }
+    }
+
+    pub(super) fn find(&self, forward: bool) {
+        let Some(result) = self.st.borrow_mut().search.step(forward) else {
+            return;
+        };
+        self.open_match();
+        self.cursor_rev.update(|rev| *rev += 1);
+        if !self.wait_for_layout(Jump::Search) {
+            self.scroll_to_match(true);
+        }
+        self.emit(DiffViewEvent::SearchChange(result));
+    }
+
+    fn open_match(&self) {
+        let st = self.st.borrow();
+        let Some(hit) = st.search.current() else {
+            return;
+        };
+        if st.patch.is_some() {
+            if let Some(path) = st.files.collapsed_file_of_line(hit.side, hit.line) {
+                drop(st);
+                self.set_file_collapsed(&path, Some(false));
+            }
+        } else if hit.side == DiffSide::New
+            && let Some((gap, direction, lines)) = layout::expansion_for_line(&st.rows, hit.line)
+        {
+            drop(st);
+            self.expand(gap, direction, lines);
+        }
+    }
+
+    fn match_scroll(&self, st: &State) -> Option<(Option<Points>, Option<Points>)> {
+        let hit = st.search.current()?;
+        let row = st.row_of(hit.side, hit.line)?;
+        let text = match hit.side {
+            DiffSide::Old => st.old.line(hit.line),
+            DiffSide::New => st.new.line(hit.line),
+        };
+        let mut top = st.geometry.top(row);
+        let mut horizontal = None;
+        if let Some(columns) = st.wrap_columns {
+            if st.row_lines[row] > 1 {
+                let (expanded, start) = expand_tabs_at(text, hit.range.start);
+                let breaks = geometry::wrap_starts(&expanded, columns);
+                let fragment = geometry::fragment_at(&breaks, start);
+                top += st.font.line_height * fragment as f32;
+            }
+        } else if !crate::terminal::is_terminal() {
+            let edge = |column: usize| px(super::view::PAD) + st.column * column as f32;
+            let start = display_columns(&text[..hit.range.start]);
+            let left = edge(start);
+            let right = edge(advance_columns(&text[hit.range.clone()], start));
+            let x = self.hscroll_x.get();
+            let target = if left < x || right - left > st.text_box {
+                left
+            } else {
+                x.max(right - st.text_box)
+            };
+            let target = target.clamp(
+                Points::ZERO,
+                (st.content_width() - st.text_box).max(Points::ZERO),
+            );
+            if (target - x).abs() >= px(0.5) {
+                horizontal = Some(target);
+            }
+        }
+        let offset = self.row_scroll_y();
+        let clipped = top < offset
+            || top + st.font.line_height > offset + self.viewport.get_untracked().height;
+        Some((horizontal, clipped.then_some(top)))
+    }
+
+    fn scroll_to_match(&self, animated: bool) {
+        let st = self.st.borrow();
+        let Some((horizontal, vertical)) = self.match_scroll(&st) else {
+            st.follow_match.set(false);
+            return;
+        };
+        let moving_x = st
+            .target_x
+            .replace(horizontal.map(|offset| ScrollTarget { offset, animated }))
+            .is_some();
+        let moving_y = st.target_y.get().is_some();
+        drop(st);
+        if horizontal.is_some() || moving_x {
+            let target = horizontal.unwrap_or(self.hscroll_x.get());
+            self.hscroll[1].scroll_to(point(target, Points::ZERO), animated);
+        }
+        if let Some(top) = vertical {
+            self.scroll_to_y(top, None, animated);
+        } else if moving_y {
+            self.scroll_to_y(self.row_scroll_y(), None, animated);
+        }
+    }
+
     pub(crate) fn go_to_hunk(&self, index: usize) {
         if !self.has_hunk("goToHunk", index) {
             return;
@@ -1212,7 +1438,7 @@ impl Dv {
     /// Shows `change`'s texts at once (the app sets them as the props
     /// after `onChange`, which changes nothing then) and reports them.
     fn changed(&self, change: DiffChange) {
-        if self.st.borrow().patch {
+        if self.st.borrow().patch.is_some() {
             // A patch's texts are excerpts: there is nothing to revert in.
             return;
         }
@@ -1220,9 +1446,8 @@ impl Dv {
             let mut st = self.st.borrow_mut();
             let ignore_whitespace = st.ignore_whitespace;
             st.set_texts(&change.old_value, &change.new_value, ignore_whitespace);
-            st.relayout(&self.props);
         }
-        self.bump();
+        self.refresh_model(true);
         self.load_syntaxes();
         self.cx.emit(DiffViewEvent::Change(change));
         self.texts_changed();
@@ -1325,12 +1550,14 @@ impl Dv {
         self.scroll_to_y(y, None, animated);
     }
 
-    /// Keeps `jump` for the first layout while the view has none: the ref
-    /// reaches an app as the view mounts, before it has a size or its rows
-    /// their wrapped heights. The last jump asked for is made. `true` when
-    /// kept.
+    /// Keeps the last jump until the destination can be located.
     fn wait_for_layout(&self, jump: Jump) -> bool {
-        if self.laid_out() {
+        if matches!(jump, Jump::Search) {
+            self.st.borrow().follow_match.set(true);
+        } else {
+            self.cancel_search_scroll();
+        }
+        if self.laid_out(&jump) {
             *self.pending_jump.borrow_mut() = None;
             return false;
         }
@@ -1338,21 +1565,57 @@ impl Dv {
         true
     }
 
-    /// The view has a height to scroll in.
-    fn laid_out(&self) -> bool {
+    /// A search also needs the text width to locate the matching fragment.
+    fn laid_out(&self, jump: &Jump) -> bool {
         self.viewport.get_untracked().height > Points::ZERO
+            && (!matches!(jump, Jump::Search) || self.st.borrow().text_box > Points::ZERO)
     }
 
-    /// Forgets a jump waiting for the first layout.
-    pub(crate) fn drop_pending_jump(&self) {
+    /// Supersede only the animations requested by search.
+    pub(super) fn cancel_search_scroll(&self) {
+        let st = self.st.borrow();
+        if !st.follow_match.get() {
+            return;
+        }
+        if st.target_x.get().is_some() {
+            self.hscroll[1].scroll_to(point(self.hscroll_x.get(), Points::ZERO), false);
+        }
+        if st.target_y.get().is_some() {
+            self.vscroll.scroll_to(self.scroll_offset(), false);
+        }
+        self.stop_following_match();
+    }
+
+    pub(super) fn stop_following_match(&self) {
+        let st = self.st.borrow();
+        if st.follow_match.replace(false) {
+            st.target_x.set(None);
+            st.target_y.set(None);
+            *self.pending_jump.borrow_mut() = None;
+        }
+    }
+
+    pub(super) fn drop_pending_jump(&self) {
+        self.cancel_search_scroll();
         *self.pending_jump.borrow_mut() = None;
     }
 
-    /// Makes the jump asked for before the first layout, now that the view
-    /// is laid out: at once, after this layout's handlers, which wrap the
-    /// rows to the text's width.
+    pub(super) fn geometry_changed(&self) {
+        if self.st.borrow().follow_match.get() {
+            *self.pending_jump.borrow_mut() = Some(Jump::Search);
+        }
+        self.jump_pending();
+    }
+
+    /// Resolve the latest destination after this layout's handlers have
+    /// wrapped the rows and positioned the annotations.
     pub(crate) fn jump_pending(&self) {
-        if self.pending_jump.borrow().is_none() || !self.laid_out() {
+        if !self
+            .pending_jump
+            .borrow()
+            .as_ref()
+            .is_some_and(|jump| self.laid_out(jump))
+        {
             return;
         }
         let dv = self.clone();
@@ -1361,7 +1624,11 @@ impl Dv {
             if dv.viewport.try_get().is_none() {
                 return;
             }
-            let Some(jump) = dv.pending_jump.borrow_mut().take() else {
+            let Some(jump) = dv
+                .pending_jump
+                .borrow_mut()
+                .take_if(|jump| dv.laid_out(jump))
+            else {
                 return;
             };
             match jump {
@@ -1372,6 +1639,7 @@ impl Dv {
                 Jump::Hunk(index) if index < dv.st.borrow().model.hunks.len() => {
                     dv.scroll_to_hunk(index, false)
                 }
+                Jump::Search => dv.scroll_to_match(false),
                 _ => {}
             }
         });
@@ -1653,7 +1921,13 @@ mod tests {
             (6..7, Token::Number),
             (7..8, Token::Number),
         ];
-        let runs = spans("中ab\t42!", &tokens, &[3..4, 5..7]);
+        let runs = spans(
+            "中ab\t42!",
+            &tokens,
+            &[3..4, 5..7],
+            std::iter::empty(),
+            None,
+        );
         let pieces: Vec<_> = runs
             .iter()
             .map(|s| (s.text.as_str(), s.token, s.changed))
@@ -1671,7 +1945,13 @@ mod tests {
             ]
         );
         // An invalid byte boundary never splits the character there.
-        let runs = spans("中ab", &[(1..4, Token::Title)], &[0..2, 3..5]);
+        let runs = spans(
+            "中ab",
+            &[(1..4, Token::Title)],
+            &[0..2, 3..5],
+            std::iter::empty(),
+            None,
+        );
         assert_eq!(runs[0].text, "中");
         assert_eq!(runs[0].token, None);
         assert!(!runs[0].changed);
@@ -1687,7 +1967,7 @@ mod tests {
             .collect();
         let changed: Vec<_> = (0..text.len()).step_by(8).map(|i| i..i + 3).collect();
         let start = std::time::Instant::now();
-        let runs = spans(&text, &tokens, &changed);
+        let runs = spans(&text, &tokens, &changed, std::iter::empty(), None);
         eprintln!("spans 4000: {:?}", start.elapsed());
         assert_eq!(runs.len(), text.len());
         assert_eq!(runs.iter().filter(|s| s.changed).count(), 3_000);
@@ -1696,12 +1976,12 @@ mod tests {
     #[test]
     fn lines_and_spans() {
         let text = "a\n\tb\n";
-        let starts = starts(text);
+        let starts = model::line_starts(text);
         assert_eq!(starts, vec![0, 2]);
         assert_eq!(line_of(text, &starts, 1), "\tb");
         assert_eq!(display_columns("\tb"), 5);
         let changed = vec![Range { start: 1, end: 2 }];
-        let spans = spans("ab\tc", &[], &changed);
+        let spans = spans("ab\tc", &[], &changed, std::iter::empty(), None);
         let texts: Vec<_> = spans.iter().map(|s| (s.text.as_str(), s.changed)).collect();
         assert_eq!(texts, vec![("a", false), ("b", true), ("  c", false)]);
     }
@@ -1779,9 +2059,10 @@ mod tests {
             old: Side::new(old, Vec::new()),
             new: Side::new(new, Vec::new()),
             model,
+            search: Search::default(),
             rows: Vec::new(),
             expansions: Expansions::default(),
-            patch: false,
+            patch: None,
             font: Font {
                 family: "monospace".into(),
                 size: px(12.0),
@@ -1795,6 +2076,9 @@ mod tests {
             geometry: Geometry::default(),
             split: false,
             text_box: Points::ZERO,
+            follow_match: Cell::default(),
+            target_x: Cell::default(),
+            target_y: Cell::default(),
             wrap_columns: None,
             row_lines: Vec::new(),
             annotations: Vec::new(),

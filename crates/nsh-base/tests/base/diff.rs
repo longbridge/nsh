@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use nsh_base::{
     DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
-    DiffLayout, DiffLineRange, DiffSide, DiffView, DiffViewApi, DiffViewEvent, diff_view,
+    DiffLayout, DiffLineRange, DiffSearch, DiffSearchResult, DiffSide, DiffView, DiffViewApi,
+    DiffViewClasses, DiffViewEvent, diff_view,
 };
 use nsh_core::{
     MountItem, Size,
@@ -132,6 +133,15 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let pressed = signal(String::from("-"));
     let files = signal(String::from("-"));
     let toggled = signal(String::from("-"));
+    let search = signal(None::<DiffSearch>);
+    let layout = signal(props.layout);
+    let wrap = signal(props.soft_wrap);
+    let patch = signal(props.patch.clone().map(SharedString::from));
+    let ignore = signal(props.ignore_whitespace);
+    let language = signal(None::<SharedString>);
+    let hold = signal(false);
+    let pending = signal(None::<DiffChange>);
+    let results = signal(Vec::<String>::new());
     let scrolled = signal(String::from("-"));
     let scrolls = signal(0u32);
     let marks = signal(String::from("-"));
@@ -139,6 +149,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let moves = signal(0u32);
     let offset = signal(String::from("-"));
     let height = signal(px(400.0));
+    let note_height = signal(Points::ZERO);
     let padding = signal(px(0.0));
     let dv = component_ref::<DiffView>();
     let api = move |f: &dyn Fn(&DiffViewApi)| {
@@ -153,18 +164,40 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .h(px(20.0))
             .on_press(move || api(&*f))
     };
+    let query_button = |id: &str, query: DiffSearch| {
+        button(id, Box::new(move |_| search.set(Some(query.clone()))))
+    };
+    let mut classes = DiffViewClasses::default();
+    classes.current_search_match = Some("underline".into());
     let mut el = diff_view()
-        .layout(props.layout)
-        .soft_wrap(props.soft_wrap)
+        .layout(layout)
+        .classes(classes)
+        .search(search)
+        .on_search_change(move |result: &DiffSearchResult| {
+            results.update(|events| {
+                events.push(match (&result.error, result.current) {
+                    (Some(error), None) if !error.is_empty() && result.count == 0 => "error".into(),
+                    (None, None) => result.count.to_string(),
+                    (None, Some(index)) => format!("{index}/{}", result.count),
+                    _ => panic!("inconsistent search result {result:?}"),
+                })
+            })
+        })
+        .soft_wrap(wrap)
         .content_inset(move || EdgeInsets {
             top: padding.get(),
             bottom: padding.get() / 2.0,
             ..EdgeInsets::default()
         })
-        .ignore_whitespace(props.ignore_whitespace)
+        .ignore_whitespace(ignore)
+        .language(language)
         .on_change(move |c: &DiffChange| {
-            old.set(c.old_value.clone());
-            new.set(c.new_value.clone());
+            if hold.get_untracked() {
+                pending.set(Some(c.clone()));
+            } else {
+                old.set(c.old_value.clone());
+                new.set(c.new_value.clone());
+            }
             changes.update(|n| *n += 1);
         })
         .on_line_selection_change(move |r: &Option<DiffLineRange>| selection.set(range_text(*r)))
@@ -172,8 +205,19 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             pressed.set(format!("{:?} {}", l.side, l.line))
         })
         .annotations(props.annotations.clone())
-        .render_annotation(|a: &DiffAnnotation| text(format!("Note {}", a.id)))
-        .on_file_toggle(move |f: &DiffFile| toggled.set(format!("{} {}", f.index, f.collapsed)))
+        .render_annotation(move |a: &DiffAnnotation| {
+            text(format!("Note {}", a.id)).min_h(move || Length::from(note_height.get()))
+        })
+        .on_file_toggle(move |f: &DiffFile| {
+            toggled.set(format!("{} {}", f.index, f.collapsed));
+            results.update(|events| {
+                events.push(format!(
+                    "{}{}",
+                    if f.collapsed { "-" } else { "+" },
+                    f.index
+                ))
+            });
+        })
         .on_scroll(move |e: &DiffViewEvent| {
             if let DiffViewEvent::Scroll(offset, content, size) = e {
                 scrolled.set(format!(
@@ -203,7 +247,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         el = el.render_hunk_actions(|h: &DiffHunk| text(format!("Act {}", h.index)));
     }
     el = match props.patch.clone() {
-        Some(patch) => el.patch(patch),
+        Some(_) => el.patch(patch),
         None => el
             .old_value(move || SharedString::from(old.get()))
             .new_value(move || SharedString::from(new.get())),
@@ -243,6 +287,139 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Marks {}", marks.get())))
         .child(text(move || format!("Moved {}", moved.get())))
         .child(text(move || format!("Moves {}", moves.get())))
+        .child(text(move || {
+            format!("Search [{}]", results.get().join(" "))
+        }))
+        .child(
+            view()
+                .flex_row()
+                .children(
+                    ["hit", "old", "new", "log", "absent", "ab", "a b"]
+                        .map(|query| query_button(query, DiffSearch::new(query))),
+                )
+                .child(query_button("multiline", DiffSearch::new("a\nb")))
+                .child(query_button("space", DiffSearch::new(" ")))
+                .child(query_button("empty", DiffSearch::default()))
+                .child(query_button(
+                    "case",
+                    DiffSearch::new("hit").case_sensitive(true),
+                ))
+                .child(query_button(
+                    "word",
+                    DiffSearch::new("hit").case_sensitive(true).whole_word(true),
+                ))
+                .child(button("clear", Box::new(move |_| search.set(None))))
+                .child(button(
+                    "language",
+                    Box::new(move |_| language.set(Some("rust".into()))),
+                ))
+                .child(button("ignore", Box::new(move |_| ignore.set(true))))
+                .child(button(
+                    "edit",
+                    Box::new(move |_| {
+                        patch.set(Some(
+                            SEARCH_PATCH.replace("hit(old_a)", "miss(old_a)").into(),
+                        ))
+                    }),
+                ))
+                .child(button(
+                    "replace",
+                    Box::new(move |_| {
+                        batch(|| {
+                            patch.set(Some(
+                                "--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                            ));
+                            search.set(Some(DiffSearch::new("new")));
+                        })
+                    }),
+                ))
+                .child(button(
+                    "reorder",
+                    Box::new(move |_| {
+                        let (first, last) =
+                            SEARCH_PATCH.split_at(SEARCH_PATCH.find("diff --git a/b").unwrap());
+                        patch.set(Some(format!("{last}{first}").into()));
+                    }),
+                ))
+                .child(button("hold", Box::new(move |_| hold.set(true))))
+                .child(button(
+                    "echo",
+                    Box::new(move |_| {
+                        let change = pending.get().unwrap();
+                        old.set(change.old_value);
+                        new.set(change.new_value);
+                    }),
+                ))
+                .child(button("find-next", Box::new(|api| api.find_next())))
+                .child(button(
+                    "find-and-clear",
+                    Box::new(move |api| {
+                        api.find_next();
+                        search.set(None);
+                    }),
+                ))
+                .child(button(
+                    "refold-and-find",
+                    Box::new(|api| {
+                        api.collapse_file("b.txt".into());
+                        api.find_next();
+                    }),
+                ))
+                .child(button(
+                    "grow-note",
+                    Box::new(move |_| note_height.set(px(700.0))),
+                ))
+                .child(button(
+                    "find-and-switch",
+                    Box::new(move |api| {
+                        api.find_next();
+                        layout.update(|value| {
+                            *value = match value {
+                                DiffLayout::Split => DiffLayout::Unified,
+                                _ => DiffLayout::Split,
+                            }
+                        });
+                    }),
+                ))
+                .child(button(
+                    "find-and-wrap",
+                    Box::new(move |api| {
+                        api.find_next();
+                        wrap.set(true);
+                    }),
+                ))
+                .child(button("find-previous", Box::new(|api| api.find_previous())))
+                .child(button(
+                    "last-first",
+                    Box::new(|api| {
+                        api.find_previous();
+                        api.find_next();
+                    }),
+                ))
+                .child(button(
+                    "read-selected",
+                    Box::new(move |api| {
+                        selection.set(range_text(api.selected_lines()));
+                        selected.set(api.selected_text());
+                    }),
+                ))
+                .child(button(
+                    "unified",
+                    Box::new(move |_| layout.set(DiffLayout::Unified)),
+                ))
+                .child(button(
+                    "split",
+                    Box::new(move |_| layout.set(DiffLayout::Split)),
+                ))
+                .child(button(
+                    "wrap",
+                    Box::new(move |_| wrap.update(|value| *value = !*value)),
+                ))
+                .child(button(
+                    "toggle-b",
+                    Box::new(|api| api.toggle_file("b.txt".into())),
+                )),
+        )
         .child(
             view()
                 .flex_row()
@@ -1656,6 +1833,771 @@ fn highlighted_segments(screen: &Screen, line: &str) -> Option<Vec<String>> {
     )
 }
 
+const SEARCH_PATCH: &str = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+ hit(shared)
+-hit(old_a)
+-hit(old_b)
++hit(new_a)
++hit(new_b)
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -0,0 +1 @@
++log(hit,hit)
+";
+
+fn search_patch(layout: DiffLayout) -> Headless {
+    start(HarnessProps {
+        patch: Some(SEARCH_PATCH.into()),
+        layout,
+        ..texts("", "")
+    })
+}
+
+fn press_actions(app: &mut Headless, actions: &[&str]) {
+    for action in actions {
+        app.press(&format!("id:{action}")).unwrap();
+    }
+}
+
+fn current_marks(screen: &Screen) -> Vec<(String, u32)> {
+    let mut marks = Vec::new();
+    for node in screen.layout_nodes() {
+        let Some(text) = node.text else { continue };
+        for span in &text.text.spans {
+            if span.style.decoration.underline {
+                assert!(span.style.background.is_some());
+                marks.push((text.text.text.clone(), span.start));
+            }
+        }
+    }
+    marks
+}
+
+#[test]
+fn search_navigation_follows_unified_order_in_both_directions() {
+    let stops = [
+        ("hit(shared)", 0),
+        ("hit(old_a)", 0),
+        ("hit(old_b)", 0),
+        ("hit(new_a)", 0),
+        ("hit(new_b)", 0),
+        ("log(hit,hit)", 4),
+        ("log(hit,hit)", 8),
+    ];
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        for forward in [true, false] {
+            let mut app = search_patch(layout);
+            app.press("id:hit").unwrap();
+            let mut events = String::from("7");
+            for step in 0..8 {
+                let index = if forward { step % 7 } else { 6 - step % 7 };
+                app.press(if forward {
+                    "id:find-next"
+                } else {
+                    "id:find-previous"
+                })
+                .unwrap();
+                events.push_str(&format!(" {index}/7"));
+                see(&mut app, &format!("Search [{events}]"));
+                let (line, start) = stops[index];
+                let copies = if index == 0 && layout == DiffLayout::Split {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(
+                    current_marks(app.screen()),
+                    vec![(line.to_string(), start); copies]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn search_keeps_its_current_occurrence_across_layout_and_scroll_changes() {
+    let mut app = start(HarnessProps {
+        patch: Some(format!(
+            "{SEARCH_PATCH}@@ -40,501 +40,501 @@\n{} last line\n",
+            " padding\n".repeat(500)
+        )),
+        ..texts("", "")
+    });
+    app.press("id:hit").unwrap();
+    for _ in 0..4 {
+        app.press("id:find-next").unwrap();
+    }
+    app.press("id:unified").unwrap();
+    see(&mut app, "Search [7 0/7 1/7 2/7 3/7]");
+    assert_eq!(current_marks(app.screen()), [("hit(new_a)".into(), 0)]);
+    app.press("id:scroll-far").unwrap();
+    see(&mut app, "last line");
+    app.press("id:wrap").unwrap();
+    app.settle();
+    assert!(app.shows("last line"));
+    assert!(!app.shows("hit(new_b)"));
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Search [7 0/7 1/7 2/7 3/7 4/7]");
+    see(&mut app, "hit(new_b)");
+    assert_eq!(current_marks(app.screen()), [("hit(new_b)".into(), 0)]);
+}
+
+#[test]
+fn search_follows_the_last_move_before_the_first_scroll_is_reported() {
+    let last = format!("{}hit", "x".repeat(250));
+    let mut app = start(texts(
+        "",
+        &format!("hit\n{}{last}", "padding\n".repeat(120)),
+    ));
+    press_actions(&mut app, &["hit", "last-first"]);
+    see(&mut app, "Search [2 1/2 0/2]");
+    app.settle();
+    assert!(app.screen().layout_nodes().iter().any(|node| {
+        node.text.as_ref().is_some_and(|run| run.text.text == "hit")
+            && (0.0..800.0).contains(&node.bounds.origin.x.0)
+            && (0.0..400.0).contains(&node.bounds.origin.y.0)
+    }));
+}
+
+#[test]
+fn search_resolves_an_in_flight_move_in_the_new_layout() {
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        let line = format!("{}hit", "x".repeat(250));
+        let mut app = start(HarnessProps {
+            layout,
+            ..texts("", &line)
+        });
+        press_actions(&mut app, &["hit", "find-and-switch"]);
+        app.settle();
+        see(&mut app, "Search [1 0/1]");
+        let target = app
+            .screen()
+            .layout(&format!("text:{line}"))
+            .unwrap()
+            .unwrap();
+        let end = target.bounds.origin.x + target.bounds.size.width;
+        assert!(
+            (px(760.0)..=px(801.0)).contains(&end),
+            "{layout:?}: {target:?}"
+        );
+    }
+    let mut app = start(texts("", &format!("{}hit", "x".repeat(2000))));
+    press_actions(&mut app, &["hit", "find-and-wrap"]);
+    app.settle();
+    see(&mut app, "Search [1 0/1]");
+    assert!(app.screen().layout_nodes().iter().any(|node| {
+        node.text
+            .as_ref()
+            .is_some_and(|run| run.text.text.ends_with("hit"))
+            && (0.0..400.0).contains(&node.bounds.origin.y.0)
+            && node.bounds.origin.x > Points::ZERO
+    }));
+}
+
+#[test]
+fn a_search_move_superseded_by_clear_keeps_both_offsets() {
+    let mut lines = numbered(400);
+    lines[100] = format!("{}hit", "x".repeat(250));
+    let mut app = start(texts("", &lines.join("\n")));
+    see(&mut app, &lines[0]);
+    let first = format!("text:{}", lines[0]);
+    let origin = app.screen().layout(&first).unwrap().unwrap().bounds.origin;
+    press_actions(&mut app, &["hit", "find-and-clear"]);
+    app.settle();
+    see(&mut app, "Search [1 0/1 0]");
+    assert_eq!(
+        app.screen()
+            .layout(&first)
+            .unwrap()
+            .map(|row| row.bounds.origin),
+        Some(origin)
+    );
+}
+
+#[test]
+fn a_manual_scroll_ends_search_positioning_before_a_note_grows() {
+    let mut lines = numbered(400);
+    lines[100] = "hit".into();
+    let mut app = start(HarnessProps {
+        annotations: vec![annotation("above", DiffSide::New, 8)],
+        ..texts("", &lines.join("\n"))
+    });
+    press_actions(&mut app, &["hit", "find-next"]);
+    app.settle();
+    assert!(!app.screen().layout("text:hit").unwrap().unwrap().clipped);
+    app.wheel("id:diff", point(px(0.0), px(-10_000.0))).unwrap();
+    see(&mut app, "line 1");
+    press_actions(&mut app, &["grow-note", "unified", "read-offset"]);
+    app.settle();
+    see(&mut app, "Offset 0 0");
+    see(&mut app, "Search [1 0/1]");
+    assert!(app.shows("line 1"));
+}
+
+#[test]
+fn searching_can_reopen_a_file_before_its_annotation_unmounts() {
+    let mut app = start(HarnessProps {
+        patch: Some(SEARCH_PATCH.replace("@@ -0,0 +1 @@", "@@ -0,0 +1,2 @@\n+header")),
+        annotations: vec![annotation("above", DiffSide::New, 3)],
+        ..texts("", "")
+    });
+    press_actions(&mut app, &["grow-note", "log"]);
+    app.settle();
+    let target = |app: &Headless| {
+        app.screen()
+            .layout("text:log(hit,hit)")
+            .unwrap()
+            .is_some_and(|node| !node.clipped)
+    };
+    assert!(!target(&app));
+    app.press("id:refold-and-find").unwrap();
+    app.settle();
+    assert!(target(&app));
+}
+
+#[test]
+fn search_uses_the_remounted_notes_height_after_reopening_a_file_or_gap() {
+    let mut lines = numbered(400);
+    lines[10] = "log(hit,hit)".into();
+    let old = lines.join("\n");
+    lines[0] = "first".into();
+    lines[399] = "last".into();
+    let patch = HarnessProps {
+        patch: Some(SEARCH_PATCH.replace("@@ -0,0 +1 @@", "@@ -0,0 +1,2 @@\n+header")),
+        ..texts("", "")
+    };
+    for (props, note, hide) in [
+        (patch, 3, "toggle-b"),
+        (texts(&old, &lines.join("\n")), 8, "collapse-all"),
+    ] {
+        let mut app = start(HarnessProps {
+            annotations: vec![annotation("above", DiffSide::New, note)],
+            ..props
+        });
+        if hide == "collapse-all" {
+            app.press("id:expand-all").unwrap();
+        }
+        see(&mut app, "Note above");
+        app.settle();
+        app.press(&format!("id:{hide}")).unwrap();
+        app.settle();
+        assert!(!app.shows("Note above"));
+        press_actions(&mut app, &["grow-note", "log", "find-next"]);
+        app.settle();
+        let target = app
+            .screen()
+            .layout("text:log(hit,hit) >> nth=0")
+            .unwrap()
+            .unwrap();
+        assert!(!target.clipped, "{hide}: {target:?}");
+    }
+}
+
+#[test]
+fn search_accounts_for_notes_revealed_at_the_same_time_as_the_match() {
+    let mut lines = numbered(400);
+    lines[20] = "hit".into();
+    let old = lines.join("\n");
+    lines[0] = "first".into();
+    lines[399] = "last".into();
+    let mut app = start(HarnessProps {
+        annotations: (0..32)
+            .map(|number| annotation(&number.to_string(), DiffSide::New, 8))
+            .collect(),
+        ..texts(&old, &lines.join("\n"))
+    });
+    assert!(!app.shows("Note 0"));
+    press_actions(&mut app, &["hit", "find-next"]);
+    see(&mut app, "Note 31");
+    see(&mut app, "Search [1 0/1]");
+    app.wait_until(
+        "the match is visible after measuring the notes",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            rows_height(screen).is_some_and(|height| height > 900.0)
+                && screen.layout_nodes().iter().any(|node| {
+                    node.text.as_ref().is_some_and(|run| run.text.text == "hit")
+                        && (0.0..390.0).contains(&node.bounds.origin.y.0)
+                })
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn search_marks_trailing_spaces_and_whitespace_only_lines() {
+    let mut app = start(texts("", "a \n  "));
+    app.press("id:space").unwrap();
+    see(&mut app, "Search [3]");
+    assert_eq!(highlighted_segments(app.screen(), "a ").unwrap(), [" "]);
+    assert_eq!(highlighted_segments(app.screen(), "  ").unwrap(), ["  "]);
+    press_actions(&mut app, &["find-next", "find-next"]);
+    assert_eq!(current_marks(app.screen()), [("  ".into(), 0)]);
+    app.press("id:find-next").unwrap();
+    assert_eq!(current_marks(app.screen()), [("  ".into(), 1)]);
+}
+
+#[test]
+fn search_leaves_visible_targets_and_review_selection_in_place() {
+    let lines = numbered(20).join("\n");
+    let mut app = start(texts(&lines, &lines.replace("line 9", "hit")));
+    app.press("id:expand-all").unwrap();
+    see(&mut app, "line 1");
+    app.press("id:select-old").unwrap();
+    see(&mut app, "Selection Old 8-9");
+    app.press("id:next").unwrap();
+    let before = scrolled(app.screen());
+    press_actions(
+        &mut app,
+        &[
+            "absent",
+            "find-next",
+            "find-previous",
+            "hit",
+            "find-next",
+            "find-previous",
+        ],
+    );
+    see(&mut app, "Search [0 1 0/1 0/1]");
+    assert_eq!(scrolled(app.screen()), before);
+    app.press("id:read-selected").unwrap();
+    see(&mut app, "Selection Old 8-9");
+    see(&mut app, "Selected \"line 9\\nline 10\"");
+    app.press("id:current").unwrap();
+    see(&mut app, "Hunk Some(0) now");
+}
+
+#[test]
+fn search_counts_closed_files_and_marks_shared_text_once_per_pane() {
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        let mut app = search_patch(layout);
+        see(&mut app, "Search []");
+        app.press("id:toggle-b").unwrap();
+        see(&mut app, "Toggled 1 true");
+        app.press("id:hit").unwrap();
+        see(&mut app, "Search [-1 7]");
+        assert!(current_marks(app.screen()).is_empty());
+        assert!(!app.shows("log(hit,hit)"));
+        let copies = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|node| node.text.map(|text| text.text))
+            .filter(|line| {
+                line.text == "hit(shared)"
+                    && line.spans.iter().any(|span| {
+                        span.start == 0 && span.end == 3 && span.style.background.is_some()
+                    })
+            })
+            .count();
+        assert_eq!(copies, if layout == DiffLayout::Split { 2 } else { 1 });
+        for line in ["hit(old_a)", "hit(old_b)", "hit(new_a)", "hit(new_b)"] {
+            assert!(
+                highlighted_segments(app.screen(), line)
+                    .unwrap()
+                    .contains(&"hit".into())
+            );
+        }
+    }
+}
+
+#[test]
+fn search_opens_only_the_destination_before_reporting_the_move() {
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        for forward in [true, false] {
+            let mut app = search_patch(layout);
+            press_actions(&mut app, &["toggle-b", "hit"]);
+            if forward {
+                for _ in 0..6 {
+                    app.press("id:find-next").unwrap();
+                }
+                see(&mut app, "Search [-1 7 0/7 1/7 2/7 3/7 4/7 +1 5/7]");
+                assert_eq!(current_marks(app.screen()), [("log(hit,hit)".into(), 4)]);
+                app.press("id:find-next").unwrap();
+                see(&mut app, "Search [-1 7 0/7 1/7 2/7 3/7 4/7 +1 5/7 6/7]");
+            } else {
+                app.press("id:find-previous").unwrap();
+                see(&mut app, "Search [-1 7 +1 6/7]");
+            }
+            assert_eq!(current_marks(app.screen()), [("log(hit,hit)".into(), 8)]);
+            let [ordinary, current] = ["text:hit,", "text:hit)"].map(|selector| {
+                let style = app.screen().span_style(selector).unwrap();
+                style.background.unwrap().color
+            });
+            assert_ne!(ordinary, current);
+            app.press("id:clear").unwrap();
+            see(&mut app, "log(hit,hit)");
+        }
+    }
+}
+
+#[test]
+fn search_keeps_the_current_match_in_a_manually_closed_file() {
+    let mut app = search_patch(DiffLayout::Split);
+    press_actions(&mut app, &["log", "find-next", "toggle-b"]);
+    see(&mut app, "Search [1 0/1 -1]");
+    assert!(current_marks(app.screen()).is_empty());
+    app.press("id:toggle-b").unwrap();
+    see(&mut app, "Search [1 0/1 -1 +1]");
+    assert_eq!(current_marks(app.screen()), [("log(hit,hit)".into(), 0)]);
+    press_actions(
+        &mut app,
+        &["toggle-b", "find-next", "toggle-b", "find-previous"],
+    );
+    see(&mut app, "Search [1 0/1 -1 +1 -1 +1 0/1 -1 +1 0/1]");
+    assert_eq!(current_marks(app.screen()), [("log(hit,hit)".into(), 0)]);
+}
+
+#[test]
+fn search_scrolls_both_panes_and_the_unified_column_to_clipped_matches() {
+    let line = format!("hit\t界🙂e\u{301}{}hit", "a".repeat(160));
+    let ruler = "a".repeat(230);
+    let old = format!("anchor\n{line}\nold\n{ruler}");
+    let new = format!("anchor\n{line}\nnew\n{ruler}");
+    let positions = |screen: &Screen| -> Vec<f32> {
+        screen
+            .layout_nodes()
+            .into_iter()
+            .filter(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|run| run.text.text == "anchor")
+            })
+            .map(|node| node.bounds.origin.x.0)
+            .collect()
+    };
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        let mut app = start(HarnessProps {
+            layout,
+            ..texts(&old, &new)
+        });
+        see(&mut app, "anchor");
+        let start = positions(app.screen());
+        assert_eq!(start.len(), if layout == DiffLayout::Split { 2 } else { 1 });
+        app.press("id:hit").unwrap();
+        app.press("id:find-next").unwrap();
+        see(&mut app, "Search [2 0/2]");
+        assert_eq!(positions(app.screen()), start);
+        app.press("id:find-next").unwrap();
+        app.settle();
+        let ends = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|node| {
+                node.text?
+                    .text
+                    .text
+                    .ends_with("hit")
+                    .then_some(node.bounds.origin.x + node.bounds.size.width)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ends.len(), start.len());
+        for (index, end) in ends.into_iter().enumerate() {
+            let edge = if layout == DiffLayout::Split && index == 0 {
+                400.0
+            } else {
+                800.0
+            };
+            assert!(
+                (end - px(edge)).abs() < px(15.0),
+                "{layout:?} {index}: {end:?}"
+            );
+        }
+        let moved = positions(app.screen());
+        if layout == DiffLayout::Split {
+            assert!(((start[0] - moved[0]) - (start[1] - moved[1])).abs() < 1.0);
+        }
+        app.press("id:read-offset").unwrap();
+        see(&mut app, "Offset 0 0");
+        if layout == DiffLayout::Unified {
+            app.press("id:wrap").unwrap();
+            app.press("id:wrap").unwrap();
+            app.settle();
+            assert!(positions(app.screen())[0] < 0.0);
+        }
+        app.press("id:find-previous").unwrap();
+        app.settle();
+        assert!(positions(app.screen()).iter().all(|&x| x > 0.0));
+        let switch = if layout == DiffLayout::Split {
+            "id:unified"
+        } else {
+            "id:split"
+        };
+        app.press(switch).unwrap();
+        see(&mut app, "Search [2 0/2 1/2 0/2]");
+        app.settle();
+        let back = positions(app.screen());
+        assert_eq!(back.len(), 3 - start.len());
+        assert!(back.iter().all(|&x| x > 0.0));
+    }
+}
+
+#[test]
+fn search_reveals_the_wrapped_fragment_on_its_own_side_with_padding() {
+    let long = format!(
+        "{}hit {}",
+        "abc 界\t🙂e\u{301} ".repeat(400),
+        "end ".repeat(800)
+    );
+    let old = format!("anchor\n{}\nlast", "wide ".repeat(4000));
+    let new = format!("anchor\n{long}\nlast");
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        let mut app = start(HarnessProps {
+            layout,
+            soft_wrap: true,
+            annotations: vec![annotation("above", DiffSide::New, 0)],
+            ..texts(&old, &new)
+        });
+        app.press("id:pad").unwrap();
+        see(&mut app, "Note above");
+        app.press("id:hit").unwrap();
+        app.press("id:find-next").unwrap();
+        see(&mut app, "Search [1 0/1]");
+        app.wait_until(
+            "the fragment at the top of the viewport",
+            std::time::Duration::from_secs(3),
+            |screen| {
+                screen.layout_nodes().iter().any(|node| {
+                    node.text
+                        .as_ref()
+                        .is_some_and(|run| run.text.text.contains("hit"))
+                        && node.bounds.origin.y.0.abs() < 1.0
+                })
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn search_reveals_half_a_large_gap_without_mounting_all_its_lines() {
+    let mut lines = numbered(10_008);
+    lines[5003] = "hit".into();
+    let old = lines.join("\n");
+    lines[0] = "first".into();
+    lines[10_007] = "last".into();
+    let new = lines.join("\n");
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        let mut app = start(HarnessProps {
+            layout,
+            ..texts(&old, &new)
+        });
+        app.press("id:hit").unwrap();
+        see(&mut app, "Search [1]");
+        see(&mut app, "⋯ 10000");
+        app.press("id:find-next").unwrap();
+        see(&mut app, "Search [1 0/1]");
+        see(&mut app, "hit");
+        see(&mut app, "⋯ 5000");
+        see(&mut app, "line 5003");
+        assert!(!app.shows("line 5005"));
+        assert!(count_starting(&app, "line ") < 500);
+        assert_eq!(
+            current_marks(app.screen()).len(),
+            if layout == DiffLayout::Split { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn search_opens_the_leading_and_trailing_gaps_from_the_change() {
+    let mut lines = numbered(20);
+    lines[3] = "hit above".into();
+    lines[16] = "hit below".into();
+    let old = lines.join("\n");
+    lines[9] = "modified".into();
+    let mut app = start(texts(&old, &lines.join("\n")));
+    app.press("id:hit").unwrap();
+    app.press("id:find-next").unwrap();
+    see(&mut app, "⋯ 3");
+    see(&mut app, "⋯ 7");
+    see(&mut app, "hit above");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "hit below");
+    app.press("id:clear").unwrap();
+    see(&mut app, "Search [2 0/2 1/2 0]");
+    assert_eq!(count(&app, "⋯ 3"), 2);
+    assert!(app.shows("hit above") && app.shows("hit below"));
+}
+
+#[test]
+fn search_continues_after_refolding_identical_texts() {
+    let lines = "first\nhit one\n3\n4\n5\n6\n7\n8\nhit two\nlast";
+    let mut app = start(texts(lines, lines));
+    press_actions(&mut app, &["hit", "find-next", "collapse-all"]);
+    see(&mut app, "⋯ 10");
+    assert!(current_marks(app.screen()).is_empty());
+    app.press("id:expand-all").unwrap();
+    see(&mut app, "hit one");
+    assert_eq!(current_marks(app.screen()), vec![("hit one".into(), 0); 2]);
+    app.press("id:collapse-all").unwrap();
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Search [2 0/2 1/2]");
+    see(&mut app, "⋯ 8");
+    assert!(!app.shows("hit one"));
+    assert_eq!(current_marks(app.screen()), vec![("hit two".into(), 0); 2]);
+}
+
+#[test]
+fn search_skips_patch_metadata_and_never_joins_excerpts_or_files() {
+    let patch = "\
+diff --git a/hit.rs b/hit.rs
+--- a/hit.rs
++++ b/hit.rs
+@@ -1 +1 @@ hit
+ hi
+@@ -10 +10 @@
+ t hi
+diff --git a/hit.png b/hit.png
+Binary files a/hit.png and b/hit.png differ
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -0,0 +1 @@
++t
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ..texts("", "")
+    });
+    see(&mut app, "t hi");
+    app.press("id:hit").unwrap();
+    see(&mut app, "Search [0]");
+}
+
+#[test]
+fn search_distinguishes_a_miss_from_an_error_and_clears_once() {
+    let mut app = start(texts("", "hit"));
+    app.press("id:empty").unwrap();
+    app.press("id:hit").unwrap();
+    see(&mut app, "Search [1]");
+    assert_eq!(highlighted_segments(app.screen(), "hit").unwrap(), ["hit"]);
+    app.press("id:multiline").unwrap();
+    see(&mut app, "Search [1 error]");
+    assert!(
+        highlighted_segments(app.screen(), "hit")
+            .unwrap()
+            .is_empty()
+    );
+    press_actions(&mut app, &["absent", "hit", "clear", "empty"]);
+    see(&mut app, "Search [1 error 0 1 0]");
+    assert!(
+        highlighted_segments(app.screen(), "hit")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn search_uses_the_new_spelling_of_whitespace_only_context() {
+    let mut app = start(HarnessProps {
+        ignore_whitespace: true,
+        ..texts("a b\nold", "ab\nnew")
+    });
+    app.press("id:ab").unwrap();
+    see(&mut app, "Search [1]");
+    assert_eq!(highlighted_segments(app.screen(), "ab").unwrap(), ["ab"]);
+    assert!(
+        highlighted_segments(app.screen(), "a b")
+            .unwrap()
+            .is_empty()
+    );
+    app.press("id:a b").unwrap();
+    see(&mut app, "Search [1 0]");
+}
+
+#[test]
+fn search_resets_on_changed_inputs_even_at_the_same_count() {
+    let mut app = search_patch(DiffLayout::Split);
+    press_actions(&mut app, &["old", "find-next", "new"]);
+    see(&mut app, "Search [2 0/2 2]");
+    assert!(current_marks(app.screen()).is_empty());
+    assert!(
+        highlighted_segments(app.screen(), "hit(new_a)")
+            .unwrap()
+            .contains(&"new".into())
+    );
+    press_actions(
+        &mut app,
+        &[
+            "hit",
+            "case",
+            "word",
+            "find-next",
+            "language",
+            "word",
+            "find-next",
+        ],
+    );
+    see(&mut app, "Search [2 0/2 2 7 7 7 0/7 1/7]");
+    press_actions(&mut app, &["find-next", "find-next", "edit"]);
+    see(&mut app, "Search [2 0/2 2 7 7 7 0/7 1/7 2/7 3/7 6]");
+    assert!(current_marks(app.screen()).is_empty());
+    app.press("id:reorder").unwrap();
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Search [2 0/2 2 7 7 7 0/7 1/7 2/7 3/7 6 7 0/7]");
+    assert_eq!(current_marks(app.screen()), [("log(hit,hit)".into(), 4)]);
+}
+
+#[test]
+fn search_follows_the_installed_comparison_after_whitespace_changes() {
+    let mut app = start(HarnessProps {
+        patch: Some("--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-hit (x)\n+hit(x)\n--- /dev/null\n+++ b.txt\n@@ -0,0 +1 @@\n+log(hit,hit)\n".into()),
+        ..texts("", "")
+    });
+    press_actions(
+        &mut app,
+        &["hit", "find-next", "ignore", "find-next", "find-next"],
+    );
+    see(&mut app, "Search [4 0/4 3 0/3 1/3]");
+    assert_eq!(current_marks(app.screen()), [("log(hit,hit)".into(), 4)]);
+}
+
+#[test]
+fn search_uses_the_updated_patch_and_query_together() {
+    let mut app = search_patch(DiffLayout::Split);
+    press_actions(&mut app, &["hit", "replace", "find-next"]);
+    see(&mut app, "new");
+    assert_eq!(current_marks(app.screen()), [("new".into(), 0)]);
+    assert!(
+        app.shows("Search [7 1 0/1]")
+            || app.shows("Search [7 0 1 0/1]")
+            || app.shows("Search [7 2 1 0/1]")
+    );
+}
+
+#[test]
+fn search_follows_local_edits_before_the_echo_and_ignores_the_echo() {
+    for (edit, result) in [("accept-0", "0"), ("revert-0", "1")] {
+        let mut app = start(texts("hit", "miss"));
+        press_actions(
+            &mut app,
+            &[
+                "hold",
+                "hit",
+                "find-next",
+                edit,
+                "language",
+                "absent",
+                "hit",
+                "echo",
+                "find-next",
+            ],
+        );
+        let current = if result == "1" { " 0/1" } else { "" };
+        see(
+            &mut app,
+            &format!("Search [1 0/1 {result} 0 {result}{current}]"),
+        );
+    }
+}
+
 #[test]
 fn changing_inline_mode_invalidates_cached_inline_highlights() {
     // Keep changed tokens below `MOSTLY_CHANGED` (70% of the line) so word and
@@ -1813,10 +2755,25 @@ fn changing_inline_mode_invalidates_cached_inline_highlights() {
 /// soft wrap changing the rows' heights at that layout.
 #[test]
 fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
+    enum Action {
+        #[default]
+        File,
+        Hunk,
+        Search,
+        Offset,
+        Clear,
+        Refold,
+        HunkThenMiss,
+    }
+    use Action::*;
+
     #[derive(Clone, PartialEq, Props)]
     struct EarlyProps {
-        /// 0: `scrollToFile("d.txt")`, 1: `goToHunk(3)`.
-        call: u32,
+        /// The last action before layout.
+        call: Action,
+        /// Navigate three times first, opening the destination file.
+        find: bool,
         /// The call is made as the view mounts, else only on a press.
         early: bool,
     }
@@ -1830,19 +2787,36 @@ fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
                 "diff --git a/{name}.txt b/{name}.txt\n--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1,1 +1,30 @@\n-{long}\n"
             ));
             for i in 0..30 {
-                patch.push_str(&format!("+{name}-line-{i}\n"));
+                let suffix = if i == 15 { " hit" } else { "" };
+                patch.push_str(&format!("+{name}-line-{i}{suffix}\n"));
             }
         }
         let offset = signal(String::from("-"));
+        let search = signal(props.find.then(|| DiffSearch::new("hit")));
+        let reports = signal(String::new());
         let dv = component_ref::<DiffView>();
         let call = props.call;
         let jump = move || {
             let Some(api) = dv.api::<DiffViewApi>() else {
                 return;
             };
+            if props.find {
+                api.collapse_file("c.txt".into());
+                for _ in 0..3 {
+                    api.find_next();
+                }
+            }
             match call {
-                0 => api.scroll_to_file("d.txt".to_string()),
-                _ => api.go_to_hunk(3),
+                File => api.scroll_to_file("d.txt".into()),
+                Hunk => api.go_to_hunk(3),
+                Offset => api.set_scroll_offset(point(px(0.0), px(40.0))),
+                Clear => search.set(None),
+                Refold => api.collapse_file("c.txt".into()),
+                HunkThenMiss => {
+                    api.go_to_hunk(3);
+                    search.set(Some(DiffSearch::new("absent")));
+                }
+                Search => {}
             }
         };
         if props.early {
@@ -1875,23 +2849,33 @@ fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
                     diff_view()
                         .component_ref(&dv)
                         .patch(patch)
+                        .search(search)
+                        .on_search_change(move |result: &DiffSearchResult| {
+                            reports.update(|out| {
+                                out.push_str(&match result.current {
+                                    None => format!(" #{}", result.count),
+                                    Some(index) => format!(" {index}"),
+                                })
+                            });
+                        })
                         .layout(DiffLayout::Unified)
                         .soft_wrap(true)
                         .size_full(),
                 ),
             )
+            .child(text(move || format!("Reports{}", reports.get())))
     }
 
-    let start = |call: u32, early: bool| {
+    let start = |call: Action, early: bool, find: bool| {
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(px(390.0), px(260.0)),
             ..EngineConfig::new(nsh_testing::windowed_root_with::<Early>(move || {
-                EarlyProps { call, early }
+                EarlyProps { call, early, find }
             }))
         })
         .expect("starts");
         see(&mut app, "Offset -");
-        app.wait(std::time::Duration::from_millis(600)).unwrap();
+        app.settle();
         app
     };
     let read = |app: &mut Headless| -> f32 {
@@ -1903,20 +2887,57 @@ fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
             .expect("the offset reads")
     };
 
-    for call in 0..2u32 {
+    let [file, hunk, _] = [File, Hunk, Search].map(|call| {
         // Where the same jump made after layout goes.
-        let mut late = start(call, false);
+        let mut late = start(call, false, call == Search);
         assert_eq!(read(&mut late), 0.0);
         late.press("id:jump").unwrap();
-        late.wait(std::time::Duration::from_millis(600)).unwrap();
+        late.settle();
         let expected = read(&mut late);
-        assert!(expected > 0.0, "call {call}: the late jump scrolled");
+        assert!(expected > 0.0, "call {call:?}: the late jump scrolled");
 
-        let mut app = start(call, true);
+        let mut app = start(call, true, call == Search);
         let y = read(&mut app);
         assert!(
             (y - expected).abs() < 1.0,
-            "call {call}: the early jump went where the late one does ({expected}), got {y}"
+            "call {call:?}: the early jump went where the late one does ({expected}), got {y}"
+        );
+        if call == Search {
+            see(&mut app, "Reports #4 0 1 2");
+            assert!(
+                !app.screen()
+                    .layout("text:c-line-15 hit")
+                    .unwrap()
+                    .unwrap()
+                    .clipped
+            );
+        }
+        expected
+    });
+    for (call, expected) in [
+        (File, file),
+        (Hunk, hunk),
+        (Offset, 40.0),
+        (Clear, 0.0),
+        (Refold, 0.0),
+        (HunkThenMiss, hunk),
+    ] {
+        let mut app = start(call, true, true);
+        let y = read(&mut app);
+        assert!(
+            (y - expected).abs() < 1.0,
+            "call {call:?} expected {expected}, got {y}"
+        );
+        if call == Refold {
+            assert!(!app.shows("c-line-15 hit"));
+        }
+        see(
+            &mut app,
+            if matches!(call, Clear | HunkThenMiss) {
+                "Reports #4 0 1 2 #0"
+            } else {
+                "Reports #4 0 1 2"
+            },
         );
     }
 }

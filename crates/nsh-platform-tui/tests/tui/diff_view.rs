@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use nsh_base::diff_view;
+use nsh_base::{DiffLayout, DiffSearch, DiffSearchResult, DiffView, DiffViewApi, diff_view};
 use nsh_core::{
     clipboard::{ClipboardBackend, MemoryClipboard},
     prelude::*,
@@ -14,7 +14,7 @@ use nsh_platform_tui::{
 };
 use ratatui_core::{backend::TestBackend, style::Modifier, terminal::Terminal};
 
-use super::app::{draw_until, mouse};
+use super::app::{draw_until, mouse, surface};
 
 #[component]
 fn Changes() -> impl IntoElement {
@@ -98,13 +98,52 @@ fn a_drag_selects_one_sides_code_across_rows_and_copies_it() {
 const LONG: &str = "one two three four five six seven eight nine ten";
 
 #[component]
+fn Truncated() -> impl IntoElement {
+    let dv = component_ref::<DiffView>();
+    let results = signal(String::new());
+    nsh_core::element::after_render(move || dv.api::<DiffViewApi>().unwrap().find_next());
+    let before = "before\n".repeat(60);
+    let after = "after\n".repeat(10);
+    view()
+        .flex_1()
+        .child(text(move || format!("Matches{}.", results.get())))
+        .child(
+            diff_view()
+                .component_ref(&dv)
+                .new_value(format!("{before}{LONG}\n{after}"))
+                .layout(DiffLayout::Unified)
+                .soft_wrap(false)
+                .search(DiffSearch::new("ten"))
+                .on_search_change(move |result: &DiffSearchResult| {
+                    let current = result.current.map_or(0, |index| index + 1);
+                    results.update(|log| *log += &format!(" {current}/{}", result.count));
+                })
+                .flex_1(),
+        )
+}
+
+#[test]
+fn find_next_before_layout_reveals_the_row_of_a_match_beyond_the_ellipsis() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(30, 6)).unwrap();
+    view.load(App::Rust(Root::new::<Truncated>(|| ()))).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "one two");
+
+    let screen = super::dock::dump(&terminal);
+    assert!(screen.contains("Matches 0/1 1/1."), "{screen}");
+    assert_eq!(find(&terminal, "one", 0).1, find(&terminal, "…", 0).1);
+    assert!(!screen.contains("ten"), "{screen}");
+}
+
+#[component]
 fn Wrapped() -> impl IntoElement {
     view().flex_1().child(
         diff_view()
             .old_value(SharedString::from("x\n"))
             .new_value(SharedString::from(format!("{LONG}\n")))
-            .layout(nsh_base::DiffLayout::Unified)
+            .layout(DiffLayout::Unified)
             .soft_wrap(true)
+            .search(DiffSearch::new("two three four five six seven eight nine"))
             .flex_1(),
     )
 }
@@ -124,9 +163,12 @@ fn a_wrapped_line_copies_whole() {
     let mut view = AppView::new(options);
     let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
     view.load(App::Rust(Root::new::<Wrapped>(|| ()))).unwrap();
-    draw_until(&mut view, &mut terminal, &rx, "one");
+    draw_until(&mut view, &mut terminal, &rx, "ten");
 
     let start = find(&terminal, "one", 0);
+    assert!(!reversed(&terminal, start));
+    assert!(reversed(&terminal, find(&terminal, "two", 0)));
+    assert!(reversed(&terminal, find(&terminal, "nine", 0)));
     let buffer = terminal.backend().buffer().clone();
     let last = (0..buffer.area.height)
         .rev()

@@ -402,12 +402,14 @@ impl Files {
                 },
                 Row::Separator {
                     gap,
+                    new_start,
                     lines,
                     first,
                     last,
                     header,
                 } => Row::Separator {
                     gap: gap + f.header_at,
+                    new_start,
                     lines,
                     first,
                     last,
@@ -461,6 +463,21 @@ impl Files {
             self.collapsed.remove(path);
         }
         self.file(index)
+    }
+
+    /// The path of the collapsed file containing joined line `line` on `side`.
+    pub(crate) fn collapsed_file_of_line(&self, side: DiffSide, line: usize) -> Option<String> {
+        let lines = |section: &FileSection| match side {
+            DiffSide::Old => section.old_at..section.old_at + section.model.old_lines,
+            DiffSide::New => section.new_at..section.new_at + section.model.new_lines,
+        };
+        let index = self
+            .sections
+            .partition_point(|section| lines(section).start <= line)
+            .checked_sub(1)?;
+        let section = &self.sections[index];
+        let path = section.file.path.as_str();
+        (line < lines(section).end && self.collapsed.contains(path)).then(|| path.to_string())
     }
 
     /// The path of the collapsed file hunk `index` belongs to.
@@ -596,7 +613,10 @@ fn header(dv: Dv, row: usize, file: DiffFile) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::layout::Kind;
+    use crate::diff::{
+        DiffSide::{New, Old},
+        layout::Kind,
+    };
 
     const PATCH: &str = "\
 diff --git a/a.rs b/a.rs
@@ -727,6 +747,7 @@ Binary files a/logo.png and b/logo.png differ
             rows[11],
             Row::Separator {
                 gap: 2,
+                new_start: 0,
                 lines: 0,
                 first: true,
                 last: false,
@@ -771,6 +792,69 @@ Binary files a/logo.png and b/logo.png differ
         files.set(join(one, None, false).sections);
         files.set(join(PATCH, None, false).sections);
         assert!(!files.list()[1].collapsed);
+    }
+
+    #[test]
+    fn joined_lines_skip_empty_sides_and_binary_files() {
+        let patch = "\
+diff --git a/added b/added
+--- /dev/null
++++ b/added
+@@ -0,0 +1,2 @@
++one
++two
+diff --git a/icon b/icon
+Binary files a/icon and b/icon differ
+diff --git a/gone b/gone
+--- a/gone
++++ /dev/null
+@@ -1 +0,0 @@
+-old
+";
+        let mut files = Files::default();
+        files.set(join(patch, None, false).sections);
+        for path in ["added", "icon", "gone"] {
+            files.set_collapsed(path, Some(true)).unwrap();
+        }
+        assert_eq!(
+            files.collapsed_file_of_line(Old, 0).as_deref(),
+            Some("gone")
+        );
+        assert_eq!(files.collapsed_file_of_line(Old, 1), None);
+        assert_eq!(
+            files.collapsed_file_of_line(New, 0).as_deref(),
+            Some("added")
+        );
+        assert_eq!(
+            files.collapsed_file_of_line(New, 1).as_deref(),
+            Some("added")
+        );
+        assert_eq!(files.collapsed_file_of_line(New, 2), None);
+    }
+
+    #[test]
+    fn disjoint_context_lines_follow_their_file_after_reordering() {
+        let context = "--- same\n+++ same\n@@ -1 +1 @@\n first\n@@ -40 +40 @@\n last\n";
+        let added = "--- /dev/null\n+++ other\n@@ -0,0 +1 @@\n+other\n";
+        let mut files = Files::default();
+        files.set(join(&format!("{context}{added}"), None, false).sections);
+        files.set_collapsed("same", Some(true)).unwrap();
+        assert_eq!(
+            files.collapsed_file_of_line(New, 1).as_deref(),
+            Some("same")
+        );
+        assert_eq!(files.collapsed_file_of_line(New, 2), None);
+
+        files.set(join(&format!("{added}{context}"), None, false).sections);
+        assert_eq!(files.collapsed_file_of_line(New, 0), None);
+        assert_eq!(
+            files.collapsed_file_of_line(Old, 0).as_deref(),
+            Some("same")
+        );
+        assert_eq!(
+            files.collapsed_file_of_line(New, 2).as_deref(),
+            Some("same")
+        );
     }
 
     #[test]

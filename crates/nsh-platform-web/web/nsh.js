@@ -1225,6 +1225,26 @@ function runOffset(run, container, offset) {
   return range.toString().length;
 }
 
+function preserveRunSelection(el) {
+  if (!el.firstChild || !el.isConnected) return;
+  const sel = document.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount !== 1) return;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = sel;
+  const anchor = el.contains(anchorNode);
+  const focus = el.contains(focusNode);
+  if (!anchor && !focus) return;
+  const text = el.textContent;
+  const start = anchor ? runOffset(el, anchorNode, anchorOffset) : null;
+  const end = focus ? runOffset(el, focusNode, focusOffset) : null;
+  return () => {
+    if (el.textContent !== text) return;
+    sel.setBaseAndExtent(
+      ...(anchor ? runPoint(el, start) : [anchorNode, anchorOffset]),
+      ...(focus ? runPoint(el, end) : [focusNode, focusOffset]),
+    );
+  };
+}
+
 /** The start (or, with `end`, the end) of `run`'s characters, as a
  * selection boundary in its first or last text node; null when it has
  * none. */
@@ -4424,6 +4444,7 @@ class Player {
       if (el._animation.color) span.style.color = el._animation.color;
       frag.append(span);
     });
+    const restoreSelection = preserveRunSelection(el);
     el._relinking = true;
     try {
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
@@ -4440,6 +4461,7 @@ class Player {
     if (el._focusedLink != null && !(now?._link?.node === el._focusedLink && el.contains(now))) this.linkFocus(el, null);
     else this.linkRing(el);
     this.lineBreaks(el);
+    restoreSelection?.();
     if (spans.some((l) => l.stop) && !el._linkFocusListeners) this.installLinkFocus(el);
     if (!el._linkHoverListeners && spans.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
       this.installLinkHover(el);

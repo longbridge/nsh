@@ -29,7 +29,7 @@ for (const candidate of candidates) {
 // hit-tests a point beside the runs to the element, before every run: a
 // mouse drag past the end of a line selected back to the text's start, and a
 // triple click selected one line (each run is a block of its own).
-test('a drag beside a text\'s lines and a triple click select as on a page', { skip: !chromium }, async () => {
+test('a drag beside a text\'s lines and a triple click select as on a page and survive repainting', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-browser-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
@@ -126,6 +126,24 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
         // A triple click on the wrapped paragraph's second line: the whole paragraph.
         if (!player.selectParagraph(first(1).parentElement)) throw Error('no paragraph selected');
         if (player.selectedText() !== 'Three jobs. Claude takes the pricing page.') throw Error('the triple click copies ' + JSON.stringify(player.selectedText()));
+        player.styleClass = () => '';
+        text._animation = {};
+        const paint = (words, color) => player.replaceRuns(text, 0, 0,
+          words.map((word, i) => [i * 40, 0, word, 0, words.slice(0, i).join('').length]),
+          [{}], color ? [[40, 0, 30, 20, 0, color]] : null, null);
+        paint(['💡log(hit, hit)']);
+        const code = text.querySelector('.nsh-run').firstChild;
+        sel.setBaseAndExtent(code, code.length, code, 2);
+        for (const color of ['yellow', 'orange', null]) {
+          paint(color ? ['💡log(', 'hit', ', hit)'] : ['💡log(hit, hit)'], color);
+          if (player.selectedText() !== 'log(hit, hit)' || sel.focusOffset !== 2) throw Error('selection after ' + color);
+        }
+        sel.setBaseAndExtent(text.firstChild.firstChild, 6, mixedRuns[0].firstChild, 2);
+        const copy = player.selectedText();
+        paint(['💡log(', 'hit, hit)'], 'yellow');
+        if (player.selectedText() !== copy || sel.focusNode !== mixedRuns[0].firstChild) throw Error('cross-text selection');
+        paint(['💡log(new, new)'], 'yellow');
+        if (sel.anchorNode.nodeType === Node.TEXT_NODE && text.contains(sel.anchorNode)) throw Error('selection restored on changed text');
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

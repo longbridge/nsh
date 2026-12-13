@@ -163,6 +163,13 @@ pub(crate) fn wrapped_lines(text: &str, columns: usize) -> usize {
     wrap_starts(text, columns).len()
 }
 
+/// The fragment containing byte `at`, including its first byte.
+pub(super) fn fragment_at(starts: &[usize], at: usize) -> usize {
+    starts
+        .partition_point(|start| *start <= at)
+        .saturating_sub(1)
+}
+
 /// `spans` cut into the wrapped lines that start at `starts` (byte offsets
 /// into their joined text, as [`wrap_starts`] gives them).
 pub(crate) fn wrap_spans(spans: Vec<Span>, starts: &[usize]) -> Vec<Vec<Span>> {
@@ -173,12 +180,13 @@ pub(crate) fn wrap_spans(spans: Vec<Span>, starts: &[usize]) -> Vec<Vec<Span>> {
         let mut from = at;
         while from < end {
             // The line `from` is on, and where the next one starts.
-            let line = starts.partition_point(|s| *s <= from).saturating_sub(1);
+            let line = fragment_at(starts, from);
             let to = starts.get(line + 1).copied().unwrap_or(usize::MAX).min(end);
             lines[line].push(Span {
                 text: span.text[from - at..to - at].to_string(),
                 token: span.token,
                 changed: span.changed,
+                mark: span.mark,
             });
             from = to;
         }
@@ -343,11 +351,14 @@ mod tests {
             text: text.into(),
             token: None,
             changed,
+            mark: Default::default(),
         };
         let spans = vec![span("ab", false), span("cd e", true), span("f", false)];
         // "abcd ef" at 5: "abcd ", "ef".
         let starts = wrap_starts("abcd ef", 5);
         assert_eq!(starts, vec![0, 5]);
+        assert_eq!(fragment_at(&starts, 4), 0);
+        assert_eq!(fragment_at(&starts, 5), 1);
         let lines = wrap_spans(spans, &starts);
         let texts: Vec<Vec<(&str, bool)>> = lines
             .iter()

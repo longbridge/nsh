@@ -13,12 +13,70 @@ mod model;
 mod parts;
 mod patch;
 mod review;
+mod search;
 mod view;
 
 use nsh_core::prelude::*;
 pub use parts::{DiffViewClasses, DiffViewPart, DiffViewStyles};
 
 use self::{controller::Dv, model::DiffModel};
+
+/// A literal search across both versions and all supplied files of a [`DiffView`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct DiffSearch {
+    /// Text to find within a source line. Empty clears the search.
+    pub query: SharedString,
+    /// Match case exactly. Defaults to false.
+    #[prop(default)]
+    pub case_sensitive: bool,
+    /// Match whole words only. Letters, digits and `_` form words.
+    #[prop(default)]
+    pub whole_word: bool,
+}
+
+impl DiffSearch {
+    /// Finds `query` in any case, including inside words.
+    pub fn new(query: impl Into<SharedString>) -> Self {
+        Self {
+            query: query.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the text to find.
+    pub fn query(mut self, query: impl Into<SharedString>) -> Self {
+        self.query = query.into();
+        self
+    }
+
+    /// Sets whether case must match.
+    pub fn case_sensitive(mut self, case_sensitive: bool) -> Self {
+        self.case_sensitive = case_sensitive;
+        self
+    }
+
+    /// Sets whether to match whole words only.
+    pub fn whole_word(mut self, whole_word: bool) -> Self {
+        self.whole_word = whole_word;
+        self
+    }
+}
+
+/// The matches available to a [`DiffView`] and the position reached by navigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct DiffSearchResult {
+    /// Up to 10,000 matches in unified order. Shared context counts once.
+    pub count: u32,
+    /// Zero-based index of the current match, absent until navigation.
+    #[prop(skip_none)]
+    pub current: Option<u32>,
+    /// Why the query is invalid. A valid search with no hits has no error.
+    #[prop(skip_none)]
+    pub error: Option<SharedString>,
+}
 
 /// How a [`DiffView`] lays the two texts out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
@@ -374,6 +432,9 @@ pub struct DiffViewProps {
     /// the ref's `toggleFile`). Headers show when the patch has several
     /// files or this is set.
     pub render_file_header: Prop<Option<Renderer<DiffFile>>>,
+    /// Highlight literal matches across the comparison, including folded
+    /// text. An absent search or empty query clears the highlights.
+    pub search: Prop<Option<DiffSearch>>,
 }
 
 /// The events of a [`DiffView`].
@@ -416,6 +477,9 @@ pub enum DiffViewEvent {
     /// out). An overview ruler redraws its marks from it.
     #[args(hunk_bounds)]
     HunkBoundsChange(Vec<DiffHunkBounds>),
+    /// The query or source changed, or navigation reached a match.
+    #[args(result)]
+    SearchChange(DiffSearchResult),
 }
 
 /// The methods of a [`DiffView`]'s ref.
@@ -425,6 +489,16 @@ pub struct DiffViewApi {
 
 #[methods]
 impl DiffViewApi {
+    /// Reveals the next match in unified order, wrapping to the first.
+    pub fn find_next(&self) {
+        self.dv.find(true);
+    }
+
+    /// Reveals the previous match, starting at or wrapping to the last.
+    pub fn find_previous(&self) {
+        self.dv.find(false);
+    }
+
     /// The changes, in order.
     pub fn hunks(&self) -> Vec<DiffHunk> {
         self.dv.hunks()

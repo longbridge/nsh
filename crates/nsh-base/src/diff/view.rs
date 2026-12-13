@@ -10,14 +10,14 @@
 //! (and a few around them) are made.
 
 use nsh_core::{
-    element::{EventKind, EventPayload},
+    element::{EventKind, EventPayload, Style},
     prelude::*,
 };
 
 use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
     DiffViewProps,
-    controller::{Dv, RowCell, Span, Tint},
+    controller::{Dv, Mark, RowCell, Span, Tint, line_at},
     geometry,
     layout::Row,
     review::HoverPart,
@@ -36,20 +36,24 @@ pub(crate) const PAD: f32 = 8.0;
 /// `el` with the classes and styles of `list`, in order (later parts win).
 fn parts<E: Element>(el: E, props: DiffViewProps, list: Vec<DiffViewPart>) -> E {
     let styles = list.clone();
-    el.app_class(move || {
-        props.classes.with(|c| {
-            let joined: Vec<&str> = list
-                .iter()
-                .filter_map(|p| c.get(*p).map(|s| s.as_str()))
-                .collect();
-            (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
-        })
+    el.app_class(move || part_classes(props, &list))
+        .inline_style(move || part_styles(props, &styles))
+}
+
+fn part_classes(props: DiffViewProps, list: &[DiffViewPart]) -> Option<SharedString> {
+    props.classes.with(|classes| {
+        let joined: Vec<&str> = list
+            .iter()
+            .filter_map(|part| classes.get(*part).map(|name| name.as_str()))
+            .collect();
+        (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
     })
-    .inline_style(move || {
-        props
-            .styles
-            .with(|s| merge_styles(styles.iter().filter_map(|p| s.get(*p))))
-    })
+}
+
+fn part_styles(props: DiffViewProps, list: &[DiffViewPart]) -> Style {
+    props
+        .styles
+        .with(|styles| merge_styles(list.iter().filter_map(|part| styles.get(*part))))
 }
 
 pub(crate) fn part<E: Element>(el: E, props: DiffViewProps, part: DiffViewPart) -> E {
@@ -80,6 +84,7 @@ impl Column {
 pub(crate) fn render(dv: Dv) -> impl IntoElement {
     let props = dv.props;
     let (scroll_dv, layout_dv) = (dv.clone(), dv.clone());
+    let (drag, end) = (dv.clone(), dv.clone());
     let height = {
         let dv = dv.clone();
         move || dv.rows_height()
@@ -113,13 +118,15 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                 .element_ref(&dv.vscroll)
                 .absolute()
                 .inset_0()
+                .on_scroll_drag_start(move |_: &Point<Points>| drag.stop_following_match())
+                .on_scroll_end(move |offset: &Point<Points>| end.scroll_ended(offset.y, false))
                 .on_scroll(move |e: &ScrollEvent| {
                     let y = e.offset.y;
+                    scroll_dv.scrolled_to(y);
                     scroll_dv.content_scroll_y.set(y);
                     scroll_dv.viewport.set(e.size);
                     // Lines scrolled into view far past the parse are guessed.
                     scroll_dv.schedule_highlight();
-                    scroll_dv.scrolled_to(y);
                     scroll_dv.jump_pending();
                 })
                 .on_layout(move |b: &Bounds<Points>| {
@@ -207,11 +214,39 @@ fn side(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> View {
 /// A cell's row, kept up to date.
 fn cell_memo(dv: &Dv, row: usize, column: Column) -> Memo<Option<RowCell>> {
     let dv = dv.clone();
+    let owner = Owner::current();
+    let cursor = std::cell::OnceCell::new();
     computed(move || {
         dv.rev.get();
         dv.hl_rev.get();
+        dv.search_rev.get();
         let inline = dv.props.inline.get();
-        dv.st.borrow_mut().cell(row, column.side(), inline)
+        let current = if dv.st.borrow().search.has_matches() {
+            cursor
+                .get_or_init(|| owner.run(|| cell_cursor(&dv, row, column)))
+                .get()
+        } else {
+            None
+        };
+        dv.st.borrow_mut().cell(row, column.side(), inline, current)
+    })
+}
+
+fn cell_cursor(dv: &Dv, row: usize, column: Column) -> Memo<Option<usize>> {
+    let state = dv.st.clone();
+    let (rows, results, moves) = (dv.rev, dv.search_rev, dv.cursor_rev);
+    computed(move || {
+        results.get();
+        let state = state.borrow();
+        if !state.search.has_matches() {
+            return None;
+        }
+        moves.get();
+        let hit = state.search.current()?;
+        rows.get();
+        let side = column.side().unwrap_or(hit.side);
+        let line = line_at(state.rows.get(row)?, side)?;
+        (hit.line_on(side) == Some(line)).then_some(hit.range.start)
     })
 }
 
@@ -548,10 +583,7 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             let st = dv.st.borrow();
             // The split sides are as wide as the wider, so they scroll
             // together to the end.
-            let text = st
-                .text_width(DiffSide::Old)
-                .max(st.text_width(DiffSide::New));
-            Length::from(text + px(PAD * 2.0))
+            Length::from(st.content_width())
         }
     };
     let height = {
@@ -567,20 +599,22 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
     };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
-    let mut el = scroll().horizontal().flex_1();
-    if let Some(side) = column.side() {
-        let index = match side {
-            DiffSide::Old => 0,
-            DiffSide::New => 1,
-        };
-        el = el
-            .element_ref(&dv.hscroll[index])
-            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
-    }
+    let drag = dv.clone();
+    let side = column.side().unwrap_or(DiffSide::New);
+    let index = usize::from(side == DiffSide::New);
+    let mut el = scroll()
+        .horizontal()
+        .flex_1()
+        .element_ref(&dv.hscroll[index])
+        .on_scroll_drag_start(move |_: &Point<Points>| drag.stop_following_match())
+        .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
     // One side's box tells the width lines wrap at (the split sides are
     // as wide).
     if column != Column::Old {
-        el = el.on_layout(move |b: &Bounds<Points>| laid_out.text_box_laid_out(b.size.width));
+        let end = dv.clone();
+        el = el
+            .on_scroll_end(move |offset: &Point<Points>| end.scroll_ended(offset.x, true))
+            .on_layout(move |b: &Bounds<Points>| laid_out.text_box_laid_out(b.size.width));
     }
     el.child(
         part(
@@ -700,14 +734,46 @@ fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {
     if let Some(token) = span.token {
         *el.style() = token.style();
     }
-    if span.changed {
-        let (color, which) = match tint {
-            Tint::Deleted => (DELETED, DiffViewPart::WordDeleted),
-            _ => (ADDED, DiffViewPart::WordAdded),
+    let (color, word) = match tint {
+        Tint::Deleted => (DELETED, DiffViewPart::WordDeleted),
+        _ => (ADDED, DiffViewPart::WordAdded),
+    };
+    let mut background = span.changed.then(|| color.opacity(0.3));
+    if span.mark != Mark::Plain {
+        let current = span.mark == Mark::Current;
+        let amber =
+            AdaptiveColor::rgb(0xfbbf24, 0xd97706).opacity(if current { 0.55 } else { 0.25 });
+        background = Some(match background {
+            None => amber,
+            Some(word) => {
+                AdaptiveColor::new(over(amber.light, word.light), over(amber.dark, word.dark))
+            }
+        });
+    }
+    if let Some(color) = background {
+        let parts = [
+            word,
+            DiffViewPart::SearchMatch,
+            DiffViewPart::CurrentSearchMatch,
+        ];
+        let end = match span.mark {
+            Mark::Plain => 1,
+            Mark::Match => 2,
+            Mark::Current => 3,
         };
-        el = part(el.bg(color.opacity(0.3)), props, which);
+        let list = &parts[usize::from(!span.changed)..end];
+        el = el
+            .bg(color)
+            .app_class(part_classes(props, list))
+            .inline_style(part_styles(props, list));
     }
     el.into_element()
+}
+
+/// A text run carries one fill. Blend in straight sRGB and retain the combined alpha.
+fn over(top: Hsla, base: Hsla) -> Hsla {
+    let alpha = top.a + base.a * (1.0 - top.a);
+    base.alpha(alpha).blend(top.alpha(top.a / alpha))
 }
 
 /// The separators in view, across the view.
@@ -727,6 +793,7 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                         first,
                         last,
                         header,
+                        ..
                     } => Some((
                         row,
                         DiffSeparator {
@@ -871,9 +938,6 @@ fn annotations(dv: Dv) -> impl IntoElement {
         let dv = dv.clone();
         computed(move || {
             dv.rev.get();
-            if props.render_annotation.get().is_none() {
-                return Vec::new();
-            }
             let split = props.layout.get() == DiffLayout::Split;
             let st = dv.st.borrow();
             st.annotations

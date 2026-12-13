@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 use super::{
     DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent,
-    controller::{Dv, line_at, wrap_columns},
+    controller::{Dv, ScrollTarget, line_at, wrap_columns},
     geometry::Geometry,
     layout::Row,
 };
@@ -460,21 +460,24 @@ impl Dv {
     /// A side's text box laid out `width` wide: lines wrap again when the
     /// columns that fit changed.
     pub(crate) fn text_box_laid_out(&self, width: Points) {
-        {
+        let rewrap = {
             let mut st = self.st.borrow_mut();
             if (st.text_box - width).abs() < px(0.5) {
                 return;
             }
             st.text_box = width;
             let columns = wrap_columns(self.props.soft_wrap.get_untracked(), width, st.column);
-            if columns == st.wrap_columns {
-                return;
+            let changed = columns != st.wrap_columns;
+            if changed {
+                st.wrap_columns = columns;
+                st.measure_rows();
             }
-            st.wrap_columns = columns;
-            st.measure_rows();
+            changed
+        };
+        if rewrap {
+            self.rev.update(|r| *r += 1);
         }
-        // The rows' lines change: their cells too.
-        self.rev.update(|r| *r += 1);
+        self.geometry_changed();
     }
 
     /// Annotation `id` laid out `height` tall: the rows below it move.
@@ -489,6 +492,7 @@ impl Dv {
             st.place();
         }
         self.geo.update(|g| *g += 1);
+        self.geometry_changed();
     }
 
     /// The top of annotation `id`, `None` while it does not show.
@@ -502,7 +506,7 @@ impl Dv {
 
     // Scrolling.
 
-    fn row_scroll_y(&self) -> Points {
+    pub(super) fn row_scroll_y(&self) -> Points {
         self.content_scroll_y.get_untracked() - self.content_inset_untracked().top
     }
 
@@ -519,11 +523,16 @@ impl Dv {
     pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
         let top = self.content_inset_untracked().top;
         let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
+        let reached = (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0);
+        self.st
+            .borrow()
+            .target_y
+            .set((!reached).then_some(ScrollTarget { offset, animated }));
         self.nav.set(hunk.map(|hunk| Nav {
             hunk,
             y: offset,
             inset_top: top,
-            reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
+            reached,
         }));
         self.vscroll.scroll_to(point(px(0.0), offset), animated);
     }
@@ -531,6 +540,25 @@ impl Dv {
     /// The view scrolled to `y`: a navigation got there, or the user
     /// scrolled away from it (once it got there, or far on the way).
     pub(crate) fn scrolled_to(&self, y: Points) {
+        let st = self.st.borrow();
+        if st.follow_match.get()
+            && st.target_y.get().is_none()
+            && (y - self
+                .content_scroll_y
+                .get_untracked()
+                .min(self.scroll_range_end()))
+            .abs()
+                >= px(1.0)
+        {
+            self.stop_following_match();
+        }
+        if st
+            .target_y
+            .get()
+            .is_some_and(|target| (target.offset - y).abs() < px(1.0))
+        {
+            st.target_y.set(None);
+        }
         let Some(mut nav) = self.nav.get() else {
             return;
         };
@@ -544,6 +572,24 @@ impl Dv {
             self.nav.set(Some(nav));
         } else if nav.reached || off > self.viewport.get_untracked().height.max(px(1.0)) {
             self.nav.set(None);
+        }
+    }
+
+    /// A wheel can interrupt an animation without a drag start. Immediate
+    /// layout corrections can still receive the previous scroll's end.
+    pub(super) fn scroll_ended(&self, offset: Points, horizontal: bool) {
+        let st = self.st.borrow();
+        let target = if horizontal {
+            &st.target_x
+        } else {
+            &st.target_y
+        };
+        if st.follow_match.get()
+            && target
+                .get()
+                .is_some_and(|to| to.animated && (to.offset - offset).abs() >= px(1.0))
+        {
+            self.stop_following_match();
         }
     }
 
@@ -601,6 +647,7 @@ impl Dv {
     pub(crate) fn set_scroll_offset(&self, y: Points) {
         // The last scroll asked for wins over a jump still waiting.
         self.drop_pending_jump();
+        self.st.borrow().target_y.set(None);
         let y = y.clamp(Points::ZERO, self.scroll_range_end());
         // The rows in view follow now; the scroll view reports `y` back.
         self.content_scroll_y.set(y);
@@ -667,12 +714,30 @@ impl Dv {
         })
     }
 
-    /// A split side scrolled sideways to `x`: the other follows.
+    /// Track the horizontal offset in either layout. Split panes move together.
     pub(crate) fn side_scrolled(&self, side: DiffSide, x: Points) {
-        if !self.st.borrow().split || (x - self.hscroll_x.get()).abs() < px(0.5) {
+        let st = self.st.borrow();
+        if st.follow_match.get()
+            && st.target_x.get().is_none()
+            && (x - self.hscroll_x.get()).abs() >= px(1.0)
+        {
+            self.stop_following_match();
+        }
+        if st
+            .target_x
+            .get()
+            .is_some_and(|target| (target.offset - x).abs() < px(1.0))
+        {
+            st.target_x.set(None);
+        }
+        if (x - self.hscroll_x.get()).abs() < px(0.5) {
             return;
         }
         self.hscroll_x.set(x);
+        if !st.split {
+            return;
+        }
+        drop(st);
         let follower = match side {
             DiffSide::Old => self.hscroll[1],
             DiffSide::New => self.hscroll[0],
@@ -710,6 +775,7 @@ mod tests {
             line(Some(2), Some(2), None),
             Row::Separator {
                 gap: 1,
+                new_start: 3,
                 lines: 10,
                 first: false,
                 last: false,

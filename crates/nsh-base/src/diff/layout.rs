@@ -6,7 +6,7 @@
 //! shown lines and one separator, never a walk over every hidden line, so
 //! a big text with few changes lays out in time proportional to its rows.
 
-use super::model::DiffModel;
+use super::{DiffExpand, model::DiffModel};
 
 /// What a row of lines shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,14 +37,14 @@ pub(crate) enum Row {
     },
     /// Collapsed unchanged lines: the index of the gap (before hunk 0 is gap
     /// 0, between hunks `i - 1` and `i` is gap `i`, after the last is gap
-    /// `hunks.len()`), how many lines it hides, and whether it is the first or
-    /// the last gap (the first only expands up, the last only down: see
-    /// [`Expansions::expand`]). For a patch, a hunk header instead: `gap` is
-    /// the header's index in [`Options::headers`], `lines` is 0, `first` is
-    /// whether it is the first header, `last` is false and `header` is its
-    /// text.
+    /// `hunks.len()`). The remaining `lines` hidden in the new text start at
+    /// `new_start`. The first gap expands up, the last down, and a gap that
+    /// is both can expand either way. For a patch, `gap` is the header's
+    /// index in [`Options::headers`], `lines` is 0, `first` is whether it is
+    /// the first header, `last` is false and `header` is its text.
     Separator {
         gap: usize,
+        new_start: usize,
         lines: usize,
         first: bool,
         last: bool,
@@ -206,6 +206,7 @@ pub(crate) fn rows(
             out.context(old_at, new_at, top);
             out.rows.push(Row::Separator {
                 gap,
+                new_start: new_at + top,
                 lines: count - top - bottom,
                 first,
                 last,
@@ -245,6 +246,40 @@ pub(crate) fn rows(
         out.header();
     }
     out.rows
+}
+
+/// The gap, direction and extra lines needed to reveal a hidden new-side
+/// line from the nearest available edge. Equal distances favor expanding down.
+pub(crate) fn expansion_for_line(rows: &[Row], line: usize) -> Option<(usize, DiffExpand, usize)> {
+    rows.iter().find_map(|row| {
+        let &Row::Separator {
+            gap,
+            new_start,
+            lines,
+            first,
+            last,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        let offset = line.checked_sub(new_start)?;
+        if offset >= lines {
+            return None;
+        }
+        let down = offset + 1;
+        let up = lines - offset;
+        let expand_up = match (first, last) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => up < down,
+        };
+        if expand_up {
+            Some((gap, DiffExpand::Up, up))
+        } else {
+            Some((gap, DiffExpand::Down, down))
+        }
+    })
 }
 
 /// The first row of hunk `index` in `rows` (navigation).
@@ -291,6 +326,7 @@ impl Rows<'_> {
         let index = self.next_header;
         self.rows.push(Row::Separator {
             gap: index,
+            new_start: 0,
             lines: 0,
             first: index == 0,
             last: false,
@@ -302,7 +338,10 @@ impl Rows<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
+    use crate::diff::DiffExpand::{Down, Up};
 
     /// The lines joined, each with its line break.
     fn text(lines: &[&str]) -> String {
@@ -349,10 +388,11 @@ mod tests {
         }
     }
 
-    fn separator(gap: usize, lines: usize, first: bool, last: bool) -> Row {
+    fn separator(gap: usize, hidden: Range<usize>, first: bool, last: bool) -> Row {
         Row::Separator {
             gap,
-            lines,
+            new_start: hidden.start,
+            lines: hidden.len(),
             first,
             last,
             header: None,
@@ -369,7 +409,7 @@ mod tests {
     fn no_changes_collapse_into_one_separator() {
         let t = text(&LETTERS);
         let rows = layout(&t, &t, &Options::default(), &Expansions::default());
-        assert_eq!(rows, vec![separator(0, 8, true, true)]);
+        assert_eq!(rows, vec![separator(0, 0..8, true, true)]);
     }
 
     #[test]
@@ -403,7 +443,7 @@ mod tests {
                 ctx(0, 1),
                 ctx(1, 2),
                 ctx(2, 3),
-                separator(1, 5, false, true),
+                separator(1, 4..9, false, true),
             ]
         );
     }
@@ -416,7 +456,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                separator(0, 5, true, false),
+                separator(0, 0..5, true, false),
                 ctx(5, 5),
                 ctx(6, 6),
                 ctx(7, 7),
@@ -433,7 +473,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                separator(0, 5, true, false),
+                separator(0, 0..5, true, false),
                 ctx(5, 5),
                 ctx(6, 6),
                 ctx(7, 7),
@@ -502,7 +542,7 @@ mod tests {
         let mut expansions = Expansions::default();
         expansions.expand(0, true, 2);
         let rows = layout(&old, &new, &Options::default(), &expansions);
-        assert_eq!(rows[0], separator(0, 3, true, false));
+        assert_eq!(rows[0], separator(0, 0..3, true, false));
         assert_eq!(rows[1], ctx(3, 3));
         assert_eq!(rows.len(), 1 + 5 + 1);
         // Two more would leave one line hidden: the whole gap shows.
@@ -521,7 +561,7 @@ mod tests {
         let rows = layout(&old, &new, &Options::default(), &expansions);
         assert_eq!(rows.len(), 1 + 5 + 1);
         assert_eq!(rows[5], ctx(4, 5));
-        assert_eq!(rows[6], separator(1, 3, false, true));
+        assert_eq!(rows[6], separator(1, 6..9, false, true));
         expansions.clear();
         expansions.expand_gap(1);
         let rows = layout(&old, &new, &Options::default(), &expansions);
@@ -541,7 +581,7 @@ mod tests {
         let mut expansions = Expansions::default();
         // Lines 1..19 unchanged: 3 context lines each side, 12 hidden.
         let rows = layout(&old, &new, &options, &expansions);
-        assert!(rows.contains(&separator(1, 12, false, false)));
+        assert!(rows.contains(&separator(1, 4..16, false, false)));
         expansions.expand(1, false, 4);
         expansions.expand(1, true, 5);
         let rows = layout(&old, &new, &options, &expansions);
@@ -549,10 +589,21 @@ mod tests {
             .iter()
             .position(|row| matches!(row, Row::Separator { .. }))
             .unwrap();
-        assert_eq!(rows[at], separator(1, 3, false, false));
+        assert_eq!(rows[at], separator(1, 8..11, false, false));
         // Below the hunk above: lines 1..=7; above the hunk below: lines 11..=18.
         assert_eq!(rows[at - 1], ctx(7, 7));
         assert_eq!(rows[at + 1], ctx(11, 11));
+
+        assert_eq!(expansion_for_line(&rows, 7), None);
+        assert_eq!(expansion_for_line(&rows, 8), Some((1, Down, 1)));
+        assert_eq!(expansion_for_line(&rows, 9), Some((1, Down, 2)));
+        assert_eq!(expansion_for_line(&rows, 10), Some((1, Up, 1)));
+        assert_eq!(expansion_for_line(&rows, 11), None);
+
+        expansions.expand(1, false, 2);
+        let rows = layout(&old, &new, &options, &expansions);
+        assert!(rows.contains(&ctx(10, 10)));
+        assert_eq!(expansion_for_line(&rows, 10), None);
     }
 
     #[test]
@@ -567,7 +618,7 @@ mod tests {
         let old = text(&["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
         let new = text(&["zero", "1", "2", "3", "4", "5", "6", "7", "8", "nine"]);
         let rows = layout(&old, &new, &unified(), &Expansions::default());
-        assert!(rows.contains(&separator(1, 2, false, false)));
+        assert!(rows.contains(&separator(1, 4..6, false, false)));
     }
 
     #[test]
@@ -582,10 +633,10 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                separator(0, 3, true, false),
+                separator(0, 0..3, true, false),
                 deleted(3, 0),
                 added(3, 0),
-                separator(1, 4, false, true),
+                separator(1, 4..8, false, true),
             ]
         );
     }
@@ -612,12 +663,14 @@ mod tests {
         };
         let header = |gap: usize, text: &str| Row::Separator {
             gap,
+            new_start: 0,
             lines: 0,
             first: gap == 0,
             last: false,
             header: Some(text.into()),
         };
         let rows = layout(&old, &new, &options, &Expansions::default());
+        assert_eq!(expansion_for_line(&rows, 0), None);
         assert_eq!(
             rows,
             vec![

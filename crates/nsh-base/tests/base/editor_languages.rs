@@ -298,6 +298,40 @@ fn a_diff_view_highlights_a_registered_language() {
 }
 
 #[test]
+fn a_diff_view_still_observes_registrations_after_switching_from_a_patch_to_texts() {
+    #[component]
+    fn SwitchSource() -> impl IntoElement {
+        let source = signal(None::<SharedString>);
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    diff_view()
+                        .language("notes")
+                        .patch("--- a/a.nts\n+++ b/a.nts\n@@ -1 +1 @@\n-old\n+patch")
+                        .new_value(source)
+                        .size_full(),
+                ),
+            )
+            .child(text("Text").on_press(move || source.set(Some("first".into()))))
+            .child(text("Edit").on_press(move || source.set(Some("one note".into()))))
+            .child(text("Register").on_press(register))
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
+        SwitchSource,
+    >(|| ())))
+    .unwrap();
+    app.wait_for("text:patch").unwrap();
+    app.press("Text").unwrap();
+    app.wait_for("text:first").unwrap();
+    app.press("Edit").unwrap();
+    app.wait_for("text:one note").unwrap();
+    assert!(!italic(&app, "note"));
+    app.press("Register").unwrap();
+    see_comment(&mut app, "note");
+}
+
+#[test]
 fn a_ui_set_registers_its_languages_in_its_setup() {
     let mut set = Registry::ui_set("test/notes");
     set.setup(register);
