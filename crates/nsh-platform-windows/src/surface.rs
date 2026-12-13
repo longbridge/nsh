@@ -1128,6 +1128,22 @@ impl Surface {
         }
     }
 
+    /// The size and scale of the window the app shows: its primary window's,
+    /// else this surface's ([`Self::window_environment`]).
+    fn app_window(&self) -> (Size<Points>, f32) {
+        crate::app_window::primary(self).unwrap_or_else(|| {
+            let s = self.root.state();
+            (s.frame.size, self.scale.get())
+        })
+    }
+
+    /// The scale the app sees as `pixelRatio()`: its primary window's, not
+    /// the hidden host window's, which sits on whichever monitor it was
+    /// made on.
+    pub(crate) fn app_scale(&self) -> f32 {
+        self.app_window().1
+    }
+
     /// Tells the engine the window size and scale the app sees
     /// (`windowSize()`, `pixelRatio()`, the size classes): its primary
     /// window's, the first of its own windows still open
@@ -1137,10 +1153,7 @@ impl Surface {
     /// the app's layout at the host's size whatever the user does with the
     /// window they see.
     pub(crate) fn window_environment(&self) {
-        let (size, scale) = crate::app_window::primary(self).unwrap_or_else(|| {
-            let s = self.root.state();
-            (s.frame.size, self.scale.get())
-        });
+        let (size, scale) = self.app_window();
         let mut env = self.environment.get();
         if env.window == size && env.pixel_ratio == scale {
             return;
