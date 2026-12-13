@@ -335,6 +335,10 @@ enum Opening {
 #[component(methods = ComboboxApi)]
 pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
+    // A disabled combobox never shows its list, even with `defaultOpen` or a
+    // controlled `open = true`.
+    let shown = move || open.get() && !props.disabled.get();
+    let shown_untracked = move || open.get_untracked() && !props.disabled.get_untracked();
     let value = ValueState::new(props.value, props.default_value);
     let current = computed(move || value.get());
     let selected_set = computed(move || {
@@ -381,9 +385,30 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let replaced = stored(None::<String>);
     let width = signal(None::<Points>);
     let focused = signal(false);
+    // The focus a press gave opened the list (a touch screen): that
+    // press's own report does not close it again.
+    let focus_opened = stored(false);
+    let by_app = stored(false);
+    // Turning disabled closes an uncontrolled list (so re-enabling later
+    // does not reopen it) and drops any keyboard focus on the input.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(|| {
+                open.reset_own();
+                pending.replace(None);
+                replaced.replace(None);
+                focus_opened.replace(false);
+                by_app.replace(false);
+                if focused.get_untracked() {
+                    focused.set(false);
+                    field.blur();
+                }
+            });
+        }
+    });
     let opening = stored(Opening::Press);
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if next && props.disabled.get_untracked() {
+        if props.disabled.get_untracked() {
             return;
         }
         if open.get_untracked() == next {
@@ -435,6 +460,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let choose: Rc<dyn Fn(usize)> = {
         let change = change.clone();
         Rc::new(move |item| {
+            if props.disabled.get_untracked() {
+                return;
+            }
             let Some(chosen) = choosable(item) else {
                 return;
             };
@@ -465,7 +493,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     // asked for; each close confirms the value.
     let was = stored(false);
     effect(move || {
-        let now = open.get();
+        let now = shown();
         if was.replace(now) == now {
             return;
         }
@@ -503,9 +531,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             }
         });
     });
-    lb.bind_keys(move || open.get(), choose.clone());
+    lb.bind_keys(shown, choose.clone());
     listbox::bind_typeahead(
-        move || open.get() && !lb.searchable.get(),
+        move || shown() && !lb.searchable.get(),
         Rc::new(move |c| lb.type_ahead(c)),
     );
     // Cmd+Return (Ctrl+Return off Apple's): the value as it is, and close
@@ -513,7 +541,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     {
         let change = change.clone();
         effect(move || {
-            if !open.get() {
+            if !shown() {
                 return;
             }
             let change = change.clone();
@@ -534,7 +562,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     {
         let change = change.clone();
         effect(move || {
-            if !focused.get() || open.get() || props.disabled.get() {
+            if !focused.get() || shown() || props.disabled.get() {
                 return;
             }
             let keys = [("down", Opening::Down), ("up", Opening::Up)];
@@ -557,7 +585,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     }
 
     let hooks = Hooks {
-        open: Rc::new(move || open.get()),
+        open: Rc::new(shown),
         selected: Rc::new(move |v| {
             selected_set.with(|set| match set {
                 Some(set) => set.contains(v),
@@ -576,13 +604,16 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             }
             cx.emit(ComboboxEvent::Close);
         }),
-        // Back to the input, unless a press outside, Tab or the app's
-        // `onChange` took the keyboard somewhere else.
+        // Back to the input, unless a press outside, Tab, disabling the
+        // combobox or the app's `onChange` took the keyboard somewhere else.
         back: Rc::new(move |popup| {
-            if !matches!(
-                open.take_closed_by(),
-                Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
-            ) {
+            let reason = open.take_closed_by();
+            if !props.disabled.get_untracked()
+                && !matches!(
+                    reason,
+                    Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
+                )
+            {
                 field.focus_back(popup);
             }
         }),
@@ -641,10 +672,6 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let input_change = change.clone();
     let focus_change = change.clone();
     let press_change = change.clone();
-    // The focus a press gave opened the list (a touch screen): that
-    // press's own report does not close it again.
-    let focus_opened = stored(false);
-    let by_app = stored(false);
     cx.methods(ComboboxApi {
         field,
         disabled: props.disabled,
@@ -670,11 +697,11 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .accessibility_described_by_target(props.accessibility_described_by)
         // The input keeps the keyboard focus while the list is open: the
         // highlighted row is its active descendant.
-        .accessibility_active_descendant(move || if open.get() { lb.active_row() } else { None })
-        .accessibility_controls(move || open.get().then_some(lb.listbox))
+        .accessibility_active_descendant(move || if shown() { lb.active_row() } else { None })
+        .accessibility_controls(move || shown().then_some(lb.listbox))
         .when_some(props.input_test_id.get_untracked(), |f, id| f.test_id(&id))
         .accessibility_state(move || AccessibilityState {
-            expanded: Some(open.get()),
+            expanded: Some(shown()),
             has_popup: true,
             disabled: props.disabled.get(),
             ..AccessibilityState::default()
@@ -687,14 +714,19 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             })
         })
         .on_focus(move || {
+            if props.disabled.get_untracked() {
+                by_app.replace(false);
+                focus_opened.replace(false);
+                field.blur();
+                return;
+            }
             focused.set(true);
             // A tap on the input opens the list on a touch screen (Base UI's
             // `openOnInputClick`); with a keyboard, focus alone (Tab) does
             // not, and typing or the arrow keys do. The app's focus (the
             // ref's `focus()`) is no tap.
             let by_app = by_app.replace(false);
-            if !by_app && !is_desktop() && !open.get_untracked() && !props.disabled.get_untracked()
-            {
+            if !by_app && !is_desktop() && !shown_untracked() {
                 opening.replace(Opening::Press);
                 focus_opened.replace(true);
                 focus_change(true, OpenChangeReason::TriggerPress);
@@ -724,13 +756,16 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             // which an editable combo box never drops for a click in its
             // own field. The chevron, Escape, Tab, a choice and a press
             // outside still close it.
-            if open.get_untracked() && typed.get_untracked() {
+            if shown_untracked() && typed.get_untracked() {
                 return;
             }
             opening.replace(Opening::Press);
-            press_change(!open.get_untracked(), OpenChangeReason::TriggerPress);
+            press_change(!shown_untracked(), OpenChangeReason::TriggerPress);
         })
         .on_change(move |text: &str| {
+            if props.disabled.get_untracked() {
+                return;
+            }
             // Typed after the chosen title (the caret at its end): the
             // characters typed replace it, as they would the selection.
             let title = if props.multiple.get_untracked() {
@@ -751,7 +786,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 }
             };
             typed.set(true);
-            if open.get_untracked() {
+            if shown_untracked() {
                 lb.edited(text);
             } else {
                 pending.replace(Some(text.to_owned()));
@@ -767,6 +802,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 .app_class(props.input_class)
                 .inline_style(move || props.input_style.get()),
         });
+    // The terminal's marks are lit while the input has the keys or its list
+    // is open.
+    let lit = move || !props.disabled.get() && (focused.get() || shown());
     // Not a stop of Tab (`gpui-component`'s `tab_stop(false)`): the input
     // keeps the keyboard.
     let clear = when(
@@ -778,6 +816,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 .focusable(false)
                 .disabled(props.disabled)
                 .on_press(move || {
+                    if props.disabled.get_untracked() {
+                        return;
+                    }
                     report(Vec::new());
                     field.focus();
                 })
@@ -785,7 +826,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                     // The terminal's own `×`, in place of the app's button:
                     // a mark in a slot of three Cells (`mark_slot`), muted
                     // or lit as the `▾`.
-                    true => mark_slot(v, CLEAR.trim_start(), move || focused.get() || open.get()),
+                    true => mark_slot(v, CLEAR.trim_start(), lit),
                     false => v
                         .app_class(props.clear_button_class)
                         .inline_style(props.clear_button_style)
@@ -799,7 +840,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     {
         let change = change.clone();
         listbox::bind_tab_out(
-            move || open.get(),
+            shown,
             Rc::new(move || change(false, OpenChangeReason::Focus)),
         );
     }
@@ -807,8 +848,11 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let press = move || {
         let toggle = toggle.clone();
         move || {
+            if props.disabled.get_untracked() {
+                return;
+            }
             opening.replace(Opening::Press);
-            toggle(!open.get_untracked(), OpenChangeReason::TriggerPress);
+            toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
             if is_desktop() {
                 field.focus();
             }
@@ -824,7 +868,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 .disabled(props.disabled)
                 .on_press(press()),
             SELECT_ARROW.trim_start(),
-            move || focused.get() || open.get(),
+            lit,
         )
         .into_element(),
         false => props.trigger_button.place(move |t| {
