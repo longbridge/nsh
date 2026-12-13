@@ -1,6 +1,6 @@
-import { fontScale, signal, Text, View } from "nsh";
-import { DiffView, type DiffStats, type DiffViewRef } from "nsh/base";
-import { Button as GalleryButton, colors, desktop, DiffHunkActions, diffHunkTone, diffViewStyles, Segmented, terminal } from "../ui";
+import { fontScale, type InputRef, signal, Text, View } from "nsh";
+import { DiffView, type DiffSearchResult, type DiffStats, type DiffViewRef, Input } from "nsh/base";
+import { Button as GalleryButton, colors, desktop, DiffHunkActions, diffHunkTone, diffViewStyles, fieldLook, fieldSize, fieldText, Icon, Segmented, terminal } from "../ui";
 
 // `nsh/base`'s `DiffView` lays the two texts out, highlights what changed
 // within lines and collapses what did not; the texts are the app's: a
@@ -56,7 +56,6 @@ const STEP = 2;
 export default Counter;
 `;
 
-/** `git diff` of one file: shown as its hunks, each under its header. */
 /** How many lines `text` has. */
 const lineCount = (text: string) => text.split("\n").length;
 
@@ -84,6 +83,14 @@ const PATCH = `diff --git a/src/layout.rs b/src/layout.rs
          for child in self.children(node) {
              self.invalidate(child);
          }
+diff --git a/src/tree.rs b/src/tree.rs
+--- a/src/tree.rs
++++ b/src/tree.rs
+@@ -24,3 +24,4 @@ impl Tree {
+     pub fn clear(&mut self) {
+         self.nodes.clear();
++        self.cache.clear();
+     }
 `;
 
 /** A small secondary button (the gallery's `Button`, `buttonLook`). */
@@ -94,7 +101,7 @@ function Tool(props: { label: string; name: string; onPress: () => void; disable
 /**
  * Diff: `nsh/base`'s `DiffView` of an edited component, split or
  * unified, with a navigator between the changes, Revert and Keep on each
- * change, and a `git diff` patch shown as its hunks.
+ * change, and a searchable `git diff` patch spanning two files.
  */
 export function DiffDemo() {
   const source = signal<"texts" | "long" | "patch">("texts");
@@ -118,6 +125,78 @@ export function DiffDemo() {
     current.set(index);
     diff?.goToHunk(index);
   };
+
+  function Patch() {
+    const query = signal("");
+    const result = signal<DiffSearchResult>({ count: 0 });
+    let input: InputRef | undefined;
+    let patch!: DiffViewRef;
+    const next = () => patch.findNext();
+    const matches = () => {
+      if (!query()) return "Try “cache”";
+      const { count, current, error } = result();
+      if (error) return "Invalid query";
+      if (count === 0) return "No matches";
+      if (current != null) return `${current + 1} of ${count}`;
+      return count === 1 ? "1 match" : `${count} matches`;
+    };
+
+    return (
+      <>
+        <View class="gap-2 border-b border-border p-3 @md:flex-row @md:items-center @md:gap-3">
+          <View class="@md:flex-1">
+            <View {...fieldLook({ invalid: () => !!result().error })} onPress={() => input?.focus()} focusable={false}>
+              <If when={!terminal}>
+                <View style={{ paddingStart: fieldSize.pad }}>
+                  <Icon name="search" size={fieldSize.font} tint={colors.muted} />
+                </View>
+              </If>
+              <Input
+                ref={(node) => (input = node)}
+                accessibilityLabel="Find in patch"
+                placeholder="Find in patch"
+                value={query()}
+                onChange={({ value }) => query.set(value)}
+                onSubmit={next}
+                submitBehavior="submit"
+                returnKeyType="search"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldText({ inWell: true }), paddingStart: 8 }}
+              />
+            </View>
+          </View>
+          <View class="flex-row items-center gap-2">
+            <Text class="flex-1 text-xs tabular-nums text-muted-foreground @md:flex-none @md:min-w-20 @md:text-center" accessibilityLiveRegion="polite">
+              {matches()}
+            </Text>
+            <Tool label="Previous match" name="Previous" disabled={result().count === 0} onPress={() => patch.findPrevious()} />
+            <Tool label="Next match" name="Next" disabled={result().count === 0} onPress={next} />
+          </View>
+        </View>
+        <DiffView
+          patch={PATCH}
+          ref={(view) => {
+            patch = view;
+            view.collapseFile("src/tree.rs");
+          }}
+          search={{ query: query() }}
+          onSearchChange={({ result: value }) => result.set(value)}
+          onStatsChange={counted}
+          layout={layout()}
+          styles={{ ...diffViewStyles(), wordAdded: undefined, wordDeleted: undefined }}
+          indicators="classic"
+          renderSeparator={(sep) => (
+            <View class="flex-1 flex-row items-center gap-2 bg-muted px-3">
+              <Text class="font-mono text-[11px] text-muted-foreground">{sep.header ? `@@ ${sep.header.trim()}` : `${sep.lines} lines`}</Text>
+            </View>
+          )}
+          onLineNumberPress={({ line }) => last.set(`Comment on ${line.side} line ${line.line + 1}`)}
+          class="shrink"
+        />
+      </>
+    );
+  }
 
   return (
     <View class="flex-1 gap-3 bg-background p-4">
@@ -174,11 +253,11 @@ export function DiffDemo() {
 
       {/* As tall as the room, but no taller than the diff's rows (20 points each, and its border), so a short diff
           leaves no empty frame under its last line: a texts' diff split pairs its deleted lines with its added ones
-          (as many rows as the longer text), unified lists both (its new lines and the deleted ones); a patch at most
-          its own lines. */}
+          (as many rows as the longer text), unified lists both (its new lines and the deleted ones). The patch
+          takes its height from the find bar and the rows of its open files. */}
       <View
-        class="flex-1 overflow-hidden rounded-lg border border-border bg-card"
-        style={terminal ? undefined : { maxHeight: 2 + 20 * fontScale() * (source() === "long" ? lineCount(LONG_NEW) : source() === "patch" ? lineCount(PATCH) : layout() === "split" ? Math.max(lineCount(oldValue()), lineCount(newValue())) : lineCount(newValue()) + stats().deleted) }}
+        class={`${source() === "patch" ? "@container shrink" : "flex-1"} overflow-hidden rounded-lg border border-border bg-card`}
+        style={terminal || source() === "patch" ? undefined : { maxHeight: 2 + 20 * fontScale() * (source() === "long" ? lineCount(LONG_NEW) : layout() === "split" ? Math.max(lineCount(oldValue()), lineCount(newValue())) : lineCount(newValue()) + stats().deleted) }}
       >
         {() =>
           source() === "long" ? (
@@ -210,20 +289,7 @@ export function DiffDemo() {
               class="flex-1"
             />
           ) : (
-            <DiffView
-              patch={PATCH}
-              onStatsChange={counted}
-              layout={layout()}
-              styles={diffViewStyles()}
-              indicators="classic"
-              renderSeparator={(sep) => (
-                <View class="flex-1 flex-row items-center gap-2 bg-muted px-3">
-                  <Text class="font-mono text-[11px] text-muted-foreground">{sep.header ? `@@ ${sep.header.trim()}` : `${sep.lines} lines`}</Text>
-                </View>
-              )}
-              onLineNumberPress={({ line }) => last.set(`Comment on ${line.side} line ${line.line + 1}`)}
-              class="flex-1"
-            />
+            <Patch />
           )
         }
       </View>

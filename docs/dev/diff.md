@@ -10,13 +10,15 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffFile` (`JsObject`s) |
+| `mod.rs` | `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`, `SearchChange`) and `DiffViewApi` (the ref's methods). The values are `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffFile`, `DiffSearch` and `DiffSearchResult` (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
 | `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each file's highlighting (`Segment`), the default file header |
 | `patch.rs` | Unified diffs: `parse_patch` into `FilePatch`es and `PatchHunk`s, the texts a view shows of a file (`FilePatch::texts`), applying a patch (`FilePatch::apply`) |
-| `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
+| `../search.rs` | The private matcher shared with [Editor](editor.md#search) for bounded searches of a rope, Unicode case folding and whole words |
+| `search.rs` | One search per `DiffView`, with shared context counted once, matches in unified order, the current match and the highlights for each side |
+| `controller.rs` | `Dv` and `State` own the sides (text, rope, line starts, highlighter, numbering), model, rows, revisions, cells and spans. The controller handles props and ref calls, refreshes search, reveals matches and reports events |
 | `highlight.rs` | Exact edits to a side's rope and cached syntax tokens |
 | `geometry.rs` | `Geometry`: each row's top and height (its wrapped lines, the annotations under it), finding the rows at a height; `wrap_starts`: where a line wraps at a column count |
 | `review.rs` | What a reviewer does: line selection on the numbers (press, Shift-press, mouse drag), hover and the app's add control, annotations' heights, navigation between changes, the scroll position and the changes' bounds (an overview ruler's), the split sides' horizontal sync |
@@ -89,6 +91,37 @@ collapsed file first. Each file and side is highlighted on its own (`Segment`, a
 one file's syntax state never runs into the next; a frame's budget is shared among the files in view.
 `FilePatch::apply` applies a patch to the old file's text, giving the new one.
 
+## Search
+
+The app owns the [find bar](../../website/elements/diff-view.md#finding-text). `DiffViewProps.search` takes an
+optional `DiffSearch`. Both `DiffSearch` and `DiffSearchResult` are non-exhaustive and implement `Default`.
+`DiffSearch::new(query)` builds a literal query. The `query`, `case_sensitive` and `whole_word` setters return `Self`.
+
+`diff/search.rs` searches the texts in the model, including folded lines and collapsed files. Both layouts use
+the first 10,000 matches in unified order for the count, highlights and navigation. Files follow patch order.
+Each change contributes its deletions before its additions. Shared context contributes the new text once.
+Split mirrors a match on the old side when both lines have identical text.
+
+The controller tracks `search` separately so typing uses the existing comparison. Changes to the texts, patch
+or `ignoreWhitespace` refresh an active search. Keeping or reverting a hunk refreshes it immediately. Passing
+the same texts back preserves the result. Each effective update clears `current`, cancels only a pending search
+scroll and emits `DiffViewEvent::SearchChange(DiffSearchResult)`, even when the count stays the same.
+Separate prop writes can produce separate updates. The event carries the summary in `result`. Source ranges
+stay private to the view.
+
+`DiffViewApi::find_next` and `find_previous` move from the last match reached, independently of selections and
+hunk navigation. `files.rs` locates a collapsed file and `layout.rs` determines how far to expand folded context.
+Even before the first layout, each successful move opens its destination and reports the match immediately.
+Opening a file emits `FileToggle` before the move's `SearchChange`. Only scrolling waits for the viewport
+and text width. The controller uses `geometry.rs` and `review.rs` to
+reveal the match in the current layout. A JS annotation first lays out as an empty placeholder.
+When its content arrives, or a width or wrapping change moves the match, the controller resolves the
+same occurrence again. A manual scroll, a new destination or a result reset ends that tracking.
+A target folded again stays closed. Layout changes emit no extra search event.
+
+Search uses the line's existing selectable text. On the web, `replaceRuns` restores selection endpoints
+by UTF-16 offset when the highlights change and the mounted line's text stays the same.
+
 ## The view
 
 The view is a vertical `Scroll` over a box of every row's height. The `Scroll` fills the view; a spacer in the flow of that height (plus `contentInset`) gives the view its rows' height when the app gives none, up to its `max-h-*`, and any height the app gives sizes it as before. In it sit the sides (two side by side for `split`,
@@ -96,7 +129,7 @@ one for `unified`), each a gutter of line numbers (two columns in `unified`: old
 `Scroll` of the text, and over them the separators and the app's hunk actions. Only the rows in view are made, plus half
 a viewport (at least 16 rows) on each side, with at least 40 rows' height before the viewport is known, in a window
 that stays put while it covers the rows in view (`RowWindow`, as the `Editor`'s); `each` keeps the rows that stay in
-it. A row's text is one `Text` of spans per wrapped line: runs of one syntax token and one inline state
+it. A row's text is one `Text` of spans per wrapped line. Each span has one syntax token, inline state and search highlight
 (`controller::spans`). Widths and rows are measured in the font as drawn: the app's `fontSize` and `lineHeight` grown by
 the user's text size (`fontScale`), as the core grows every text's (`controller::drawn_font`; the view's styles keep the
 app's values, which the core grows). An unwrapped line is one line, clipped where its side ends, so a text the platform
@@ -119,8 +152,9 @@ show agree. Annotations (`annotations`, drawn by `renderAnnotation`) all render,
 and their heights move the rows below them); each reports its height from its layout, and a split row's annotations
 stack on their side, the row taking the taller stack.
 
-Revisions: `rev` (texts, rows, font, layout options, wrapping), `hl_rev` (highlighting progressed) and `geo` (rows
-moved: an annotation's height).
+Bindings follow `rev` for texts, rows, font and layout, `hl_rev` for syntax highlighting and `geo` for row positions.
+`search_rev` tracks changes to the matches. `cursor_rev` lets cells update the previous and current highlights
+when navigation alone changes the current match.
 
 **Line selection.** The gutter takes presses: a press selects its line on the gutter's side (unified: the number
 column pressed, else the side the row has), a Shift-press extends from the anchor, and on the desktops the gutter
@@ -204,6 +238,7 @@ at the same index keeps its colors and any parser job.
 | `lineAdded` / `lineDeleted` | Green (`#16a34a`, `#4ade80` dark) / red (`#dc2626`, `#f87171` dark) at 12 % (with `background`) |
 | `filler` | `muted` at 50 % |
 | `wordAdded` / `wordDeleted` | The same green / red at 30 % |
+| `searchMatch` / `currentSearchMatch` | Translucent amber over the line and word tints, stronger on the current match. The word part applies first, then `searchMatch`, then `currentSearchMatch` |
 | `indicatorAdded` / `indicatorDeleted` | `bars`: a 3 point bar at the gutter's edge; `classic`: `+` / `−` in green / red |
 | `separator` | `⋯` and the count (or the hunk header) on `muted`, `muted-foreground`; a press expands the gap |
 | `hunkActions` | The box of the app's actions, 8 points from the right of a change's first row |

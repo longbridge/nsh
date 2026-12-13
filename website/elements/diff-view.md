@@ -1,6 +1,6 @@
 ---
 title: DiffView
-description: "The DiffView component: the changes between two texts or of a patch, side by side or unified, with the words changed within lines highlighted, unchanged lines collapsed into separators that expand, syntax highlighting, soft wrap, per-change actions, selectable code, line selection and review annotations."
+description: "DiffView shows changes between two texts or in a patch, side by side or in one column. It supports search across files, syntax and inline highlighting, folding, soft wrap, code and line selection, review annotations and per-change actions."
 group: base
 demo: el-diff-view
 ---
@@ -260,17 +260,127 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 Here the old text is the file as it is: keeping a change applies it to the file (`onApply`), reverting it takes it
 out of the proposal. A view showing a `patch` shows excerpts of the files, and its changes stay as they are.
 
+## Finding text
+
+Use `search` to find text in both versions of every file in a `DiffView`, regardless of focus.
+Typing highlights matches and keeps your scroll position and folds intact. Your app provides the find bar
+and manages its visibility, shortcuts, focus and screen reader announcements.
+
+```tsx
+import { signal, Text, View } from "nsh"
+import { Button, DiffView, type DiffViewRef, Input } from "nsh/base"
+
+function FindInDiff() {
+  let diff!: DiffViewRef
+  const query = signal("cache")
+  const status = signal("")
+  return (
+    <View class="flex-1">
+      <View class="flex-row items-center gap-2">
+        <Input class="flex-1" accessibilityLabel="Find" value={query()} onChange={({ value }) => query.set(value)} />
+        <Text accessibilityLiveRegion="polite">{status()}</Text>
+        <Button onPress={() => diff.findPrevious()}><Text>Previous</Text></Button>
+        <Button onPress={() => diff.findNext()}><Text>Next</Text></Button>
+      </View>
+      <DiffView
+        ref={diff}
+        oldValue={"cache.open()\ncache.get(key)"}
+        newValue={"cache.open()\ncache.read(key)"}
+        search={{ query: query() }}
+        onSearchChange={({ result }) => {
+          const { count, current, error } = result
+          status.set(error ?? (current == null ? `${count}` : `${current + 1} / ${count}`))
+        }}
+        class="flex-1"
+      />
+    </View>
+  )
+}
+```
+
+Searching for `cache` finds three matches. `cache.open()` is shared context, a line the comparison treats as
+unchanged. It counts once. The deleted `cache.get(key)` and the added `cache.read(key)` each count separately.
+
+### What matches
+
+`search` takes a `DiffSearch` with a required `query` string. `DiffView` finds non-overlapping literal matches
+within each source line. A match can span a soft wrap. Spaces, tabs and punctuation match as written.
+
+The optional booleans `caseSensitive` and `wholeWord` both default to `false`. Search uses Unicode case folding
+unless you set `caseSensitive`. Set `wholeWord` to match whole words. Letters, digits and `_` form words.
+
+- The search includes offscreen lines, folded context and collapsed files. In a patch, `DiffView` searches each
+  supplied excerpt separately. It skips paths, headers, patch prefixes, line numbers, annotations, fillers and binary data.
+- Both layouts use unified order. Files follow patch order. Within each change, all deletions precede all
+  additions. Matches on a line follow their positions in the source.
+- `DiffView` searches the new text of shared context once. In split view, identical lines show the same highlight
+  on both sides. With `ignoreWhitespace`, a change from `a b` to `ab` counts as context. Searching for `ab`
+  highlights only the new side. Searching for `a b` finds zero matches.
+- The count, highlights and navigation cover the first 10,000 matches across the view. A count of 10,000
+  means there are at least that many matches.
+
+### Search results
+
+`onSearchChange({ result })` reports a `DiffSearchResult` once per search update, even if the count stays the same.
+Separate prop changes can produce separate events. `count` is the number of matches available.
+`current` appears after navigation and gives the match's zero-based index. The `error` string appears only
+for an invalid query and explains what went wrong.
+
+| Action | Result |
+|---|---|
+| Set a new nonempty query or change either flag during a search | `DiffView` clears `current`. If you call `findNext()` immediately, you get the query result first, then the move. |
+| Change the texts, patch, file order or `ignoreWhitespace`, or switch between texts and a patch | `DiffView` reruns the active query, clears `current` and reports the result without jumping to a match. Keeping or reverting a change updates results immediately. |
+| Pass equivalent values | `DiffView` keeps the current match and any pending jump without searching again or firing a search event. Examples include passing back the texts from `onChange` and setting an omitted flag to `false`. |
+| Remove `search` or set `query` to `""` | Clearing an active search removes the highlights, current match and error, keeps the scroll position and reports `{ count: 0 }` once. Starting with search off emits no search event. |
+| Enter a query containing `\r` or `\n`, or one the matcher cannot compile | `DiffView` clears the highlights and reports `{ count: 0, error }`. The next valid query clears the error. A valid query with no matches reports only `{ count: 0 }`. |
+| Omit `query`, pass a value of the wrong type or add an unknown field such as `regex` | The runtime warns and keeps the last accepted `search` value. The rejected prop emits no search event. |
+
+### Moving between matches
+
+With no current match, `findNext()` starts at the first match and `findPrevious()` at the last.
+Both wrap around. Each successful move fires `onSearchChange`, even for a single match. The event can arrive
+before scrolling finishes. With zero matches, both methods leave the view in place and emit no event.
+
+If a move opens a collapsed file, `onFileToggle({ file })` fires once before the move's `onSearchChange`.
+Folded context expands from the nearest available edge through the matching line. If only one line
+would remain folded, that line opens too. Other folds stay in place.
+Moving on or clearing the search leaves revealed content open.
+
+Navigation scrolls only as needed. With `softWrap`, it reveals the part of the line where the match starts.
+On unwrapped lines it scrolls sideways, aligning the start of a match wider than the pane. Split panes move
+together. The `x` value from `scrollOffset()` stays at zero.
+
+In a terminal the entire line is searchable. With wrapping off, navigation reveals the row and text past
+the ellipsis stays hidden. A limited terminal palette may show the same color for ordinary and current matches.
+Selecting highlighted text can also leave its appearance unchanged. Ctrl+Shift+C still copies the selection.
+
+Switching layouts, changing `softWrap`, scrolling and folding preserve the current match, even when hidden.
+Changes to syntax highlighting, annotations or selections also keep the results. These actions emit no search event.
+Search preserves focus and line selection. You can select and copy code while searching. Updating the
+highlights keeps the text selected. Scrolling far enough to unmount an endpoint clears the text selection.
+Hunk navigation follows the scroll position as usual.
+
+The default highlights preserve syntax colors and line and word tints. On macOS and iOS, trailing spaces
+and whitespace-only lines count as matches even though the system omits their background.
+Use `classes` or `styles` to adjust the contrast of [both search parts](#styling-the-parts) in your themes.
+
 ## Methods
 
-`ref={diff}` gives the view's methods (`DiffViewRef`). Methods that return a value (`hunks()`, `stats()`) return a
-`Promise` of it in JS, so `await` them: `const changes = await diff.hunks()`. For counts shown on screen,
-`onStatsChange` reports them as they change. A method given a change, a separator or a file the diff does not have
-changes nothing and logs a warning naming the method and the value. `goToHunk` and `scrollToFile` called before the
-view is first laid out (from an effect on the ref as it mounts) scroll there, without an animation, once it has a
-size; the last one called wins, and `setScrollOffset` drops a waiting one.
+`ref={diff}` gives you the view's methods (`DiffViewRef`). Methods that return a value, like `hunks()` and
+`stats()`, return a `Promise` in JS. Use `const changes = await diff.hunks()` to read the changes.
+`onStatsChange` reports the counts as they change. If a change, separator or file is missing, the view stays
+as it is and logs a warning naming the method and the value.
+
+Before the first layout, each successful search move opens its destination and reports the match immediately.
+Only scrolling waits for layout. The last valid request from `goToHunk`, `scrollToFile`, `findNext` or
+`findPrevious` sets the destination. The view scrolls there immediately at layout, with no second search event.
+`setScrollOffset` cancels a pending jump. Resetting the results cancels only a pending search jump.
+A target you fold again stays closed.
 
 | Method | Description |
 |---|---|
+| `findNext()` | Reveals the next [search match](#finding-text) and reports it through `onSearchChange`. Returns `void`. |
+| `findPrevious()` | Reveals the previous match and reports it through `onSearchChange`. Returns `void`. |
 | `hunks()` | `Promise<DiffHunk[]>`: the changes, in order. |
 | `stats()` | `Promise<DiffStats>`: `{ added, deleted, hunks }`, the lines added and deleted and the number of changes. |
 | `goToHunk(index)` | Scrolls change `index` into view, its first row at the top. |
@@ -552,6 +662,8 @@ and the rows and sides grow with it.
 | `filler` | The empty half of a split row beside a line the other side lacks | A faint `muted` fill |
 | `wordAdded` | The words changed within an added line | A stronger green |
 | `wordDeleted` | The words changed within a deleted line | A stronger red |
+| `searchMatch` | Every match, after `wordAdded` or `wordDeleted` where applicable | Translucent amber |
+| `currentSearchMatch` | The current match, after `searchMatch` | Stronger amber |
 | `indicatorAdded` | An added line's bar (`"bars"`) or `+` (`"classic"`) | Green, 3pt wide |
 | `indicatorDeleted` | A deleted line's bar or `−` | Red, 3pt wide |
 | `separator` | A separator of collapsed lines, or a patch's hunk header | `⋯` and the count on `muted` |
@@ -570,6 +682,7 @@ and the rows and sides grow with it.
 | `patch` | `.patch(..)` | `string` | | A unified diff of one file or several, shown when `oldValue` and `newValue` are not set. |
 | `language` | `.language(..)` | `string` | plain text (a patch: each file's) | A language's name, alias, extension or file name. |
 | `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | Lines that differ only in whitespace are unchanged. |
+| `search` | `.search(DiffSearch::new("cache"))` | `DiffSearch` | off | [Find text](#finding-text) across the comparison. |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | Side by side or one column. |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | What is highlighted within changed lines. |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | How changed lines are marked beside their numbers. |
@@ -601,7 +714,8 @@ and the rows and sides grow with it.
 | `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number, file }`. |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | The selected lines changed: `{ range }`, a `{ side, start, end }` or `null`. |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | The counts changed: `{ stats }`, a `{ added, deleted, hunks }`. It fires once when the view is made and again each time the texts are diffed to other counts, for a "+8 −8 · 5 changes" line. |
-| `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | A file of the patch was collapsed or expanded (its header, or the ref): `{ file }`, the `DiffFile` now. |
+| `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | Reports `{ file }` with the updated `DiffFile` when a file collapses or expands, including during navigation. |
+| `onSearchChange` | `.on_search_change(\|result: &DiffSearchResult\| ..)` | Reports `{ result }` on each [search update](#search-results) and each successful move. |
 | `onScroll` | `.on_scroll(\|e: &DiffViewEvent\| ..)` | The rows scrolled, or they or the viewport changed size: `{ offset, contentSize, size }`, as a `Scroll`'s (`DiffViewEvent::Scroll(offset, content_size, size)` in Rust). It fires once the view is laid out and again when one of them changes. |
 | `onHunkBoundsChange` | `.on_hunk_bounds_change(\|bounds: &Vec<DiffHunkBounds>\| ..)` | Where the changes are in the rows changed: `{ hunkBounds }`, the list `hunkBounds()` gives. It fires once the view is laid out and again when a change moves or changes size, the rows' height kept or not, for an overview ruler's marks. |
 

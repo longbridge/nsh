@@ -5022,6 +5022,44 @@ expect Selected: true new 0-0 alpha
 expect File 0 a.ts modified +1 -1
 expect File 1 b.ts added +1 -0
 expect BETA
+expect Search [1 b.ts:closed b.ts:open 0/1]
+expect gamma beta_count betamax
+tap id:find-beta
+expect Search [4 0/4]
+style span:BETA color #008000ff
+style span:BETA fontWeight 600
+tap id:defaults
+expect Search [1/4]
+style span:BETA color #0000ffff
+style span:BETA fontWeight 800
+tap id:find-previous
+expect Search [0/4]
+tap id:case
+expect Search [3]
+tap id:word
+expect Search [2]
+tap id:both
+expect Search [1]
+tap id:multiline
+expect Search [error/0]
+tap id:miss
+expect Search [0]
+tap id:find-beta
+expect Search [4 0/4]
+tap id:bad-search
+expect Search [1/4]
+tap id:bad-query
+expect Search [2/4]
+tap id:bad-flag
+expect Search [3/4]
+tap id:unknown-field
+expect Search [0/4]
+tap id:missing-query
+expect Search [1/4]
+tap id:clear-search
+expect Search [0]
+tap id:find-beta
+expect Search [4 0/4]
 # The files, and their changes counted across them.
 tap id:files
 expect Files: a.ts@0 b.ts@1 hunks 0:0 1:1
@@ -5041,8 +5079,13 @@ frame parent:parent:parent:id:file-1 0 100 390 20
 tap id:wrap-files
 wait 100
 frame parent:parent:parent:id:file-1 0 140 390 20
+# Patch and query can update together or one at a time, with at most one intermediate result.
+expect Patch search: 40
+tap id:find-next
+expect Search [0/40]
 tap id:wrap-files
 expect BETA
+expect Patch search: 4
 frame parent:parent:parent:id:file-1 0 100 390 20
 # A longer diff of every line reports where its rows are once laid out:
 # 30 rows of 20 points, as wide as its 390 × 100 viewport, at the top.
@@ -5057,6 +5100,15 @@ expect Scrolled: 0 470 390x600 390x100
 tap id:read-offset
 expect Offset: 0 470
 expect line TWENTY-FIVE
+# A shared line in Split counts once while folded. Next opens the gap
+# and marks the copy on the old side as well as the searched new line.
+tap id:fold-lines
+expect Search [1]
+absent line 15
+tap id:find-shared
+expect Search [0/1]
+expect line 15
+style span:"line 15" color #0000ffff
 # `ignoreWhitespace` compares lines without their whitespace: a line that
 # changed only there counts no change.
 tap id:whitespace
@@ -5071,6 +5123,8 @@ covers [nsh/base] DiffView
 covers [props] DiffView.oldValue
 covers [props] DiffView.newValue
 covers [props] DiffView.patch
+covers [props] DiffView.search
+covers [events] DiffView.onSearchChange
 covers [props] DiffView.contextLines
 covers [props] DiffView.ignoreWhitespace
 covers [props] DiffView.renderSeparator

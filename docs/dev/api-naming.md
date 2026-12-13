@@ -248,6 +248,15 @@ Left-fixed columns lead the order and right-fixed columns close it.
 gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
 rather than a `visible` flag, and defaults false.
 
+[`DiffView`](diff.md#search) takes its search names from [`Editor`](editor.md#search). The app owns the find bar.
+Native search uses the comparison to count shared context once and reveal matches in either layout.
+
+| GPUI Kit `Diff` | `DiffView` in `nsh/base` | Why |
+|---|---|---|
+| The app searches `DiffFile::source_lines()` | `search` takes `DiffSearch` with `query`, `caseSensitive` and `wholeWord` | These are `Editor`'s literal search options. One query covers both versions of every supplied file. |
+| The app supplies `DiffSpanHighlight` values to `Diff::span_highlights` | `searchMatch` and `currentSearchMatch` | `Editor`'s parts let the app style the matches that `DiffView` finds and highlights. The view keeps the source ranges private. |
+| The app tracks matches and calls `DiffState::scroll_to_line` | `DiffViewRef.findNext()` and `findPrevious()`, `onSearchChange({ result })` | `Editor`'s commands become direct ref methods like `goToHunk`. Both return `void` because the event reports the result. `DiffSearchResult` keeps `Editor`'s field names `count`, `current` and `error`. Here `current` follows navigation independently of selection. |
+
 `panActivation`'s `direction` and `edge` have no counterpart in `gpui-kit` or react-native-gesture-handler (which
 says a direction with a one-sided `activeOffsetX` range). `edge` and its `left` / `right` / `top` / `bottom` are
 UIKit's `UIScreenEdgePanGestureRecognizer.edges` and AndroidX `ViewDragHelper`'s `EDGE_*`; `direction` and its

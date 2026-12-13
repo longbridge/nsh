@@ -33,7 +33,8 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `line_break.rs` | Where soft-wrapped text may break, shared with `DiffView`'s soft wrap |
 | `fold.rs` | Where folds can start, by indentation |
 | `fold_set.rs` | Folds as sets of ranges: the app's `foldRanges` normalized and carried through edits, the folded set after an edit, levels, nesting, the outermost folds |
-| `search.rs` | Find and replace on the rope with `regex-cursor` (`regex`'s engine reading the rope's chunks): matches, found again after an edit only on its lines when no match can hold a line break; replacements with groups, the next and previous match |
+| `search.rs` | The editor's query and buffer result cache, incremental updates after edits, selection filtering, navigation and replacements with capture groups |
+| `../search.rs` | The private `Matcher` shared with [DiffView](diff.md#search). It compiles queries and scans bounded ranges of a rope with `regex-cursor`, including Unicode case folding and whole-word checks |
 | `diagnostics.rs` | `Mark<T>`: the app's ranges resolved to byte ranges once (line by line, an ASCII line's columns taken as bytes) and carried through edits (only the marks from the first change on, in order); the gutter's severities by binary search |
 | `highlight.rs` | `Highlighter`: the highlighting pipeline (tokens by line, jobs off the engine thread, guesses, edits), `Syntax` (what highlights a language), the built-in highlighter on syntect (feature `highlight`) |
 | `highlighter.rs` | `EditorHighlighter`, the trait of the app's highlighters, and what crosses it: `EditorText`, `EditorTextEdit`, `EditorTokens`; `EditorToken::from_scope` |
@@ -348,7 +349,8 @@ again for the echo of a controlled `value`. Building it is the one cost of an ed
 
 `search` is a prop: its matches (at most 10 000) are found again on every change of it and every edit, highlighted
 (`searchMatch`, `currentSearchMatch` for the one the primary selection is on), and reported with `onSearchChange`
-(`{ count, current, error }`). A plain query is escaped into a regular expression, so both kinds run on `regex`'s
+(`{ result }`, where `result` is an `EditorSearchResult` with `count` and optional `current` and `error`).
+The shared `Matcher` escapes a plain query into a regular expression, so both kinds run on `regex`'s
 engine, in `regex-cursor`'s port of it that reads the rope's chunks where they lie (no copy of the whole text, and a
 search stops at its 10 000th match): Unicode case folding, linear time whatever the query, `^` / `$` at every line's
 start and end, whole words by word boundaries. `findNext` / `findPrevious` (commands) select the next / previous
@@ -359,8 +361,9 @@ was), kept while it stays on and carried through edits as marks are (`State::set
 `findWithSelection` (`cmd+e`) reports the selected text (a caret: its word) with `onFindWithSelection` for it to take
 as its query.
 
-An edit finds again only on the lines it changed when no match of the search can hold a line break, which
-`search::holds_line_break` tells once per query from the regex's syntax tree (`regex-syntax`'s HIR: no literal or
+An edit searches only the changed lines when no match can contain a line break. Editor checks a literal
+query directly for `\n`. For regular expressions, `search::holds_line_break` checks the syntax tree
+once per query (`regex-syntax`'s HIR: no literal or
 class with `\n`, so not `\s`, `[^a]`, `\W` or `(?s:.)`). Each match then lies on one line and depends on that line
 alone: a look-around (`^`, `$`, `\b`, `\A`, `\z`) sees one char past either end, a line break or the text's edge,
 which an edit of other lines leaves as it was. The matches before the lines stay, those after them move by the edit's

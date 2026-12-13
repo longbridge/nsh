@@ -25,7 +25,10 @@
 // ruler's parts. With `ignoreWhitespace`, a line that changed only in
 // whitespace counts no change.
 import { Text, View, signal } from "nsh";
-import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
+import {
+  DiffView, type DiffHunkBounds, type DiffSearch, type DiffSearchResult,
+  type DiffViewClasses, type DiffViewRef, type DiffViewStyles,
+} from "nsh/base";
 
 const OLD = "a\nb\nc\nd\ne\nf\ng\nh\n";
 const NEW = "a\nB\nc\nd\ne\nf\nG\nh\n";
@@ -55,8 +58,27 @@ new file mode 100644
 --- /dev/null
 +++ b/b.ts
 @@ -0,0 +1 @@
-+gamma
++gamma beta_count betamax
 `;
+const MATCH_CLASSES: DiffViewClasses = { searchMatch: "text-[#008000]", currentSearchMatch: "text-[#0000ff]" };
+const MATCH_STYLES: DiffViewStyles = { searchMatch: { fontWeight: 600 }, currentSearchMatch: { fontWeight: 800 } };
+const REJECTED: Record<string, unknown> = {
+  "bad-search": "alpha",
+  "bad-query": { query: 42 },
+  "bad-flag": { query: "alpha", wholeWord: "yes" },
+  "unknown-field": { query: "alpha", regex: true },
+  "missing-query": { caseSensitive: true },
+};
+
+function searchSummary(result: DiffSearchResult) {
+  const { count, current, error } = result;
+  if (typeof count !== "number") return "invalid count";
+  const keys = Object.keys(result).sort().join(" ");
+  if (keys === "count") return `${count}`;
+  if (keys === "count current" && typeof current === "number") return `${current}/${count}`;
+  if (keys === "count error" && typeof error === "string" && error.trim()) return `error/${count}`;
+  return "invalid result";
+}
 
 const LINES = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
 const RULER_OLD = `${LINES.join("\n")}\n`;
@@ -77,7 +99,32 @@ export default function BaseDiff() {
   const toggled = signal("none");
   const lineInfos = signal("none");
   const wrapFiles = signal(false);
+  const search = signal<DiffSearch>({ query: "gamma" });
+  const events = signal<string[]>([]);
+  const record = (event: string) => events.set([...events(), event]);
+  const checkVoid = (value: void) => {
+    if (value !== undefined) record("non-void");
+  };
+  const find = (input: DiffSearch) => {
+    search.set(input);
+    checkVoid(files.findNext());
+  };
+  const flags = (options: Omit<DiffSearch, "query">) => {
+    const query: string = search().query;
+    search.set({ query, ...options });
+  };
+  const action = (id: string, run: () => void) => (
+    <View
+      testID={id}
+      style={{ height: 20 }}
+      onPress={() => {
+        events.set([]);
+        run();
+      }}
+    />
+  );
   let ruler!: DiffViewRef;
+  const folded = signal(false);
   const scrolled = signal("none");
   const marks = signal("none");
   const moved = signal("none");
@@ -173,20 +220,31 @@ export default function BaseDiff() {
       />
       <View style={{ width: 390, height: 160 }}>
         <DiffView
-          ref={r => (files = r)}
+          ref={ref => {
+            files = ref;
+            files.collapseFile("b.ts");
+            checkVoid(files.findNext());
+          }}
           patch={wrapFiles() ? FILES.replace("+BETA", `+${"x".repeat(120)}`) : FILES}
           softWrap={wrapFiles()}
           layout="unified"
+          search={wrapFiles() ? { query: "xxx" } : search()}
+          classes={MATCH_CLASSES}
+          styles={MATCH_STYLES}
+          onSearchChange={({ result }) => record(searchSummary(result))}
           renderFileHeader={file => (
             <View testID={`file-${file.index}`} onPress={() => files.toggleFile(file.path)}>
               <Text>{`File ${file.index} ${file.path} ${file.status} +${file.added} -${file.deleted}${file.collapsed ? " collapsed" : ""}`}</Text>
             </View>
           )}
-          onFileToggle={({ file }) => toggled.set(`${file.path} ${file.collapsed}`)}
+          onFileToggle={({ file }) => {
+            toggled.set(`${file.path} ${file.collapsed}`);
+            record(`${file.path}:${file.collapsed ? "closed" : "open"}`);
+          }}
           style={{ flex: 1 }}
         />
       </View>
-      <View testID="wrap-files" style={{ height: 20 }} onPress={() => wrapFiles.set(!wrapFiles())} />
+      {action("wrap-files", () => wrapFiles.set(!wrapFiles()))}
       <Text>{() => `Files: ${listed()}`}</Text>
       <Text>{() => `Toggled: ${toggled()}`}</Text>
       <Text>{() => `Line info: ${lineInfos()}`}</Text>
@@ -200,12 +258,33 @@ export default function BaseDiff() {
         }}
       />
       <View testID="files" style={{ height: 20 }} onPress={list} />
+      <Text>{() => `Search [${events().join(" ")}]`}</Text>
+      <Text>{() => {
+        const count = wrapFiles() ? "40" : "4";
+        const sequence = events().join(" ");
+        return `Patch search: ${[count, `0 ${count}`, `3 ${count}`].includes(sequence) ? count : "unexpected"}`;
+      }}</Text>
+      {action("find-beta", () => find({ query: "beta" }))}
+      {action("find-next", () => checkVoid(files.findNext()))}
+      {action("find-previous", () => checkVoid(files.findPrevious()))}
+      {action("defaults", () => find({ query: "beta", caseSensitive: false, wholeWord: false }))}
+      {action("case", () => flags({ caseSensitive: true }))}
+      {action("word", () => flags({ wholeWord: true }))}
+      {action("both", () => flags({ caseSensitive: true, wholeWord: true }))}
+      {action("multiline", () => find({ query: "a\nb" }))}
+      {action("miss", () => find({ query: "absent" }))}
+      {Object.entries(REJECTED).map(([id, input]) => action(id, () => find(input as DiffSearch)))}
+      {action("clear-search", () => find({ query: "" }))}
       <View style={{ width: 390, height: 100 }}>
         <DiffView
           ref={r => (ruler = r)}
           oldValue={RULER_OLD}
           newValue={RULER_NEW}
-          expandAll
+          layout="split"
+          expandAll={!folded()}
+          search={folded() ? { query: "line 15" } : undefined}
+          classes={MATCH_CLASSES}
+          onSearchChange={({ result }) => record(searchSummary(result))}
           onScroll={({ offset, contentSize, size }) =>
             scrolled.set(`${offset.x} ${offset.y} ${contentSize.width}x${contentSize.height} ${size.width}x${size.height}`)
           }
@@ -217,6 +296,8 @@ export default function BaseDiff() {
       <Text>{() => `Marks: ${marks()}`}</Text>
       <Text>{() => `Moved: ${moved()}`}</Text>
       <Text>{() => `Offset: ${offset()}`}</Text>
+      {action("fold-lines", () => folded.set(true))}
+      {action("find-shared", () => ruler.findNext())}
       <View testID="marks" style={{ height: 20 }} onPress={mark} />
       <View testID="scroll-to" style={{ height: 20 }} onPress={() => ruler.setScrollOffset({ x: 0, y: 470 })} />
       <View

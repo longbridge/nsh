@@ -1,6 +1,6 @@
 ---
 title: DiffView
-description: DiffView 组件：两段文本之间或一个补丁中的改动，并排或合并显示，高亮行内改动的单词，未改动的行折叠成可以展开的分隔行，带语法高亮、自动换行、针对每处改动的操作、可选择的代码、行选择和评审批注。
+description: DiffView 可以并排或合并显示两段文本或补丁中的改动，支持跨文件查找、语法高亮、行内改动高亮、折叠、自动换行、选择代码、按行选择、添加评审批注和逐处处理改动。
 group: base
 demo: el-diff-view
 ---
@@ -222,14 +222,108 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 
 这里旧文本就是文件现在的内容：保留一处改动就把它应用到文件（`onApply`），撤销它就把它从提议中去掉。显示 `patch` 的视图显示的是文件的片段，它的改动保持原样。
 
+<a id="finding-text"></a>
+
+## 查找文本
+
+用 `search` 可以在一个 `DiffView` 里查找所有文件的新旧两版文本。焦点位置不影响查找范围。输入时，视图会高亮匹配项，保留滚动位置和折叠状态。应用负责显示或隐藏查找栏、绑定快捷键、管理焦点和安排读屏播报。
+
+```tsx
+import { signal, Text, View } from "nsh"
+import { Button, DiffView, type DiffViewRef, Input } from "nsh/base"
+
+function FindInDiff() {
+  let diff!: DiffViewRef
+  const query = signal("cache")
+  const status = signal("")
+  return (
+    <View class="flex-1">
+      <View class="flex-row items-center gap-2">
+        <Input class="flex-1" accessibilityLabel="查找" value={query()} onChange={({ value }) => query.set(value)} />
+        <Text accessibilityLiveRegion="polite">{status()}</Text>
+        <Button onPress={() => diff.findPrevious()}><Text>上一个</Text></Button>
+        <Button onPress={() => diff.findNext()}><Text>下一个</Text></Button>
+      </View>
+      <DiffView
+        ref={diff}
+        oldValue={"cache.open()\ncache.get(key)"}
+        newValue={"cache.open()\ncache.read(key)"}
+        search={{ query: query() }}
+        onSearchChange={({ result }) => {
+          const { count, current, error } = result
+          status.set(error ?? (current == null ? `${count}` : `${current + 1} / ${count}`))
+        }}
+        class="flex-1"
+      />
+    </View>
+  )
+}
+```
+
+示例中查找 `cache` 会找到 3 处。`cache.open()` 这一行没有改动，属于两侧共用的上下文，只算 1 处。删除的 `cache.get(key)` 和新增的 `cache.read(key)` 各算 1 处。
+
+<a id="what-matches"></a>
+
+### 匹配规则
+
+`search` 接受一个 `DiffSearch` 对象，必填的 `query` 是要查找的字符串。`DiffView` 在每行源码中按字面查找，匹配项互不重叠。自动换行不影响匹配。空格、制表符和标点都按原样匹配。
+
+`caseSensitive` 和 `wholeWord` 都是可选的布尔值，默认为 `false`。默认按 Unicode 规则忽略大小写。开启 `caseSensitive` 可区分大小写，开启 `wholeWord` 可匹配整个单词。字母、数字和 `_` 都算作单词的一部分。
+
+- 查找范围包括视野外的行、折叠的上下文和已折叠的文件。对于补丁，`DiffView` 逐段查找补丁中提供的源码，跳过路径、标题、补丁行前缀、行号、批注、占位单元格和二进制数据。
+- 并排和合并显示时都按合并视图的顺序查找。文件按补丁中的顺序排列。每处改动先查找所有删除行，再查找所有新增行。同一行中的匹配项按出现顺序排列。
+- 共用的上下文只查找新文本。并排显示时，如果两侧整行相同，就在两侧高亮同一个匹配项。开启 `ignoreWhitespace` 后，从 `a b` 改成 `ab` 的行也算作上下文。查找 `ab` 只在新文本中高亮，查找 `a b` 则找不到匹配项。
+- 计数、高亮和跳转都只涵盖整个视图中的前 10,000 处。计数达到 10,000 表示至少有这么多处。
+
+<a id="search-results"></a>
+
+### 查找结果
+
+每次更新查找结果时，`DiffView` 都会触发一次 `onSearchChange({ result })`，即使数量相同也一样。分次更改属性可能触发多次事件。
+
+`result` 的类型是 `DiffSearchResult`。`count` 是可以跳转到的匹配项总数。跳转后才有 `current`，表示当前匹配项的序号，从 0 开始。只有查询无效时才有 `error`，用字符串说明原因。
+
+| 操作 | 结果 |
+|---|---|
+| 设置新的非空查询，或在查找时更改任一选项 | 清除 `current`。紧接着调用 `findNext()` 时，先报告查询结果，再报告跳转结果。 |
+| 更改文本、补丁、文件顺序或 `ignoreWhitespace`，或在两段文本和补丁之间切换 | 正在查找时，视图按原条件重新查找，清除 `current` 并报告结果，不自动跳转。保留或撤销一处改动后，查找结果立即更新。 |
+| 传入等效的值 | 保留当前匹配项和等待中的跳转，不重新查找，也不触发查找事件。例如，原样传回 `onChange` 给出的文本，或把省略的选项显式设为 `false`。 |
+| 移除 `search` 或把 `query` 设为 `""` | 结束查找时清除高亮、当前匹配项和错误，保留滚动位置，只报告一次 `{ count: 0 }`。初始未启用查找时不触发查找事件。 |
+| 查询中含有 `\r` 或 `\n`，或匹配器无法编译查询 | 清除高亮，报告 `{ count: 0, error }`。下次有效查询会清除错误。有效查询找不到匹配项时只报告 `{ count: 0 }`。 |
+| 缺少 `query`、值的类型有误或传入 `regex` 等未知字段 | 运行时发出警告，沿用上次接受的 `search` 值。这次传值不触发查找事件。 |
+
+<a id="moving-between-matches"></a>
+
+### 在匹配项之间跳转
+
+还没有当前匹配项时，`findNext()` 跳到第一处，`findPrevious()` 跳到最后一处。两个方向都可以循环跳转。每次跳转成功都会触发 `onSearchChange`，即使只有一处匹配也一样。滚动动画结束前就能收到事件。没有匹配项时，调用这两个方法既不滚动，也不触发事件。
+
+如果目标文件已折叠，`DiffView` 会展开文件，先触发一次 `onFileToggle({ file })`，再触发这次跳转的 `onSearchChange`。遇到折叠的上下文，视图从能展开的较近一端展开到匹配行。如果只剩一行折叠，这一行也会展开。其他折叠区域保持原样。继续跳转或结束查找后，已展开的文件和行保持展开。
+
+视图只在需要时滚动。开启 `softWrap` 后，视图会显示匹配项开头所在的那一段。关闭自动换行时，视图按需横向滚动。匹配项太宽，无法完整显示时，视图会对齐它的开头。并排显示时两侧同步滚动，`scrollOffset()` 返回的 `x` 始终为 0。
+
+在终端里，查找范围也包括整行。关闭自动换行时，跳转会显示匹配行，省略号后的文字仍然隐藏。终端支持的颜色较少时，当前匹配项和其他匹配项可能显示为同一种颜色。选中高亮文字后，外观也可能没有变化。按 Ctrl+Shift+C 仍可复制所选文字。
+
+切换布局、调整自动换行、滚动、折叠、更新语法高亮或批注、改变选区，都会保留当前匹配项，不触发查找事件。即使当前匹配项已隐藏，下次跳转仍从它继续。改动之间的跳转仍沿用原来的滚动定位规则。
+
+查找会保留焦点和选中的行。查找时仍可选择和复制代码，更新高亮会保留文本选区。滚动到选区端点所在的行被卸载时，文本选区会清除。
+
+默认高亮保留语法颜色、行底色和行内改动的底色。在 macOS 和 iOS 上，行尾空格和纯空白行中的匹配项仍计入总数，但不显示高亮底色。你可以用 `classes` 或 `styles` 调整[两个查找部件](#styling-the-parts)在不同主题下的对比度。
+
 <a id="methods"></a>
 
 ## 方法
 
-`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk` 和 `scrollToFile`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
+`ref={diff}` 提供视图的方法（`DiffViewRef`）。`hunks()` 和 `stats()` 等有返回值的方法在 JS 中返回 `Promise`，可以用 `const changes = await diff.hunks()` 取得结果。`onStatsChange` 在统计数字变化时通知应用。指定的改动、分隔行或文件不存在时，视图保持原样，日志会记录一条警告，说明方法名和传入的值。
+
+首次布局前，跳转到匹配项时，视图会立即按需展开内容并报告结果。只有滚动要等到布局完成。`goToHunk`、`scrollToFile`、`findNext` 和 `findPrevious` 中最后一次有效调用决定滚动目标。布局完成后，视图直接滚到目标位置，不再触发查找事件。
+
+`setScrollOffset` 会取消等待中的跳转。重置查找结果只会取消等待中的查找跳转。手动重新折叠的内容会保持折叠。
 
 | 方法 | 说明 |
 |---|---|
+| `findNext()` | 显示下一个[匹配项](#finding-text)，通过 `onSearchChange` 报告结果。返回 `void`。 |
+| `findPrevious()` | 显示上一个匹配项，通过 `onSearchChange` 报告结果。返回 `void`。 |
 | `hunks()` | `Promise<DiffHunk[]>`：所有改动，按顺序。 |
 | `stats()` | `Promise<DiffStats>`：`{ added, deleted, hunks }`，新增和删除的行数，以及改动的数量。 |
 | `goToHunk(index)` | 把第 `index` 处改动滚动到视野中，它的第一行在顶部。 |
@@ -490,6 +584,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `filler` | 并排行中另一侧没有对应行时空着的一半 | 淡淡的 `muted` 填充 |
 | `wordAdded` | 新增行内改动的单词 | 更深的绿色 |
 | `wordDeleted` | 删除行内改动的单词 | 更深的红色 |
+| `searchMatch` | 所有匹配项，与行内改动重叠时在 `wordAdded` 或 `wordDeleted` 之后应用 | 半透明的琥珀色 |
+| `currentSearchMatch` | 当前匹配项，在 `searchMatch` 之后应用 | 更深的琥珀色 |
 | `indicatorAdded` | 新增行的竖条（`"bars"`）或 `+`（`"classic"`） | 绿色，3pt 宽 |
 | `indicatorDeleted` | 删除行的竖条或 `−` | 红色，3pt 宽 |
 | `separator` | 折叠行的分隔行，或补丁的 hunk 标题 | `muted` 底色上的 `⋯` 和行数 |
@@ -510,6 +606,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `patch` | `.patch(..)` | `string` | | 一个或多个文件的统一 diff，在未设置 `oldValue` 和 `newValue` 时显示。 |
 | `language` | `.language(..)` | `string` | 纯文本（补丁：每个文件的语言） | 语言的名称、别名、扩展名或文件名。 |
 | `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | 只有空白不同的行不算改动。 |
+| `search` | `.search(DiffSearch::new("cache"))` | `DiffSearch` | 关闭 | 在整个视图中[查找文本](#finding-text)。 |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | 并排或一列。 |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | 改动行内高亮的内容。 |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | 在行号旁如何标记改动的行。 |
@@ -543,7 +640,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number, file }`。 |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | 选中的行变了：`{ range }`，一个 `{ side, start, end }` 或 `null`。 |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | 统计数字变了：`{ stats }`，一个 `{ added, deleted, hunks }`。视图创建时触发一次，之后每次比较文本得到不同的数字时再触发，用于显示“+8 −8 · 5 处改动”这样的一行。 |
-| `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |
+| `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 文件折叠或展开时，通过 `{ file }` 报告更新后的 `DiffFile`，包括跳转时自动展开的文件。 |
+| `onSearchChange` | `.on_search_change(\|result: &DiffSearchResult\| ..)` | 每次[查找结果](#search-results)更新或成功跳转到匹配项时，报告 `{ result }`。 |
 | `onScroll` | `.on_scroll(\|e: &DiffViewEvent\| ..)` | 行滚动了，或者行或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `DiffViewEvent::Scroll(offset, content_size, size)`）。视图完成布局时触发一次，之后其中任何一项变化时再触发。 |
 | `onHunkBoundsChange` | `.on_hunk_bounds_change(\|bounds: &Vec<DiffHunkBounds>\| ..)` | 改动在行中的位置变了：`{ hunkBounds }`，即 `hunkBounds()` 给出的列表。视图完成布局时触发一次，之后每当某处改动移动或改变大小时再触发，无论行的总高度是否变化，用于概览标尺的标记。 |
 
