@@ -23,6 +23,75 @@ use crate::{
     coverage,
 };
 
+/// Cached result of `compile_native` for one module in hot builds, keyed by
+/// module id so unchanged files skip OXC parsing, JSX compilation, Tailwind
+/// class checking, and source map generation on rebuilds.
+#[derive(Debug, Default)]
+pub(crate) struct TransformCache {
+    entries: std::collections::HashMap<String, CachedTransform>,
+}
+
+#[derive(Debug)]
+struct CachedTransform {
+    module_type: ModuleType,
+    theme_gen: u64,
+    prologue: Option<String>,
+    source: String,
+    code: String,
+    map: rolldown_sourcemap::SourceMap,
+}
+
+/// Per-module native imports and shipped assets tracked across incremental
+/// Rolldown builds (`ScanMode::Partial`), so unchanged modules retain their
+/// imports/assets while modified or removed modules stay exact.
+#[derive(Debug, Default)]
+pub(crate) struct IncrementalDeps {
+    pub(crate) natives_by_importer:
+        std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) preloads_by_importer:
+        std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) assets_by_module: std::collections::HashMap<String, Vec<PathBuf>>,
+}
+
+impl IncrementalDeps {
+    pub(crate) fn invalidate_modules<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        for id in ids {
+            self.natives_by_importer.remove(id);
+            self.preloads_by_importer.remove(id);
+            self.assets_by_module.remove(id);
+        }
+    }
+
+    pub(crate) fn prune_and_collect(
+        &mut self,
+        live_modules: &std::collections::HashSet<&str>,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        Vec<PathBuf>,
+    ) {
+        self.natives_by_importer
+            .retain(|k, _| k.is_empty() || live_modules.contains(k.as_str()));
+        self.preloads_by_importer
+            .retain(|k, _| k.is_empty() || live_modules.contains(k.as_str()));
+        self.assets_by_module
+            .retain(|k, _| live_modules.contains(k.as_str()));
+        let mut natives = std::collections::BTreeSet::new();
+        for set in self.natives_by_importer.values() {
+            natives.extend(set.iter().cloned());
+        }
+        let mut preloads = std::collections::BTreeSet::new();
+        for set in self.preloads_by_importer.values() {
+            preloads.extend(set.iter().cloned());
+        }
+        let mut assets = Vec::new();
+        for list in self.assets_by_module.values() {
+            assets.extend(list.iter().cloned());
+        }
+        (natives, preloads, assets)
+    }
+}
+
 /// Compiles the app's modules with nsh's JSX compiler against the native
 /// modules (kept as imports) and loads its assets.
 #[derive(Debug)]
@@ -70,6 +139,12 @@ pub(crate) struct NshPlugin {
     /// scheme: empty for an app, `ext/<id>/` for an extension, whose files
     /// the runtime serves under its own directory.
     pub(crate) asset_prefix: String,
+    /// Optional per-module transform cache shared across hot rebuilds.
+    pub(crate) transform_cache: Option<Arc<Mutex<TransformCache>>>,
+    /// Theme generation matching `transform_cache` entries.
+    pub(crate) theme_gen: u64,
+    /// Optional per-module dependency tracker for incremental Rolldown builds.
+    pub(crate) incremental_deps: Option<Arc<Mutex<IncrementalDeps>>>,
 }
 
 /// The `"tailwind"`, `"theme"`, `"appearance"` and `"statusBar"` of the
@@ -465,7 +540,7 @@ impl NshPlugin {
     /// without the scheme): its path in the app's directory, `/`-separated
     /// on every system. A file outside it fails the build: the files an app
     /// imports ship with it, and a package holds only its directory.
-    fn ship(&self, path: &Path) -> anyhow::Result<String> {
+    fn ship(&self, path: &Path, module_id: &str) -> anyhow::Result<String> {
         // Inside once real, always: a link in the app to a file outside it
         // (a pixel-density variant found beside an image, which the
         // resolver never saw) ships nothing a package could hold, and the
@@ -511,6 +586,14 @@ impl NshPlugin {
             .join("/");
         // As named: the bundle lists it relative to the root.
         let file = self.asset_root.join(rel);
+        if let Some(deps) = &self.incremental_deps {
+            deps.lock()
+                .expect("deps lock")
+                .assets_by_module
+                .entry(module_id.to_owned())
+                .or_default()
+                .push(file.clone());
+        }
         self.assets.lock().expect("assets lock").push(file);
         Ok(name)
     }
@@ -522,8 +605,8 @@ impl NshPlugin {
 
     /// A module whose default export is the `asset:/` URL of `path`, which
     /// ships with the app.
-    fn url_module(&self, path: &Path) -> anyhow::Result<HookLoadOutput> {
-        let name = self.ship(path)?;
+    fn url_module(&self, path: &Path, module_id: &str) -> anyhow::Result<HookLoadOutput> {
+        let name = self.ship(path, module_id)?;
         let code = format!("export default {:?};", self.asset_url(&name));
         Ok(HookLoadOutput {
             code: code.into(),
@@ -609,6 +692,20 @@ impl Plugin for NshPlugin {
                 .lock()
                 .expect("natives lock")
                 .insert(spec.to_owned());
+            if let Some(deps) = &self.incremental_deps {
+                let mut deps = deps.lock().expect("deps lock");
+                let importer = args.importer.unwrap_or("").to_owned();
+                deps.natives_by_importer
+                    .entry(importer.clone())
+                    .or_default()
+                    .insert(spec.to_owned());
+                if !args.kind.is_dynamic() {
+                    deps.preloads_by_importer
+                        .entry(importer)
+                        .or_default()
+                        .insert(spec.to_owned());
+                }
+            }
             if !args.kind.is_dynamic()
                 && let Some(preloads) = &self.preloads
             {
@@ -741,7 +838,7 @@ impl Plugin for NshPlugin {
             }));
         }
         if let Some(file) = args.id.strip_suffix(URL_SUFFIX) {
-            return Ok(Some(self.url_module(Path::new(file))?));
+            return Ok(Some(self.url_module(Path::new(file), args.id)?));
         }
         let path = Path::new(args.id);
         let rel = self.rel(path);
@@ -751,7 +848,7 @@ impl Plugin for NshPlugin {
             let data = std::fs::read(path).map_err(|e| self.fail(path, &e.to_string()))?;
             let family = font_family(&data)
                 .map_err(|e| self.fail(path, &format!("cannot read font: {e}")))?;
-            let name = self.ship(path)?;
+            let name = self.ship(path, args.id)?;
             let code = format!(
                 "import {{ font }} from \"nsh:rt\";\nexport default font({uri:?}, {family:?});",
                 uri = self.asset_url(&name),
@@ -765,7 +862,7 @@ impl Plugin for NshPlugin {
         if has_extension(path, AUDIO_EXTENSIONS) || has_extension(path, VIDEO_EXTENSIONS) {
             // An audio or video import is its URL, for `Sound.load`,
             // `AudioPlayer` and `Video`'s `src`; the file ships with the app.
-            return Ok(Some(self.url_module(path)?));
+            return Ok(Some(self.url_module(path, args.id)?));
         }
         if !has_extension(path, IMAGE_EXTENSIONS) {
             return Ok(None);
@@ -803,9 +900,9 @@ impl Plugin for NshPlugin {
             }
             ((w.to_string(), h.to_string()), variants)
         };
-        let name = self.ship(path)?;
+        let name = self.ship(path, args.id)?;
         for (_, variant) in &variants {
-            self.ship(variant)?;
+            self.ship(variant, args.id)?;
         }
         let scales: Vec<f32> = variants.iter().map(|(s, _)| *s).collect();
         let code = image_module(&self.asset_url(&name), (w, h), &scales);
@@ -860,6 +957,28 @@ impl Plugin for NshPlugin {
             _ => SourceType::mjs(),
         };
         let prologue = if entry { self.prologue() } else { None };
+        if covered.is_none()
+            && let Some(cache) = &self.transform_cache
+        {
+            let hit = {
+                let cache = cache.lock().expect("transform cache lock");
+                cache.entries.get(args.id).and_then(|c| {
+                    (c.module_type == *args.module_type
+                        && c.theme_gen == self.theme_gen
+                        && c.prologue == prologue
+                        && c.source.as_str() == args.code.as_str())
+                    .then(|| (c.code.clone(), c.map.clone()))
+                })
+            };
+            if let Some((code, map)) = hit {
+                return Ok(Some(HookTransformOutput {
+                    code: Some(code),
+                    map: map.into(),
+                    module_type: Some(ModuleType::Js),
+                    ..Default::default()
+                }));
+            }
+        }
         let mut points = Vec::new();
         let specifier = covered
             .as_ref()
@@ -887,6 +1006,7 @@ impl Plugin for NshPlugin {
             jsx_module.then_some(&self.tailwind.theme),
         )
         .map_err(|detail| self.fail(path, &detail))?;
+        let is_covered = covered.is_some();
         if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
             coverage.add(specifier, &path, &points);
         }
@@ -901,6 +1021,19 @@ impl Plugin for NshPlugin {
             for d in &compiled.destructured {
                 log::warn!(target: "nsh::build", "{rel}:{}:{}: {}", d.line, d.column, d.message());
             }
+        }
+        if !is_covered && let Some(cache) = &self.transform_cache {
+            cache.lock().expect("transform cache lock").entries.insert(
+                args.id.to_owned(),
+                CachedTransform {
+                    module_type: args.module_type.clone(),
+                    theme_gen: self.theme_gen,
+                    prologue,
+                    source: args.code.as_str().to_owned(),
+                    code: compiled.code.clone(),
+                    map: compiled.map.clone(),
+                },
+            );
         }
         Ok(Some(HookTransformOutput {
             code: Some(compiled.code),

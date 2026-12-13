@@ -723,6 +723,37 @@ impl FrameTarget {
             surfaces.signal(value);
         }
     }
+
+    /// Remaps the first read-back buffer without polling, so tests can
+    /// verify clearing retires an in-flight read-back before it collects.
+    #[cfg(test)]
+    pub(crate) fn remap_readback_for_test(&mut self) -> Arc<AtomicU8> {
+        self.serial += 1;
+        let readback = &mut self.target.as_mut().expect("target").readbacks[0];
+        readback.serial = self.serial;
+        readback.state.store(state::MAPPING, Ordering::Release);
+        let completion = readback.state.clone();
+        let flag = completion.clone();
+        readback
+            .buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                flag.store(
+                    if result.is_ok() {
+                        state::MAPPED
+                    } else {
+                        state::FAILED
+                    },
+                    Ordering::Release,
+                );
+            });
+        completion
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_readback_mapping(flag: &AtomicU8) -> bool {
+        flag.load(Ordering::Acquire) == state::MAPPING
+    }
 }
 
 fn target(device: &wgpu::Device, format: PixelFormat, width: u32, height: u32) -> Target {
