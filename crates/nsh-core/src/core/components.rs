@@ -524,6 +524,8 @@ pub(super) struct Instance {
     pub(super) above: Option<NodeId>,
     /// What the view this one is in fills its slots with ([`Fill`]).
     pub(super) fills: Vec<Fill>,
+    /// Version of the latest slot-fill placement in this view.
+    fill_placements: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
     /// after the root's own, as the styles do.
@@ -692,6 +694,9 @@ pub(super) struct Fill {
     from: NodeId,
     /// Where the nested view places them.
     pub(super) at: Placement,
+    /// Increased for each placeholder application; the placeholder keeps
+    /// the version it established.
+    placement_version: u32,
     /// The slot of a component in the nested view whose fill places this
     /// one (`.fill(name, props.slot.place(|s| s))`): its nodes go there.
     forwarded: Option<(NodeId, &'static str)>,
@@ -746,6 +751,7 @@ impl Instance {
             rooted: None,
             above: None,
             fills: Vec::new(),
+            fill_placements: 0,
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
@@ -835,6 +841,10 @@ pub(super) struct Expanded {
     /// A list's layout, when this element is a `List`.
     list: Option<Box<ListConfig>>,
     pub(super) part: Part,
+    /// The placement version a `Filled` part established when this element
+    /// was applied. `fill.at` is the current placement: an older part
+    /// leaving after a newer one moved the fill must not take it away again.
+    filled_placement: u32,
     pub(super) children: Vec<Expanded>,
 }
 
@@ -852,6 +862,7 @@ impl Expanded {
             events: EventMask::default(),
             list: None,
             part,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -1381,6 +1392,11 @@ pub(super) struct Components {
     /// Slot nodes whose element gives them more than styles -> where that
     /// goes ([`super::slots`]).
     pub(super) slot_targets: FxHashMap<NodeId, super::slots::SlotTarget>,
+    /// Version of the latest placement of each slot node, and its source:
+    /// a `Part::Slot` leaving after a newer one placed the node elsewhere
+    /// must not take it away (as `Fill::placement_version` for fills).
+    pub(super) slot_placements: FxHashMap<NodeId, u32>,
+    pub(super) slot_placement_generation: u32,
     /// The app's elements a slot's props go to -> their slot node.
     pub(super) adopted: FxHashMap<NodeId, NodeId>,
     /// The nodes views wrap a slot's fill in (the place gives it more than
@@ -1641,6 +1657,8 @@ impl Default for Components {
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
+            slot_placements: FxHashMap::default(),
+            slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
             styles: FxHashMap::default(),
@@ -3216,6 +3234,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Slot node `id` leaves its host.
     fn unslot(&mut self, id: NodeId) {
+        self.components.slot_placements.remove(&id);
         self.drop_slot_target(id);
         if let Some(host) = self.components.slot_hosts.remove(&id) {
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -4240,6 +4259,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         });
         self.children_placed(host, inst, old_place);
@@ -4766,7 +4786,7 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
-        let (out, placeholder) = self.match_children(parent, old, new, host, inst);
+        let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
         self.set_region_anchors(&out, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
@@ -4775,7 +4795,7 @@ impl<M: TextEngine> Core<M> {
                 let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
                 inst.children_at = Placement::Nested(parent, anchor);
             }
-            self.place_filled(&out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -4786,7 +4806,7 @@ impl<M: TextEngine> Core<M> {
             let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
             inst.children_at = Placement::At(parent, anchor);
         }
-        self.place_filled(&out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -5362,7 +5382,9 @@ impl<M: TextEngine> Core<M> {
                         .is_some_and(|o| o.part == Part::Slot && o.id == node)
                 });
                 let prev = at.and_then(|j| old[j].take());
-                out.push(self.reconcile_slot(prev, node, el, host, inst));
+                let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
+                out.push(e);
             }
             ElKind::Children => {
                 if placeholder.is_some() || inst.children_at != Placement::None {
@@ -5434,6 +5456,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.components.props = props;
                 let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
                 e.list = Some(Box::new(config));
                 let rows = self.rows_of_list(node);
                 self.components.lists.insert(node, (list.row.clone(), rows));
@@ -5860,7 +5883,7 @@ impl<M: TextEngine> Core<M> {
     /// places what fills its slots: `place` of what follows each.
     pub(super) fn place_filled(
         &self,
-        out: &[Expanded],
+        out: &mut [Expanded],
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -5868,12 +5891,19 @@ impl<M: TextEngine> Core<M> {
         if inst.fills.is_empty() {
             return;
         }
-        for (i, e) in out.iter().enumerate() {
+        for i in 0..out.len() {
+            let at = match out[i].part {
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                _ => Placement::None,
+            };
+            let e = &mut out[i];
             let Part::Filled(name) = e.part else {
                 continue;
             };
-            let at = place(self.anchor_after(&out[i + 1..], inst, end));
             if let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) {
+                inst.fill_placements = inst.fill_placements.wrapping_add(1).max(1);
+                fill.placement_version = inst.fill_placements;
+                e.filled_placement = inst.fill_placements;
                 fill.at = at;
             }
         }
@@ -5887,9 +5917,19 @@ impl<M: TextEngine> Core<M> {
         }
         match e.part {
             Part::Filled(name) => {
+                if e.filled_placement == 0 {
+                    return;
+                }
                 let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) else {
                     return;
                 };
+                // Another part already placed this fill again. Its nodes
+                // are there, not here: taking them away now would undo the
+                // move (the order two sibling regions of one commit run in
+                // is not the order of the rows they render).
+                if fill.placement_version != e.filled_placement {
+                    return;
+                }
                 let at = std::mem::replace(&mut fill.at, Placement::None);
                 if at == Placement::None {
                     return;
@@ -5968,9 +6008,10 @@ impl<M: TextEngine> Core<M> {
         let old = std::mem::take(&mut target.fills);
         let mut joining = Vec::new();
         for (name, parts) in fills {
-            let (at, forwarded, same) = match old.iter().find(|f| f.name == name) {
-                Some(f) => (f.at, f.forwarded, f.parts == parts),
-                None => (Placement::None, None, false),
+            let (at, placement_version, forwarded, same) = match old.iter().find(|f| f.name == name)
+            {
+                Some(f) => (f.at, f.placement_version, f.forwarded, f.parts == parts),
+                None => (Placement::None, 0, None, false),
             };
             changed |= !same;
             if !same {
@@ -5981,6 +6022,7 @@ impl<M: TextEngine> Core<M> {
                 parts,
                 from: host,
                 at,
+                placement_version,
                 forwarded,
             });
         }
@@ -6273,8 +6315,23 @@ impl<M: TextEngine> Core<M> {
             events,
             list: None,
             part: Part::Slot,
+            filled_placement: 0,
             children: Vec::new(),
         }
+    }
+
+    /// Stamps the placement version of a `Part::Slot` node: a placeholder
+    /// leaving after a newer one placed the node must not take it away.
+    /// Wrappers `reconcile_wrapper` makes are not slots and stay out.
+    fn stamp_slot_placement(&mut self, node: NodeId, e: &mut Expanded) {
+        self.components.slot_placement_generation = self
+            .components
+            .slot_placement_generation
+            .wrapping_add(1)
+            .max(1);
+        let generation = self.components.slot_placement_generation;
+        self.components.slot_placements.insert(node, generation);
+        e.filled_placement = generation;
     }
 
     /// The node of `host`'s view element `el` wraps a slot's fill in (its
@@ -6525,6 +6582,7 @@ impl<M: TextEngine> Core<M> {
                 events: EventMask::default(),
                 list: None,
                 part,
+                filled_placement: 0,
                 children,
             };
         }
@@ -6577,6 +6635,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         }
     }
@@ -6655,6 +6714,7 @@ impl<M: TextEngine> Core<M> {
             events: EventMask::default(),
             list: None,
             part: Part::Raw,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -7189,8 +7249,18 @@ impl<M: TextEngine> Core<M> {
         self.components.release_generation = self.components.release_generation.wrapping_add(1);
         match e.part {
             Part::Slot => {
-                self.drop_slot_target(e.id);
-                self.detach_id(e.id);
+                // A newer placeholder placed this node since this one did:
+                // it is where that put it, not this one's to take away
+                // (the order two sibling regions of one commit run in is
+                // not the order of the rows they render).
+                let stale = e.filled_placement != 0
+                    && self.components.slot_placements.get(&e.id).copied()
+                        != Some(e.filled_placement);
+                if !stale {
+                    self.components.slot_placements.remove(&e.id);
+                    self.drop_slot_target(e.id);
+                    self.detach_id(e.id);
+                }
                 return;
             }
             // The JS children are placed (or detached) by the view, and
@@ -7311,6 +7381,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for (_, node) in inst.slots {
+            self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
