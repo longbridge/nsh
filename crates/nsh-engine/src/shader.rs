@@ -1943,6 +1943,44 @@ mod tests {
     }
 
     #[test]
+    fn clearing_retires_pending_readback_before_rebinding() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        let source = "struct Uniforms { color: vec4f }\nfn shade(uv: vec2f) -> vec4f { return uniforms.color; }";
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0xff0000ff)))],
+        )));
+        let first = frame(&mut view, &renderer);
+        assert_eq!(pixel(&first, 0, 0), [255, 0, 0, 255]);
+
+        // Remap the real rendered pixels without polling, so clearing always
+        // precedes collection regardless of how quickly the GPU renders.
+        let completion = view.frames.remap_readback_for_test();
+        assert!(view.pending());
+        view.set_layer(None);
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(!FrameTarget::is_readback_mapping(&completion));
+        assert!(!view.render(&renderer, Instant::now()));
+        assert!(view.frame().pixels.is_empty());
+        assert_eq!((view.frame().width, view.frame().height), (0, 0));
+        assert!(!view.wants_frame());
+
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0x00ff00ff)))],
+        )));
+        let rebound = frame(&mut view, &renderer);
+        assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);
+        assert!(rebound.serial > first.serial);
+        assert!(!view.wants_frame());
+    }
+
+    #[test]
     fn time_runs_and_pauses() {
         let Some(renderer) = Renderer::new(PixelFormat::Bgra) else {
             eprintln!("no GPU: skipped");
