@@ -552,6 +552,12 @@ prop id:home title Header items
 tap id:case-base-nav-stack-change
 # onChange: not for the first routes, then once per change with the routes after it.
 expect Changes: 0 none
+tap text:Pop
+expect Changes: 0 none
+tap text:Root
+expect Changes: 0 none
+tap text:Remove missing
+expect Changes: 0 none
 tap text:Push
 expect Changes: 1 home>p1
 tap text:Push
