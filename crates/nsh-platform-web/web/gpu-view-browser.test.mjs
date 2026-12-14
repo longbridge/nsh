@@ -102,7 +102,7 @@ async function withPage(url, fn) {
 const near = (pixel, rgb) => rgb.every((c, i) => Math.abs(pixel[i] - c) <= 8);
 
 test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounded box, again when a prop changes',
-  { skip: !chromium || !site || 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
+  { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
     const server = await serve(site);
     try {
       await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs }) => {

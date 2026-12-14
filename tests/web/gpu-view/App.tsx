@@ -1,6 +1,8 @@
 // The web check of GPU views (`crates/nsh-platform-web/web/gpu-view-browser.test.mjs`): a GPU view whose renderer
 // clears its box to `color`, in a rounded box; a press on it switches the color; its `drawn` events show below it.
 import { gpuView, mount, signal, Text, View } from "nsh";
+// Registers `fixture.fill` (`native/src/lib.rs`).
+import "fixture/native";
 
 const Fill = gpuView<{ color: string }, { drawn: { color: string } }>("fixture.fill", {
   props: ["color"],
