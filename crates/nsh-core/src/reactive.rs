@@ -493,7 +493,10 @@ impl<H: Host> Graph<H> {
         if !is_node(owner) {
             return owner;
         }
-        let o = &self.nodes[owner as usize];
+        // `compact` pops trailing free slots, so a freed owner may be gone.
+        let Some(o) = self.nodes.get(owner as usize) else {
+            return NONE;
+        };
         if o.kind == Kind::Free || o.generation != n.owner_generation {
             NONE
         } else {

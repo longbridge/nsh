@@ -3203,23 +3203,94 @@ mod tests {
         }
     }
 
+    /// The starter schema with Tiptap's `mention` (drawn as `@label`).
+    fn mention_schema() -> crate::rich_editor::model::Schema {
+        use crate::rich_editor::{extensions::suggestion::mention_node, model::Schema};
+        let mut spec = starter::schema_spec();
+        spec.nodes.push(mention_node("mention", "@"));
+        Schema::new(spec).unwrap()
+    }
+
+    /// The whole document read at once, what [`DocText`]'s cache keeps up
+    /// with.
+    fn whole_reading(doc: &Node) -> String {
+        doc_reading(doc, 0, doc.content().size()).0
+    }
+
     #[test]
     fn the_documents_text_is_made_again_from_the_changed_blocks() {
         use crate::rich_editor::tables::test_util::{doc, p};
         let mut cache = DocText::default();
         let blocks: Vec<Node> = (0..50).map(|i| p(&format!("block {i} "))).collect();
         let first = doc(blocks.clone());
-        // Its top-level blocks on lines of their own.
-        let lines = |d: &Node| d.text_between(0, d.content().size(), Some("\n"), None);
-        assert_eq!(&*cache.of(&first), lines(&first));
+        let lines: Vec<String> = (0..50).map(|i| format!("block {i} ")).collect();
+        assert_eq!(&*cache.of(&first), lines.join("\n"));
         let mut edited = blocks.clone();
         edited[10] = p("typed");
         edited.splice(20..22, [p("one"), p("two"), p("three")]);
         edited.remove(0);
         edited.push(p("last"));
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
-            assert_eq!(&*cache.of(&d), lines(&d));
+            assert_eq!(&*cache.of(&d), whole_reading(&d));
         }
+    }
+
+    #[test]
+    fn a_screen_reader_reads_a_mention_as_drawn_and_each_textblock_on_its_line() {
+        let schema = mention_schema();
+        let rule = json!({"type": "horizontalRule"});
+        let para =
+            |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let item = |text: &str| json!({"type": "listItem", "content": [para(text)]});
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                rule,
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                    {"type": "text", "text": " see"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "this"},
+                ]},
+                {"type": "paragraph"},
+                {"type": "bulletList", "content": [item("one"), item("two")]},
+                rule,
+                para("end"),
+            ]}))
+            .unwrap();
+        // The mention as its `@label`; a line each for the textblocks,
+        // the empty one too, the list's included; the rules have no text
+        // and take no line, as `text_between` gives them none.
+        let text = "hi @Alice see\nthis\n\none\ntwo\nend";
+        assert_eq!(whole_reading(&d), text);
+        assert_eq!(&*DocText::default().of(&d), text);
+    }
+
+    #[test]
+    fn a_kept_block_takes_a_break_only_after_a_block_that_takes_a_line() {
+        use crate::rich_editor::{
+            model::Fragment,
+            tables::test_util::{doc, p, schema},
+        };
+        let rule = schema()
+            .node("horizontalRule", None, Fragment::empty(), vec![])
+            .unwrap();
+        let (start, end) = (p("start"), p("end"));
+        let mut cache = DocText::default();
+        assert_eq!(
+            &*cache.of(&doc(vec![start.clone(), rule.clone(), end.clone()])),
+            "start\nend"
+        );
+        // The rule and `end` are kept (the same nodes): nothing before
+        // `end` takes a line any more.
+        assert_eq!(
+            &*cache.of(&doc(vec![rule.clone(), rule.clone(), end.clone()])),
+            "end"
+        );
+        assert_eq!(
+            &*cache.of(&doc(vec![rule.clone(), start, end])),
+            "start\nend"
+        );
     }
 
     #[test]
@@ -3234,7 +3305,32 @@ mod tests {
             .into_iter()
             .map(|pos| cache.offset(pos))
             .collect();
-        assert_eq!(offsets, [0, 0, 1, 2, 3, 3, 4, 6, 8, 8, 8]);
+        // Between the blocks (4) before the break, inside the second (5)
+        // past it.
+        assert_eq!(offsets, [0, 0, 1, 2, 2, 3, 4, 6, 8, 8, 8]);
+    }
+
+    #[test]
+    fn a_position_past_a_mention_counts_the_text_it_reads_as() {
+        let schema = mention_schema();
+        // "hi " at 1..4, the mention 4..5, "!" 5..6; "b" at 8..9.
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                    {"type": "text", "text": "!"},
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "b"}]},
+            ]}))
+            .unwrap();
+        let mut cache = DocText::default();
+        assert_eq!(&*cache.of(&d), "hi @Alice!\nb");
+        let offsets: Vec<u32> = [1, 4, 5, 6, 7, 8, 9, 10]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [0, 3, 9, 10, 10, 11, 12, 12]);
     }
 
     #[test]
@@ -4075,16 +4171,52 @@ mod marker_tests {
     }
 }
 
-/// The document's text (its `text_content`), the editor's accessibility
-/// value: kept for the last document, and made again from the text of
-/// its top-level blocks, of which only the changed ones are read again.
-/// The value is read on every edit, and the whole document's text of a
-/// long one takes milliseconds (#3950).
+/// What a screen reader reads of the document, the editor's accessibility
+/// value: each textblock a line (`text_between` with [`BLOCK_BREAK`]
+/// between blocks), and each leaf as it reads ([`read_leaf`]: a mention
+/// as its `@name`). Kept for the last document, and made again from the
+/// text of its top-level blocks, of which only the changed ones are read
+/// again. The value is read on every edit, and the whole document's text
+/// of a long one takes milliseconds (#3950).
 #[derive(Default)]
 struct DocText {
     doc: Option<Node>,
     text: Option<Arc<str>>,
-    blocks: Vec<(Node, String)>,
+    /// Each top-level block, its text and whether it takes a line (a
+    /// textblock, or a leaf with text, is in it): a [`BLOCK_BREAK`] goes
+    /// before each one that does but the first.
+    blocks: Vec<(Node, String, bool)>,
+}
+
+/// What separates two blocks' text in [`DocText`]: a line break, as in a
+/// native text view's value.
+const BLOCK_BREAK: &str = "\n";
+
+/// The text of `doc` from `from` to `to` (positions in its content) as
+/// [`DocText`] reads it, and whether a block that takes a line starts
+/// there.
+fn doc_reading(doc: &Node, from: usize, to: usize) -> (String, bool) {
+    doc.content()
+        .text_between_with(from, to, Some(BLOCK_BREAK), &mut read_leaf)
+}
+
+/// Writes what leaf `node` reads as: the text it is drawn as (a
+/// one-character `leaf_text`, as a line break draws it, else its type's
+/// `render_text`, a mention's `@name`), else its type's `leaf_text`. A
+/// leaf that a node view or an image draws reads as its text too
+/// ([`Rv::leaf_text`] draws none for it).
+fn read_leaf(node: &Node, text: &mut String) {
+    let spec = node.ty().spec();
+    let leaf_text = spec.leaf_text.as_deref();
+    if let Some(t) = leaf_text.filter(|t| utf16_len(t) == 1) {
+        text.push_str(t);
+        return;
+    }
+    let drawn = spec.render_text.as_ref().map(|render| render.text(node));
+    match drawn {
+        Some(drawn) if !drawn.is_empty() => text.push_str(&drawn),
+        _ => text.push_str(leaf_text.unwrap_or("")),
+    }
 }
 
 impl DocText {
@@ -4110,16 +4242,31 @@ impl DocText {
             tail += 1;
         }
         let mut old = old.into_iter();
-        let mut blocks: Vec<(Node, String)> = old.by_ref().take(head).collect();
+        let mut blocks: Vec<(Node, String, bool)> = old.by_ref().take(head).collect();
+        // Read in the document, not in the block, so that the block's own
+        // start (a textblock takes a line) counts as its descendants' do.
+        let mut start: usize = blocks.iter().map(|(b, ..)| b.node_size()).sum();
         for i in head..new_len - tail {
             let child = content.child(i);
-            blocks.push((child.clone(), block_text(child)));
+            let end = start + child.node_size();
+            let (text, line) = doc_reading(doc, start, end);
+            blocks.push((child.clone(), text, line));
+            start = end;
         }
         blocks.extend(old.skip(old_len - tail - head));
-        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len() + 1).sum());
-        for (i, (_, t)) in blocks.iter().enumerate() {
-            if i > 0 {
-                text.push('\n');
+        let mut text = String::with_capacity(
+            blocks
+                .iter()
+                .map(|(_, t, _)| t.len() + BLOCK_BREAK.len())
+                .sum(),
+        );
+        let mut lines = false;
+        for (_, t, line) in &blocks {
+            if *line {
+                if lines {
+                    text.push_str(BLOCK_BREAK);
+                }
+                lines = true;
             }
             text.push_str(t);
         }
@@ -4131,35 +4278,38 @@ impl DocText {
     }
 
     /// The UTF-16 offset in the text ([`DocText::of`]) of document
-    /// position `pos`: the top-level blocks before it whole, and the text
-    /// of the one it is in up to it. Read after [`DocText::of`] for the
+    /// position `pos`: the top-level blocks before it whole, with the
+    /// breaks between them, and the text of the one it is in up to it: a
+    /// position inside a textblock is past the break before it, one
+    /// between two blocks before it. Read after [`DocText::of`] for the
     /// same document.
     fn offset(&self, pos: usize) -> u32 {
+        let Some(doc) = &self.doc else {
+            return 0;
+        };
         let mut offset = 0;
         let mut start = 0;
-        for (block, text) in &self.blocks {
+        let mut lines = false;
+        for (block, text, line) in &self.blocks {
             let end = start + block.node_size();
             if pos < end {
-                // Inside the block: past its opening token.
-                let inner = pos.saturating_sub(start + 1).min(block.content().size());
-                let before = block.text_between(0, inner, Some("\n"), None);
-                return (offset + utf16_len(&before)) as u32;
+                let (before, started) = doc_reading(doc, start, pos);
+                let gap = if started && lines {
+                    utf16_len(BLOCK_BREAK)
+                } else {
+                    0
+                };
+                return (offset + gap + utf16_len(&before)) as u32;
             }
-            // The block and the line break after it.
-            offset += utf16_len(text) + 1;
+            if *line {
+                if lines {
+                    offset += utf16_len(BLOCK_BREAK);
+                }
+                lines = true;
+            }
+            offset += utf16_len(text);
             start = end;
         }
-        offset.saturating_sub(1) as u32
-    }
-}
-
-/// A top-level block's text in [`DocText`]: its own blocks (a list's
-/// items, a quote's paragraphs) on lines of their own, as screen readers
-/// read lines.
-fn block_text(block: &Node) -> String {
-    if block.is_leaf() || block.text().is_some() {
-        block.text_content()
-    } else {
-        block.text_between(0, block.content().size(), Some("\n"), None)
+        offset as u32
     }
 }

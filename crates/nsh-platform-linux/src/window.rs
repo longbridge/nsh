@@ -844,6 +844,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     });
     window.add_controller(keys);
     close_shortcut(window);
+    fullscreen_action(window);
     // The main window takes its windows with it.
     if let Some(main) = main_window(surface) {
         let weak = window.downgrade();
@@ -889,6 +890,28 @@ fn window_key(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, state: gdk::Modi
         policy_close(surface, id, WindowCloseCause::Escape);
     }
     escape
+}
+
+/// `win.fullscreen`, which the app's F11 accelerator names
+/// ([`crate::app`]), toggling `window`'s full screen: on the host window
+/// and on each of the app's own, which are plain GTK windows with no `win`
+/// actions of their own.
+pub(crate) fn fullscreen_action(window: &gtk::Window) {
+    let fullscreen = gio::SimpleAction::new("fullscreen", None);
+    let weak = window.downgrade();
+    fullscreen.connect_activate(move |_, _| {
+        if let Some(window) = weak.upgrade() {
+            window.set_fullscreened(!window.is_fullscreen());
+        }
+    });
+    match window.downcast_ref::<gtk::ApplicationWindow>() {
+        Some(window) => window.add_action(&fullscreen),
+        None => {
+            let group = gio::SimpleActionGroup::new();
+            group.add_action(&fullscreen);
+            window.insert_action_group("win", Some(&group));
+        }
+    }
 }
 
 /// Ctrl+W closes `window` as a press of the close key (a bubble-phase
@@ -3245,6 +3268,21 @@ mod tests {
     /// A window of the app's own is opening until the commit after the one
     /// that opened it is mounted, or the engine laid it out at its size,
     /// or until its wait for that runs out.
+    /// The app's F11 accelerator names `win.fullscreen`: each of the app's
+    /// windows has it, not only the host window that never shows.
+    #[test]
+    fn an_app_window_has_the_fullscreen_action() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = gtk_window(&surface, 40).expect("the app's window");
+            let found = window.activate_action("win.fullscreen", None).is_ok();
+            window.destroy();
+            assert!(found, "F11's action is in the app's window");
+        });
+    }
+
     #[test]
     fn a_new_window_is_opening_until_its_first_frame() {
         crate::gtk_test::run(|| {
