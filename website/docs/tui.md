@@ -198,6 +198,10 @@ The app's colors are read as meanings, so an app designed for screens reads well
   fade of it;
 - canvases, color swatches and syntax highlighting keep their own colors, at the terminal's color depth.
 
+Text colors and fills are read by different rules, so a text color and the same color as a background do not
+draw the same Cell color, and there is no way to opt a text or a fill out of the mapping. A half block (`▐`, `▌`)
+colored to continue a fill will not match it: let the fill span whole Cells instead.
+
 With 256 colors or more and a known background, fills are **surfaces**: steps of the terminal's own background mixed
 toward its foreground, so a card, a sidebar or a selected row stands on a band a shade lighter or darker than what is
 around it, and the page itself is the terminal's background, transparency included. On a 16-color terminal the same
