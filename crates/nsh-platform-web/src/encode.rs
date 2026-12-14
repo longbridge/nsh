@@ -1208,12 +1208,18 @@ fn input_json(c: &InputConfig) -> String {
     if c.select_text_on_focus {
         s.push_str(",\"selectTextOnFocus\":true");
     }
+    // Its `::selection` takes `--nsh-selection` (`field_css`); without it
+    // the browser's highlight stays.
+    if c.selection_color.is_some() {
+        s.push_str(",\"selectionColor\":true");
+    }
     s.push('}');
     s
 }
 
 /// The CSS of a field's text: its style, alignment, line height, the
-/// placeholder's color (`--ph`) and the caret's.
+/// placeholder's color (`--ph`), the caret's and the selection's
+/// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
     let mut css = text_css(&c.style, None, false);
     match c.align {
@@ -1229,6 +1235,18 @@ fn field_css(c: &InputConfig) -> String {
     }
     if let Some(c) = c.caret_color {
         let _ = write!(css, "caret-color:{};", css_color(c));
+    }
+    // As a text's: a translucent color as written, an opaque one a tint at
+    // the other platforms' 30%.
+    if let Some(c) = c.selection_color {
+        let _ = write!(
+            css,
+            "--nsh-selection:{};",
+            css_color(nsh_core::selection::highlight_color(
+                c,
+                nsh_core::geometry::percentage(0.3)
+            ))
+        );
     }
     if input::shows_nothing(c) {
         css.push_str("opacity:0;");
@@ -2351,6 +2369,29 @@ mod tests {
         let css = text_css(&style, None, false);
         assert!(!css.contains("small-caps"));
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
+    }
+
+    /// A field's `selectionColor` is its `::selection`'s background, by
+    /// the rule every platform draws a selection with: a translucent color
+    /// as written, an opaque one at 30%. Without one the browser's stays.
+    #[test]
+    fn an_input_selection_color_is_its_selection_background() {
+        let mut config = InputConfig::default();
+        assert!(!field_css(&config).contains("--nsh-selection"));
+        assert!(!input_json(&config).contains("selectionColor"));
+        config.selection_color = Some(Color(0x2563_eb33));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.200);"),
+            "{}",
+            field_css(&config)
+        );
+        assert!(input_json(&config).contains("\"selectionColor\":true"));
+        config.selection_color = Some(Color(0x2563_ebff));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.302);"),
+            "{}",
+            field_css(&config)
+        );
     }
 
     #[test]

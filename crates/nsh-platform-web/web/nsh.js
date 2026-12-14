@@ -506,6 +506,9 @@ img.nsh-fill { pointer-events: none; }
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
 .nsh-field.nsh-inset { inset: 0; }
 .nsh-ph::placeholder { color: var(--ph); opacity: 1; }
+/* A field's selectionColor (--nsh-selection, set with it); without one
+   the browser's highlight stays. */
+.nsh-field.nsh-sel::selection { background: var(--nsh-selection); }
 .nsh-field { position: absolute; border: 0; outline: none; background: transparent; padding: 0; margin: 0;
   resize: none; font: inherit; color: inherit; -webkit-user-select: text; user-select: text; }
 .nsh-selectable, .nsh-selectable * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
@@ -7782,6 +7785,7 @@ class Player {
     const first = !el._config;
     el._config = config;
     field.classList.toggle("nsh-ph", !!config.placeholderColor);
+    field.classList.toggle("nsh-sel", !!config.selectionColor);
     // A built-in bar of the app's takes the textarea's indicator's place.
     field.classList.toggle("nsh-noindicator", !!config.noIndicator);
     this.inputScrolled(el, field);
