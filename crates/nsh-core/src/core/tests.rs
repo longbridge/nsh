@@ -30671,6 +30671,89 @@ mod views {
         );
     }
 
+    #[derive(Event)]
+    enum WatchedEvent {
+        Heard(bool),
+    }
+
+    /// Reports on a press whether anyone hears it, and shows it.
+    #[component]
+    fn Watcher(cx: Scope<WatchedEvent>) -> impl IntoElement {
+        let heard = signal(None::<bool>);
+        view()
+            .child(text("watch"))
+            .on_press(move || {
+                let listened = cx.has_listeners();
+                heard.set(Some(listened));
+                cx.emit(WatchedEvent::Heard(listened));
+            })
+            .child(text(move || match heard.get() {
+                Some(listened) => format!("listened {listened}"),
+                None => "listened ?".to_owned(),
+            }))
+    }
+
+    /// A [`Watcher`] with a listener on its event.
+    #[component]
+    fn Heard() -> impl IntoElement {
+        view().child(watcher().on_heard(move |_: &bool| {}))
+    }
+
+    /// A [`Watcher`] nobody listens to, and the same watched again once a
+    /// listener comes and goes ([`ToggleWatched`]).
+    #[component]
+    fn Unheard() -> impl IntoElement {
+        view().child(watcher())
+    }
+
+    #[component]
+    fn ToggleWatched() -> impl IntoElement {
+        let on = signal(true);
+        view()
+            .child(dynamic(move || {
+                if on.get() {
+                    watcher().on_heard(move |_: &bool| {}).into_element()
+                } else {
+                    watcher().into_element()
+                }
+            }))
+            .child(text("toggle").on_press(move || on.update(|v| *v = !*v)))
+    }
+
+    #[test]
+    fn has_listeners_tracks_the_registered_handlers() {
+        let mut c = core();
+        c.mount_root(&Root::new::<Heard>(|| ()));
+        let batch = c.commit().unwrap();
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened true".to_owned()));
+
+        let mut c = core();
+        c.mount_root(&Root::new::<Unheard>(|| ()));
+        let batch = c.commit().unwrap();
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
+
+        let mut c = core();
+        c.mount_root(&Root::new::<ToggleWatched>(|| ()));
+        let batch = c.commit().unwrap();
+        let toggle = text_node(&batch, "toggle");
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened true".to_owned()));
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        // The toggle took the listener away (and remade the watcher): the
+        // new watcher's press now finds none.
+        let watch = match c.commit() {
+            Some(batch) => native_parent(&c, text_node(&batch, "watch")).unwrap_or(watch),
+            None => watch,
+        };
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
+    }
+
     /// A region made again with what it read: its pressable text is kept
     /// (the same node), its listener the new run's.
     #[component]
