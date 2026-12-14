@@ -163,7 +163,7 @@ The terminal reports the mouse at Cell precision, and NSH turns each Cell into t
   selectable text, and a drag after them extends by words or lines. A right click opens the context menu
   (`onContextMenu`) of the nearest view that listens for one.
 - **The wheel** scrolls the view under the pointer by three rows or six columns without moving keyboard focus.
-  Shift turns a vertical wheel sideways. The nearest `onWheel` receives the original steps and modifiers.
+  Shift turns a vertical wheel sideways. The nearest enabled `onWheel` receives the original steps and modifiers.
   A view inside a scroll view can handle the wheel itself. A listener on or around the scroll view only observes it.
 - **Hover** tracks the pointer Cell by Cell: the view under it and its ancestors take `hover:` styles and
   `onMouseEnter` / `onMouseMove` / `onMouseLeave`, a hovered control stands on a lighter band, and tooltips and hover

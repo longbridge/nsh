@@ -790,3 +790,51 @@ fn wheel_listener_takes_the_notch_inside_a_scroll_and_observes_it_on_the_scroll(
     draw_until(&mut view, &mut terminal, &rx, "observed");
     draw_until(&mut view, &mut terminal, &rx, "end");
 }
+
+#[component]
+fn StandaloneWheel() -> impl IntoElement {
+    let count = signal(0);
+    view()
+        .flex_1()
+        .child(when(move || count.get() > 0, || text("header").h(px(16.0))))
+        .child(
+            view()
+                .ml(px(8.0))
+                .on_wheel(move |e: &WheelEvent| {
+                    if e.position == point(px(20.0), px(8.0))
+                        && e.delta == WheelDelta::Lines(point(0.0, -1.0))
+                        && e.modifiers.shift
+                    {
+                        count.update(|n| *n += 1);
+                    }
+                })
+                .child(
+                    view()
+                        .ml(px(8.0))
+                        .disabled(true)
+                        .on_wheel(move |_: &WheelEvent| count.set(-1))
+                        .child(text(move || format!("wheel {}", count.get()))),
+                ),
+        )
+}
+
+#[test]
+fn a_standalone_wheel_listener_takes_the_event_after_its_row_moves() {
+    use nsh_platform_tui::{MouseInput, MouseKind};
+
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+    view.load(App::Rust(Root::of::<StandaloneWheel>())).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "wheel 0");
+    let mut mouse = MouseInput::default();
+    mouse.column = 3;
+    mouse.kind = MouseKind::Wheel { x: 0, y: -1 };
+    mouse.modifiers.shift = true;
+    // The first notch inserts a header before the listener, changing both
+    // its position and its place in the next frame's geometry.
+    for (row, expected) in [(0, "wheel 1"), (1, "wheel 2")] {
+        mouse.row = row;
+        assert_eq!(view.handle(Input::Mouse(mouse)), Handled::Yes);
+        draw_until(&mut view, &mut terminal, &rx, expected);
+    }
+}
