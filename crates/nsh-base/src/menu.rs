@@ -90,7 +90,10 @@ thread_local! {
 /// (`closeOnPressOutside` false): who it is, and how to close it. The user
 /// opening another context menu closes it, so one is up at a time.
 #[derive(Clone, Default)]
-struct LeftOpen(Option<(Rc<()>, Rc<dyn Fn()>)>);
+struct LeftOpen(Option<LeftClose>);
+
+/// A context menu left open: who it is, and how to close it.
+type LeftClose = (Rc<()>, Rc<dyn Fn()>);
 
 /// Whether the hold of the finger starting `e` belongs to a context menu
 /// inside the trigger `me` (one before it on the finger's path).
