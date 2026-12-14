@@ -216,7 +216,10 @@ impl FilePatch {
             if end.is_some_and(|end| start.0 > end.0 || start.1 > end.1) {
                 blocks.extend(block.take());
             }
-            end = Some((start.0 + hunk.old_count, start.1 + hunk.new_count));
+            end = Some((
+                start.0.saturating_add(hunk.old_count),
+                start.1.saturating_add(hunk.new_count),
+            ));
             for line in &hunk.lines {
                 match line {
                     PatchLine::Context(_) => {
