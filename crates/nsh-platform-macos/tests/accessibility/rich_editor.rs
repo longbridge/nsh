@@ -1,8 +1,8 @@
 //! What AppKit's accessibility clients reach in a `RichEditor`: its text box
-//! (the keyboard sink, whose value is the document) and the controls the
-//! editor draws, but neither the box that takes the pointer's presses, which
-//! AppKit would make a button named by the text drawn in it, nor that drawn
-//! text, which the text box already reads.
+//! (the keyboard sink, whose value is the document, an inline image read as
+//! its `alt`) and the controls the editor draws, but neither the box that
+//! takes the pointer's presses, which AppKit would make a button named by the
+//! text drawn in it, nor that drawn text, which the text box already reads.
 
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,8 @@ use nsh_platform_macos::{
 };
 use serde_json::json;
 
-/// A paragraph with a mention, two tasks, a bulleted item and an open
-/// `details` block.
+/// A paragraph with a mention and an inline image, two tasks, a bulleted
+/// item and an open `details` block.
 fn session() -> EditorSession {
     let mut spec = starter::schema_spec();
     spec.nodes.push(mention_node("mention", "@"));
@@ -40,6 +40,8 @@ fn session() -> EditorSession {
         {"type": "paragraph", "content": [
             {"type": "text", "text": "Hi "},
             {"type": "mention", "attrs": {"id": "1", "label": "Alice"}},
+            {"type": "text", "text": " "},
+            {"type": "image", "attrs": {"src": "chart.png", "alt": "Q3 chart"}},
         ]},
         {"type": "taskList", "content": [
             {"type": "taskItem", "attrs": {"checked": true}, "content": [paragraph("Milk")]},
@@ -117,6 +119,28 @@ fn elements(object: &AnyObject, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// The value of the first text area under `object` (depth first): the
+/// sink's, the document as it reads.
+fn text_area_value(object: &AnyObject) -> Option<String> {
+    // SAFETY: NSAccessibility getters, on the main thread.
+    let children: Option<Retained<NSArray<AnyObject>>> =
+        unsafe { msg_send![object, accessibilityChildren] };
+    for child in children.iter().flat_map(|c| c.iter()) {
+        // SAFETY: as above; every accessibility child implements them.
+        let role: Option<Retained<AnyObject>> = unsafe { msg_send![&*child, accessibilityRole] };
+        if string(role) == "AXTextArea" {
+            // SAFETY: as above.
+            let value: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*child, accessibilityValue] };
+            return Some(string(value));
+        }
+        if let Some(value) = text_area_value(&child) {
+            return Some(value);
+        }
+    }
+    None
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().unwrap();
     let _application = NSApplication::sharedApplication(mtm);
@@ -178,5 +202,12 @@ pub(super) fn run() {
             ("AXTextArea", "Notes"),
         ],
         "the tasks' checkboxes, the details marker and the text box"
+    );
+    // The image is drawn in the paragraph's text, so it is no element of its
+    // own: the text box reads its `alt` where it stands.
+    assert_eq!(
+        text_area_value(&view_with_id(&root, "notes").unwrap()).as_deref(),
+        Some("Hi @Alice Q3 chart\nMilk\nReport\nPoint\nMore\nFolded"),
+        "the text box's value"
     );
 }

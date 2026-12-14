@@ -194,6 +194,39 @@ fn the_value_reads_a_mention_as_shown_and_each_paragraph_on_its_line() {
 }
 
 #[test]
+fn the_value_reads_an_inline_image_as_its_description() {
+    let app = start_labelled(
+        json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Look at "},
+                {"type": "image", "attrs": {"src": "chart.png", "alt": "Q3 revenue chart"}},
+                {"type": "text", "text": " here"},
+            ]},
+        ]}),
+        "Message",
+    );
+    let tree = app.screen().accessibility(None).unwrap().unwrap();
+    let mut stack = vec![&tree];
+    let mut announced = Vec::new();
+    while let Some(node) = stack.pop() {
+        if node.role.is_some() || node.label.is_some() {
+            announced.push((node.role, node.value.clone()));
+        }
+        stack.extend(&node.children);
+    }
+    // The image is drawn in the paragraph's text, which screen readers do
+    // not reach: the text box reads its `alt` where it stands, rather than
+    // losing it with the text or announcing it a second time.
+    assert_eq!(
+        announced,
+        [(
+            Some(AccessibilityRole::Textbox),
+            Some("Look at Q3 revenue chart here".to_owned())
+        )]
+    );
+}
+
+#[test]
 fn the_visible_surface_is_not_announced_again() {
     let app = start_labelled(paragraphs(&["first block", "second block"]), "Message");
     let tree = app.screen().accessibility(None).unwrap().unwrap();
