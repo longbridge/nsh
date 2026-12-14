@@ -1607,7 +1607,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** The touch, for the press events' payload. */
     private final Mounter.PressAt at = new Mounter.PressAt();
     private boolean panning, tracking, pressedIn, longPressed;
-    /** A JS responder inside keeps the touches (`onResponderGrant` returned true): this view's pan does not start. */
+    /**
+     * A JS responder inside kept this touch (`onResponderGrant` returned true): this view's pan does not start until
+     * the next touch, even if the responder lets go first (it would start with the whole drag so far, jumping).
+     */
     private boolean jsBlocked;
     /** The translation of the pan in progress, in px, for ending it when a responder inside takes the touches. */
     private float panDx, panDy;
@@ -1685,9 +1688,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * A blocking responder inside took the touch (`SetJsResponder`): this view's pan does not start, and one that
      * started before the grant came back from JS is cancelled, as iOS disables the pans around a responder.
      */
-    void blockPan(boolean blocked) {
-        jsBlocked = blocked;
-        if (!blocked || !panning) return;
+    void blockPan() {
+        jsBlocked = true;
+        if (!panning) return;
         panning = false;
         float density = mounter.density;
         mounter.pan(id, 3, panDx / density, panDy / density, 0, 0, this, downRawX, downRawY);
@@ -1766,6 +1769,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private void panDown(float rawX, float rawY) {
         downRawX = rawX;
         downRawY = rawY;
+        jsBlocked = false;
         float[] a = mounter.panActivation(id);
         panRefused = a != null && !TouchTracker.startsAt(a, this, rawX, rawY, mounter.density);
     }

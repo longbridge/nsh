@@ -87,7 +87,10 @@ fn a_bottom_sheet_can_be_swiped_closed() {
 
 /// A sheet that can be swiped closed, with a list index inside: a view that
 /// claims the touches that go down on it (blocking native gestures, as
-/// `onResponderGrant` returning true does).
+/// `onResponderGrant` returning true does). This holds the headless runner
+/// to the contract; the platforms' pans are checked by
+/// `nsh-platform-ios/tests/sheet/Swipe.test.tsx` and
+/// `nsh-platform-android/tests/sheet-index.test.tsx`.
 #[component]
 fn IndexScreen() -> impl IntoElement {
     let open = signal(true);
