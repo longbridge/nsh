@@ -841,6 +841,13 @@ pub(crate) fn press(p: &EventPayload) -> Option<Cow<'_, PressEvent>> {
     }
 }
 
+pub(crate) fn drag(p: &EventPayload) -> Option<Cow<'_, crate::drag::DragEvent>> {
+    match p {
+        EventPayload::Drag(e) => Some(Cow::Borrowed(e)),
+        _ => None,
+    }
+}
+
 pub(crate) fn mouse(p: &EventPayload) -> Option<Cow<'_, MouseEvent>> {
     match p {
         EventPayload::Mouse(e) => Some(Cow::Borrowed(e)),

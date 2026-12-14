@@ -49,6 +49,7 @@ const primitives: DemoEntry[] = [
   { name: "Shader", detail: "WGSL shaders on the GPU: noise, gradients, animated uniforms", icon: "spark", screen: lazy(() => import("./demos/Shaders").then((m) => m.Shaders)) },
   { name: "WebView", detail: "Inline HTML with messages both ways, a web site and its navigation", icon: "media", screen: lazy(() => import("./demos/Media").then((m) => m.WebViewDemo)) },
   { name: "Video", detail: "A player: play, seek, volume and what it reports", icon: "media", screen: lazy(() => import("./demos/Media").then((m) => m.VideoDemo)) },
+  { name: "Drag and drop", detail: "Bots dragged into categories, categories reordered with an insertion line", icon: "controls", screen: lazy(() => import("./demos/DragAndDropDemo").then((m) => m.DragAndDropDemo)) },
 ];
 
 /** `nsh/base`'s components, by name, as the website lists them

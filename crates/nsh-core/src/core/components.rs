@@ -7776,6 +7776,7 @@ impl<M: TextEngine> Core<M> {
         if kind == EventKind::Touch && id == ROOT_ID {
             if let EventPayload::Touch(touch) = payload {
                 self.overlay_touches(touch);
+                self.drag_touches(touch);
                 self.touches(payload, touch);
             }
             return false;
@@ -8444,6 +8445,13 @@ impl<M: TextEngine> Core<M> {
             }
             Action::ReportViewable(list) => self.report_viewable(list),
             Action::Hint(overlay) => self.hint_due(overlay),
+            Action::DragTick(session) => self.drag_tick(session),
+            Action::DropAnswer {
+                session,
+                target,
+                ask,
+                takes,
+            } => self.drop_answered(session, target, ask, takes),
             Action::SharedSettled(id) => self.settle_shared(id),
             Action::Frame(answer) => self.wait_frame(answer),
             Action::Appearance(appearance) => self.set_appearance(appearance),
@@ -9481,8 +9489,11 @@ impl<M: TextEngine> Core<M> {
                 }
                 // Escape in a window showing an overlay listening to
                 // `onCancel`: that window's top one hears it.
+                // A drag and drop going on there is cancelled first.
                 if let Some(window) = self.escape_window(binding) {
-                    self.overlay_cancel(window, false);
+                    if !self.cancel_drag_in(window) {
+                        self.overlay_cancel(window, false);
+                    }
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -9977,7 +9988,10 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: has_keys || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
+            enabled: has_keys
+                || self.components.js_keys
+                || !self.overlay_state.cancel.is_empty()
+                || self.drag.escape_window().is_some(),
         });
     }
 

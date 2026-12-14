@@ -1997,6 +1997,8 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "contentStyle"
             | "contentClass"
             | "tooltip"
+            | "dragPreview"
+            | "canDrop"
             | "selectionMenu"
             | "headerLeftItems"
             | "headerRightItems"
@@ -2262,7 +2264,9 @@ fn set_prop(
             };
             return set_prop(cx, content, name, value, prev);
         }
-        "tooltip" if followed(cx, name, value) => return bind_prop_with(cx, node, name, value),
+        "tooltip" | "dragPreview" if followed(cx, name, value) => {
+            return bind_prop_with(cx, node, name, value);
+        }
         _ => {}
     }
     if name == "selectionMenu" {
@@ -2327,7 +2331,8 @@ fn set_prop(
         };
     }
     // Native animation nodes these props use (a shader's `uniforms`
-    // hold them inside), and a `tooltip`'s element, stay alive with the view.
+    // hold them inside), and a `tooltip`'s or `dragPreview`'s element, stay
+    // alive with the view.
     if let Some(&key) = [
         "pan",
         "pinch",
@@ -2337,6 +2342,7 @@ fn set_prop(
         "stickyHeaderOffset",
         "uniforms",
         "tooltip",
+        "dragPreview",
     ]
     .iter()
     .find(|k| **k == name)
@@ -2391,13 +2397,15 @@ fn set_prop(
 }
 
 /// Whether `set_prop` follows `value` (borrowed) of prop `name` with a
-/// bound prop of its own: a `tooltip` given by a function (in a development
-/// bundle a component's element is its hot proxy's memo). That binding goes
+/// bound prop of its own: a `tooltip` or `dragPreview` given by a function
+/// (in a development bundle a component's element is its hot proxy's memo). That binding goes
 /// when the computation that set the prop runs again, so such a value is
 /// set again on every run, even unchanged.
 fn followed(cx: *mut JsContext, name: &str, value: JsValue) -> bool {
     // SAFETY: an inline check of a borrowed value.
-    name == "tooltip" && unsafe { qjs::JS_IsFunction(cx, value) } && node_ptr(cx, value).is_null()
+    matches!(name, "tooltip" | "dragPreview")
+        && unsafe { qjs::JS_IsFunction(cx, value) }
+        && node_ptr(cx, value).is_null()
 }
 
 /// Sets the handler of `event` on node `p` to `value` (borrowed; not a

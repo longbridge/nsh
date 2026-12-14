@@ -62,6 +62,19 @@ of what is in scope: a host element's primitive is imported from its home (`impo
 in place, a component is imported (`import { Chart } from "app/native"`) or local; lowercase tags are errors
 (`native-pipeline.md`).
 
+## Drag and drop inside the app
+
+Any view is a drag source while it has `dragValue` (Rust `.drag_value(..)`) and a drop destination while it listens to
+`onDrop`, next to the file-drop props. The core runs the drag from the surface's touches, as it runs overlays'
+presses outside (`core/drag.rs`, whose module docs describe it): no platform code, the same on every backend and
+headless. A source mounts `Touch` so the platform reports its touches; the destinations' four drag events are raised by the
+core and never mounted (Android's `Native.java` still lists their codes, as it lists every kind). `canDrop` is a host prop
+holding a JS function (`HostInput::callback`) asked once per drag with `Callback::call_async`; the value of a JS
+source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
+inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
+sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
+also steps the scroll view or list near whose edge the pointer is.
+
 ## WebView downloads
 
 `nsh_core::webview::downloads` owns download sessions, exposed through `nsh_core::webview`. A Rust host registers

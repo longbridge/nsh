@@ -62,6 +62,16 @@ impl Wake for TaskWaker {
 
 /// What a component or a task asks of the platform, applied by the core.
 pub(crate) enum Action {
+    /// About a frame of a drag and drop (its session): `core/drag.rs`.
+    DragTick(u64),
+    /// A drop destination's JS `canDrop` answered for a drag (its
+    /// session): whether it takes the value.
+    DropAnswer {
+        session: u64,
+        target: NodeId,
+        ask: u32,
+        takes: bool,
+    },
     Command(NodeId, Command),
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`

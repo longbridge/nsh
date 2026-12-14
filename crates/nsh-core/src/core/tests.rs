@@ -69749,6 +69749,9 @@ mod each_placeholder;
 #[path = "canvas_draw_tests.rs"]
 mod canvas_draw;
 
+#[path = "drag_tests.rs"]
+mod drag;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;

@@ -29,6 +29,8 @@ pub use crate::element::{
     BoxShadow,
     CallCx,
     Callback,
+    // Typed events.
+    CanDrop,
     CanvasView,
     CaretEvent,
     Child,
@@ -54,6 +56,8 @@ pub use crate::element::{
     DialogCloser,
     DialogReply,
     DiffClamp,
+    DragEvent,
+    DragValue,
     EaseMode,
     // Native animation values.
     Easing,
@@ -68,7 +72,6 @@ pub use crate::element::{
     EventKind,
     EventPayload,
     Extrapolate,
-    // Typed events.
     FileDragEvent,
     FileDropEvent,
     FluentBuilder,

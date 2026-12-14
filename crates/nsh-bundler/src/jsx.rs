@@ -518,6 +518,8 @@ fn packable(name: &str) -> bool {
                 | "desktop"
                 | "web"
                 | "tooltip"
+                | "dragPreview"
+                | "canDrop"
                 | "selectionMenu"
                 | "panActivation"
         )
