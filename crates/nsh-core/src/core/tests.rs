@@ -5275,6 +5275,176 @@ fn scrolling_on_hides_no_cells() {
     assert!(hidden.is_empty(), "{hidden:?}");
 }
 
+#[test]
+fn left_behind_list_cells_hide_when_relaid_out_on_style_change() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+
+    // Give row 0 a clipped container (maxHeight: 100, overflow: hidden)
+    // holding a tall shrink-0 child (1000 pt) so its mounted frame is 100 pt.
+    let (clip, inner) = (9000, 9001);
+    let cell0 = cells[0];
+    apply(
+        &mut c,
+        vec![
+            style_op(cell0, &[]),
+            Op::Create {
+                id: clip,
+                tag: Tag::View,
+            },
+            style_op(
+                clip,
+                &[("maxHeight", Number(100.0)), ("overflow", Str("hidden"))],
+            ),
+            Op::Insert {
+                parent: cell0,
+                child: clip,
+                before: None,
+            },
+            Op::Create {
+                id: inner,
+                tag: Tag::View,
+            },
+            style_op(
+                inner,
+                &[("height", Number(1000.0)), ("flexShrink", Number(0.0))],
+            ),
+            Op::Insert {
+                parent: clip,
+                child: inner,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, cell0).map(|f| f.size.height.0),
+        Some(100.0)
+    );
+    assert_eq!(frame_of(&batch, clip).map(|f| f.size.height.0), Some(100.0));
+    assert_eq!(
+        frame_of(&batch, inner).map(|f| f.size.height.0),
+        Some(1000.0)
+    );
+
+    // Scroll past the top overscan so cell 0 is left behind out of the
+    // render window (bottom 100 <= window_start 200).
+    c.set_scroll_offset(2, point(px(0.0), px(600.0)), u32::MAX);
+    let left = c.commit().unwrap();
+    assert_eq!(hidden_in(&left, cell0), (None, Some(true)));
+
+    // Mutate clip inside the left-behind cell (unclip + drop maxHeight):
+    // flush_dirty emits overflow_hidden=false immediately while place()
+    // skips the unbound cell, so the cell itself must be hidden until placed
+    // again instead of letting the 1000 pt child bleed into the viewport.
+    apply(
+        &mut c,
+        vec![style_op(clip, &[("overflow", Str("visible"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(hidden_in(&batch, cell0), (Some(true), Some(true)));
+
+    // Scroll back to the top: row 0 reclaims cell 0, shows it again, and
+    // emits the fresh frames for both cell 0 and its unclipped descendant.
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
+    let shown = c.commit().unwrap();
+    assert_eq!(hidden_in(&shown, cell0), (Some(false), Some(false)));
+    assert_eq!(
+        frame_of(&shown, cell0).map(|f| f.size.height.0),
+        Some(1000.0)
+    );
+    assert_eq!(
+        frame_of(&shown, clip).map(|f| f.size.height.0),
+        Some(1000.0)
+    );
+}
+
+#[test]
+fn left_behind_list_cells_hide_when_relaid_out_on_cross_resize() {
+    use StyleValue::Number;
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+
+    // Scroll down where rows are 30 pt (growing the pool past 25 cells),
+    // then jump back to 0 so the extra cells remain left behind out of sight
+    // even after the visible rows are all rendered.
+    c.set_scroll_offset(2, point(px(0.0), px(10_000.0)), u32::MAX);
+    c.commit();
+    while render_binds(&mut c, &mut next_id, &mut cells, 30.0) > 0 {
+        c.commit();
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
+    c.commit();
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    let placed = c.commit().unwrap();
+    let left_behind: Vec<NodeId> = cells
+        .iter()
+        .copied()
+        .filter(|&cell| frame_of(&placed, cell).is_none())
+        .collect();
+    assert!(!left_behind.is_empty());
+
+    // Narrow the list across its cross axis: layout_cells lays out every
+    // cell at the new width, so the unbound left-behind cells' mounted frames
+    // are now stale and must be hidden until placed again.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[("width", Number(200.0)), ("height", Number(400.0))],
+        )],
+    );
+    let resized = c.commit().unwrap();
+    for &cell in &left_behind {
+        assert_eq!(
+            hidden_in(&resized, cell),
+            (Some(true), Some(true)),
+            "left-behind cell {cell} should hide on cross-axis resize"
+        );
+    }
+    for &cell in &cells {
+        if !left_behind.contains(&cell) {
+            assert_ne!(
+                hidden_in(&resized, cell).0,
+                Some(true),
+                "visible cell {cell}"
+            );
+            assert_eq!(
+                frame_of(&resized, cell).map(|f| f.size.width.0),
+                Some(200.0),
+                "visible cell {cell}"
+            );
+        }
+    }
+
+    // Scroll back down to where the left-behind cells' rows live: they are
+    // placed at the new 200 pt width and shown again.
+    c.set_scroll_offset(2, point(px(0.0), px(10_000.0)), u32::MAX);
+    c.commit();
+    while render_binds(&mut c, &mut next_id, &mut cells, 30.0) > 0 {
+        let Some(batch) = c.commit() else { continue };
+        for &cell in &left_behind {
+            if let Some(frame) = frame_of(&batch, cell) {
+                assert_eq!(frame.size.width.0, 200.0, "reused cell {cell}");
+                assert_eq!(
+                    hidden_in(&batch, cell),
+                    (Some(false), Some(false)),
+                    "reused cell {cell}"
+                );
+            }
+        }
+    }
+}
+
 /// A dialog in a view that goes `display: none` is taken off: the
 /// platforms present a modal over the whole window whatever is around it,
 /// so it would stay there, empty, over everything (#4815). Shown again, it

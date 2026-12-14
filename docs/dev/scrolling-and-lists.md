@@ -148,8 +148,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   batch, so it never delays the frame that scrolled; the core knows nothing of images or text, the app warms them
   (`Image.prefetch`).
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
-  `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
-  the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.
+  `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed, were
+  laid out again while unbound (cross-axis resize or style/content changes inside a left-behind cell whose mounted frame
+  is no longer up to date), or the items changed, and shows them as it places them; the few untouched cells the window
+  leaves behind while scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
   as a panel showed and went), so it is not made again; spare cells follow their rows through splices. A row shows
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
