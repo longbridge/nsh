@@ -3059,15 +3059,10 @@ impl<M: TextEngine> Core<M> {
     /// window's drag gets its frames from what the user sees; a long page
     /// has far more text than the screen shows.
     ///
-    /// Ending one also lets go of the typesetting state the texts laid out
-    /// at other widths kept for the next width, whatever changed them: the
-    /// window, or the app itself, as a sidebar's drag does
-    /// ([`Core::take_text_reflowed`]).
+    /// Ending one drops every text's typesetting state, what texts kept for
+    /// the next width included ([`Core::take_text_kept`]).
     pub fn set_resizing(&mut self, resizing: bool) {
         if resizing == self.measure_cache.resizing.is_some() {
-            if !resizing {
-                self.release_kept_text();
-            }
             return;
         }
         if resizing {
@@ -3101,20 +3096,28 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Whether a commit since the last call laid a text out at another
-    /// width than its last layout and kept its typesetting state for the
-    /// next one: a burst of width changes is under way, which
-    /// [`Core::set_resizing`]`(false)` ends. Until then a text re-laid at
-    /// each width of a drag re-breaks its lines from the state it has
-    /// instead of typesetting it again; holding no state once the widths
-    /// settle keeps a long page's typesetting out of memory.
-    pub fn take_text_reflowed(&mut self) -> bool {
-        std::mem::take(&mut self.measure_cache.reflowed)
+    /// Whether a commit since the last call kept a text's typesetting state
+    /// past the commit: it laid the text out at another width than its last
+    /// layout, whatever changed it (the window, or the app itself, as a
+    /// sidebar's drag or an animated width does), so a burst of width
+    /// changes is under way. Each width of the burst then re-breaks the
+    /// text's lines from that state instead of typesetting it again.
+    ///
+    /// Whoever drives the core lets the state go once the widths settle
+    /// ([`Core::release_kept_text`]), or a long page's typesetting stays in
+    /// memory: only the end of a burst of resizes ([`Core::set_resizing`])
+    /// drops it otherwise. The engine lets it go a short quiet gap after the
+    /// last commit this returned true for; a core driven directly (a test, a
+    /// benchmark) keeps it until its driver does.
+    pub fn take_text_kept(&mut self) -> bool {
+        std::mem::take(&mut self.measure_cache.kept_by_commit)
     }
 
     /// Lets go of the typesetting state texts kept for a burst of width
-    /// changes ([`Core::take_text_reflowed`]).
-    fn release_kept_text(&mut self) {
+    /// changes ([`Core::take_text_kept`]). It changes no layout: a text laid
+    /// out at another width after it is typeset again. Meant for between
+    /// bursts of resizes, which keep every text's state until they end.
+    pub fn release_kept_text(&mut self) {
         if self.measure_cache.kept.is_empty() {
             return;
         }
@@ -14478,11 +14481,13 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
-            // The width its text was last laid out at.
+            // The width its text was last laid out at. Out of the layout
+            // (`display: none`, below) it was laid out at none: shown again,
+            // it takes a width, which continues no burst of widths.
             let last_width = cx
                 .laid_out
                 .as_ref()
-                .filter(|l| Arc::ptr_eq(&l.text, &cx.text))
+                .filter(|l| Arc::ptr_eq(&l.text, &cx.text) && l.content != Bounds::default())
                 .map(|l| l.content.size.width);
             'text: {
                 let no_wrap = cx.text.no_wrap;
@@ -14680,16 +14685,17 @@ impl<M: TextEngine> Core<M> {
             // resizes keep it until `set_resizing(false)` to avoid re-preparing
             // near-screen text on every drag frame. So does a text laid out at
             // another width, whatever changed it: the next width of the burst
-            // re-breaks its lines from that state (`take_text_reflowed`).
+            // re-breaks its lines from that state (`take_text_kept`).
             if cache.resizing.is_none() {
-                let reflowed = cx.prepared.is_some()
+                let reflowed = !hidden
+                    && cx.prepared.is_some()
                     && last_width.is_some_and(|width| {
                         cx.laid_out
                             .as_ref()
                             .is_some_and(|l| l.content.size.width != width)
                     });
                 if reflowed {
-                    cache.reflowed = true;
+                    cache.kept_by_commit = true;
                     if !std::mem::replace(&mut cx.kept, true) {
                         cache.kept.push(layout);
                     }

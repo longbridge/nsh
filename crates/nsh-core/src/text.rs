@@ -2535,11 +2535,11 @@ pub(crate) struct MeasureCache<P> {
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
     /// Layout nodes of texts that keep `TextContext::prepared` past their
     /// commit, laid out at another width in a burst of width changes, until
-    /// it ends (`Core::take_text_reflowed`).
+    /// it ends (`Core::release_kept_text`).
     pub(crate) kept: Vec<taffy::NodeId>,
-    /// A commit kept a text's typesetting state since the engine last
-    /// asked (`Core::take_text_reflowed`).
-    pub(crate) reflowed: bool,
+    /// A commit kept a text's typesetting state since the driver last
+    /// asked (`Core::take_text_kept`).
+    pub(crate) kept_by_commit: bool,
     /// Typesetting states equal texts share ([`SharedPrepared`]).
     pub(crate) shared: SharedPrepared<P>,
     /// How many times the text engine prepared a text.
@@ -2685,7 +2685,7 @@ impl<P> Default for MeasureCache<P> {
             typeset: std::time::Duration::ZERO,
             prepared_layouts: Vec::new(),
             kept: Vec::new(),
-            reflowed: false,
+            kept_by_commit: false,
             shared: SharedPrepared::default(),
             prepares: 0,
         }

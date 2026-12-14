@@ -78497,8 +78497,8 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
             .height,
         Points(60.0)
     );
-    assert!(c.take_text_reflowed());
-    assert!(!c.take_text_reflowed());
+    assert!(c.take_text_kept());
+    assert!(!c.take_text_kept());
     let kept = engine.live.get();
     assert!(
         kept >= 1_000,
@@ -78510,17 +78510,20 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
     c.set_viewport(Size::new(Points(100.0), Points(300.0)));
     c.commit().expect("second resize commit");
     assert_eq!(engine.total_prepares.get(), prepares_before_next + 1);
-    assert!(c.take_text_reflowed());
+    assert!(c.take_text_kept());
+    // Not a burst of resizes: ending one keeps them. The driver lets them go.
     c.set_resizing(false);
+    assert!(engine.live.get() >= 1_000);
+    c.release_kept_text();
     assert_eq!(
         engine.live.get(),
         0,
-        "ending the burst releases every kept prepared handle"
+        "releasing the kept text releases every kept prepared handle"
     );
     // A commit that changes no width keeps nothing.
     c.set_viewport(Size::new(Points(100.0), Points(320.0)));
     c.commit();
-    assert!(!c.take_text_reflowed());
+    assert!(!c.take_text_kept());
     assert_eq!(engine.live.get(), 0);
 
     // Updating a single text node re-prepares it, mounts the new text, and
@@ -78563,10 +78566,147 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
         "set_resizing(false) must release all retained prepared handles"
     );
     // Catching up lays the held texts out at the new width, which keeps
-    // their state one more burst, ended as the engine ends it.
+    // their state until the driver lets it go.
     c.commit();
-    assert!(c.take_text_reflowed());
-    c.set_resizing(false);
+    assert!(c.take_text_kept());
+    c.release_kept_text();
+    assert_eq!(engine.live.get(), 0);
+}
+
+/// `count` one-line texts in a column 400 points wide, laid out, for the
+/// kept-typesetting tests: the ids of each text and of its string.
+fn kept_text_column(
+    engine: &CountingPreparedEngine,
+    count: u32,
+) -> (Core<CountingPreparedEngine>, Vec<(NodeId, NodeId)>) {
+    let mut c = Core::new(engine.clone(), Size::new(Points(400.0), Points(300.0)));
+    let mut ops = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..count {
+        let (text_id, leaf_id) = (2 + i * 2, 3 + i * 2);
+        ids.push((text_id, leaf_id));
+        ops.extend([
+            Op::Create {
+                id: text_id,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: leaf_id,
+                text: format!("Order row {i:04} status: settled!!"),
+            },
+            Op::Insert {
+                parent: text_id,
+                child: leaf_id,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: text_id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().expect("initial commit");
+    assert_eq!(engine.live.get(), 0);
+    (c, ids)
+}
+
+/// A text hidden (`display: none`) or shown again is laid out at no width
+/// or from none: no burst of widths it could continue, so it keeps no
+/// typesetting state, as switching tabs or opening a disclosure shows a
+/// page of text.
+#[test]
+fn text_shown_or_hidden_keeps_no_typesetting() {
+    let engine = CountingPreparedEngine::default();
+    let (mut c, ids) = kept_text_column(&engine, 3);
+    let (text_id, _) = ids[0];
+
+    apply(
+        &mut c,
+        vec![style_op(text_id, &[("display", StyleValue::Str("none"))])],
+    );
+    c.commit();
+    assert!(!c.take_text_kept(), "hiding a text keeps nothing");
+    assert_eq!(engine.live.get(), 0);
+
+    let prepares_before = engine.total_prepares.get();
+    apply(
+        &mut c,
+        vec![style_op(text_id, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().expect("shown commit");
+    assert_eq!(
+        frame_of(&shown, text_id).expect("shown frame").size.height,
+        Points(20.0)
+    );
+    assert!(
+        engine.total_prepares.get() > prepares_before,
+        "the shown text was typeset"
+    );
+    assert!(!c.take_text_kept(), "showing a text keeps nothing");
+    assert_eq!(engine.live.get(), 0);
+
+    // At another width, it does.
+    c.set_viewport(Size::new(Points(120.0), Points(300.0)));
+    c.commit();
+    assert!(c.take_text_kept());
+    assert_eq!(engine.live.get(), 3);
+    c.release_kept_text();
+    assert_eq!(engine.live.get(), 0);
+}
+
+/// A text set while it keeps its typesetting state for the next width
+/// gets its new state kept until the driver lets the burst's state go: it
+/// stays in the region the widths change, and the release covers it.
+#[test]
+fn text_set_while_kept_keeps_its_new_state_until_released() {
+    let engine = CountingPreparedEngine::default();
+    let (mut c, ids) = kept_text_column(&engine, 3);
+    let (text_id, leaf_id) = ids[0];
+
+    c.set_viewport(Size::new(Points(120.0), Points(300.0)));
+    c.commit();
+    assert!(c.take_text_kept());
+    assert_eq!(engine.live.get(), 3);
+
+    let prepares_before = engine.total_prepares.get();
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: leaf_id,
+            text: "short".into(),
+        }],
+    );
+    let updated = c.commit().expect("text update commit");
+    assert_eq!(
+        frame_of(&updated, text_id)
+            .expect("short text frame")
+            .size
+            .height,
+        Points(20.0)
+    );
+    assert_eq!(engine.total_prepares.get(), prepares_before + 1);
+    // A new text was laid out at its first width, not another one.
+    assert!(!c.take_text_kept());
+    assert_eq!(
+        engine.live.get(),
+        3,
+        "the old state went with its text, the new one is kept"
+    );
+
+    c.release_kept_text();
+    assert_eq!(engine.live.get(), 0);
+    // Let go, it is released after each commit again.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: leaf_id,
+            text: "shorter".into(),
+        }],
+    );
+    c.commit();
+    assert!(!c.take_text_kept());
     assert_eq!(engine.live.get(), 0);
 }
 
@@ -78638,7 +78778,7 @@ fn bench_text_prepared_retention() {
     // Kept for the next width until the burst of width changes ends.
     let live_after_resize = engine.live.get();
     let prepares_after_resize = engine.total_prepares.get();
-    c.set_resizing(false);
+    c.release_kept_text();
     let live_after_burst = engine.live.get();
 
     eprintln!(
