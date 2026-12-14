@@ -1227,12 +1227,16 @@ impl KeptRows {
 
 /// The color a selection's highlight is drawn in, from `selectionColor`
 /// (or the platform's accent where it sets none). A color with an alpha of
-/// its own is the highlight as the app wrote it (`selection:bg-primary/20`,
-/// as CSS's `::selection` draws it); an opaque one is a tint, drawn at
-/// `tint` (each platform's system highlight: about 30% on the desktops), so
-/// an accent that also colors the handles and the caret keeps the text
-/// behind it readable. Every platform that draws the highlight itself
-/// follows this, so one color looks the same everywhere.
+/// its own, any alpha below 1, is the highlight as the app wrote it
+/// (`selection:bg-primary/20`, as CSS's `::selection` draws it); only a
+/// fully opaque one is a tint, drawn at `tint` (each platform's system
+/// highlight: about 30% on the desktops), so an accent that also colors the
+/// handles and the caret keeps the text behind it readable. The line is
+/// exact, as WebKit draws `::selection`: a threshold would turn an alpha the
+/// app chose into another. Every platform that draws the highlight itself
+/// follows this, so one color looks the same everywhere; apps do not call
+/// it.
+#[doc(hidden)]
 pub fn highlight_color(color: Color, tint: Percentage) -> Color {
     if color.0 & 0xff == 0xff {
         color.with_alpha(tint.0)
