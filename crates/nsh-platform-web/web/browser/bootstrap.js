@@ -5246,6 +5246,14 @@
 		const { signal, computed, effect, untracked, split, batch } = reactive;
 		const rt = dom.rt, pages = /* @__PURE__ */ new WeakSet(), popped = /* @__PURE__ */ new WeakMap();
 		const except = (props, keys) => split(props, keys)[1];
+		function removeEntry(entries, match) {
+			const current = untracked(entries);
+			const index = current.findLastIndex(match);
+			if (index < 0) return;
+			const next = current.slice();
+			next.splice(index, 1);
+			entries.set(next);
+		}
 		function createNavStack(routes) {
 			if (!Array.isArray(routes)) throw new TypeError("createNavStack: an array of routes");
 			const entries = signal(routes.map((route) => ({ route })));
@@ -5254,16 +5262,21 @@
 				fn(next);
 				entries.set(next);
 			};
+			const pop = (count) => {
+				const current = untracked(entries);
+				const keep = Math.max(1, current.length - count);
+				if (keep < current.length) entries.set(current.slice(0, keep));
+			};
 			const state = {
 				routes: computed(() => entries().map((entry) => entry.route)),
 				push(route) {
 					edit((next) => next.push({ route }));
 				},
 				pop(count = 1) {
-					edit((next) => next.splice(Math.max(1, next.length - Math.trunc(Math.max(0, Number(count)) || 0))));
+					pop(Math.trunc(Math.max(0, Number(count)) || 0));
 				},
 				popToRoot() {
-					edit((next) => next.splice(1));
+					pop(Infinity);
 				},
 				replace(route) {
 					edit((next) => {
@@ -5282,10 +5295,7 @@
 					}));
 				},
 				remove(route) {
-					edit((next) => {
-						const index = next.findLastIndex((entry) => entry.route === route);
-						if (index >= 0) next.splice(index, 1);
-					});
+					removeEntry(entries, (entry) => entry.route === route);
 				}
 			};
 			Object.defineProperty(state, "__nshEntries", { value: entries });
@@ -5370,7 +5380,7 @@
 				const rendered = untracked(() => props.children(entry.route, index));
 				const screenFor = (rendered) => {
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
-					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
+					popped.set(page, () => removeEntry(entries, (value) => value === entry));
 					return page;
 				};
 				if (typeof rendered !== "function") return screenFor(rendered);
