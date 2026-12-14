@@ -41,7 +41,7 @@ use nsh_core::{
     geometry::{Percentage, bounds, point, px, size},
     selection::{
         Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step,
-        highlight_color, marker_of, reading_order, reorder,
+        handle_color, highlight_color, marker_of, reading_order, reorder,
     },
 };
 use nsh_engine::EngineControl;
@@ -69,6 +69,14 @@ use crate::{native_view::NshView, text_view::TextView};
 /// The opacity UIKit highlights a selection with, of the tint (an opaque
 /// `selectionColor`; a translucent one is drawn as written).
 const HIGHLIGHT_ALPHA: Percentage = Percentage(0.2);
+/// The color of the handles of a selection that starts in a text of
+/// `selection` (`selectionColor`), else in the area's `tint`: the color
+/// made opaque (`nsh_core::selection::handle_color`), so a translucent
+/// highlight keeps handles as solid as UIKit's.
+fn handles_color(selection: Option<Color>, tint: Color) -> Color {
+    handle_color(selection.unwrap_or(tint))
+}
+
 /// A handle's knob (diameter) and stem (width).
 const KNOB: CGFloat = 11.0;
 const STEM: CGFloat = 2.0;
@@ -1424,8 +1432,16 @@ impl AreaResponder {
             return;
         };
         self.make_handles(&area);
-        let tint = self.superview().and_then(|a| a.tintColor());
         let texts = self.ivars().texts.borrow();
+        // Both in the start's text's color, as Android's.
+        let selection = texts
+            .entries
+            .get(start.text)
+            .and_then(|e| e.text.selection_color);
+        let (r, g, b, a) = handles_color(selection, self.tint()).to_f64();
+        let tint = Some(objc2_ui_kit::UIColor::colorWithRed_green_blue_alpha(
+            r, g, b, a,
+        ));
         for (view, role) in self.ivars().handles.borrow().iter() {
             let (at, trailing) = match role.get() {
                 Handle::Start => (start, false),
@@ -1732,6 +1748,20 @@ mod tests {
         assert!(class.conforms_to(
             <dyn UIGestureRecognizerDelegate>::protocol().expect("UIGestureRecognizerDelegate")
         ));
+    }
+
+    #[test]
+    fn the_handles_are_the_selection_color_made_opaque() {
+        let tint = Color(0x0a84ffff);
+        assert_eq!(
+            handles_color(Some(Color(0x2563eb33)), tint),
+            Color(0x2563ebff)
+        );
+        assert_eq!(handles_color(None, tint), tint);
+        assert_eq!(
+            handles_color(Some(Color(0x2563eb00)), tint),
+            Color(0x2563eb00)
+        );
     }
 
     #[test]
