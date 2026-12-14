@@ -2666,6 +2666,8 @@ const QUIT_GRACE: Duration = Duration::from_millis(20);
 
 /// A resize this soon after the last is one of a burst, a window being
 /// dragged; this long after the last the burst is over ([`Core::set_resizing`]).
+/// So is a commit that lays text out at another width, whatever changed it
+/// ([`note_text_reflow`]).
 const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5226,6 +5228,7 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
+        note_text_reflow(self, nsh_core::time::now());
         let mut phases = self.core.take_commit_phases();
         phases.apply = apply;
         if let Some(start) = start
@@ -5514,6 +5517,21 @@ fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
         state.core.set_resizing(true);
     }
     state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
+}
+
+/// A commit that laid text out at another width kept its typesetting state
+/// for the next width ([`Core::take_text_reflowed`]), as a window's drag, a
+/// sidebar's or an animated width give one after another: it lasts until
+/// [`RESIZE_BURST_GAP`] passes with no width change, as a window's burst of
+/// resizes does, and is let go then. Unlike holding far text
+/// ([`note_resize_burst`]), keeping the state changes no layout, so it holds
+/// on a manual clock too, and ends as that clock passes the gap.
+fn note_text_reflow<M: TextEngine>(state: &mut State<M>, now: Instant) {
+    if !state.core.take_text_reflowed() {
+        return;
+    }
+    let ends = now + RESIZE_BURST_GAP;
+    state.resize_burst_ends = Some(state.resize_burst_ends.map_or(ends, |e| e.max(ends)));
 }
 
 /// Returns false on shutdown.
@@ -7767,12 +7785,118 @@ mount(App);
         std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
         engine.pump();
         assert!(
-            engine.driver.state.resize_burst_ends.is_none(),
-            "resize burst ends after RESIZE_BURST_GAP"
-        );
-        assert!(
             offscreen_measures.load(Ordering::SeqCst) > 0,
             "offscreen wrapping text catches up once the burst clears"
         );
+        // Catching up laid the held text out at its new width, which keeps
+        // its typesetting state one more gap ([`note_text_reflow`]).
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(
+            engine.driver.state.resize_burst_ends.is_none(),
+            "resize burst ends after RESIZE_BURST_GAP"
+        );
+    }
+
+    /// A width the app changes itself (a sidebar's drag) keeps the
+    /// typesetting state of the texts it reflows from one width to the next,
+    /// as a window's resize does, and lets it go once the widths settle.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn texts_keep_their_typesetting_across_an_app_width_change() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, TextEngine, TextLayout, prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink, RESIZE_BURST_GAP};
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            prepares: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.prepares.fetch_add(1, Ordering::SeqCst);
+                self.inner.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.inner.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(prepared, size)
+            }
+        }
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        #[component]
+        fn Pane() -> impl IntoElement {
+            view().w_full().child(text(
+                "a paragraph long enough to wrap at every width the pane is dragged to",
+            ))
+        }
+
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Pane>()));
+        config.viewport = Size::new(Points(300.0), Points(400.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                prepares: prepares.clone(),
+            },
+            NoopSink,
+        )
+        .expect("engine starts");
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+
+        // Each move of the drag is a commit at another width that no
+        // resize message announced, as the app's own change makes one.
+        let drag = |engine: &mut LocalEngine<CountingText>, width: f32| {
+            let core = &mut engine.driver.state.core;
+            core.set_viewport(Size::new(Points(width), Points(400.0)));
+            engine.driver.state.commit(None);
+        };
+        drag(&mut engine, 280.0);
+        let after_first = prepares.load(Ordering::SeqCst);
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+        for width in [260.0, 240.0, 220.0, 200.0] {
+            drag(&mut engine, width);
+        }
+        assert_eq!(
+            prepares.load(Ordering::SeqCst),
+            after_first,
+            "the next widths re-break the text from the state it kept"
+        );
+
+        // The widths settled: the state goes, and the next width prepares
+        // the text again.
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+        drag(&mut engine, 180.0);
+        assert_eq!(prepares.load(Ordering::SeqCst), after_first + 1);
     }
 }

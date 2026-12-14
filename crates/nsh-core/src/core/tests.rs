@@ -78485,8 +78485,9 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
     assert_eq!(engine.total_prepares.get(), prepares_before_unrelated);
     assert_eq!(engine.live.get(), 0);
 
-    // Narrowing the viewport forces re-wrapping: texts re-prepare cleanly,
-    // produce the exact wrapped height, and release `prepared` again.
+    // Narrowing the viewport forces re-wrapping: texts re-prepare cleanly and
+    // produce the exact wrapped height. Laid out at another width, they keep
+    // `prepared` for the next width of the burst, which the engine ends.
     c.set_viewport(Size::new(Points(120.0), Points(300.0)));
     let resized = c.commit().expect("resize commit");
     assert_eq!(
@@ -78496,6 +78497,29 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
             .height,
         Points(60.0)
     );
+    assert!(c.take_text_reflowed());
+    assert!(!c.take_text_reflowed());
+    let kept = engine.live.get();
+    assert!(
+        kept >= 1_000,
+        "the re-wrapped texts keep `prepared`: {kept}"
+    );
+    // The next width re-breaks them from it.
+    let prepares_before_next = engine.total_prepares.get();
+    c.set_viewport(Size::new(Points(100.0), Points(300.0)));
+    c.commit().expect("second resize commit");
+    assert_eq!(engine.total_prepares.get(), prepares_before_next);
+    assert!(c.take_text_reflowed());
+    c.set_resizing(false);
+    assert_eq!(
+        engine.live.get(),
+        0,
+        "ending the burst releases every kept prepared handle"
+    );
+    // A commit that changes no width keeps nothing.
+    c.set_viewport(Size::new(Points(100.0), Points(320.0)));
+    c.commit();
+    assert!(!c.take_text_reflowed());
     assert_eq!(engine.live.get(), 0);
 
     // Updating a single text node re-prepares it, mounts the new text, and
@@ -78606,15 +78630,18 @@ fn bench_text_prepared_retention() {
     let t1 = std::time::Instant::now();
     c.commit().expect("resize commit");
     let resize_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    // Kept for the next width until the burst of width changes ends.
     let live_after_resize = engine.live.get();
     let prepares_after_resize = engine.total_prepares.get();
+    c.set_resizing(false);
+    let live_after_burst = engine.live.get();
 
     eprintln!(
-        "bench_text_prepared_retention ({} texts): mount={mount_ms:.2}ms (prepares={prepares_after_mount}, live={live_after_mount}), resize={resize_ms:.2}ms (prepares={prepares_after_resize}, live={live_after_resize})",
+        "bench_text_prepared_retention ({} texts): mount={mount_ms:.2}ms (prepares={prepares_after_mount}, live={live_after_mount}), resize={resize_ms:.2}ms (prepares={prepares_after_resize}, live={live_after_resize}, after the burst {live_after_burst})",
         rows * cols,
     );
     assert_eq!(live_after_mount, 0);
-    assert_eq!(live_after_resize, 0);
+    assert_eq!(live_after_burst, 0);
 }
 
 /// Off-screen rows containing unreclaimable controls (e.g. Canvas icons) reclaim

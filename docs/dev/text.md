@@ -69,7 +69,11 @@
 - **Shared and batched preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks with the
   same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's layout hash and
   checked against the text: equal, or equal but for colors when the engine draws them from the text). The states go when
-  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a live resize.
+  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a burst of
+  width changes: a text laid out at another width than its last layout, whatever changed it (the window, or the app,
+  as a sidebar's drag or an animated width does), keeps its state for the next width, and every kept state goes once
+  the widths settle (`Core::take_text_reflowed`, ended with the window's resize bursts by the engine's
+  `RESIZE_BURST_GAP`).
   A layout (a root, or the dirty relayout boundaries) gathers the texts it has never laid out and, when the engine says
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
