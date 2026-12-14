@@ -1971,6 +1971,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             Some(uses),
             &config.features,
             Default::default(),
+            options.target,
         ));
         if let Some(app) = crate::rust_app::current() {
             app.write_release_runners()?;
@@ -2470,8 +2471,12 @@ fn package_linux(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates =
-            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        let gates = crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+            PackageTarget::Linux,
+        );
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -3214,8 +3219,12 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let mut gates =
-        crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    let mut gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        PackageTarget::Macos,
+    );
     // The official nshm the app has, when the runner has them as parts
     // (`runtime_nshm`); none otherwise.
     gates.extend(crate::runtime_nshm::runner_gates());

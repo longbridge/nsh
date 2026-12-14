@@ -2,7 +2,7 @@
 //! worked out from what its bundle imports ([`linked_gates`]): `nsh
 //! package` builds an app's own runner with them (#1878).
 
-use crate::web::linked_gates;
+use crate::{package::PackageTarget, web::linked_gates};
 
 /// A runner feature and why it is kept or left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,15 +227,37 @@ pub(crate) fn choose(
 /// [`choose`] keeps its feature.
 const PART_FEATURES: &[&str] = &["editor", "rich-editor", "plot", "term", "emoji-picker"];
 
+/// The part of `nsh/base` whose setup installs the window of `promptForUpdate`
+/// (`nsh/updater`), which shows the notes in a `TextView`
+/// (`nsh_base::parts::text_view`). Without it the core asks in the
+/// system's alert.
+const UPDATE_PROMPT_GATE: &str = "nsh_part_text_view";
+
 /// The gates of the parts of `nsh/base` a runner linked for the app keeps:
-/// those its bundle links ([`linked_gates`]), and those of the part
-/// features [`choose`] keeps.
+/// those its bundle links ([`linked_gates`]), those of the part
+/// features [`choose`] keeps, and on the desktops the update prompt's
+/// ([`UPDATE_PROMPT_GATE`]) when the bundle may call `promptForUpdate`.
 pub(crate) fn part_gates(
     uses: Option<&nsh_bundler::NativeUse>,
     keep: &[String],
     rust: RustCodeUse,
+    target: PackageTarget,
 ) -> Vec<String> {
     let mut gates = linked_gates(uses);
+    // The prompt shows its window on the desktops only: elsewhere the
+    // system's alert asks, with no part of `nsh/base`.
+    let desktop = matches!(
+        target,
+        PackageTarget::Linux | PackageTarget::Macos | PackageTarget::Windows
+    );
+    let prompts = uses.is_some_and(|u| {
+        u.imports
+            .get("nsh/updater")
+            .is_some_and(|i| i.has("promptForUpdate"))
+    });
+    if desktop && prompts && !gates.iter().any(|g| g == UPDATE_PROMPT_GATE) {
+        gates.push(UPDATE_PROMPT_GATE.to_owned());
+    }
     for choice in choose(uses, keep, rust) {
         if !choice.keep || !PART_FEATURES.contains(&choice.feature) {
             continue;
@@ -327,17 +349,62 @@ mod tests {
     #[test]
     fn a_linked_runner_keeps_the_parts_imported_or_named() {
         let button = bundle("import { Button } from 'nsh/base'; Button;");
-        let gates = part_gates(Some(&button), &[], RustCodeUse::default());
+        let gates = part_gates(
+            Some(&button),
+            &[],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
         assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
-        let gates = part_gates(Some(&button), &["plot".into()], RustCodeUse::default());
+        let gates = part_gates(
+            Some(&button),
+            &["plot".into()],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
         assert!(gates.iter().any(|g| g == "nsh_part_plot"), "{gates:?}");
         let editor = bundle("import { Editor } from 'nsh/base'; Editor;");
-        let gates = part_gates(Some(&editor), &[], RustCodeUse::default());
+        let gates = part_gates(
+            Some(&editor),
+            &[],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
         assert!(gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
         // Highlighting is kept with a `TextView`, but is not a part.
         let text = bundle("import { TextView } from 'nsh/base'; TextView;");
-        let gates = part_gates(Some(&text), &[], RustCodeUse::default());
+        let gates = part_gates(
+            Some(&text),
+            &[],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
         assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
+    }
+
+    #[test]
+    fn the_update_prompt_keeps_its_window() {
+        let has_window_on = |target, code: &str| {
+            let gates = part_gates(Some(&bundle(code)), &[], RustCodeUse::default(), target);
+            gates.iter().any(|g| g == "nsh_part_text_view")
+        };
+        let has_window = |code: &str| has_window_on(PackageTarget::Macos, code);
+        // An app of `nsh`'s views only, as `nsh init` makes it.
+        let prompt = "import { View } from 'nsh'; import { promptForUpdate } from 'nsh/updater'; View; promptForUpdate();";
+        assert!(has_window(prompt));
+        assert!(has_window_on(PackageTarget::Windows, prompt));
+        assert!(has_window_on(PackageTarget::Linux, prompt));
+        assert!(has_window(
+            "import * as updater from 'nsh/updater'; updater.promptForUpdate();"
+        ));
+        assert!(has_window("import('nsh/updater');"));
+        // The rest of the updater shows nothing of NSH's.
+        assert!(!has_window(
+            "import { checkForUpdate } from 'nsh/updater'; checkForUpdate();"
+        ));
+        // iOS and Android ask in the system's alert.
+        assert!(!has_window_on(PackageTarget::Ios, prompt));
+        assert!(!has_window_on(PackageTarget::Android, prompt));
     }
 
     #[test]
