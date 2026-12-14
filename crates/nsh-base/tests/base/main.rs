@@ -20,6 +20,7 @@ mod diff;
 mod diff_highlight;
 mod dock;
 mod dropdown_presence;
+mod dropdown_presentation;
 mod editor;
 mod editor_completion;
 mod editor_definition;
