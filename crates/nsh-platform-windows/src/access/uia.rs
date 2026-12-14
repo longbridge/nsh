@@ -32,7 +32,10 @@ use windows::{
                 VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN, VariantClear,
             },
         },
-        UI::Accessibility::*,
+        UI::{
+            Accessibility::*,
+            WindowsAndMessaging::{KillTimer, SetTimer, USER_TIMER_MINIMUM},
+        },
     },
     core::{
         BOOL, BSTR, Error, HRESULT, IUnknown, IUnknownImpl, Interface, PCWSTR, Result, implement,
@@ -270,9 +273,34 @@ fn top_elements(surface: &Surface, tree: NodeId) -> Vec<NshView> {
     let Some((root, _)) = window(surface, tree) else {
         return Vec::new();
     };
+    // A modal open in the window leaves the views behind it out, as it
+    // keeps the keyboard from them.
+    let (root, root_is_modal) = match crate::navigation::modal_of(surface, tree) {
+        Some(modal) => (modal, true),
+        None => (root, false),
+    };
+    if root_is_modal && matches!(super::exposed(&root), Ok(Some(e)) if e == root) {
+        return vec![root];
+    }
     let mut kids = super::element_children(&root, true);
     kids.retain(|v| tree_of(surface, v) == tree);
     kids
+}
+
+/// Whether `view` is left out of its tree by a modal open over it.
+fn behind_modal(surface: &Surface, tree: NodeId, view: &NshView) -> bool {
+    crate::navigation::modal_of(surface, tree).is_some_and(|m| !is_within(&m, view))
+}
+
+fn is_within(ancestor: &NshView, view: &NshView) -> bool {
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if &v == ancestor {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Pixels per point in window `window`: a window of the app's own has the
@@ -617,9 +645,46 @@ pub(super) fn live_region_changed(surface: &Rc<Surface>, view: &NshView) {
     let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_LiveRegionChangedEventId) };
 }
 
-/// The focus moved to `view`.
+thread_local! {
+    /// The element whose focus event waits for the next turn of the
+    /// message loop, by surface key.
+    static FOCUS_EVENT: std::cell::Cell<Option<(u64, NodeId)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The focus moved to `view`. Raised on the next turn of the message loop:
+/// UI Automation drops a focus event raised while the change that moved it
+/// is still being applied (a menu opening or closing, a dialog presented),
+/// and only the last element of a run of moves (the button that opens a
+/// dialog, then the dialog's field) is read.
 pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
-    let p = simple(surface.key(), Some(view));
+    let pending = FOCUS_EVENT
+        .replace(Some((surface.key(), view.id())))
+        .is_some();
+    if !pending {
+        // SAFETY: a thread timer with a plain callback; failing, the event
+        // is raised at once.
+        let timer = unsafe { SetTimer(None, 0, USER_TIMER_MINIMUM, Some(raise_focus_changed)) };
+        if timer == 0 {
+            FOCUS_EVENT.set(None);
+            raise_focus(surface.key(), view.id());
+        }
+    }
+}
+
+unsafe extern "system" fn raise_focus_changed(_: HWND, _: u32, id: usize, _: u32) {
+    // SAFETY: the thread timer `focus_changed` set.
+    let _ = unsafe { KillTimer(None, id) };
+    if let Some((key, id)) = FOCUS_EVENT.take() {
+        raise_focus(key, id);
+    }
+}
+
+fn raise_focus(key: u64, id: NodeId) {
+    // The surface or the element may be gone by now.
+    if target(key, id).is_err() {
+        return;
+    }
+    let p: IRawElementProviderSimple = Element { key, id }.into();
     // SAFETY: plain call.
     let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId) };
 }
@@ -784,7 +849,8 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             .and_then(|v| super::exposed(&v).ok().flatten())
             // What an open popup exposes is its tree's: over the window it
             // is the popup that is asked.
-            .filter(|v| tree_of(&surface, v) == self.window);
+            .filter(|v| tree_of(&surface, v) == self.window)
+            .filter(|v| !behind_modal(&surface, self.window, v));
         Ok(match found {
             Some(v) => element(self.key, &v),
             None => self.this(),
@@ -1085,7 +1151,12 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 // children, not their window's.
                 let tree = tree_of(&t.surface, view);
                 return Ok(match super::parent_element(view) {
-                    Some(p) if tree_of(&t.surface, &p) == tree => element(self.key, &p),
+                    Some(p)
+                        if tree_of(&t.surface, &p) == tree
+                            && !behind_modal(&t.surface, tree, &p) =>
+                    {
+                        element(self.key, &p)
+                    }
                     _ => Root {
                         key: self.key,
                         window: tree,
@@ -1097,14 +1168,14 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
             NavigateDirection_LastChild => super::element_children(view, false).last().cloned(),
             NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
                 let tree = tree_of(&t.surface, view);
+                let inner = |p: &NshView| {
+                    tree_of(&t.surface, p) == tree && !behind_modal(&t.surface, tree, p)
+                };
                 let siblings = match super::parent_element(view) {
-                    Some(p) if tree_of(&t.surface, &p) == tree => {
-                        super::element_children(&p, false)
-                    }
+                    Some(p) if inner(&p) => super::element_children(&p, false),
                     _ => top_elements(&t.surface, tree),
                 };
-                let top =
-                    !super::parent_element(view).is_some_and(|p| tree_of(&t.surface, &p) == tree);
+                let top = !super::parent_element(view).is_some_and(|p| inner(&p));
                 // The dev host's update prompt follows the last top
                 // element.
                 if top
