@@ -613,3 +613,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 - `moveTableRow({ from, to, select })` 与 `moveTableColumn({ from, to, select })` 移动一行或一列，连同其合并单元格跨越的行或列；`setColumnWidth({ col, width })` 与 `setRowHeight({ row, height })` 设置尺寸（`null` 表示随内容）。这些命令接受 `table`（表格之前的位置），以作用于选区所在表格之外的表格。
 
 表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成其 HTML，读回后保持不变。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
+
+## 无障碍
+
+屏幕阅读器把编辑器读作一个多行文本框，以它的 `accessibilityLabel` 称呼，内容是文档显示出来的样子：行内节点读作它显示的文字（它的 `renderText`，提及读作 `@Alice`），换行另起一行，每个文本块（段落、标题、列表项）各占一行。光标和选区按它们在这段文字中的位置报告给屏幕阅读器。
