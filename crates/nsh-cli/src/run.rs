@@ -492,25 +492,7 @@ fn exec_argument(arg: &str) -> String {
         }
     }
     quoted.push('"');
-    desktop_entry_string(&quoted)
-}
-
-fn desktop_entry_string(value: &str) -> String {
-    let start = value.len() - value.trim_start_matches(' ').len();
-    let end = value.trim_end_matches(' ').len().max(start);
-    let mut out = String::with_capacity(value.len());
-    for (i, c) in value.char_indices() {
-        let edge = i < start || i >= end;
-        match c {
-            '\\' => out.push_str("\\\\"),
-            ' ' if edge => out.push_str("\\s"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out
+    crate::package::desktop_entry_string(&quoted)
 }
 
 fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
@@ -1251,6 +1233,7 @@ pub(crate) fn install_android_host(
             &Apk {
                 package,
                 label: app.map_or(APP_NAME, |app| app.label),
+                localized_labels: &Default::default(),
                 version_name: "0.1.0",
                 version_code: 1,
                 target_sdk,

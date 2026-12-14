@@ -754,21 +754,30 @@ impl Rv {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
-            let empty = empty.get();
-            for spec in &copy_keys {
-                let rv = rv.clone();
-                let event = spec.event.clone();
-                on_key_with(
-                    &spec.keystroke,
-                    KeyOptions {
-                        when: When::Always,
-                        for_focus: true,
-                        pass_through: empty,
-                        ..Default::default()
-                    },
-                    move |_| rv.key(&event),
-                );
-            }
+            let initial_empty = untracked(|| empty.get());
+            let handles: Vec<_> = copy_keys
+                .iter()
+                .map(|spec| {
+                    let rv = rv.clone();
+                    let event = spec.event.clone();
+                    nsh_core::element::on_key_with_handle(
+                        &spec.keystroke,
+                        KeyOptions {
+                            when: When::Always,
+                            for_focus: true,
+                            pass_through: initial_empty,
+                            ..Default::default()
+                        },
+                        move |_| rv.key(&event),
+                    )
+                })
+                .collect();
+            effect(move || {
+                let pass_through = empty.get();
+                for handle in &handles {
+                    handle.set_pass_through(pass_through);
+                }
+            });
         });
         // Retries a pending scroll once initial viewport sizing or a newly
         // windowed block's layout lands.
