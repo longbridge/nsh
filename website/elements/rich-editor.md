@@ -841,7 +841,10 @@ written as its HTML, which reads back the same. In plain text a row is a line of
 
 ## Accessibility
 
-Screen readers read the editor as a multi-line text box named by its `accessibilityLabel`, with the document as it
-shows: an inline node reads as the text it is drawn as (its `renderText`, so a mention reads `@Alice`), a line break
-starts a new line, and each block of text, a paragraph, a heading or a list item, is a line of its own. The caret and
-the selection are reported as places in that text.
+Screen readers read the editor as a multi-line text box named by its `accessibilityLabel`, or by its `placeholder`
+when it has none, with the document as it shows: an inline node reads as the text it is drawn as (its `renderText`, so
+a mention reads `@Alice`), an inline image as its `alt`, a line break starts a new line, and each block of text, a
+paragraph, a heading or a list item, is a line of its own. The caret and the selection are reported as places in that
+text. What the editor draws in a line of text is read in that text alone, an inline node view's own elements too: its
+node's `renderText` says what it reads as. The controls the editor draws are reached on their own, a task item's
+checkbox and a `details` block's marker, named by its summary, with whether it is open, and so are block node views.

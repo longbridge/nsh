@@ -4616,8 +4616,10 @@ class Player {
     const p = el._props ?? {};
     const set = (name, value) => setAriaAttribute(el, name, value);
     // An input that takes presses is still a text box, read on its field:
-    // its view is no button around it.
-    const button = el._button && el._kind !== "input";
+    // its view is no button around it. Nor is a view that is no element
+    // (`accessible: false`), as on the other platforms: what it holds is
+    // read on its own (a rich editor's text area, which places its caret).
+    const button = el._button && el._kind !== "input" && p.accessible !== false;
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.

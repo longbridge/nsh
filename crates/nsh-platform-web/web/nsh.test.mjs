@@ -2208,6 +2208,28 @@ test("an input that takes presses is no button, and keeps the role its app gives
   assert.equal(role(element({ _kind: "view", _pressable: true, _button: true, _props: { role: "link" } })), "link");
 });
 
+test("a view that takes presses and is no element (accessible false) is no button", () => {
+  const { player } = fakePlayer();
+  const element = (props) => {
+    const attrs = new Map();
+    return {
+      attrs, style: {}, classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+      _kind: "view", _pressable: true, _button: true, _props: props,
+    };
+  };
+  const role = (el) => {
+    player.updateAria(el);
+    return el.attrs.get("role") ?? null;
+  };
+  assert.equal(role(element({})), "button");
+  assert.equal(role(element({ accessible: false })), null, "as iOS, macOS and Android make it none");
+  // A role of its app's still applies, as on macOS.
+  assert.equal(role(element({ accessible: false, role: "link" })), "link");
+});
+
 test("a view laid out at no size, as in a display none subtree, is no Tab stop, nor is its field", () => {
   const { player } = fakePlayer();
   player.updateAria = () => {};

@@ -1120,6 +1120,11 @@ fn props_json(p: &ViewProps) -> String {
     if a.hidden {
         s.push_str(",\"hidden\":true");
     }
+    // No element of its own: a view that takes presses is then no button
+    // (`updateAria`), as on the other platforms.
+    if a.accessible == Some(false) {
+        s.push_str(",\"accessible\":false");
+    }
     if let Some(t) = &p.test_id {
         let _ = write!(s, ",\"testID\":{}", json_str(t));
     }
@@ -2403,6 +2408,16 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_view_that_is_no_element_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(true);
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(false);
+        assert!(props_json(&props).contains(r#","accessible":false"#));
     }
 
     #[test]
