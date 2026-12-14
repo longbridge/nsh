@@ -838,7 +838,7 @@ let remove = move || {
 
 | TSX | Rust | Description |
 |---|---|---|
-| `configureNext(config, onEnd?)` | `animate_layout(config)` | Animates the next commit's changes; in TSX, `onEnd` runs when done. |
+| `configureNext(config, onEnd?)` | `animate_layout(config)` | Animates the next commit's changes; in TSX, `onEnd` runs once the batch's Web animations finish or are cancelled. Native hosts use the latest configured phase end (delay plus duration). |
 | `create(duration, type?, property?)` | `LayoutAnimation::all(LayoutTransition::new(curve, ms))` | A config with one curve for all three phases. |
 | `Presets.easeInEaseOut`, `Presets.linear`, `Presets.spring` | `LayoutAnimation::EASE_IN_EASE_OUT`, `LINEAR`, `SPRING` | Ready-made configs. |
 | `easeInEaseOut(onEnd?)`, `linear(onEnd?)`, `spring(onEnd?)` | `animate_layout` with a preset | `configureNext` with a preset. |
