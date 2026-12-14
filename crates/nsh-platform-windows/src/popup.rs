@@ -57,6 +57,7 @@ use windows::{
             BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
             MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
+        System::Threading::GetCurrentThreadId,
         UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
@@ -110,11 +111,16 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
 }
 
 /// Each popup that shows takes the pointer over its overlay's frame and
-/// passes it elsewhere (`WS_EX_TRANSPARENT` on its layered window): a press
-/// on its shadow or the room around reaches the window below it, of any
-/// process, as on a system menu's shadow. `WM_NCHITTEST`'s `HTTRANSPARENT`
-/// does this for the windows of this thread alone. A press held stays with
-/// the window it went to.
+/// passes it elsewhere: a press on its shadow or the room around reaches
+/// the window below it, of any process, as on a system menu's shadow.
+/// `WM_NCHITTEST`'s `HTTRANSPARENT` does this for the windows of this
+/// thread (its own window most of the time). Over another process's window
+/// it takes `WS_EX_TRANSPARENT`, which needs a layered window: the popup is
+/// layered only then ([`set_crossing`]). A layered window on the screen
+/// makes the system compose the whole monitor another way; with a window
+/// presenting its own frames (a GPU view's) it flashed the monitor as the
+/// popup opened and closed (#5979). A press held stays with the window it
+/// went to.
 fn pass_around() {
     if crate::box_none::button_held() {
         return;
@@ -134,12 +140,54 @@ fn pass_around() {
         // SAFETY: a plain read of a window of this thread's style.
         let passing =
             unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0;
-        crate::box_none::set_passing(hwnd, !takes);
+        set_crossing(hwnd, !takes && over_other_thread(hwnd, cursor));
         // It passed the pointer until now: the move that brought it over
         // the overlay went to the window below, so it reports it itself.
         if passing && takes {
             report_pointer(hwnd, cursor);
         }
+    }
+}
+
+/// Whether `cursor` is over popup `hwnd` with a window of another thread
+/// under it there: one its `HTTRANSPARENT` cannot pass the pointer to.
+fn over_other_thread(hwnd: HWND, cursor: POINT) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain reads; the hit test skips this popup where it answers
+    // `HTTRANSPARENT` (or has `WS_EX_TRANSPARENT`), finding the window below.
+    unsafe {
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || cursor.x < rect.left
+            || cursor.y < rect.top
+            || cursor.x >= rect.right
+            || cursor.y >= rect.bottom
+        {
+            return false;
+        }
+        let below = WindowFromPoint(cursor);
+        if below.is_invalid() || below == hwnd {
+            return false;
+        }
+        GetWindowThreadProcessId(below, None) != GetCurrentThreadId()
+    }
+}
+
+/// Makes popup `hwnd` pass the pointer to any process's window
+/// (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) or be a plain window again.
+fn set_crossing(hwnd: HWND, crossing: bool) {
+    let bits = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    // SAFETY: plain reads and writes of a window of this thread's styles.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if crossing { ex | bits } else { ex & !bits };
+        if next == ex {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+    }
+    if crossing {
+        // A layered window shows nothing until it is given an opacity.
+        crate::shell::opaque_layer(hwnd);
     }
 }
 
@@ -799,9 +847,9 @@ fn open(
     // (its creation messages need none), so a failed creation leaks none.
     let hwnd = unsafe {
         CreateWindowExW(
-            // Layered: around its overlay it passes the pointer to any
-            // window below ([`pass_around`]).
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED,
+            // Not layered: only while it passes the pointer to another
+            // process's window ([`pass_around`]).
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
             w!(""),
             WS_POPUP,
@@ -822,8 +870,6 @@ fn open(
             return None;
         }
     };
-    // A layered window shows nothing until it is given an opacity.
-    crate::shell::opaque_layer(hwnd);
     let data = Box::new(PopupData {
         surface: Rc::downgrade(surface),
         root: host.root,
@@ -985,4 +1031,61 @@ unsafe extern "system" fn popup_proc(
     }
     // SAFETY: default handling.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex(hwnd: HWND) -> u32 {
+        // SAFETY: a plain read of a window of this thread's style.
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+    }
+
+    // A popup is layered only while it passes the pointer to another
+    // process: a layered window flashed the monitor of a window presenting
+    // a GPU view's frames as it opened and closed (#5979).
+    #[test]
+    fn a_popup_is_layered_only_while_it_passes_the_pointer_to_another_process() {
+        register();
+        // SAFETY: the class is registered; the window is destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                Some(crate::window::instance()),
+                None,
+            )
+        }
+        .expect("a popup window");
+        let both = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        assert_eq!(ex(hwnd) & both, 0);
+        set_crossing(hwnd, true);
+        assert_eq!(ex(hwnd) & both, both);
+        let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        // SAFETY: out values for a layered window of this thread.
+        unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+            .expect("its opacity");
+        assert_eq!((alpha, flags), (255, LWA_ALPHA));
+        set_crossing(hwnd, false);
+        assert_eq!(ex(hwnd) & both, 0);
+        // Not over the popup: nothing to pass.
+        assert!(!over_other_thread(
+            hwnd,
+            POINT {
+                x: -10_000,
+                y: -10_000
+            }
+        ));
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 }
