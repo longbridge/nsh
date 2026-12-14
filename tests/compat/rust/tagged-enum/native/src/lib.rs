@@ -52,3 +52,43 @@ impl Changes {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::element::{DECLARATIONS, Registry, declarations, from_json, to_json};
+
+    use super::{Changes, RowChange};
+
+    #[test]
+    fn compat_tagged_enum_round_trips_and_declares() {
+        let mut registry = Registry::ui_set("app/native");
+        registry.module::<Changes>();
+        let decl = declarations(&registry, &[]);
+        if DECLARATIONS {
+            assert!(decl.contains("export type RowChange ="), "{decl}");
+        } else {
+            assert!(decl.is_empty(), "{decl}");
+        }
+
+        let edited: RowChange = from_json(&serde_json::json!({ "kind": "edit", "id": 7 })).unwrap();
+        assert_eq!(
+            edited,
+            RowChange::Update {
+                id: 7,
+                note: None,
+                version: 1,
+            }
+        );
+        assert_eq!(Changes::describe(edited.clone()), "update:7:none:v1");
+        assert_eq!(
+            to_json(&Changes::echo(edited)).unwrap(),
+            serde_json::json!({ "kind": "update", "id": 7, "version": 1 })
+        );
+        assert!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "reset", "extra": 1 }))
+                .unwrap_err()
+                .0
+                .contains("unknown field `extra`")
+        );
+    }
+}

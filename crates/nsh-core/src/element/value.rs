@@ -1410,4 +1410,123 @@ mod tests {
         let json = to_json(&tree).unwrap();
         assert_eq!(from_json::<TreeNode>(&json).unwrap(), tree);
     }
+
+    /// Pure unit tagged enum (verifies no unused `types` warning).
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "status")]
+    enum UnitOnlyStatus {
+        Ready,
+        #[prop(rename = "in_progress")]
+        InProgress,
+    }
+
+    /// Edge-case tagged enum: hygiene (`host`, `object`), raw ident (`r#type`),
+    /// empty named variant, bare `#[prop(default)]`, non-exact extra keys,
+    /// non-identifier tag/field names, and `*/` inside doc comments.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "@type")]
+    enum EdgeCaseUnion {
+        /// Contains a comment closer `*/` that must be escaped.
+        #[prop(rename = "with-fields")]
+        WithFields {
+            host: String,
+            object: u32,
+            r#type: String,
+            #[prop(default)]
+            count: u32,
+            #[prop(rename = "foo-bar")]
+            foo_bar: Option<String>,
+        },
+        Empty {},
+    }
+
+    #[test]
+    fn tagged_enum_edge_cases_hygiene_quoting_and_non_exact() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        // Unit-only enum + variant rename.
+        let mut unit_types = TsTypes::default();
+        assert_eq!(UnitOnlyStatus::ts_type(&mut unit_types), "UnitOnlyStatus");
+        let unit_decl = unit_types.declarations().collect::<Vec<_>>().join("\n");
+        assert!(
+            unit_decl.contains("| { status: \"in_progress\" }"),
+            "{unit_decl}"
+        );
+        assert_eq!(
+            to_json(&UnitOnlyStatus::InProgress).unwrap(),
+            serde_json::json!({ "status": "in_progress" })
+        );
+        assert_eq!(
+            from_json::<UnitOnlyStatus>(&serde_json::json!({ "status": "in_progress" })).unwrap(),
+            UnitOnlyStatus::InProgress
+        );
+
+        // `exact` rejects fields belonging to another variant.
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete", "id": 1, "version": 2 }))
+                .unwrap_err()
+                .0,
+            "unknown field `version`"
+        );
+
+        // Edge-case enum: hygiene, quoting, JSDoc escaping, bare default, non-exact, empty named.
+        let mut edge_types = TsTypes::default();
+        assert_eq!(EdgeCaseUnion::ts_type(&mut edge_types), "EdgeCaseUnion");
+        let edge_decl = edge_types.declarations().collect::<Vec<_>>().join("\n");
+        assert!(
+            edge_decl.contains(r"*\/"),
+            "escaped JSDoc closer: {edge_decl}"
+        );
+        assert!(
+            edge_decl.contains(
+                r#"| { "@type": "with-fields"; host: string; object: number; type: string; count?: number; "foo-bar"?: string | null }"#
+            ),
+            "{edge_decl}"
+        );
+        assert!(
+            edge_decl.contains(r#"| { "@type": "empty" }"#),
+            "{edge_decl}"
+        );
+
+        // Non-exact ignores extra keys, bare #[prop(default)] yields 0.
+        let decoded: EdgeCaseUnion = from_json(&serde_json::json!({
+            "@type": "with-fields",
+            "host": "a",
+            "object": 3,
+            "type": "raw",
+            "foo-bar": "baz",
+            "ignoredExtra": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            decoded,
+            EdgeCaseUnion::WithFields {
+                host: "a".into(),
+                object: 3,
+                r#type: "raw".into(),
+                count: 0,
+                foo_bar: Some("baz".into()),
+            }
+        );
+        let round_trip = to_json(&decoded).unwrap();
+        assert_eq!(
+            round_trip,
+            serde_json::json!({
+                "@type": "with-fields",
+                "host": "a",
+                "object": 3,
+                "type": "raw",
+                "count": 0,
+                "foo-bar": "baz",
+            })
+        );
+        assert_eq!(from_json::<EdgeCaseUnion>(&round_trip).unwrap(), decoded);
+
+        let empty_json = to_json(&EdgeCaseUnion::Empty {}).unwrap();
+        assert_eq!(empty_json, serde_json::json!({ "@type": "empty" }));
+        assert_eq!(
+            from_json::<EdgeCaseUnion>(&empty_json).unwrap(),
+            EdgeCaseUnion::Empty {}
+        );
+    }
 }

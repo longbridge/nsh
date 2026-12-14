@@ -109,6 +109,11 @@ mod fixture {
         pub fn status(_cx: &mut ModuleCx) -> u32 {
             200
         }
+
+        /// Echoes a tagged change.
+        pub fn echo_change(change: SampleChange) -> SampleChange {
+            change
+        }
     }
 
     /// A documented sample class.
@@ -227,7 +232,13 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert_eq!(range_ts, "RangeSpec");
         assert_eq!(change_ts, "SampleChange");
         assert!(!host_specs.is_empty());
-        assert!(!declarations(&registry, &[]).is_empty());
+        let dts = declarations(&registry, &[]);
+        assert!(
+            dts.contains("export type SampleChange =")
+                && dts.contains(r#"| { kind: "update"; id: number }"#)
+                && dts.contains(r#"| { kind: "reset" }"#),
+            "{dts}"
+        );
         assert!(!nsh_core::js::host::declarations().is_empty());
         assert!(!nsh_core::js::style::declarations().is_empty());
         assert!(!nsh_core::js::animation::declarations().is_empty());
@@ -259,6 +270,12 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(tone_ts.is_empty());
         assert!(range_ts.is_empty());
         assert!(change_ts.is_empty());
+        let sample = SampleChange::Update { id: 42 };
+        let round_trip = nsh_core::element::from_json::<SampleChange>(
+            &nsh_core::element::to_json(&sample).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(round_trip, sample);
         assert!(host_specs.is_empty());
         assert!(declarations(&registry, &[]).is_empty());
         assert!(registry.undocumented().is_empty());

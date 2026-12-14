@@ -863,6 +863,7 @@ name = "compat-tagged-enum"
 version = "0.9.0"
 dependencies = [
  "nsh-core",
+ "serde_json",
 ]
 
 [[package]]

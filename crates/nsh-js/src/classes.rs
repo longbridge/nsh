@@ -2552,8 +2552,8 @@ pub(crate) mod tests {
 
     #[test]
     fn construct_call_get_and_set() {
-        let host = super::tests::host();
-        let shown = super::tests::run(
+        let host = host();
+        let shown = run(
             &host,
             r#"
             const t = new Tally(3);
@@ -3437,6 +3437,63 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(shown, ["8 true true"]);
     }
+
+    /// Tagged `#[derive(JsObject)]` enums round-trip across QuickJS (including
+    /// `Uint8Array` payloads, aliases, defaults, `skip_none`, null/undefined,
+    /// prototype-chain own-key checks, and `exact` / tag errors).
+    #[test]
+    fn tagged_enums_cross_quickjs_boundary() {
+        let host = host();
+        let shown = run(
+            &host,
+            r#"
+            const u = Tools.echoChange({ kind: "edit", id: 7 });
+            show(`${u.kind}:${u.id}:${"note" in u}:${u.version}`);
+
+            const uNull = Tools.echoChange({ kind: "update", id: 8, note: null });
+            const uUndef = Tools.echoChange({ kind: "update", id: 8, note: undefined });
+            show(`${"note" in uNull}:${"note" in uUndef}`);
+
+            const b = Tools.echoChange({ kind: "bytes", data: new Uint8Array([1, 2, 3]) });
+            show(`${b.kind}:${b.data instanceof Uint8Array}:${Array.from(b.data).join(",")}`);
+
+            const r = Tools.echoChange({ kind: "reset" });
+            show(`${r.kind}:${Object.keys(r).join(",")}`);
+
+            // `exact` inspects own enumerable keys, so inherited properties are ignored.
+            const proto = Tools.echoChange({ __proto__: { extra: 1 }, kind: "reset" });
+            show(proto.kind);
+
+            const catchMsg = (fn) => { try { fn(); return "ok"; } catch (e) { return String(e); } };
+            show(catchMsg(() => Tools.echoChange(null)));
+            show(catchMsg(() => Tools.echoChange(undefined)));
+            show(catchMsg(() => Tools.echoChange([])));
+            show(catchMsg(() => Tools.echoChange(new Date(0))));
+            show(catchMsg(() => Tools.echoChange({ id: 1 })));
+            show(catchMsg(() => Tools.echoChange({ kind: null })));
+            show(catchMsg(() => Tools.echoChange({ kind: 123 })));
+            show(catchMsg(() => Tools.echoChange({ kind: "bogus" })));
+            show(catchMsg(() => Tools.echoChange({ kind: "update", id: undefined })));
+            show(catchMsg(() => Tools.echoChange({ kind: "reset", extra: 1 })));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(shown[0], "update:7:false:1");
+        assert_eq!(shown[1], "false:false");
+        assert_eq!(shown[2], "bytes:true:1,2,3");
+        assert_eq!(shown[3], "reset:kind");
+        assert_eq!(shown[4], "reset");
+        assert!(shown[5].contains("an object"), "{}", shown[5]);
+        assert!(shown[6].contains("an object"), "{}", shown[6]);
+        assert!(shown[7].contains("an object"), "{}", shown[7]);
+        assert!(shown[8].contains("`kind` is missing"), "{}", shown[8]);
+        assert!(shown[9].contains("`kind` is missing"), "{}", shown[9]);
+        assert!(shown[10].contains("`kind` is missing"), "{}", shown[10]);
+        assert!(shown[11].contains("`kind`:"), "{}", shown[11]);
+        assert!(shown[12].contains("`kind`:"), "{}", shown[12]);
+        assert!(shown[13].contains("`id` is missing"), "{}", shown[13]);
+        assert!(shown[14].contains("unknown field `extra`"), "{}", shown[14]);
+    }
 }
 
 #[cfg(test)]
@@ -3639,39 +3696,5 @@ mod rows_tests {
                 assert!(rows.contains(r#"columns: [("t", [0.0, 1.0, 3.0]), ("u", [5.0, 2.0, NaN])], texts: [("w", ["", "", "x"])]"#), "{rows}");
             },
         );
-    }
-
-    /// Tagged `#[derive(JsObject)]` enums round-trip across QuickJS (including
-    /// `Uint8Array` payloads, aliases, defaults, `skip_none`, and `exact` / tag errors).
-    #[test]
-    fn tagged_enums_cross_quickjs_boundary() {
-        let host = super::tests::host();
-        let shown = super::tests::run(
-            &host,
-            r#"
-            const u = Tools.echoChange({ kind: "edit", id: 7 });
-            show(`${u.kind}:${u.id}:${"note" in u}:${u.version}`);
-
-            const b = Tools.echoChange({ kind: "bytes", data: new Uint8Array([1, 2, 3]) });
-            show(`${b.kind}:${b.data instanceof Uint8Array}:${Array.from(b.data).join(",")}`);
-
-            const r = Tools.echoChange({ kind: "reset" });
-            show(`${r.kind}:${Object.keys(r).join(",")}`);
-
-            const catchMsg = (fn) => { try { fn(); return "ok"; } catch (e) { return String(e); } };
-            show(catchMsg(() => Tools.echoChange({ id: 1 })));
-            show(catchMsg(() => Tools.echoChange({ kind: "bogus" })));
-            show(catchMsg(() => Tools.echoChange({ kind: "update", id: undefined })));
-            show(catchMsg(() => Tools.echoChange({ kind: "reset", extra: 1 })));
-            "#,
-        )
-        .unwrap();
-        assert_eq!(shown[0], "update:7:false:1");
-        assert_eq!(shown[1], "bytes:true:1,2,3");
-        assert_eq!(shown[2], "reset:kind");
-        assert!(shown[3].contains("`kind` is missing"), "{}", shown[3]);
-        assert!(shown[4].contains("`kind`:"), "{}", shown[4]);
-        assert!(shown[5].contains("`id` is missing"), "{}", shown[5]);
-        assert!(shown[6].contains("unknown field `extra`"), "{}", shown[6]);
     }
 }

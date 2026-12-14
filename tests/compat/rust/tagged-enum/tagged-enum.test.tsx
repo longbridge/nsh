@@ -5,5 +5,5 @@ test("tagged JsObject enums round-trip and enforce exact keys across native brid
   await app.waitFor("text:Update update:7:false:1");
   await app.waitFor("text:Reset reset");
   await app.press("id:check-error");
-  await app.waitFor("text:unknown field `extra`");
+  await app.waitFor("text:/unknown field `extra`/");
 });
