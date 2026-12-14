@@ -842,20 +842,24 @@ use std::path::PathBuf;
 /// The crate's own folder, also when nsh builds it retargeted.
 fn crate_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rerun-if-changed=nsh-source-dir");
     match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
-        Ok(dir) => PathBuf::from(dir.trim()),
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
         Err(_) => PathBuf::from(manifest),
     }
 }
 
 fn main() {
-    let version = std::fs::read_to_string(crate_dir().join("../../Cargo.toml")).unwrap();
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
     // …
 }
 ```
 
-以 crate 为基准的相对路径传给 `cargo:rerun-if-changed` 时同样会按 `CARGO_MANIFEST_DIR` 解析：请用 `crate_dir()` 得到的绝对路径指明脚本读取的文件。crate 源代码中的 `include_str!` 和 `include_bytes!` 相对于源文件，无需处理。
+脚本只在 `nsh-source-dir` 存在时才监视它：Cargo 会把不存在的被监视文件视为已更改，导致每次构建都重新运行脚本并重新编译 crate。构建脚本一旦输出任何 `cargo:rerun-if-changed`，Cargo 就不再在包内任意文件变化时重新运行它，只在列出的文件变化时运行：请列出脚本读取的每一个文件。以 crate 为基准的相对路径传给 `cargo:rerun-if-changed` 时同样会按 `CARGO_MANIFEST_DIR` 解析：请用 `crate_dir()` 得到的绝对路径。crate 源代码中的 `include_str!` 和 `include_bytes!` 相对于源文件，无需处理。
 
 ## 平台 nshm
 

@@ -10195,13 +10195,23 @@ mod tests {
         std::fs::write(app.join("data.txt"), "next to Cargo.toml").unwrap();
         std::fs::write(
             app.join("build.rs"),
-            r#"fn main() {
+            r#"use std::path::PathBuf;
+
+fn crate_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let dir = std::fs::read_to_string(format!("{manifest}/nsh-source-dir"))
-        .map(|d| d.trim().to_owned())
-        .unwrap_or(manifest);
-    println!("cargo:rerun-if-changed=nsh-source-dir");
-    let data = std::fs::read_to_string(format!("{dir}/data.txt")).expect("data.txt");
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let data = crate_dir().join("data.txt");
+    println!("cargo:rerun-if-changed={}", data.display());
+    let data = std::fs::read_to_string(&data).expect("data.txt");
     println!("cargo:rustc-env=APP_DATA={data}");
 }
 "#,

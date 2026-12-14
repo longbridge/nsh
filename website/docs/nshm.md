@@ -1011,21 +1011,28 @@ use std::path::PathBuf;
 /// The crate's own folder, also when nsh builds it retargeted.
 fn crate_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rerun-if-changed=nsh-source-dir");
     match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
-        Ok(dir) => PathBuf::from(dir.trim()),
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
         Err(_) => PathBuf::from(manifest),
     }
 }
 
 fn main() {
-    let version = std::fs::read_to_string(crate_dir().join("../../Cargo.toml")).unwrap();
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
     // …
 }
 ```
 
-Paths given to `cargo:rerun-if-changed` relative to the crate resolve against `CARGO_MANIFEST_DIR` too: give the files
-the script reads as absolute paths, from `crate_dir()`. `include_str!` and `include_bytes!` in the crate's sources are
+The script watches `nsh-source-dir` only when it is there: Cargo counts a watched file that does not exist as changed,
+and would run the script and rebuild the crate on every build. Once a build script prints any `cargo:rerun-if-changed`,
+Cargo no longer runs it again whenever a file in the package changes, only when a listed file does: list every file the
+script reads. Paths given to `cargo:rerun-if-changed` relative to the crate resolve against `CARGO_MANIFEST_DIR` too:
+give them as absolute paths, from `crate_dir()`. `include_str!` and `include_bytes!` in the crate's sources are
 relative to the source file and need nothing.
 
 ## Platform nshm
