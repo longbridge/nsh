@@ -1559,7 +1559,7 @@ impl CallbackHandle for JsCallback {
 }
 
 /// A callback holding JS function `v`.
-fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
+pub(crate) fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
     let c = classes(cx);
     let functions = c.functions.clone();
     functions.cx.set(cx);

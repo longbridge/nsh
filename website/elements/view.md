@@ -96,7 +96,7 @@ set (`flexDirection: "column"`, `flex-col`, `.flex_col()`). A view that sets no 
 `classList`; the `Styled` methods in Rust), `disabled`, the press props (`onPress`, `onLongPress`, `onPressDown`,
 `onPressUp`, `delayLongPress`, `hitSlop`), the state styles (`activeStyle`, `hoverStyle`,
 `focusStyle`, `disabledStyle`, `checkedStyle`), `onMouseEnter` / `onMouseMove` / `onMouseLeave`, `onWheel`, `onPinch`, `onMouseUp`, `onContextMenu`,
-`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`, `focusable`, `captureKeys`, `onKeyDown` / `onKeyUp`, `onLayout`, `ref`, `nativeID`, `testID`, the page's
+`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`, the drag and drop props inside the app (`dragValue`, `dragPreview`, `canDrop` and their events, [Drag and drop](./drag-and-drop.md)), `focusable`, `captureKeys`, `onKeyDown` / `onKeyUp`, `onLayout`, `ref`, `nativeID`, `testID`, the page's
 markup on the web (`web={{ element }}`), the
 gesture props (`pan`, `pinch`, `rotation` and their events), the touch and responder props, the accessibility props
 and `ios` / `android` / `desktop`.
@@ -182,6 +182,8 @@ view()
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
 | `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
+| `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`; `onDragOver`: `{ value, x, y, width, height }` (`DragEvent`) | A drag the destination takes came over it / moved over it, with the pointer in it / left it. |
+| `onDrop` | `.on_drop` | `{ value, x, y, width, height }` (`DragEvent`) | A drag inside the app was let go over the view; listening makes it a drop destination. |
 | `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | A drag bound with `pan` started / ended; `cancelled` is true when the system cancels it. |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | A pinch bound with `pinch` started / ended. |

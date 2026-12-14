@@ -2764,6 +2764,23 @@ medians of seven alternating runs:
 | 10,000 | 0.911 → 0.337 ms | 40,020 → 9,813 |
 | 100,000 | 9.808 → 1.975 ms | 400,020 → 10,860 |
 
+## Drag and drop per frame
+
+A drag inside the app (`core/drag.rs`) resolves the destination under the pointer on every move and, about once a
+frame (16 ms), steps the scroll view or list near whose edge the pointer is and resolves again. Nothing runs while
+no drag is in progress. `cargo test -p nsh-core --release --lib per_frame_cost -- --ignored --nocapture`
+(`core/drag_tests.rs`) holds a drag 4 points above the bottom edge of a scroll view of 2,000 destinations, each with a
+horizontal scroll view of its own (10,004 nodes, 2,001 scroll views), for 300 frames while it scrolls. Linux x86_64,
+release:
+
+| | Median | p95 | Max |
+| --- | --- | --- | --- |
+| Move (resolve) | 94 µs | 102 µs | 117 µs |
+| Tick (auto-scroll step + resolve) | 168 µs | 188 µs | 304 µs |
+
+Within the 8.3 ms frame of a 120 Hz display. A tick looks at the scroll views (listed once per drag and again only
+when nodes come or go) and the destinations (their page origins from the core's cached measure), not at the tree.
+
 ## Canvas drawings from the painter to the platform
 
 A canvas's drawing goes from the painter to the mount batch without being copied on the way: `Op::Draw` carries the

@@ -111,6 +111,11 @@ final class Native {
     static final int TRANSITION_START = 99;
     static final int TRANSITION_END = 100;
     static final int GESTURE_CANCEL = 101;
+    // A drag inside the app: the core raises them, never mounted (`core/drag.rs`).
+    static final int DRAG_ENTER = 102;
+    static final int DRAG_OVER = 103;
+    static final int DRAG_LEAVE = 104;
+    static final int DROP = 105;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

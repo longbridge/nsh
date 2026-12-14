@@ -558,6 +558,22 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     fn node(&self) -> Option<NodeId> {
         crate::dom::node_id(self.value.ctx().as_raw().as_ptr(), self.value.as_raw())
     }
+
+    fn json(&self) -> Option<nsh_core::JsonValue> {
+        // A value JSON cannot hold throws: the prop is refused with a
+        // warning, not an uncaught exception.
+        to_json(&self.value)
+            .inspect_err(|_| {
+                let _ = crate::web::js::take_exception(self.value.ctx().as_raw().as_ptr());
+            })
+            .ok()
+    }
+
+    fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        let cx = self.value.ctx().as_raw().as_ptr();
+        let v = self.value.as_raw();
+        crate::web::js::is_function(cx, v).then(|| crate::classes::new_callback(cx, v))
+    }
 }
 
 /// The op setting prop `name` to `value`: a style, a registered native

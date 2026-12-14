@@ -526,6 +526,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The root view view `key`'s page position is in: a root view of its
+    /// own (a modal, a view UIKit places), an overlay's host (a window's
+    /// content, else the surface), or the surface.
+    pub(super) fn root_view_of(&self, key: Key) -> Key {
+        let mut k = key;
+        while k != NO_KEY {
+            if self.own_root_view(k) {
+                break;
+            }
+            let n = &self.nodes[k as usize];
+            if n.is_overlay() {
+                return self
+                    .overlay(k)
+                    .and_then(|o| o.host)
+                    .and_then(|host| self.key(host).ok())
+                    .unwrap_or(self.root);
+            }
+            if n.parent == NO_KEY {
+                break;
+            }
+            k = n.parent;
+        }
+        k
+    }
+
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     ///
@@ -551,28 +576,7 @@ impl<M: TextEngine> Core<M> {
         if !origin.in_tree {
             return None;
         }
-        // The root view the page position is in: a root view of its own
-        // (a modal, a view UIKit places), an overlay's host (a window's
-        // content, else the surface), or the surface.
-        let mut k = key;
-        while k != NO_KEY {
-            if self.own_root_view(k) {
-                break;
-            }
-            let n = &self.nodes[k as usize];
-            if n.is_overlay() {
-                k = self
-                    .overlay(k)
-                    .and_then(|o| o.host)
-                    .and_then(|host| self.key(host).ok())
-                    .unwrap_or(self.root);
-                break;
-            }
-            if n.parent == NO_KEY {
-                break;
-            }
-            k = n.parent;
-        }
+        let k = self.root_view_of(key);
         // The surface's root is the viewport; a modal's (a window's
         // content) is as large as its layout made it.
         let root = if k == self.root {
