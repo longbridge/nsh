@@ -136,6 +136,12 @@ the HUD when it is part of an app frame. An uninstrumented transport displays `-
 terminal phase history includes every app frame. The budget and baseline are in [Performance](performance.md#terminal-frame-budget).
 Changes to terminal rendering, input or layout include before / after benchmark numbers and trace counts.
 
+To check a small change in scroll time, build both revisions in release mode and run
+`bench_terminal_scroll` in pairs on the same machine. Run each revision first in half the pairs
+to limit the effect of run order. For each workload, record the apply + draw median and p95 from
+each run. Report the median and range of each metric across runs, along with the number of pairs
+and any runs that missed the frame budget.
+
 For a full-terminal embedder, enable `AppOptions::fps` or call `AppView::set_fps_monitor(bool)`, wrap the
 writer with `view.measure_writer(writer)` and the backend with `view.measure_backend(backend)`, then draw with
 `view.draw_terminal(&mut terminal)` (as `run_app` does). The adapters remain pass-through while the monitor is
@@ -296,9 +302,12 @@ compared side by side with the others. Its layout and colors' meanings are the g
   `mount.rs` applies a whole batch before callbacks, drawing or input can observe it. Replacing or stopping an
   app drops its engine and inbox, so messages from the previous app cannot reach the next one.
 - **One retained view per node.** `view.rs` stores tree links, point frames, styles, props, events and laid-out
-  text, indexed by node id. `render.rs` walks children in paint order, propagating clipping, visibility, opacity
-  and pointer policy, and paints each view's fill, borders, text and content into the buffer Cell by Cell,
-  keeping every Cell's resolved colors so translucent layers blend (Drawing below).
+  text. Component ids keep increasing across replacements. `mount.rs` keeps boxed views in the core's
+  `IdTable` for direct lookup and traversal in id order. `Remove` detaches a view for reinsertion.
+  `Delete` drops the view and lets the table reclaim empty pages. `render.rs` walks children in paint order,
+  propagating clipping, visibility, opacity and pointer policy, and paints each view's fill, borders, text and
+  content into the buffer Cell by Cell, keeping every Cell's resolved colors so translucent layers blend
+  (Drawing below).
 - **Input belongs to the embedder.** `Input` is independent of a terminal backend. Mouse positions are absolute
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the

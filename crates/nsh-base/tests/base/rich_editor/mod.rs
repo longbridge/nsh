@@ -14,6 +14,7 @@ mod details;
 mod edit_cost;
 mod extensions;
 mod layout_hits;
+mod link_clicks;
 mod marks_clipboard_history;
 mod node_view_presses;
 mod selection;

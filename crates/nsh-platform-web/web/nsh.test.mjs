@@ -8718,6 +8718,36 @@ test("placeChild uses moveBefore for connected same-root views and spares iframe
   }
 });
 
+test("layout completion waits for all moves in its batch, including cancelled ones", async () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { appearing: [], disappearing: [], reduceMotion: () => false });
+  const events = [];
+  const move = { duration: 500, delay: 400, easing: "linear" };
+  const start = () => {
+    let finish, cancel;
+    const finished = new Promise((resolve, reject) => { finish = resolve; cancel = reject; });
+    player.animateLayout({ animate: () => ({ finished }) }, [], move);
+    return { finish, cancel };
+  };
+  player.afterLayout(() => events.push("first"));
+  player.op_la(["la", null, move, null]);
+  const a = start();
+  player.op_la(["la", null, null, null]);
+  const b = start();
+  player.endLayoutAnimation();
+  a.cancel(new Error("replaced"));
+  // A following commit with no animated views completes independently.
+  player.afterLayout(() => events.push("second"));
+  player.reduceMotion = () => true;
+  player.op_la(["la", null, move, null]);
+  player.endLayoutAnimation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["second"]);
+  b.finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["second", "first"]);
+});
+
 test("layoutAnimation snapshots per-view create and delete transitions across resets and revivals", () => {
   const saved = [globalThis.document, globalThis.Animation];
   globalThis.Animation = function Animation() {};
@@ -8861,6 +8891,21 @@ test("animated values skip a view that left the page until it is back, and reach
   el.isConnected = true;
   player.op_a(["a", 2, "opacity", "0.6"]);
   assert.equal(inline.get("opacity"), "0.6");
+});
+
+test("a canvas slot write to a shader view with no layer draws nothing and does not throw", () => {
+  const { player } = fakePlayer();
+  // A shader view whose layer encoded as `null` (a runtime without the
+  // shader gate): no `_shader`, and no `_slots` either (only a canvas
+  // view creates them). Its animated slot writes must not throw out of
+  // the batch, which left the engine borrowed and panicked on the next pump.
+  const el = { isConnected: true, _kind: "shader" };
+  player.views = new Map([[2, el]]);
+  player.inFrame = true;
+  player.op_a(["a", 2, "canvas:0", "0.5"]);
+  assert.deepEqual(el._slots, [0.5]);
+  player.op_a(["a", 2, "canvas:0", "0.5"]);
+  assert.deepEqual(el._slots, [0.5]);
 });
 
 test("op_s applies style transform inline and coordinates with op_a animations", () => {

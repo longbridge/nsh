@@ -313,7 +313,7 @@ export function createBrowserHost(player) {
         // A UI set a later gate registers fills this namespace in place.
         for (const specifier of Object.keys(nativeExports)) if (!modules.exports.has(specifier)) modules.exports.set(specifier, Object.create(null));
         dom.setMeasure((node, what) => modules.measure(node, what));
-        animation = createAnimation(call, active, requestPump, env);
+        animation = createAnimation(call, active, requestPump, env, done => player.afterLayout(done));
         const nsh = modules.exports.get("nsh") ?? {};
         const canvas = createCanvas(call, reactive, dom, active, requestPump, (op, receiver, args) => modules.request(op, receiver, args));
         Object.assign(nsh, animation.api, canvas, { PanResponder: gestures.PanResponder });

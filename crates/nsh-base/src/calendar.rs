@@ -957,11 +957,18 @@ impl Grid {
         self.config.number_of_months.get().max(1)
     }
 
+    /// The effective `[start, end)` year range, falling back to the default
+    /// 100-year span when unset or degenerate (`start >= end`) so callers can
+    /// rely on `start < end` and `end > i32::MIN`.
     fn years(self) -> YearRange {
-        self.config.year_range.get().unwrap_or(YearRange {
-            start: self.today.year() - 50,
-            end: self.today.year() + 50,
-        })
+        self.config
+            .year_range
+            .get()
+            .filter(|r| r.start < r.end)
+            .unwrap_or(YearRange {
+                start: self.today.year() - 50,
+                end: self.today.year() + 50,
+            })
     }
 
     /// Whether `date` cannot be picked (tracked).
