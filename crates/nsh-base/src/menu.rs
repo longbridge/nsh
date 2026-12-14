@@ -89,6 +89,10 @@ thread_local! {
 /// The surface's open `ContextMenu` that a press outside leaves open
 /// (`closeOnPressOutside` false): who it is, and how to close it. The user
 /// opening another context menu closes it, so one is up at a time.
+///
+/// One slot, the last menu to open: a controlled menu whose app refuses to
+/// close it, or two such menus the app opens itself, leave one open that
+/// the slot no longer holds, which the next opening does not close.
 #[derive(Clone, Default)]
 struct LeftOpen(Option<LeftClose>);
 
@@ -1865,23 +1869,7 @@ fn surface(
             Rc::new(move |c| typing.type_ahead(c)),
         );
     }
-    // Moved to the pointer while it is there (a secondary click on its
-    // trigger), it starts over where it now is, as at an opening: its
-    // submenus close.
-    if let Some(At::Pointer(point, _)) = &at {
-        let point = *point;
-        let ran = stored(false);
-        effect(move || {
-            point.with(|_| ());
-            if ran.replace(true) && presence.mounted_untracked() {
-                untracked(|| {
-                    path.set(Vec::new());
-                    open_sub.set(None);
-                });
-            }
-        });
-    }
-    let (asks, regain) = (Asks::new(), signal(None::<(u32, usize)>));
+    let (asks, regain, intent) = (Asks::new(), signal(None::<(u32, usize)>), Intent::new());
     // A place to regain is only for the submenu made in place of the one it
     // was in: the focus anywhere else drops it.
     {
@@ -1908,8 +1896,32 @@ fn surface(
         asks,
         regain,
         focus_place: stored(None),
-        intent: Intent::new(),
+        intent,
     });
+    // Moved to the pointer while it is there (a secondary click on its
+    // trigger), it starts over where it now is, as at an opening: its
+    // submenus close the way the pointer on another item closes them (a
+    // controlled one is asked to, a pending opening is dropped).
+    if let Some(At::Pointer(point, _)) = &at {
+        let point = *point;
+        let ran = stored(false);
+        let level = Level {
+            level: 0,
+            open_sub,
+            why,
+            asks,
+            intent,
+        };
+        effect(move || {
+            point.with(|_| ());
+            if ran.replace(true) && presence.mounted_untracked() {
+                untracked(|| {
+                    close_other_submenu(level, None, OpenChangeReason::ContextMenu);
+                    path.set(Vec::new());
+                });
+            }
+        });
+    }
     // An attempt to close it: reported, then it closes (none while it
     // goes).
     let dismiss = {

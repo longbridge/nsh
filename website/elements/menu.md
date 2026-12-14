@@ -243,8 +243,8 @@ While a context menu is open, a secondary click outside it only closes it, on it
 outside the platforms' own menus does. A list where every row has a context menu (a file list, a sidebar) can ask for the
 desktops' other habit instead: give the rows' menus `closeOnPressOutside={false}`, and a right click on another row
 closes the open menu and opens that row's at the pointer, in one click. A right click elsewhere on the same row opens
-its menu again where the pointer is. The menu that closes reports it in `onOpenChange` with the reason
-`"pressOutside"`, so one context menu is up at a time.
+its menu again where the pointer is. Opening one closes the other, so one context menu is up at a time; the menu that
+closes reports it in `onOpenChange` with the reason `"pressOutside"`.
 
 ```tsx
 <Each of={files()}>
