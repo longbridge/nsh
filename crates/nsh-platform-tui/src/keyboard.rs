@@ -56,6 +56,8 @@ fn order(tree: &Mounter, id: NodeId) -> (usize, usize) {
 #[derive(Default)]
 pub(crate) struct Keyboard {
     pub(crate) focused: Option<NodeId>,
+    /// Reused when projecting focus-within onto mounted views.
+    focus_path: Vec<NodeId>,
     /// The text of the last search match outside any control; traversal continues from it.
     pub(crate) search_point: Option<NodeId>,
     /// The control the focus last left for none (Escape out of a field):
@@ -480,29 +482,27 @@ impl Keyboard {
         }
     }
 
-    fn sync_states(&self, tree: &mut Mounter, control: &EngineControl) {
-        for index in 0..tree.views.len() {
+    fn sync_states(&mut self, tree: &mut Mounter, control: &EngineControl) {
+        // Walk the focused node's ancestors once, including the view
+        // that hosts a focused text link, before mutating the views.
+        self.focus_path.clear();
+        self.focus_path
+            .extend(std::iter::successors(self.focused, |&id| parent(tree, id)));
+        for (index, view) in tree.views.iter_mut() {
             let id = index as NodeId;
-            let Some(view) = tree.get(id) else {
-                continue;
-            };
             // FOCUSED is reported whatever the view tracks (`next_states`):
             // the painter draws every focused control, styled or not.
             let mut states = view.states;
             for (bit, on) in [
                 (FOCUSED, self.focused == Some(id)),
-                (
-                    FOCUS_WITHIN,
-                    self.focused
-                        .is_some_and(|focused| contains(tree, id, focused)),
-                ),
+                (FOCUS_WITHIN, self.focus_path.contains(&id)),
             ] {
                 if let Some(next) = next_states(view.tracked, states, bit, on) {
                     states = next;
                 }
             }
             if states != view.states {
-                tree.get_mut(id).unwrap().states = states;
+                view.states = states;
                 control.set_states(id, states);
             }
         }
