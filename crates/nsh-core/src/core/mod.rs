@@ -9937,6 +9937,13 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+        let mut keys = self.components.executor.keys.borrow_mut();
+        if keys.has_tracked_hosts()
+            && (!self.nodes[child as usize].children.is_empty()
+                || keys.tracks_host(self.nodes[child as usize].id))
+        {
+            keys.tree_changed = true;
+        }
         Ok(())
     }
 
@@ -9944,6 +9951,13 @@ impl<M: TextEngine> Core<M> {
     fn detach(&mut self, key: Key) {
         self.input_bar_moves(key);
         self.unlink(key, true);
+        let mut keys = self.components.executor.keys.borrow_mut();
+        if keys.has_tracked_hosts()
+            && (!self.nodes[key as usize].children.is_empty()
+                || keys.tracks_host(self.nodes[key as usize].id))
+        {
+            keys.tree_changed = true;
+        }
     }
 
     /// A multiline input with a built-in bar beside it leaves its place:

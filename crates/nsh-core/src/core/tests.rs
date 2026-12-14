@@ -36250,6 +36250,114 @@ mod views {
         assert_eq!(tables(&c.commit().unwrap()), [vec![1]]);
     }
 
+    #[component]
+    fn DetachedShortcutOwner() -> impl IntoElement {
+        on_key("escape", |_| {});
+        on_key_with(
+            "mod+k",
+            KeyOptions {
+                scope: KeyScope::App,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        view()
+    }
+
+    #[test]
+    fn detached_component_drops_its_shortcuts_before_release() {
+        use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
+        let tables = |batch: &MountBatch| -> Vec<Vec<u32>> {
+            batch
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    MountItem::Keymap(k) => Some(k.bindings().iter().map(|b| b.id).collect()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut c = core();
+        let mut reg = Registry::new();
+        reg.register::<DetachedShortcutOwner>();
+        c.set_components(reg);
+        let js_esc = KeyBinding::new(
+            7,
+            Keystroke::parse_with("escape", true).unwrap(),
+            When::Always,
+            false,
+        );
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::Keymap(std::sync::Arc::new(Keymap::new(vec![js_esc]))),
+                },
+                Op::Create {
+                    id: 10,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                Op::Create {
+                    id: 11,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 11,
+                    prop: Prop::Component(std::any::type_name::<DetachedShortcutOwner>().into()),
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 11,
+                    before: None,
+                },
+            ],
+        );
+        let mounted = tables(&c.commit().unwrap());
+        let last = mounted.last().expect("table with mounted component keys");
+        assert_eq!(
+            last.len(),
+            3,
+            "expected JS + window-scoped + app-scoped bindings: {last:?}"
+        );
+        assert_eq!(last[0], 7);
+        assert!(last[1] >= crate::element::keys::FIRST_ID);
+        assert!(last[2] >= crate::element::keys::FIRST_ID);
+
+        // Detach the wrapper without Op::Release (as JS unmount before GC does):
+        // both window-scoped and App-scoped Rust shortcuts must leave the active table.
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 10,
+            }],
+        );
+        let detached = tables(&c.commit().unwrap());
+        assert_eq!(detached.last().map(Vec::as_slice), Some(&[7][..]));
+
+        // Re-inserting restores both component shortcuts.
+        apply(
+            &mut c,
+            vec![Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            }],
+        );
+        let reinserted = tables(&c.commit().unwrap());
+        let last = reinserted.last().expect("table after reinsert");
+        assert_eq!(last.len(), 3);
+        assert_eq!(last[0], 7);
+        assert!(last[1] >= crate::element::keys::FIRST_ID);
+        assert!(last[2] >= crate::element::keys::FIRST_ID);
+    }
+
     #[test]
     fn jss_shortcuts_over_focused_come_after_the_views() {
         use crate::keymap::{KeyBinding, KeyMatch, Keymap, Keystroke, When};
