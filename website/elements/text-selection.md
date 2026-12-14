@@ -250,7 +250,8 @@ punctuation after it (a sentence's `foo.`) stays out, and so do operators (`a=b`
   items, cells and code blocks select together. Inside a selectable view it joins the outer selection.
 - **Single texts**: a text with `userSelect: "text"` in no selectable view selects on its own, as
   [Text](./text.md#props) describes.
-- **The look** is the platform's highlight in each text's `selectionColor` (`selection:bg-*`). A text that sets none
+- **The look** is the platform's highlight in each text's `selectionColor` (`selection:bg-*`): an opaque color is a
+  tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written. A text that sets none
   takes the nearest color set on a view around it: the view's `selection:bg-*` class, or `.selection_color(..)` in
   Rust, which wins over the class. Set it once on the selectable view to color the whole selection; on Android the
   selection handles take it too.

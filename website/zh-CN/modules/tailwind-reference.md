@@ -616,7 +616,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 
 ### 占位符与选区
 
-`placeholder:` 作用于 `<Input>` 的占位文字，只接受文字颜色：`placeholder:text-zinc-400`（样式键 `placeholderColor`）。`selection:` 作用于 `<Input>` 或可选 `<Text>` 的选区，写在任意元素上时也作用于其中的输入框和文本（Tailwind 的 `& *::selection`；以最近的元素为准），接受选区的背景色，即高亮颜色：`selection:bg-violet-200`（样式键 `selectionColor`；在平台用同一种颜色绘制光标和选区时，也决定输入框光标的颜色）。
+`placeholder:` 作用于 `<Input>` 的占位文字，只接受文字颜色：`placeholder:text-zinc-400`（样式键 `placeholderColor`）。`selection:` 作用于 `<Input>` 或可选 `<Text>` 的选区，写在任意元素上时也作用于其中的输入框和文本（Tailwind 的 `& *::selection`；以最近的元素为准），接受选区的背景色，即高亮颜色：`selection:bg-violet-200`（样式键 `selectionColor`；在平台用同一种颜色绘制光标和选区时，也决定输入框光标的颜色）。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮：`selection:bg-primary/20` 在所有平台上都是主题主色的 20%。
 
 ### 重要标记
 

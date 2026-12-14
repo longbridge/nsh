@@ -2092,6 +2092,16 @@ pub(crate) fn prewarm() {
 /// iOS's system blue: the selection's tint without `selectionColor`.
 const SYSTEM_BLUE: Color = Color(0x007a_ffff);
 
+/// The selection highlight's color: `selectionColor` or the system blue,
+/// a translucent color as written and an opaque one at about 30%, as iOS
+/// tints selections (`nsh_core::selection::highlight_color`).
+fn selection_tint(text: &AttributedText) -> Color {
+    nsh_core::selection::highlight_color(
+        text.selection_color.unwrap_or(SYSTEM_BLUE),
+        nsh_core::geometry::percentage(0.3),
+    )
+}
+
 /// What a text view draws: the text, its final layout and content box.
 pub(crate) struct DrawnText {
     /// The text (spans, links, selection options).
@@ -2500,11 +2510,7 @@ fn paint(
         draw_backgrounds(cx, attributed, text, content);
     }
     if let Some(range) = selected {
-        // iOS tints the selection with the view's tint at about 30%.
-        let tint = attributed.selection_color.unwrap_or(SYSTEM_BLUE);
-        let alpha = (tint.0 & 0xff) as f32 / 255.0 * 0.3;
-        let tint = Color((tint.0 & !0xff) | (alpha * 255.0).round() as u32);
-        CGContext::set_fill_color_with_color(c, Some(&cg_color(tint)));
+        CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
         // Hidden characters show no highlight, as nothing of them shows.
         for shown in attributed.visible_ranges(range.0..range.1) {
             for rect in selection_rects(text, content, (shown.start, shown.end)) {
@@ -4191,6 +4197,21 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    #[test]
+    fn a_translucent_selection_color_is_drawn_as_written() {
+        use nsh_core::Color;
+        let tint = |color| {
+            super::selection_tint(&AttributedText {
+                selection_color: color,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        // An opaque color is a tint, at about 30%.
+        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
+        assert_eq!(tint(None), Color(0x007a_ff4d));
+    }
 
     #[test]
     fn batch_prepared_texts_measure_as_texts_prepared_alone() {

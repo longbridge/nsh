@@ -47,8 +47,8 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    AttributedText,
-    geometry::{Bounds, Point, Points, point, size},
+    AttributedText, Color,
+    geometry::{Bounds, Percentage, Point, Points, point, size},
     text::escape_html,
 };
 
@@ -1225,6 +1225,26 @@ impl KeptRows {
     }
 }
 
+/// The color a selection's highlight is drawn in, from `selectionColor`
+/// (or the platform's accent where it sets none). A color with an alpha of
+/// its own, any alpha below 1, is the highlight as the app wrote it
+/// (`selection:bg-primary/20`, as CSS's `::selection` draws it); only a
+/// fully opaque one is a tint, drawn at `tint` (each platform's system
+/// highlight: about 30% on the desktops), so an accent that also colors the
+/// handles and the caret keeps the text behind it readable. The line is
+/// exact, as WebKit draws `::selection`: a threshold would turn an alpha the
+/// app chose into another. Every platform that draws the highlight itself
+/// follows this, so one color looks the same everywhere; apps do not call
+/// it.
+#[doc(hidden)]
+pub fn highlight_color(color: Color, tint: Percentage) -> Color {
+    if color.0 & 0xff == 0xff {
+        color.with_alpha(tint.0)
+    } else {
+        color
+    }
+}
+
 /// How far a selection drag scrolls a scroll view per 16 ms tick (points,
 /// negative toward its start) with the pointer `at` along the view's axis
 /// (its coordinates; `extent` long), 0 away from the edges. It starts
@@ -2282,6 +2302,34 @@ fn clamp_position(texts: &impl SelectionTexts, pos: TextPosition) -> TextPositio
 mod tests {
     use super::*;
     use crate::geometry::{bounds, point, px, size};
+
+    #[test]
+    fn a_translucent_selection_color_is_the_highlight_as_written() {
+        let tint = crate::geometry::percentage(0.3);
+        // `selection:bg-primary/20`: the app chose the highlight's alpha.
+        assert_eq!(
+            highlight_color(Color(0x2563_eb33), tint),
+            Color(0x2563_eb33)
+        );
+        assert_eq!(
+            highlight_color(Color(0x2563_ebfe), tint),
+            Color(0x2563_ebfe)
+        );
+        // `selection:bg-transparent` hides the highlight, as in CSS.
+        assert_eq!(
+            highlight_color(Color(0x2563_eb00), tint),
+            Color(0x2563_eb00)
+        );
+        // An opaque color (an accent, the platform's default) is a tint.
+        assert_eq!(
+            highlight_color(Color(0x2563_ebff), tint),
+            Color(0x2563_eb4d)
+        );
+        assert_eq!(
+            highlight_color(Color(0x2563_ebff), crate::geometry::percentage(0.2)),
+            Color(0x2563_eb33)
+        );
+    }
 
     /// [`word_step`] as it was, finding each character from its text's
     /// start: the reference the walk must agree with.

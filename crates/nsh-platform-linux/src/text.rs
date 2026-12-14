@@ -55,6 +55,16 @@ const GLYPH_UNKNOWN_FLAG: u32 = 0x1000_0000;
 /// iOS's system blue: the selection's tint without `selectionColor`.
 const SYSTEM_BLUE: Color = Color(0x007a_ffff);
 
+/// The selection highlight's color: `selectionColor` or the system blue,
+/// a translucent color as written and an opaque one at about 30%, as iOS
+/// tints selections (`nsh_core::selection::highlight_color`).
+fn selection_tint(text: &AttributedText) -> Color {
+    nsh_core::selection::highlight_color(
+        text.selection_color.unwrap_or(SYSTEM_BLUE),
+        nsh_core::geometry::percentage(0.3),
+    )
+}
+
 /// Cap height and x height (in ems) of fonts whose tables do not say.
 const CAP_HEIGHT: f32 = 0.7;
 const X_HEIGHT: f32 = 0.5;
@@ -2549,14 +2559,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     if let Some(range) = range
         && let Some(layout) = drawn.layout.downcast::<LinuxLayout>()
     {
-        // iOS tints the selection with the view's tint at about 30%.
-        let color = crate::decor::rgba(drawn.text.selection_color.unwrap_or(SYSTEM_BLUE));
-        let color = gtk::gdk::RGBA::new(
-            color.red(),
-            color.green(),
-            color.blue(),
-            color.alpha() * 0.3,
-        );
+        let color = crate::decor::rgba(selection_tint(&drawn.text));
         let (cx, cy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
         let mut rects = drawn.selection_rects.borrow_mut();
         rects.clear();
@@ -3655,6 +3658,20 @@ fn family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_translucent_selection_color_is_drawn_as_written() {
+        let tint = |color| {
+            selection_tint(&AttributedText {
+                selection_color: color,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        // An opaque color is a tint, at about 30%.
+        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
+        assert_eq!(tint(None), Color(0x007a_ff4d));
+    }
 
     /// #2504: the engine measures on its own thread while the main thread
     /// draws with cairo-ft. Over more than ten font files, cairo-ft evicts
