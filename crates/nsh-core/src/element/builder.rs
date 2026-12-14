@@ -2230,8 +2230,8 @@ pub trait Interactive: Element {
 
     /// Claims the touches of a gesture as `claim` says (TS:
     /// `onStartShouldSetResponder`, `PanResponder`): as the responder it
-    /// hears them alone (`on_responder_*`), and native scroll views around
-    /// it stop taking them over. Several claims may be given.
+    /// hears them alone (`on_responder_*`), and native scroll views and
+    /// pans around it stop taking them over. Several claims may be given.
     fn claim_touches(mut self, claim: super::TouchClaim) -> Self {
         if let Some(pan) = claim.pan {
             super::host::set(self.node(), Prop::PanActivation(Some(pan)));
