@@ -995,6 +995,44 @@ fn a_root_whose_owner_went_does_not_loop_through_its_reused_slot() {
     panic!("runTop looped through the root's stale owner");
 }
 
+/// A root whose owner sat in the last slot: `compact` pops the slot, and a
+/// write that reruns a computation under the root must not index past the
+/// end while walking owners (#6012).
+#[test]
+fn a_root_whose_owner_was_compacted_away_still_runs() {
+    let tick = signal(0);
+    // Two low free slots, for the root and the computation under it.
+    let low = [signal(0), signal(0)];
+    // The owner takes the last slot.
+    let owner = render_effect(|| {});
+    for id in low {
+        if let Some(held) = graph().drop_handle(id) {
+            held.free(Test);
+        }
+    }
+    let mut root = NONE;
+    with_owner(Test, owner, || {
+        root = with_root(Test, || ()).0;
+    });
+    let runs = Rc::new(std::cell::Cell::new(0));
+    let counted = runs.clone();
+    with_owner(Test, root, || {
+        render_effect(move || {
+            get(tick);
+            counted.set(counted.get() + 1);
+        })
+    });
+    assert!(root < owner);
+    dispose(Test, owner);
+    graph().compact();
+    assert!(
+        graph().slots().1 <= owner as usize,
+        "the owner's slot is gone"
+    );
+    set(tick, 1);
+    assert_eq!(runs.get(), 2);
+}
+
 /// A memo whose function fails, as an effect's: what reads it hears of the
 /// next change of what it read, and keeps the last value meanwhile.
 #[test]

@@ -116,6 +116,29 @@ fn the_value_follows_an_edit() {
 }
 
 #[test]
+fn the_value_reads_a_mention_as_shown_and_each_paragraph_on_its_line() {
+    let app = start_labelled(
+        json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "hi "},
+                {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                {"type": "text", "text": " see"},
+            ]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "second"}]},
+        ]}),
+        "Message",
+    );
+    let node = app
+        .screen()
+        .accessibility(Some("role:textbox"))
+        .unwrap()
+        .expect("the editor's text box");
+    // What the editor shows: the mention's `@Alice`, not a gap, and the
+    // second paragraph on a line of its own, not run into the first.
+    assert_eq!(node.value.as_deref(), Some("hi @Alice see\nsecond"));
+}
+
+#[test]
 fn the_visible_surface_is_not_announced_again() {
     let app = start_labelled(paragraphs(&["first block", "second block"]), "Message");
     let tree = app.screen().accessibility(None).unwrap().unwrap();
