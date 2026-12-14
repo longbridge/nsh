@@ -13412,6 +13412,12 @@ class Player {
     // a dialog over it): away from it, neither of its pans does.
     const [w, h] = layer ? [innerWidth, innerHeight] : [this.root.clientWidth, this.root.clientHeight];
     const admits = (v) => this.startsAt(v._props?.panActivation, x, y, w, h);
+    const pan = chain.find((v) => (v._gestures?.pan || v._events.has("onPanStart") || v._events.has("onPanEnd")) && admits(v)) ?? null;
+    const gate = chain.find((v) => v._props?.panActivation && admits(v)) ?? null;
+    // Scroll views strictly inside a panning view keep touch drags they can scroll (`scrollTakes`).
+    const innerScrolls = (host) => (e.pointerType === "touch" && host
+      ? chain.slice(0, chain.indexOf(host)).filter((v) => v._kind === "scroll")
+      : null);
     const p = {
       x, y, layer, startX: x, startY: y, t: performance.now(), vx: 0, vy: 0,
       pointerType: e.pointerType,
@@ -13427,14 +13433,16 @@ class Player {
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
       clicks: e.pointerType === "mouse" ? this.clickCount(x, y) : 1,
-      pan: chain.find((v) => (v._gestures?.pan || v._events.has("onPanStart") || v._events.has("onPanEnd")) && admits(v)) ?? null,
+      pan,
+      panScrolls: innerScrolls(pan),
       scroll: !selects && scrollView && e.pointerType !== "mouse" && this.zooms(scrollView) ? scrollView : null,
       // Touch scrolling is the browser's, reported from here (`touchScroll`).
       scrolls: e.pointerType === "touch" ? chain.filter((v) => v._kind === "scroll") : null,
       zoom: chain.find((v) => this.zooms(v) && v._behavior.pinch) ?? null,
       pinch: chain.find((v) => v._gestures?.pinch || v._gestures?.rotation) ?? null,
       // `panActivation`: decided here as the pointer moves (PanActivation::decide).
-      gate: chain.find((v) => v._props?.panActivation && admits(v)) ?? null,
+      gate,
+      gateScrolls: innerScrolls(gate),
       gateState: 0,
       states: chain.filter((v) => v._tracked & PRESSED),
       mode: null,
@@ -13637,9 +13645,11 @@ class Player {
     if (gated && p.gateState === 1) e.preventDefault();
     if (!p.mode && Math.hypot(tx, ty) > 6) {
       // A pan with a `panActivation` starts when that activates; failed, the
-      // drag is the views' around it.
+      // drag is the views' around it. An inner scroll view keeps any touch
+      // drag it can scroll.
       const activation = p.pan?._props?.panActivation;
-      const decision = !p.pan || !activation ? !!p.pan : this.decideActivation(activation, tx, ty);
+      let decision = !p.pan || !activation ? !!p.pan : this.decideActivation(activation, tx, ty);
+      if (decision && this.scrollTakes(p.panScrolls, tx, ty)) decision = false;
       if (decision === false) p.pan = null;
       if (decision) {
         p.mode = "pan";
@@ -13750,11 +13760,38 @@ class Player {
       ?? this.snapPoint(el, dir);
   }
 
+  /** Whether a scroll view inside a panning view can scroll for a touch
+   * drag of (`dx`, `dy`), as Android's `Box.scrollTakes` checks before
+   * intercepting: the drag is its scroll, and the pan around it takes
+   * only what it cannot. */
+  scrollTakes(scrolls, dx, dy) {
+    if (!scrolls?.length) return false;
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    for (const el of scrolls) {
+      if (el._behavior?.enabled === false) continue;
+      const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (this.zooms(el)) {
+        if ((ax >= ay && (dx < 0 ? el.scrollLeft < maxX - 0.5 : dx > 0 && el.scrollLeft > 0.5))
+          || (ay > ax && (dy < 0 ? el.scrollTop < maxY - 0.5 : dy > 0 && el.scrollTop > 0.5))) {
+          return true;
+        }
+        continue;
+      }
+      if (el._horizontal) {
+        if (ax > ay && (dx < 0 ? el.scrollLeft < maxX - 0.5 : dx > 0 && el.scrollLeft > 0.5)) return true;
+      } else if (ay > ax && (dy < 0 ? el.scrollTop < maxY - 0.5 : dy > 0 && el.scrollTop > 0.5)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** The gate's node id when its pan activates with this move (else undefined). */
   decideGate(p, dx, dy) {
     if (!p.gate || p.gateState !== 0) return undefined;
     const decision = this.decideActivation(p.gate._props.panActivation, dx, dy);
-    if (decision === false) {
+    if (decision === false || (decision && this.scrollTakes(p.gateScrolls, dx, dy))) {
       p.gateState = 2;
       return undefined;
     }

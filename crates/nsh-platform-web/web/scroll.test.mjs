@@ -1149,3 +1149,27 @@ test('a field\'s smooth scroll moves until its scrollend, a second one taking th
   clock += 600;
   assert.equal(animating(), false, 'no scrollend: its time');
 });
+
+test('scrollTakes checks whether an inner scroll view can move along a touch drag', () => {
+  const { p } = scroller();
+  const h = scroll(true);
+  h.scrollLeft = 0;
+  assert.equal(p.scrollTakes([h], -20, 0), true, 'horizontal scroll can scroll right from start');
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'horizontal scroll at left edge yields right drag');
+  assert.equal(p.scrollTakes([h], 0, 20), false, 'horizontal scroll ignores vertical drag');
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), true, 'scrolled horizontal view takes right drag back left');
+  h.scrollLeft = 900;
+  assert.equal(p.scrollTakes([h], -20, 0), false, 'horizontal scroll at right edge yields left drag');
+  h._behavior = { enabled: false };
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'disabled scroll view yields');
+
+  const v = scroll(false);
+  v.scrollTop = 0;
+  assert.equal(p.scrollTakes([v], 0, -20), true, 'vertical scroll can scroll down from top');
+  assert.equal(p.scrollTakes([v], 0, 20), false, 'vertical scroll at top yields downward drag');
+  v.scrollTop = 80;
+  assert.equal(p.scrollTakes([v], 0, 20), true, 'scrolled vertical view takes downward drag');
+  assert.equal(p.scrollTakes([v], 20, 0), false, 'vertical scroll ignores horizontal drag');
+});
