@@ -235,7 +235,13 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
-        let model = DiffModel::compute_with(&old, &new, ignore_whitespace);
+        // Only whitespace-blind lines need the whole diff: the patch lists
+        // every other change itself.
+        let model = if ignore_whitespace {
+            DiffModel::compute_with(&old, &new, true)
+        } else {
+            DiffModel::within(&old, &new, &file.blocks())
+        };
         let mut headers = Vec::with_capacity(file.hunks.len());
         let places = file.hunks.iter().zip(firsts).zip(file.text_starts());
         for ((hunk, (old_first, new_first)), (old_line, new_line)) in places {
@@ -596,7 +602,7 @@ fn header(dv: Dv, row: usize, file: DiffFile) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::layout::Kind;
+    use crate::diff::{layout::Kind, model::InlineMode};
 
     const PATCH: &str = "\
 diff --git a/a.rs b/a.rs
@@ -962,5 +968,140 @@ deleted file mode 100644
                 set_med.as_secs_f64() * 1000.0,
             );
         }
+    }
+
+    /// A one-file patch of about 5 000 lines: `hunks` hunks of 53 lines, each with two changed blocks.
+    fn big_patch(hunks: usize) -> String {
+        use std::fmt::Write;
+        let mut patch = String::from(
+            "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n",
+        );
+        let line = |n: usize| format!("    let value_{n} = compute(arg_{n}, {n});");
+        for h in 0..hunks {
+            let at = h * 60;
+            let _ = writeln!(
+                patch,
+                "@@ -{},48 +{},49 @@ fn hunk_{h}() {{",
+                at + 1,
+                at + 1
+            );
+            for n in 0..15 {
+                let _ = writeln!(patch, " {}", line(at + n));
+            }
+            for n in 15..18 {
+                let _ = writeln!(patch, "-{}", line(at + n));
+            }
+            for n in 15..18 {
+                let _ = writeln!(patch, "+{}", line(at + n).replace("compute", "calculate"));
+            }
+            for n in 18..33 {
+                let _ = writeln!(patch, " {}", line(at + n));
+            }
+            let _ = writeln!(patch, "-{}", line(at + 33));
+            let _ = writeln!(patch, "+{}", line(at + 33).replace("arg", "input"));
+            let _ = writeln!(patch, "+    let extra_{h} = {h};");
+            for n in 34..48 {
+                let _ = writeln!(patch, " {}", line(at + n));
+            }
+        }
+        patch
+    }
+
+    #[test]
+    fn a_patch_gives_the_models_of_its_texts() {
+        let blend = "diff --git a/m.rs b/m.rs\n--- a/m.rs\n+++ b/m.rs\n@@ -1,7 +1,7 @@\n head\n-alpha\n-beta\n-gamma\n+beta\n+gamma\n+delta\n tail\n-x\n+y\n end\n";
+        let adjacent = "--- a/u\n+++ b/u\n@@ -2 +2 @@\n-b\n+B\n@@ -3 +3,2 @@\n-c\n+C\n+D\n";
+        let no_newline =
+            "--- a/e\n+++ b/e\n@@ -1,2 +1,2 @@\n-x\n a\n+y\n\\ No newline at end of file\n";
+        let same = "--- a/s\n+++ b/s\n@@ -1,3 +1,3 @@\n a\n-b\n+b\n c\n";
+        let large = big_patch(95);
+        for patch in [PATCH, blend, adjacent, no_newline, same, &large] {
+            let joined = join(patch, None, false);
+            assert!(!joined.sections.is_empty());
+            let mut changes = 0;
+            for section in &joined.sections {
+                let full = DiffModel::compute_with(&section.old, &section.new, false);
+                assert_eq!(section.model, full);
+                for index in 0..full.hunks.len() {
+                    let pairs = full.pairs(index, &section.old, &section.new);
+                    assert_eq!(
+                        section.model.pairs(index, &section.old, &section.new),
+                        pairs
+                    );
+                    for pair in pairs {
+                        let (Some(o), Some(n)) = (pair.old, pair.new) else {
+                            continue;
+                        };
+                        let lines = |model: &DiffModel| {
+                            DiffModel::inline(
+                                model.old_line(&section.old, o),
+                                model.new_line(&section.new, n),
+                                InlineMode::WordAlt,
+                            )
+                        };
+                        assert_eq!(lines(&section.model), lines(&full));
+                    }
+                }
+                changes += full.hunks.len();
+            }
+            assert_eq!(joined.model.hunks.len(), changes);
+        }
+        let joined = join(blend, None, false);
+        let hunks: Vec<_> = joined
+            .model
+            .hunks
+            .iter()
+            .map(|h| (h.old.clone(), h.new.clone()))
+            .collect();
+        assert_eq!(hunks, vec![(1..2, 1..1), (4..4, 3..4), (5..6, 5..6)]);
+    }
+
+    #[test]
+    fn ignoring_whitespace_still_diffs_the_whole_texts() {
+        let patch = "--- a/w\n+++ b/w\n@@ -1,3 +1,3 @@\n a\n-b  c\n+b c\n d\n";
+        assert_eq!(join(patch, None, false).model.hunks.len(), 1);
+        let ignoring = join(patch, None, true);
+        assert!(ignoring.model.hunks.is_empty());
+        let section = &ignoring.sections[0];
+        assert_eq!(
+            section.model,
+            DiffModel::compute_with(&section.old, &section.new, true)
+        );
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_diff_join -- --ignored
+    /// --nocapture`: `join` and `parse_patch` of a 5 000-line patch.
+    #[test]
+    #[ignore]
+    fn bench_diff_join() {
+        use std::{hint::black_box, time::Instant};
+
+        let median = |mut times: Vec<std::time::Duration>| {
+            times.sort();
+            times[times.len() / 2].as_secs_f64() * 1000.0
+        };
+        let patch = big_patch(95);
+        let lines = patch.lines().count();
+        for _ in 0..3 {
+            black_box(join(&patch, None, false));
+        }
+        let timed = |f: &dyn Fn()| {
+            median(
+                (0..31)
+                    .map(|_| {
+                        let t0 = Instant::now();
+                        f();
+                        t0.elapsed()
+                    })
+                    .collect(),
+            )
+        };
+        let whole = timed(&|| {
+            black_box(join(&patch, None, false));
+        });
+        let parse = timed(&|| {
+            black_box(patch::parse_patch(&patch).unwrap());
+        });
+        println!("diff join ({lines} patch lines): join {whole:.3}ms, parse {parse:.3}ms");
     }
 }

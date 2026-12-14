@@ -5,6 +5,8 @@
 //! line breaks keep their `\r` as content (what applying them needs), and
 //! only the header lines lose it.
 
+use super::model::Hunk;
+
 /// One file of a unified diff (`git diff`, `diff -u`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct FilePatch {
@@ -194,6 +196,46 @@ impl FilePatch {
             })
             .collect();
         (old, new, starts)
+    }
+
+    /// The changed blocks of the texts of [`FilePatch::texts`]: each run of deleted and added lines between context
+    /// lines, as the old and the new lines of the texts it spans (either may be empty). Hunks that follow one
+    /// another without a context line between them make one block, as their lines do in the texts.
+    pub(crate) fn blocks(&self) -> Vec<Hunk> {
+        let (mut old, mut new) = (0, 0);
+        let mut blocks = Vec::new();
+        let mut block: Option<Hunk> = None;
+        for line in self.hunks.iter().flat_map(|hunk| &hunk.lines) {
+            match line {
+                PatchLine::Context(_) => {
+                    blocks.extend(block.take());
+                    (old, new) = (old + 1, new + 1);
+                }
+                PatchLine::Deleted(_) => {
+                    block
+                        .get_or_insert(Hunk {
+                            old: old..old,
+                            new: new..new,
+                        })
+                        .old
+                        .end = old + 1;
+                    old += 1;
+                }
+                PatchLine::Added(_) => {
+                    block
+                        .get_or_insert(Hunk {
+                            old: old..old,
+                            new: new..new,
+                        })
+                        .new
+                        .end = new + 1;
+                    new += 1;
+                }
+                PatchLine::NoNewline => {}
+            }
+        }
+        blocks.extend(block);
+        blocks
     }
 
     /// For each hunk, the line (from 0) its lines start at in the old and the new text of [`FilePatch::texts`].
@@ -571,6 +613,25 @@ index 3b18e51..a8c2f3d 100644
         let (old, new, _) = one(MODIFIED).texts();
         let model = crate::diff::model::DiffModel::compute(&old, &new);
         assert_eq!(model.stats(), (3, 2));
+    }
+
+    #[test]
+    fn blocks_are_the_runs_of_changed_lines() {
+        use std::ops::Range;
+        let blocks = |patch: &str| -> Vec<(Range<usize>, Range<usize>)> {
+            one(patch)
+                .blocks()
+                .into_iter()
+                .map(|b| (b.old, b.new))
+                .collect()
+        };
+        assert_eq!(blocks(MODIFIED), vec![(1..2, 1..3), (5..6, 6..7)]);
+        // Hunks with no context line between them make one block.
+        let adjacent = "--- a/u\n+++ b/u\n@@ -2 +2 @@\n-b\n+B\n@@ -3 +3,2 @@\n-c\n+C\n+D\n";
+        assert_eq!(blocks(adjacent), vec![(0..2, 0..3)]);
+        // A one-sided block, and one with "\ No newline at end of file".
+        let ends = "--- a/e\n+++ b/e\n@@ -1,2 +1,2 @@\n-x\n a\n+y\n\\ No newline at end of file\n";
+        assert_eq!(blocks(ends), vec![(0..1, 0..0), (2..2, 1..2)]);
     }
 
     #[test]
