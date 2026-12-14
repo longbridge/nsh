@@ -91,14 +91,15 @@ nsh package --target android --app-version 1.4.0 --build 42
 
 - **文字和地区**按各系统自己的规则匹配：在 Apple 系统和 Android 7 及以上，`zh-CN` 的用户看到 `zh-Hans` 的名称，`zh-TW` 和
   `zh-HK` 的用户看到 `zh-Hant` 的名称，除非给了他们所在地区自己的名称。Linux 用 locale（`lang_COUNTRY`）表示语言：中文的文字
-  对应其常用地区（`zh-Hans` 为 `zh_CN`，`zh-Hant` 为 `zh_TW`），拉丁和西里尔文字写成修饰符（`sr-Latn` 为 `sr@latin`），其他
-  文字或数字地区（`es-419`）的语言在 Linux 上显示 `name`。
+  对应使用它的各地区（`zh-Hans` 为 `zh_CN` 和 `zh_SG`，`zh-Hant` 为 `zh_TW`、`zh_HK` 和 `zh_MO`），某个地区单独给了名称时以
+  它为准；拉丁和西里尔文字写成修饰符（`sr-Latn` 为 `sr@latin`），其他文字或数字地区（`es-419`）的语言在 Linux 上显示 `name`。
 - **iOS 和 macOS** 把这些名称当作 `infoPlistStrings` 的 `CFBundleDisplayName` 和 `CFBundleName`，因此有名称的语言会像写了
   `infoPlistStrings` 的语言一样声明给系统（`CFBundleLocalizations`）。`ios.infoPlistStrings` 或 `macos.infoPlistStrings`
   里对这两个键的翻译优先于该语言的名称。
 - **Windows 和 Web** 显示 `name`。
 - **NSH 用不了的条目**（其他写法的语言代码如 `zh_TW`、`zh-hans`，空名称或多行名称）会给出警告并被略过。
-- **`--name`** 只替换 `name`：其他语言保留各自的名称。
+- **`--name`** 只替换 `name`：其他语言保留 `nsh.json` 里的名称。每个品牌各打一个包的白标应用，在打包前把该品牌的 `name` 和
+  `localizedNames` 写进 `nsh.json`。
 
 ## 选项
 

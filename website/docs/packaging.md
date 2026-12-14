@@ -105,16 +105,18 @@ writes them in its platform's own form:
 
 - **Scripts and regions** match as each system matches them: on Apple systems and Android 7+, a user of `zh-CN` gets
   the `zh-Hans` name and users of `zh-TW` and `zh-HK` the `zh-Hant` one, unless a name of their own region is given.
-  Linux names a language by its locale (`lang_COUNTRY`): a Chinese script stands for its usual region (`zh-Hans` is
-  `zh_CN`, `zh-Hant` `zh_TW`), Latin and Cyrillic are modifiers (`sr-Latn` is `sr@latin`), and a language with
-  another script or a numeric region (`es-419`) keeps `name` there.
+  Linux names a language by its locale (`lang_COUNTRY`): a Chinese script stands for the regions that write it
+  (`zh-Hans` is `zh_CN` and `zh_SG`, `zh-Hant` `zh_TW`, `zh_HK` and `zh_MO`) unless one of them has a name of its own,
+  Latin and Cyrillic are modifiers (`sr-Latn` is `sr@latin`), and a language with another script or a numeric region
+  (`es-419`) keeps `name` there.
 - **iOS and macOS** take the names as `infoPlistStrings`' `CFBundleDisplayName` and `CFBundleName`, so a language
   with a name is declared to the system (`CFBundleLocalizations`), as one with `infoPlistStrings` is. A translation of
   either key in `ios.infoPlistStrings` or `macos.infoPlistStrings` wins over the language's name.
 - **Windows and the web** show `name`.
 - **An entry NSH cannot use**, a language spelled another way (`zh_TW`, `zh-hans`) or an empty name or one of several
   lines, is reported as a warning and left out.
-- **`--name`** replaces `name` only: the other languages keep their names.
+- **`--name`** replaces `name` only: the other languages keep their names from `nsh.json`. A white-label app that
+  builds one package per brand writes each brand's `name` and `localizedNames` into `nsh.json` before packaging.
 
 ## Options
 

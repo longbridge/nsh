@@ -414,8 +414,9 @@ pub(crate) fn linux_desktop_entry(
 ) -> String {
     let localized: String = desktop_names(&config.localized_names)
         .iter()
-        .map(|(locale, name)| format!("Name[{locale}]={name}\n"))
+        .map(|(locale, name)| format!("Name[{locale}]={}\n", desktop_entry_string(name)))
         .collect();
+    let line = format!("\nName={}\n", desktop_entry_string(name));
     desktop_entry(
         name,
         id,
@@ -428,11 +429,7 @@ pub(crate) fn linux_desktop_entry(
         "Categories=Utility;",
         &crate::linux_store::desktop_categories(store),
     )
-    .replacen(
-        &format!("\nName={name}\n"),
-        &format!("\nName={name}\n{localized}"),
-        1,
-    )
+    .replacen(&line, &format!("{line}{localized}"), 1)
 }
 
 /// `nsh.json` `"android"`.
@@ -1407,16 +1404,21 @@ fn add_localized_names(
     }
 }
 
-/// The locale the localized keys of a `.desktop` entry (`Name[zh_CN]`)
+/// The locales the localized keys of a `.desktop` entry (`Name[zh_CN]`)
 /// and of AppStream metainfo name for a language as Xcode names it:
-/// gettext's `lang_COUNTRY@MODIFIER`. A Chinese script stands for the
-/// region of its usual locale (`zh-Hans` is `zh_CN`, `zh-Hant` `zh_TW`), a
-/// region given beside it wins (`zh-Hant-HK` is `zh_HK`); Latin and
-/// Cyrillic are modifiers (`sr-Latn` is `sr@latin`). `None` for a language
-/// these locales do not name: another script, a numeric region (`es-419`).
-pub(crate) fn desktop_locale(language: &str) -> Option<String> {
+/// gettext's `lang_COUNTRY@MODIFIER`, each with whether its region only
+/// stands for the language's script. A Chinese script without a region
+/// stands for the regions that write it, as Apple and Android match it
+/// (`zh-Hans` is `zh_CN` and `zh_SG`, `zh-Hant` `zh_TW`, `zh_HK` and
+/// `zh_MO`); a region given beside it wins (`zh-Hant-HK` is `zh_HK`).
+/// Latin and Cyrillic are modifiers (`sr-Latn` is `sr@latin`). Empty for a
+/// language these locales do not name: another script, a numeric region
+/// (`es-419`).
+pub(crate) fn desktop_locales(language: &str) -> Vec<(String, bool)> {
     let mut parts = language.split('-');
-    let lang = parts.next()?;
+    let Some(lang) = parts.next() else {
+        return Vec::new();
+    };
     let (mut script, mut region) = (None, None);
     for part in parts {
         if part.len() == 4 {
@@ -1426,48 +1428,66 @@ pub(crate) fn desktop_locale(language: &str) -> Option<String> {
         }
     }
     if region.is_some_and(|region| region.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
+        return Vec::new();
     }
     let modifier = match (lang, script) {
         (_, None) | ("zh", Some("Hans" | "Hant")) => None,
         (_, Some("Latn")) => Some("latin"),
         (_, Some("Cyrl")) => Some("cyrillic"),
-        (_, Some(_)) => return None,
+        (_, Some(_)) => return Vec::new(),
     };
-    let region = region.or(match (lang, script) {
-        ("zh", Some("Hans")) => Some("CN"),
-        ("zh", Some("Hant")) => Some("TW"),
-        _ => None,
-    });
-    let mut locale = lang.to_owned();
-    if let Some(region) = region {
-        locale.push('_');
-        locale.push_str(region);
+    let locale = |region: Option<&str>| {
+        let mut locale = lang.to_owned();
+        if let Some(region) = region {
+            locale.push('_');
+            locale.push_str(region);
+        }
+        if let Some(modifier) = modifier {
+            locale.push('@');
+            locale.push_str(modifier);
+        }
+        locale
+    };
+    let regions: &[&str] = match (lang, script, region) {
+        ("zh", Some("Hans"), None) => &["CN", "SG"],
+        ("zh", Some("Hant"), None) => &["TW", "HK", "MO"],
+        _ => &[],
+    };
+    if regions.is_empty() {
+        return vec![(locale(region), false)];
     }
-    if let Some(modifier) = modifier {
-        locale.push('@');
-        locale.push_str(modifier);
-    }
-    Some(locale)
+    regions
+        .iter()
+        .map(|region| (locale(Some(region)), true))
+        .collect()
 }
 
-/// `names` (`nsh.json` `localizedNames`) by the locale of a `.desktop`
-/// entry ([`desktop_locale`]): a language without one is left out, and of
-/// two languages with one locale (`zh-CN`, `zh-Hans`) the first in
-/// `nsh.json`'s order of keys, sorted, is kept.
+/// `names` (`nsh.json` `localizedNames`) by the locales of a `.desktop`
+/// entry ([`desktop_locales`]), sorted by locale: a language without one is
+/// left out. Where two languages name one locale, a region given wins over
+/// one a script stands for (`zh-HK` over `zh-Hant` for `zh_HK`); of two
+/// alike (`zh-CN`, `zh-Hans-CN`), the first of the keys, sorted, is kept.
 pub(crate) fn desktop_names(
     names: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, &str)> {
-    let mut out: Vec<(String, &str)> = Vec::new();
+    let mut out: std::collections::BTreeMap<String, (bool, &str)> = Default::default();
     for (language, name) in names {
-        let Some(locale) = desktop_locale(language) else {
-            continue;
-        };
-        if !out.iter().any(|(known, _)| *known == locale) {
-            out.push((locale, name));
+        for (locale, implied) in desktop_locales(language) {
+            match out.entry(locale) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((implied, name));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if entry.get().0 && !implied {
+                        entry.insert((implied, name));
+                    }
+                }
+            }
         }
     }
-    out
+    out.into_iter()
+        .map(|(locale, (_, name))| (locale, name))
+        .collect()
 }
 
 /// The locales of the app in `dir` ([`nsh_i18n::app_locales`]), from
@@ -3552,8 +3572,30 @@ pub(crate) fn desktop_entry(
         (" %U", format!("MimeType={types}\n"))
     };
     format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nExec={executable}{url}\n{icon}StartupWMClass={id}\nTerminal=false\nCategories=Utility;\n{mime}"
+        "[Desktop Entry]\nType=Application\nName={}\nExec={executable}{url}\n{icon}StartupWMClass={id}\nTerminal=false\nCategories=Utility;\n{mime}",
+        desktop_entry_string(name)
     )
+}
+
+/// `value` as a string value of a Desktop Entry key (`Name=`), escaped as
+/// the Desktop Entry Specification says: a backslash, a tab, a line break
+/// and spaces at either end, which the reader would otherwise drop.
+pub(crate) fn desktop_entry_string(value: &str) -> String {
+    let start = value.len() - value.trim_start_matches(' ').len();
+    let end = value.trim_end_matches(' ').len().max(start);
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in value.char_indices() {
+        let edge = i < start || i >= end;
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' ' if edge => out.push_str("\\s"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Build metadata for device packages, from the active Xcode installation.
@@ -5376,34 +5418,75 @@ mod tests {
             false,
         );
         assert!(
-            entry.contains("\nName=Example\nName[zh_HK]=示例港\nName[zh_CN]=示例\nExec="),
+            entry.contains(
+                "\nName=Example\nName[zh_CN]=示例\nName[zh_HK]=示例港\nName[zh_SG]=示例\nExec="
+            ),
             "{entry}"
         );
     }
 
     #[test]
     fn desktop_locales_follow_gettext() {
-        for (language, locale) in [
-            ("en", Some("en")),
-            ("pt-BR", Some("pt_BR")),
-            ("zh-Hans", Some("zh_CN")),
-            ("zh-Hant", Some("zh_TW")),
-            ("zh-HK", Some("zh_HK")),
-            ("zh-Hant-HK", Some("zh_HK")),
-            ("sr-Latn", Some("sr@latin")),
-            ("sr-Cyrl-RS", Some("sr_RS@cyrillic")),
-            ("es-419", None),
-            ("ja-Jpan", None),
+        let given = |locale: &str| vec![(locale.to_owned(), false)];
+        let implied = |locales: &[&str]| -> Vec<(String, bool)> {
+            locales.iter().map(|l| (l.to_string(), true)).collect()
+        };
+        for (language, locales) in [
+            ("en", given("en")),
+            ("pt-BR", given("pt_BR")),
+            ("zh-Hans", implied(&["zh_CN", "zh_SG"])),
+            ("zh-Hant", implied(&["zh_TW", "zh_HK", "zh_MO"])),
+            ("zh-HK", given("zh_HK")),
+            ("zh-Hant-HK", given("zh_HK")),
+            ("sr-Latn", given("sr@latin")),
+            ("sr-Cyrl-RS", given("sr_RS@cyrillic")),
+            ("es-419", vec![]),
+            ("ja-Jpan", vec![]),
         ] {
-            assert_eq!(desktop_locale(language).as_deref(), locale, "{language}");
+            assert_eq!(desktop_locales(language), locales, "{language}");
         }
-        // Of two languages with one locale, the first (sorted) is kept.
+        // A region given wins over one a script stands for, whatever the
+        // order of the keys; of two alike, the first (sorted) is kept.
         let names = [
             ("zh-CN".to_owned(), "a".to_owned()),
+            ("zh-HK".to_owned(), "c".to_owned()),
             ("zh-Hans".to_owned(), "b".to_owned()),
+            ("zh-Hans-CN".to_owned(), "d".to_owned()),
+            ("zh-Hant".to_owned(), "e".to_owned()),
+            ("zh-MO".to_owned(), "f".to_owned()),
         ]
         .into();
-        assert_eq!(desktop_names(&names), [("zh_CN".to_owned(), "a")]);
+        assert_eq!(
+            desktop_names(&names),
+            [
+                ("zh_CN".to_owned(), "a"),
+                ("zh_HK".to_owned(), "c"),
+                ("zh_MO".to_owned(), "f"),
+                ("zh_SG".to_owned(), "b"),
+                ("zh_TW".to_owned(), "e"),
+            ]
+        );
+    }
+
+    /// Names in a `.desktop` entry keep a backslash and spaces at either
+    /// end, which the Desktop Entry Specification's readers would take as
+    /// an escape or drop.
+    #[test]
+    fn desktop_entry_names_are_escaped() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "localizedNames": { "zh-HK": " 示例\\港" } }"#).unwrap();
+        let entry = linux_desktop_entry(
+            &config,
+            &crate::linux_store::StoreConfig::default(),
+            "A\\B",
+            "com.a",
+            "A",
+            false,
+        );
+        assert!(
+            entry.contains("\nName=A\\\\B\nName[zh_HK]=\\s示例\\\\港\nExec="),
+            "{entry}"
+        );
     }
 
     #[test]
@@ -5412,7 +5495,8 @@ mod tests {
         // links to `UrlScheme.on("open", ...)` only when app.json has them
         // (#5217).
         let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
+                .unwrap();
         let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
         assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
         assert_eq!(info["singleInstance"], serde_json::json!(true));

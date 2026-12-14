@@ -1101,9 +1101,12 @@ mod tests {
             ..app(&s)
         });
         assert!(
-            xml.contains(
-                "  <name>Counter</name>\n  <name xml:lang=\"zh_TW\">計數 &amp; 器</name>\n"
-            ),
+            xml.contains(concat!(
+                "  <name>Counter</name>\n",
+                "  <name xml:lang=\"zh_HK\">計數 &amp; 器</name>\n",
+                "  <name xml:lang=\"zh_MO\">計數 &amp; 器</name>\n",
+                "  <name xml:lang=\"zh_TW\">計數 &amp; 器</name>\n",
+            )),
             "{xml}"
         );
     }
