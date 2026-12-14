@@ -276,6 +276,12 @@ impl<M: TextEngine> Core<M> {
             frame,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, true);
         let frame = if hidden {
+            // As `Core::emit_frames_in` does for a made cell: a cell waiting
+            // to be made (`pace.rs`) gets its views' frames back when its
+            // list places it.
+            if self.nodes[key as usize].kind == Kind::Cell {
+                self.nodes[key as usize].relaid = true;
+            }
             Bounds::default()
         } else {
             // A scroll view's content size, sent with the frame when it is
