@@ -1100,6 +1100,12 @@ fn cut(
     items: &[DiffDecoration],
 ) -> Vec<Span> {
     let (mut tokens, mut changed) = (tokens, changed);
+    // The decorations over the run: those begun by its start and not yet
+    // ended, in `decorations`' order (by start, outer ones first). Every
+    // decoration's ends are cuts, so one begun and not ended covers the
+    // whole run. Pieces join as runs reach their starts, so a run costs
+    // the decorations over it, not all of the line's.
+    let (mut ahead, mut open): (&[Piece], Vec<&Piece>) = (decorations, Vec::new());
     let mut out: Vec<Span> = Vec::new();
     let (mut start, mut column) = (0, 0);
     for end in cuts.chain([text.len()]) {
@@ -1119,11 +1125,14 @@ fn cut(
         let is_changed = changed
             .first()
             .is_some_and(|r| r.start <= start && end <= r.end);
-        // The decorations over the whole run, outer ones first.
-        let over = decorations
-            .iter()
-            .filter(|p| p.start as usize <= start && end <= p.end as usize)
-            .map(|p| &items[p.item as usize]);
+        while let Some((p, rest)) = ahead.split_first()
+            && p.start as usize <= start
+        {
+            open.push(p);
+            ahead = rest;
+        }
+        open.retain(|p| end <= p.end as usize);
+        let over = open.iter().map(|p| &items[p.item as usize]);
         let token = over
             .clone()
             .filter_map(|d| d.token)
