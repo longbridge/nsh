@@ -756,7 +756,7 @@ pub(super) struct ListState {
     /// Measured main-axis item sizes and sparse row-delta prefix index.
     sizes: SparseSizes,
     pub(super) slots: Vec<Slot>,
-    by_index: FxHashMap<u32, u32>,
+    pub(super) by_index: FxHashMap<u32, u32>,
     free: Vec<u32>,
     pub(super) extras: [Extra; 3],
     /// Padding and gaps: `contentStyle`, else `contentClass`'s.

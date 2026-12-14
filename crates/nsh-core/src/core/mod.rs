@@ -15598,6 +15598,24 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .filter_map(|s| s.ready().map(|i| (i, s.cell))),
         );
+        // And of free cells the window left still showing their row, laid
+        // out again since: what the row shows changed while it was out of
+        // the window (its own width, bound to a signal, set after the first
+        // layout), and its cell's new size is the row's. Kept, the size
+        // measured before would place the rows after it, and size the
+        // window that takes the cell back, by a row no longer there
+        // (#6061).
+        let nodes = &self.nodes;
+        ready.extend(list.slots.iter().filter_map(|s| {
+            let i = s.rendered?;
+            let shows = s.index.is_none()
+                && !s.stale
+                && s.requested == Some(i)
+                && s.cell != u32::MAX
+                && !list.by_index.contains_key(&i)
+                && nodes.get(s.cell as usize).is_some_and(|c| c.relaid);
+            shows.then_some((i, s.cell))
+        }));
         let extras = list.extras;
         // An inverted list that loads at its start keeps its rows in
         // place when scrolled away from it (`keeps_visible_rows`).
