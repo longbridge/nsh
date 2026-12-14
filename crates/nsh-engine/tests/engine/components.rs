@@ -13733,3 +13733,60 @@ fn a_component_host_hears_the_focus_come_in_and_leave() {
         "log in|out"
     ));
 }
+
+const BUTTON_STATE: &str = r##"import { mount, signal, Text } from "nsh";
+import { Button } from "nsh/base";
+
+const on = signal(false);
+
+mount(() => (
+  <Button
+    testID="bold"
+    selected={on()}
+    accessibilityState={{ pressed: on() }}
+    onPress={() => on.set(!on())}
+  >
+    <Text>{on() ? "Bold on" : "Bold off"}</Text>
+  </Button>
+));
+"##;
+
+/// A `Button`'s own `accessibilityState` (a toggle's `pressed`) stays
+/// beside its `selected` prop when either changes: binding the props'
+/// state alone dropped the app's (#5896).
+#[test]
+fn a_buttons_own_state_is_kept_beside_its_props() {
+    use nsh_core::Checked;
+    let (engine, rx) = start(BUTTON_STATE);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let state = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .rev()
+            .flat_map(|b| b.items.iter().rev())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("bold") => {
+                    Some((*id, props.accessibility.state))
+                }
+                _ => None,
+            })
+            .expect("bold")
+    };
+    let (bold, s) = state(std::slice::from_ref(&first));
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(bold, EventKind::Press, EventPayload::None)
+    };
+    press();
+    let pressed = until(&rx, |b| shows(b, "Bold on"));
+    let (_, s) = state(&pressed);
+    assert_eq!((s.selected, s.pressed), (true, Some(Checked::True)));
+    press();
+    let released = until(&rx, |b| shows(b, "Bold off"));
+    let (_, s) = state(&released);
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+}
