@@ -906,7 +906,10 @@ struct Node {
     queued: bool,
     /// In `Core::pending_text`.
     text_queued: bool,
-    /// A list cell whose subtree was laid out again this commit.
+    /// A list cell whose views' frames the list emits when it places it
+    /// next: its subtree was laid out again, or it was hidden with a view
+    /// around it ([`Core::emit_frames_in`], or `Core::cull_frames_in` while
+    /// it waits to be made).
     relaid: bool,
     /// Where its layout root had the origin of the view around it (its
     /// containing block), unrounded, and the ratio frames were rounded to
@@ -14865,6 +14868,13 @@ impl<M: TextEngine> Core<M> {
                 self.laid_follower(key, None, false, (0.0, 0.0));
             }
             self.set_frame(key, Bounds::default());
+            // A cell's views get their frames back when its list places it
+            // again (`Core::update_list`), which emits them only for a
+            // `relaid` cell: a clean cell whose list keeps its cross size
+            // while hidden (a box of a fixed width) can skip layout.
+            if self.nodes[key as usize].kind == Kind::Cell {
+                self.nodes[key as usize].relaid = true;
+            }
             // An input's field would still show at its former content box
             // where a platform does not clip a view's children (a browser),
             // so it gets none either.
@@ -15798,7 +15808,7 @@ impl<M: TextEngine> Core<M> {
 
         // Position cells that show their item (the window may have
         // changed which ones). Descendant frames only change when the
-        // cell was laid out again.
+        // cell was laid out again or hidden (`relaid`).
         let list = self.nodes[key as usize].list.as_ref().expect("list");
         let sticky = list.sticky_enabled();
         ready.clear();
