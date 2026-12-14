@@ -92,3 +92,8 @@ its local path dependencies are read), goes in `"features"` or the app's own dep
 app's manifest builds only what that manifest names (`svg`): add features there to try shaders, formulas or the emoji
 picker without `nsh run`. `nsh-base`'s defaults stay on in the template, so its
 Rust API compiles as before; an app that writes `nsh-base = { …, default-features = false }` drops those parts too.
+
+A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
+component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's
+code spells `prompt_for_update` (`rust_code_use`): that part's setup installs the prompt's window, and without it the
+core asks in the system's alert, as it always does on iOS and Android.
