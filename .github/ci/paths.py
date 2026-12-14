@@ -126,7 +126,7 @@ WORKFLOWS = {
         "files": [
             "examples/counter/**", "examples/gallery/**", "examples/gallery-rs/**",
             "examples/rust-exports/**", "examples/post-editor/**", "examples/tasks-rs/**",
-            "examples/extra/**", ".github/ci/wasi-test.mjs",
+            "examples/extra/**", "tests/compat/rust/tagged-enum/**", ".github/ci/wasi-test.mjs",
         ],
     },
 }

@@ -55,7 +55,7 @@ impl Changes {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::element::{DECLARATIONS, Registry, declarations, from_json, to_json};
+    use nsh_core::element::{Registry, declarations, from_json, to_json};
 
     use super::{Changes, RowChange};
 
@@ -64,11 +64,7 @@ mod tests {
         let mut registry = Registry::ui_set("app/native");
         registry.module::<Changes>();
         let decl = declarations(&registry, &[]);
-        if DECLARATIONS {
-            assert!(decl.contains("export type RowChange ="), "{decl}");
-        } else {
-            assert!(decl.is_empty(), "{decl}");
-        }
+        assert!(decl.contains("export type RowChange ="), "{decl}");
 
         let edited: RowChange = from_json(&serde_json::json!({ "kind": "edit", "id": 7 })).unwrap();
         assert_eq!(

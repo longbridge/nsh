@@ -221,7 +221,7 @@ pub trait PropEnum: JsValue {
 /// functions can have: how it converts from and to JS values (directly,
 /// in the JS call or when JS receives it) and its TypeScript type.
 /// `#[derive(PropEnum)]` implements it for enums of unit variants,
-/// `#[derive(JsObject)]` for structs.
+/// `#[derive(JsObject)]` for structs and internally tagged enums.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot cross to JS",
     note = "a `#[class]` / `#[module]` member returning `Later<T>` (or `Result<Later<T>, E>`) must spell that type out: the macro reads the signature's tokens and does not see through a type alias"

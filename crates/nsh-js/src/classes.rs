@@ -3450,9 +3450,10 @@ pub(crate) mod tests {
             const u = Tools.echoChange({ kind: "edit", id: 7 });
             show(`${u.kind}:${u.id}:${"note" in u}:${u.version}`);
 
+            const uNote = Tools.echoChange({ kind: "update", id: 8, note: "hello" });
             const uNull = Tools.echoChange({ kind: "update", id: 8, note: null });
             const uUndef = Tools.echoChange({ kind: "update", id: 8, note: undefined });
-            show(`${"note" in uNull}:${"note" in uUndef}`);
+            show(`${uNote.note}:${"note" in uNull}:${"note" in uUndef}`);
 
             const b = Tools.echoChange({ kind: "bytes", data: new Uint8Array([1, 2, 3]) });
             show(`${b.kind}:${b.data instanceof Uint8Array}:${Array.from(b.data).join(",")}`);
@@ -3460,9 +3461,11 @@ pub(crate) mod tests {
             const r = Tools.echoChange({ kind: "reset" });
             show(`${r.kind}:${Object.keys(r).join(",")}`);
 
-            // `exact` inspects own enumerable keys, so inherited properties are ignored.
+            // `exact` inspects own enumerable keys, so inherited properties are ignored
+            // while `field()` reads through the prototype chain.
             const proto = Tools.echoChange({ __proto__: { extra: 1 }, kind: "reset" });
-            show(proto.kind);
+            const inheritedTag = Tools.echoChange(Object.create({ kind: "reset" }));
+            show(`${proto.kind}:${inheritedTag.kind}`);
 
             const catchMsg = (fn) => { try { fn(); return "ok"; } catch (e) { return String(e); } };
             show(catchMsg(() => Tools.echoChange(null)));
@@ -3479,10 +3482,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(shown[0], "update:7:false:1");
-        assert_eq!(shown[1], "false:false");
+        assert_eq!(shown[1], "hello:false:false");
         assert_eq!(shown[2], "bytes:true:1,2,3");
         assert_eq!(shown[3], "reset:kind");
-        assert_eq!(shown[4], "reset");
+        assert_eq!(shown[4], "reset:reset");
         assert!(shown[5].contains("an object"), "{}", shown[5]);
         assert!(shown[6].contains("an object"), "{}", shown[6]);
         assert!(shown[7].contains("an object"), "{}", shown[7]);

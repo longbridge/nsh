@@ -1,5 +1,5 @@
 {
   "name": "Rust Tagged Enum",
-  "id": "com.example.nsh.tagged_enum",
+  "id": "com.example.nsh.tagged-enum",
   "rust": "native"
 }
