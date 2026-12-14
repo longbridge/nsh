@@ -14,6 +14,8 @@
 //! move the text, its backgrounds and the blocks together in the frame they
 //! scroll.
 
+use std::sync::Arc;
+
 use nsh_core::{
     element::{ContextMenuEvent, Cursor, EventKind, EventPayload, Style},
     prelude::*,
@@ -1676,6 +1678,25 @@ fn sink(ed: Ed) -> impl IntoElement {
             (at, height)
         })
     };
+    let document_text = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            Arc::<str>::from(ed.text())
+        })
+    };
+    let selection_accessibility = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            ed.sel_rev.get();
+            let st = ed.st.borrow();
+            (
+                super::hooks::selection_utf16(&st),
+                accessible_selection_rects(&st),
+            )
+        })
+    };
     let props = ed.props;
     let (change, composition, key, paste, focus, blur) = (
         ed.clone(),
@@ -1686,7 +1707,6 @@ fn sink(ed: Ed) -> impl IntoElement {
         ed.clone(),
     );
     let value = ed.sink_value;
-    let content = ed.clone();
     let moved = ed.clone();
     input()
         .element_ref(&ed.input)
@@ -1730,9 +1750,11 @@ fn sink(ed: Ed) -> impl IntoElement {
         // The native field is only a keyboard sink; its semantic value is
         // the document, including off-screen rows and external updates.
         .accessibility_value(move || {
-            content.text_rev.get();
+            let (text_selection, text_selection_rects) = selection_accessibility.get();
             Some(nsh_core::AccessibilityValue {
-                text: Some(content.text().into()),
+                text: Some(document_text.get()),
+                text_selection: Some(text_selection),
+                text_selection_rects,
                 ..Default::default()
             })
         })
@@ -1750,6 +1772,24 @@ fn sink(ed: Ed) -> impl IntoElement {
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_focus(move || focus.focus_changed(true))
         .on_blur(move || blur.focus_changed(false))
+}
+
+/// Where the primary selection is drawn, relative to the sink at the
+/// primary caret: the caret's rect for an empty selection, else one rect
+/// per display row it covers.
+fn accessible_selection_rects(st: &super::state::State) -> Arc<[Bounds<Points>]> {
+    let selection = st.selections.primary();
+    let (caret, height) = st.caret_box(st.primary_head());
+    let mut rects = if selection.is_empty() {
+        vec![Bounds::new(caret, Size::new(px(0.0), height))]
+    } else {
+        st.range_rects(selection.range(), 0..st.display.row_count(), true)
+    };
+    for rect in &mut rects {
+        rect.origin.x -= caret.x;
+        rect.origin.y -= caret.y;
+    }
+    Arc::from(rects)
 }
 
 /// The lines of `rulers`, the rows' box's height.
