@@ -778,57 +778,28 @@ impl AppView {
                 if matches!(mouse.kind, crate::MouseKind::Down(crate::MouseButton::Left)) {
                     self.surface.wake.notify();
                 }
-                self.pointer.mouse_up(
-                    mouse,
-                    &crate::input::PointerContext {
-                        area: self.area,
-                        cells: self.options.cells,
-                        hits: &self.hits,
-                        geometry: &self.geometry,
-                        tree: &mut self.tree,
-                        control: &engine.control(),
-                    },
-                );
+                let mut cx = crate::input::PointerContext {
+                    area: self.area,
+                    cells: self.options.cells,
+                    hits: &self.hits,
+                    geometry: &self.geometry,
+                    tree: &mut self.tree,
+                    control: &engine.control(),
+                };
+                self.pointer.mouse_up(mouse, &cx);
                 let handled = if matches!(
                     mouse.kind,
                     crate::MouseKind::Down(crate::MouseButton::Right)
                 ) {
-                    self.pointer.context_menu(
-                        mouse,
-                        &mut crate::input::PointerContext {
-                            area: self.area,
-                            cells: self.options.cells,
-                            hits: &self.hits,
-                            geometry: &self.geometry,
-                            tree: &mut self.tree,
-                            control: &engine.control(),
-                        },
-                    )
+                    self.pointer.context_menu(mouse, &mut cx)
                 } else if matches!(mouse.kind, crate::MouseKind::Wheel { .. }) {
-                    let handled = self.keyboard.wheel(
-                        mouse,
-                        self.area,
-                        self.options.cells,
-                        &self.hits,
-                        &mut self.tree,
-                        &self.geometry,
-                    );
+                    let handled = self.keyboard.wheel(mouse, &mut cx);
                     if handled == Handled::Yes {
-                        self.pointer.cancel(&mut self.tree, Some(&engine.control()));
+                        self.pointer.cancel(cx.tree, Some(cx.control));
                     }
                     handled
                 } else {
-                    self.pointer.handle(
-                        mouse,
-                        crate::input::PointerContext {
-                            area: self.area,
-                            cells: self.options.cells,
-                            hits: &self.hits,
-                            geometry: &self.geometry,
-                            tree: &mut self.tree,
-                            control: &engine.control(),
-                        },
-                    )
+                    self.pointer.handle(mouse, cx)
                 };
                 if handled == Handled::Yes {
                     self.surface.wake.notify();
