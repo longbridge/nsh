@@ -3,7 +3,8 @@
 //!
 //! The app's `trigger` opens the list (`listbox.rs`, which `Combobox`
 //! shares): a popup anchored to the trigger on the desktops, a sheet at the
-//! bottom on touch screens. The select owns the behavior `gpui-base`'s
+//! bottom on touch screens, or the one `presentation` picks on any device.
+//! The select owns the behavior `gpui-base`'s
 //! thin `Select` root leaves to `gpui-component`'s styled
 //! `SearchableList` (`docs/dev/api-naming.md`): the value (controlled or
 //! not), the open state (`Menu`'s: `OpenState`, `onOpenChange` with its
@@ -58,6 +59,7 @@ use nsh_core::{
 };
 
 use crate::{
+    MenuPresentation,
     listbox::{self, Hooks, Listbox, Move, Parts, Query, Shown},
     popup::{DropdownFrame, OpenChangeReason, OpenState},
     terminal::{
@@ -271,53 +273,60 @@ pub struct SelectProps {
     /// or help line), read on the trigger after its name each time it is
     /// focused, as a view's `accessibilityDescribedBy`.
     pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
-    /// Desktops: the side of the trigger the list goes on (default
+    /// How the list presents itself: `"auto"` (default, a popup at the
+    /// trigger on the desktops, a sheet at the bottom on phones and
+    /// tablets), `"popover"` (always a popup at the trigger) or `"sheet"`
+    /// (always a sheet at the bottom over a backdrop), as `Menu`'s
+    /// `presentation`. A change while it is open or on its way out applies
+    /// at its next opening.
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
+    /// As a popup: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
     pub placement: Prop<Placement>,
-    /// Desktops: how it lines up with the trigger (default `"start"`).
+    /// As a popup: how it lines up with the trigger (default `"start"`).
     #[prop(default = Align::Start)]
     pub align: Prop<Align>,
-    /// Desktops: the gap between the trigger and the list.
+    /// As a popup: the gap between the trigger and the list.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// Desktops: the distance it keeps from the edges of the safe area.
+    /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
-    /// Desktops: the list opens with the chosen item's row over the
-    /// trigger, the rows before it above (`true`), or on the `placement`
-    /// side of the trigger (`false`). Left out, the platform's way: over
-    /// the trigger on macOS, as its pop-up buttons open; on the side
-    /// elsewhere, as Windows', Linux's and browsers' drop-down lists do.
-    /// With nothing chosen it opens on the side; a terminal's list always
-    /// does.
+    /// Desktops, as a popup: the list opens with the chosen item's row
+    /// over the trigger, the rows before it above (`true`), or on the
+    /// `placement` side of the trigger (`false`). Left out, the platform's
+    /// way: over the trigger on macOS, as its pop-up buttons open; on the
+    /// side elsewhere, as Windows', Linux's and browsers' drop-down lists
+    /// do. With nothing chosen it opens on the side; a terminal's list
+    /// always does.
     pub cover: Prop<Option<bool>>,
-    /// The classes of the popup (desktops: at least as wide as the
-    /// trigger, never taller than the room beside it) or of the sheet
-    /// (touch screens) the list is in.
+    /// The classes of the popup (at least as wide as the trigger, never
+    /// taller than the room beside it) or of the sheet the list is in.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
-    /// Desktops: classes the popup has in its first frame, which its
+    /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
     /// `popupClass` and `popupStyle`, as a state's styles do. A sheet
     /// comes in with its own motion.
     pub popup_starting_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup in its first frame, over
+    /// As a popup: the inline style of the popup in its first frame, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_starting_style: Prop<Style>,
-    /// Desktops: classes the popup has while it goes: it stays, taking no
+    /// As a popup: classes the popup has while it goes: it stays, taking no
     /// presses, until the transitions it has then ran (`onClose` after),
     /// so they run its exit.
     pub popup_ending_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup while it goes, over
+    /// As a popup: the inline style of the popup while it goes, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_ending_style: Prop<Style>,
-    /// Touch screens: the classes of the backdrop behind the sheet
+    /// As a sheet: the classes of the backdrop behind the sheet
     /// (pressing it closes the list).
     pub backdrop_class: Prop<Option<SharedString>>,
     /// The inline style of the backdrop, over its classes.
@@ -465,7 +474,7 @@ enum Opening {
 /// each, optionally disabled or in a section): the app's `trigger` opens
 /// the list, as a popup at the trigger on the desktops (at least as wide,
 /// never taller than the room beside it) and as a sheet at the bottom on
-/// phones and tablets. The keys move the highlight (Up, Down, Home, End,
+/// phones and tablets (`presentation` picks one on any device). The keys move the highlight (Up, Down, Home, End,
 /// Page Up and Down; letters and digits by typeahead), Return, Space or a
 /// press choose, Escape, back and a press outside close it; with
 /// `searchable` a field above the items filters them, with `cleanable` a
@@ -711,6 +720,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     };
     let parts = Parts {
         frame: DropdownFrame {
+            presentation: props.presentation,
             placement: props.placement,
             align: props.align,
             offset: props.offset,
