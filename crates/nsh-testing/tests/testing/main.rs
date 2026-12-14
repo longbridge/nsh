@@ -488,6 +488,19 @@ fn a_press_reaches_a_view_across_a_scroll_view_s_fold() {
 }
 
 #[test]
+fn wrapped_text_scroll_width() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/wrapped-text");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].failure, None, "{:?}", results[0]);
+}
+
+#[test]
 fn measure_takes_in_the_scrolls_that_keep_a_list_s_rows_in_place() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/scroll-by");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
