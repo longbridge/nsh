@@ -9981,7 +9981,10 @@ class Player {
         break;
       }
       case "zoomTo": if (el) this.zoomCommand(el, ...args); break;
-      case "setResponder": this.responderBlocks = !!args[0]; break;
+      case "setResponder":
+        this.responderBlocks = !!args[0];
+        if (this.responderBlocks) this.blockPans(el);
+        break;
       case "clearResponder": this.responderBlocks = false; break;
       case "dialog":
         this.dialog(args[0], args[1], args[2], args[3], args[4] ?? [], args[5] ?? true, args[6] ?? false,
@@ -13904,6 +13907,24 @@ class Player {
       const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
       const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
       this.pressOut(p, inside && !cancelled);
+    }
+  }
+
+  /**
+   * A blocking JS responder (`el`) took the touches: the pans around it do
+   * not start for the pointers down now, and one that started before the
+   * grant came back is cancelled (a drag on a list's index in a sheet does
+   * not drag the sheet), as the native backends do. Only the pans of its
+   * ancestors stop: another finger's drag on a pan elsewhere goes on.
+   */
+  blockPans(el) {
+    for (const p of this.pointers.values()) {
+      if (!p.pan || !el || p.pan === el || !p.pan.contains(el)) continue;
+      if (p.mode === "pan") {
+        this.call((w) => w.nsh_pan(p.pan._id, 3, p.x - p.startX, p.y - p.startY, 0, 0, p.startX, p.startY));
+        p.mode = "blocked";
+      }
+      p.pan = null;
     }
   }
 

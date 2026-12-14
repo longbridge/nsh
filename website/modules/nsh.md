@@ -1617,7 +1617,7 @@ type PanHandler<R = void> = (e: GestureResponderEvent, gestureState: PanResponde
 | `onPanResponderRelease` | `.on_responder_release(…)` | | The last finger lifted: the gesture ended. |
 | `onPanResponderTerminate` | `.on_responder_terminate(…)` | | Another view (or a native gesture, like a scroll view) took the touches. |
 | `onPanResponderTerminationRequest` | `.keep_touches(true)` keeps them | `boolean` | Another view wants the touches: return `false` to keep them (default `true`). |
-| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | Whether to keep native scroll views from taking the touches while responding (default `true`). |
+| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | Whether to keep native scroll views and the pans around it from taking the touches while responding (default `true`). |
 
 ### PanResponderGestureState
 
@@ -1649,7 +1649,7 @@ Rust: `PanGesture`, with points as `Point<Points>`.
 
 ### Inside scroll views
 
-While a pan responder is the responder, native scroll views around it do not scroll (`onShouldBlockNativeResponder` defaults to `true`). To let a horizontal swipe coexist with vertical scrolling, become the responder only on horizontal moves:
+While a pan responder is the responder, native scroll views around it do not scroll and the pans around it (a sheet's swipe to close) do not start (`onShouldBlockNativeResponder` defaults to `true`). To let a horizontal swipe coexist with vertical scrolling, become the responder only on horizontal moves:
 
 ```tsx tabs
 const swipe = PanResponder.create({
