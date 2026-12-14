@@ -1435,11 +1435,19 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .collect()
             });
             CLASSES.with(|c| c.borrow_mut().end_texts(*id, classes.len()));
+            // A translucent `selectionColor` is drawn as written, as on the
+            // other platforms; an opaque one is a tint, at their 30%.
             let selection = match text.selection_color {
                 Some(c) => out.class(
                     *id,
                     Part::Selection,
-                    &format!("--nsh-selection:{};", css_color(c)),
+                    &format!(
+                        "--nsh-selection:{};",
+                        css_color(nsh_core::selection::highlight_color(
+                            c,
+                            nsh_core::geometry::percentage(0.3)
+                        ))
+                    ),
                 ),
                 None => out.no_class(*id, Part::Selection),
             };

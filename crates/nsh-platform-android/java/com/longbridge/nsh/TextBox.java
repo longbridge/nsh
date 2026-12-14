@@ -681,6 +681,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
         canvas.restore();
     }
 
+    /**
+     * The highlight a selection draws in {@code color} ({@code selectionColor}): a translucent color as the app wrote
+     * it, an opaque one a tint at a third, as the platform's own highlight (Rust's
+     * {@code nsh_core::selection::highlight_color}, which the other platforms use).
+     */
+    static int highlightColor(int color) {
+        return (color >>> 24) == 0xff ? (color & 0x00ffffff) | 0x55000000 : color;
+    }
+
     /** Draws the selection's highlight over [{@code start}, {@code end}). */
     private void highlight(Canvas canvas, int start, int end) {
         if (start >= end) return;
@@ -688,7 +697,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             highlightPaint = new android.graphics.Paint();
             int color;
             if (selectionColor != null) {
-                color = (selectionColor & 0x00ffffff) | 0x55000000;
+                color = highlightColor(selectionColor);
             } else {
                 android.content.res.TypedArray a =
                         getContext().obtainStyledAttributes(new int[] {android.R.attr.textColorHighlight});

@@ -549,7 +549,7 @@ view()
 | 样式键 | 类 | 作用 |
 |---|---|---|
 | `placeholderColor` | `placeholder:text-*` | `<Input>` 占位文字的颜色 |
-| `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮 |
+| `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮（`selection:bg-primary/20`） |
 | `tintColor` | `tint-*` | 重新给 `<Image>` 的不透明像素上色（模板图片、图标） |
 | `borderCurve` | | `"continuous"`：与边平滑衔接的圆角，与系统自身的圆角一致（Apple 的连续圆角） |
 | `glassEffect` | | 在 iOS 26 和 macOS 26 上于视图背后绘制 Apple 的 Liquid Glass，其他平台使用 `backdropFilter` |

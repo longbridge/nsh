@@ -3723,7 +3723,8 @@ impl Painter<'_> {
 }
 
 /// The selection highlight's color: `selectionColor` or the system's
-/// highlight, at about 30% (as iOS tints selections).
+/// highlight, a translucent color as written and an opaque one at about
+/// 30% (`nsh_core::selection::highlight_color`).
 fn selection_tint(text: &AttributedText) -> Color {
     let base = text.selection_color.unwrap_or_else(|| {
         use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, GetSysColor};
@@ -3731,7 +3732,7 @@ fn selection_tint(text: &AttributedText) -> Color {
         let c = unsafe { GetSysColor(COLOR_HIGHLIGHT) };
         Color::rgba(c as u8, (c >> 8) as u8, (c >> 16) as u8, 255)
     });
-    base.with_alpha(0.3)
+    nsh_core::selection::highlight_color(base, nsh_core::geometry::percentage(0.3))
 }
 
 /// Draws a text view's text.
@@ -4675,6 +4676,19 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_translucent_selection_color_is_drawn_as_written() {
+        let tint = |color| {
+            selection_tint(&AttributedText {
+                selection_color: color,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        // An opaque color is a tint, at about 30%.
+        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
+    }
 
     fn text(parts: &[(&str, ResolvedTextStyle)]) -> AttributedText {
         let mut t = AttributedText::default();

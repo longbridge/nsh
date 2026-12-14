@@ -509,11 +509,13 @@ impl Hosted for InputState {
             let (s, e) = model.selection();
             let (s, e) = (model.to_display(s, secure), model.to_display(e, secure));
             // iOS tints the selection with the system blue when there is
-            // no `selectionColor`.
-            let tint = config
-                .selection_color
-                .unwrap_or(Color::rgba(0x00, 0x7a, 0xff, 0xff))
-                .with_alpha(0.3);
+            // no `selectionColor`; a translucent one is drawn as written.
+            let tint = nsh_core::selection::highlight_color(
+                config
+                    .selection_color
+                    .unwrap_or(Color::rgba(0x00, 0x7a, 0xff, 0xff)),
+                nsh_core::geometry::percentage(0.3),
+            );
             for (x, y, rw, rh) in layout.rects(s, e) {
                 // An empty line of the selection still shows a sliver.
                 cx.fill_rect(
