@@ -4,6 +4,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createStandard } from "./standard.js";
 
+test("buffer exports the same binary-string helpers and limits by name and by default", () => {
+  const mod = createStandard(() => {}, () => true).get("buffer");
+  const { atob, btoa, constants } = mod;
+  assert.equal(mod.default.Buffer, mod.Buffer);
+  assert.equal(mod.default.atob, atob);
+  assert.equal(mod.default.btoa, btoa);
+  assert.equal(mod.default.constants, constants);
+  assert.equal(mod.default.btoa("\x00\xff"), "AP8=");
+  assert.equal(atob("AP8="), "\x00\xff");
+  assert.throws(() => btoa("中"), { name: "InvalidCharacterError" });
+  assert.equal(constants.MAX_LENGTH, mod.kMaxLength);
+  assert.ok(constants.MAX_STRING_LENGTH > 0);
+});
+
 function setup() {
   const calls = [];
   let nextId = 0;
