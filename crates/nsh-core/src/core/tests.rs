@@ -83047,3 +83047,85 @@ fn nested_parent_viewport_list_defers_outer_list_content_size_change() {
     assert!(reported.contains(&(4, 70.0)), "{reported:?}");
     assert!(reported.contains(&(2, 70.0)), "{reported:?}");
 }
+
+/// An input shares the text measurement with text blocks, so one far from
+/// the screen through a resize waits like they do. Catching up re-measures
+/// it but never mounts it as a text block: the platform view draws its own
+/// value, and a text layer on top of it would paint it twice (#5971).
+#[test]
+fn an_input_far_off_screen_through_a_resize_is_not_mounted_as_text() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(200.0, 100.0),
+    );
+    c.set_content_culling(false);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(3000.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Input,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.input_changed(4, "aaaaaaaaaa bbbbbbbbbb", 1);
+    c.commit();
+    let texts = |batch: &MountBatch| {
+        batch
+            .items
+            .iter()
+            .filter(|item| matches!(item, MountItem::Text { id: 4, .. }))
+            .count()
+    };
+    c.set_resizing(true);
+    for width in [180.0, 150.0, 120.0, 90.0] {
+        c.set_viewport(size_pt(width, 100.0));
+        if let Some(batch) = c.commit() {
+            assert_eq!(texts(&batch), 0, "while it waits");
+        }
+    }
+    c.set_resizing(false);
+    if let Some(batch) = c.commit() {
+        assert_eq!(texts(&batch), 0, "when it catches up");
+    }
+    // Scrolled near, it is not mounted as text either.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2950.0)), 0);
+    c.set_resizing(true);
+    c.set_viewport(size_pt(200.0, 100.0));
+    if let Some(batch) = c.commit() {
+        assert_eq!(texts(&batch), 0, "near the screen");
+    }
+    c.set_resizing(false);
+    if let Some(batch) = c.commit() {
+        assert_eq!(texts(&batch), 0, "after the burst");
+    }
+}

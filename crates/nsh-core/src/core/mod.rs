@@ -14340,6 +14340,13 @@ impl<M: TextEngine> Core<M> {
     #[inline]
     fn queue_text(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
+        // Only text blocks mount as text. An input shares their measuring
+        // (`leaf_context`), so a resize may hold and release one too, but
+        // its platform view draws its own value: a text layer would paint
+        // it twice (#5971).
+        if node.kind != Kind::Text {
+            return;
+        }
         if !node.text_queued {
             node.text_queued = true;
             self.pending_text.push(key);
