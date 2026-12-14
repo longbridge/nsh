@@ -2721,6 +2721,22 @@ final class Mounter {
         return null;
     }
 
+    /**
+     * What shows under `modal`'s dialog window, bottom to top: the app's view,
+     * then the windows of the dialogs shown before it. A dialog going away is
+     * no longer among the shown ones: everything shown is under it.
+     */
+    java.util.List<View> under(ModalHost modal) {
+        java.util.ArrayList<View> views = new java.util.ArrayList<>();
+        views.add(host);
+        for (ModalHost m : shownModals) {
+            if (m == modal) break;
+            View window = m.window();
+            if (window != null) views.add(window);
+        }
+        return views;
+    }
+
     /** The window of the topmost dialog shown, or null. */
     View topModalWindow() {
         for (int i = shownModals.size() - 1; i >= 0; i--) {

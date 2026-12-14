@@ -359,7 +359,8 @@
   drawn by `TextView`. Android: `Decor` draws shadows, gradients and outlines; filters are `RenderEffect`s (API 31+; below, only
   color filters through a layer paint), blend modes a layer paint (API 29+), transitions / keyframes `ValueAnimator`s,
   backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
-  ancestor's background and the siblings drawn before the next ancestor, never the view itself; at the size where the
+  ancestor's background and the siblings drawn before the next ancestor, never the view itself; in a modal's dialog
+  window, first the app and the dialogs under it, drawn into a picture; at the size where the
   blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
   WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
