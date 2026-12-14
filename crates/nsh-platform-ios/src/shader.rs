@@ -306,12 +306,47 @@ impl Shaders {
     /// frames stay, so nothing shows differently or compiles again on
     /// return.
     pub(crate) fn trim(&mut self) {
-        drop_canvases(
-            &mut self.shared_canvas,
-            self.views
-                .values_mut()
-                .map(|s| (&mut s.canvas, &mut s.backdrop_canvas)),
-        );
+        self.shared_canvas = None;
+        for state in self.views.values_mut() {
+            state.canvas = None;
+            state.backdrop_canvas = None;
+        }
+    }
+
+    /// Gives it a shared canvas and a view `id` in `host` holding a
+    /// children and a backdrop canvas, as pictures leave them.
+    #[cfg(test)]
+    pub(crate) fn hold_canvases_for_tests(&mut self, id: NodeId, host: &UIView) {
+        let size = (8, 4, 2.0);
+        let mut state = ShaderState {
+            host: host.retain(),
+            layer: frames_layer(host, SHADER_Z),
+            mask: None,
+            view: surface_view(),
+            role: ShaderRole::Fill,
+            children: None,
+            scale: size.2,
+            stale: false,
+            backdrop_stale: false,
+            masked: false,
+            canvas: None,
+            backdrop_canvas: None,
+        };
+        assert!(Canvas::of(&mut state.canvas, size).is_some());
+        assert!(Canvas::of(&mut state.backdrop_canvas, size).is_some());
+        assert!(Canvas::shared(&mut self.shared_canvas, size).is_some());
+        self.views.insert(id, state);
+    }
+
+    /// How many canvases it holds: the shared one and its views'.
+    #[cfg(test)]
+    pub(crate) fn canvases_for_tests(&self) -> usize {
+        usize::from(self.shared_canvas.is_some())
+            + self
+                .views
+                .values()
+                .map(|s| usize::from(s.canvas.is_some()) + usize::from(s.backdrop_canvas.is_some()))
+                .sum::<usize>()
     }
 
     /// Whether `id` is a shader view.
@@ -1155,19 +1190,6 @@ fn children_picture<'a>(
 /// A picture's pixels: premultiplied RGBA, its width, height and stride.
 type Pixels<'a> = (&'a [u8], u32, u32, u32);
 
-/// Empties `shared` and every view's `(children, backdrop)` canvases
-/// ([`Shaders::trim`]).
-fn drop_canvases<'a>(
-    shared: &mut Option<Canvas>,
-    views: impl IntoIterator<Item = (&'a mut Option<Canvas>, &'a mut Option<Canvas>)>,
-) {
-    *shared = None;
-    for (canvas, backdrop) in views {
-        *canvas = None;
-        *backdrop = None;
-    }
-}
-
 /// A bitmap context and the pixels it draws into, kept so that a picture
 /// taken again at the same size draws into them again: a picture as large
 /// as the renderer draws is 64 MB, too much to allocate on every display
@@ -1630,20 +1652,6 @@ mod tests {
         }
         let fill = ShaderRole::Fill;
         assert!(!reads_children(fill, &reading(fill, content)));
-    }
-
-    #[test]
-    fn trim_drops_the_shared_and_views_canvases() {
-        let size = (8, 4, 2.0);
-        let mut shared = None;
-        let (mut canvas, mut backdrop) = (None, None);
-        assert!(Canvas::shared(&mut shared, size).is_some());
-        assert!(Canvas::of(&mut canvas, size).is_some());
-        assert!(Canvas::of(&mut backdrop, size).is_some());
-        drop_canvases(&mut shared, [(&mut canvas, &mut backdrop)]);
-        assert!(shared.is_none() && canvas.is_none() && backdrop.is_none());
-        // The next picture makes its canvas again.
-        assert_eq!(Canvas::of(&mut canvas, size).unwrap().size, size);
     }
 
     #[test]

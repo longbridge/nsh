@@ -127,7 +127,9 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
 /// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
-    trim_shaders();
+    if let Some(mtm) = MainThreadMarker::new() {
+        trim_shaders(mtm);
+    }
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
 }
@@ -159,10 +161,7 @@ pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
 /// Lets the shaders of this thread's apps go of their picture canvases. A
 /// mounter that is borrowed (mounting while UIKit posts) keeps them this
 /// time.
-fn trim_shaders() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
+pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
     let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
