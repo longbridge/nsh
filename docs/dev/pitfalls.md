@@ -719,6 +719,11 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
+- **Android, `Mounter` maps keyed by node id**: node ids are never reused, so an entry `Mounter.delete` leaves behind
+  is never overwritten and keeps its view (for a scroll view, its scroller and content too) for the surface's life.
+  Every per-view map is cleared there, including entries a view holds for others (a scroll view's sticky cells),
+  whichever of them is deleted first; a map that only some views need stores nothing for the rest (#6028).
+  `tests/removed-views/run.py` checks it on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive

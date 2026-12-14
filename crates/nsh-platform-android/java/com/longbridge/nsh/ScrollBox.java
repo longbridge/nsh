@@ -310,6 +310,11 @@ final class ScrollBox extends FrameLayout implements Node {
         pinSticky();
     }
 
+    /** Unmounted: pins no cell any more, so the mounter keeps no entry for its cells. */
+    void clearSticky() {
+        if (stickyCells.length > 0) setSticky(new int[0], new float[0], new float[0], new boolean[0]);
+    }
+
     /** Keeps sticky cells above the others (also after new cells arrive). */
     void frontSticky() {
         stickyDirty = false;

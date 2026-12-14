@@ -121,6 +121,23 @@ final class Effects {
         return list;
     }
 
+    /** A view's effects before any style: no filter, blend, pointer, transition or animation. */
+    static final Effects NONE = new Effects();
+
+    static {
+        NONE.filters = new Filters();
+        NONE.backdrop = new Filters();
+    }
+
+    /**
+     * Whether `Mounter` needs these effects again after it applied them: to compare the next
+     * style's filters, blend mode, pointer and animation with them, or for a text's color
+     * transition. Shadows, gradients, masks, outlines and `hidden` live in the view's `Decor`.
+     */
+    boolean remembered() {
+        return !filters.isEmpty() || blend != 0 || cursor != 0 || keyframes != 0 || transitionProps != 0;
+    }
+
     static Effects read(ByteBuffer b, float density) {
         Effects e = new Effects();
         int shadows = b.getInt();

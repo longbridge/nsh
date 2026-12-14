@@ -1331,6 +1331,8 @@ final class Mounter {
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
         if (v instanceof ScrollBox) {
+            // It pins no cell any more: the sticky maps forget its cells.
+            ((ScrollBox) v).clearSticky();
             ((ScrollBox) v).unmounted = true;
             ((ScrollBox) v).headerScrollListener = null;
             unkeyScroll((ScrollBox) v);
@@ -1352,6 +1354,11 @@ final class Mounter {
         a11y.remove(id);
         held.remove(id);
         looks.remove(id);
+        effects.remove(id);
+        // A sticky cell removed before its scroll view, or with no new sticky
+        // cells for it. (The checks spare boxing the id on every delete.)
+        if (!stickyHosts.isEmpty()) stickyHosts.remove(id);
+        if (!stickyOffsets.isEmpty()) forgetStickyOffset(id);
         if (accessibilityClicked == v) accessibilityClicked = null;
     }
 
@@ -1513,12 +1520,15 @@ final class Mounter {
             decor.setBackdrop(v, fx.backdrop.blur);
             decor.applyPivot(v);
         }
+        // A view without an entry has the effects of no style.
         Effects previous = effects.get(id);
-        if (previous == null || !previous.filters.same(fx.filters) || previous.blend != fx.blend) Effects.apply(v, fx);
-        if (previous == null ? fx.cursor != 0 : previous.cursor != fx.cursor) Effects.cursor(v, fx.cursor);
-        effects.put(id, fx);
-        boolean keyframesChanged = previous == null ? fx.keyframes != 0
-                : previous.keyframes != fx.keyframes || previous.animationDuration != fx.animationDuration;
+        if (previous == null) previous = Effects.NONE;
+        if (!previous.filters.same(fx.filters) || previous.blend != fx.blend) Effects.apply(v, fx);
+        if (previous.cursor != fx.cursor) Effects.cursor(v, fx.cursor);
+        if (fx.remembered()) effects.put(id, fx);
+        else effects.remove(id);
+        boolean keyframesChanged = previous.keyframes != fx.keyframes
+                || (fx.keyframes != 0 && previous.animationDuration != fx.animationDuration);
         // Material shadow: needs an outline (the decor's shape).
         v.setElevation(elevation * density);
         if (elevation > 0 && decor != null && !(v instanceof Box || v instanceof TextBox || v instanceof InputBox)) {
@@ -1539,7 +1549,7 @@ final class Mounter {
         Decor.owner(v).invalidate();
     }
 
-    /** The effects last applied to each view. */
+    /** The effects last applied to each view that has any `Effects.remembered()`. */
     private final SparseArray<Effects> effects = new SparseArray<>();
     private final SparseArray<ValueAnimator> transitions = new SparseArray<>();
     private final SparseArray<ValueAnimator> keyframeAnimators = new SparseArray<>();
