@@ -5594,6 +5594,157 @@ fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
 }
 
+/// The same with the list in a box of a fixed width (in a horizontal
+/// scroll view): hidden, it keeps its width, so its clean cells are not
+/// laid out again when it shows. Hiding gave the views in them empty
+/// frames, and placing the cells again gives them back: in the cells made,
+/// and in those still waiting to be made (`pace.rs`) when the tab hid.
+#[test]
+fn a_fixed_width_list_in_a_page_of_a_hidden_stack_gives_its_rows_their_frames_back() {
+    let mut c = core();
+    let tab = |display: &'static str| {
+        style_op(
+            3,
+            &[
+                ("flex", StyleValue::Number(1.0)),
+                ("display", StyleValue::Str(display)),
+            ],
+        )
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let flex = |id| style_op(id, &[("flex", StyleValue::Number(1.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            tab("flex"),
+            Op::Create {
+                id: 4,
+                tag: Tag::Stack,
+            },
+            flex(4),
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::Scroll,
+            },
+            flex(7),
+            Op::SetProp {
+                id: 7,
+                prop: Prop::Horizontal(true),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(
+                6,
+                &[
+                    ("height", StyleValue::Str("100%")),
+                    ("width", StyleValue::Number(300.0)),
+                ],
+            ),
+            insert(7, 6),
+            insert(5, 7),
+            insert(4, 5),
+            insert(3, 4),
+            insert(ROOT_ID, 3),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(10.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1000),
+            },
+        ],
+    );
+    apply(&mut c, vec![flex(2), insert(6, 2)]);
+    c.commit();
+    // More rows than a turn makes: the cells out of sight wait.
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    c.take_paced_list_binds(usize::MAX, &mut binds);
+    let (mut ops, mut cells, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    for (slot, index) in binds.iter().flat_map(|b| b.binds.iter().copied()) {
+        let cell = 100 + slot * 100;
+        ops.extend([
+            Op::Create {
+                id: cell,
+                tag: Tag::Cell,
+            },
+            Op::SetProp {
+                id: cell,
+                prop: Prop::Slot(CellSlot::Item(slot)),
+            },
+            insert(2, cell),
+            style_op(cell, &[("height", StyleValue::Number(10.0))]),
+        ]);
+        for v in 1..=2 {
+            ops.extend(child_view(cell + v, cell, 5.0, &[]));
+            views.push(cell + v);
+        }
+        ops.push(Op::SetProp {
+            id: cell,
+            prop: Prop::CellIndex(index),
+        });
+        cells.push(cell);
+    }
+    apply(&mut c, ops);
+    c.commit();
+    fn node(c: &Core<FakeEngine>, id: NodeId) -> &Node {
+        &c.nodes[c.key(id).unwrap() as usize]
+    }
+    assert!(
+        cells.iter().any(|&cell| !node(&c, cell).created),
+        "a cell out of sight waits"
+    );
+
+    // Hidden and shown in turns between display frames
+    // (`Core::hold_paced_mounts`), with cells waiting as hiding begins.
+    for display in ["none", "flex"] {
+        c.begin_mount_turn();
+        c.hold_paced_mounts();
+        apply(&mut c, vec![tab(display)]);
+        c.commit();
+    }
+    for _ in 0..200 {
+        if !c.has_paced_mounts() {
+            break;
+        }
+        c.begin_mount_turn();
+        c.commit();
+    }
+    assert!(!c.has_paced_mounts());
+    for &view in &views {
+        assert!(node(&c, view).created, "view {view} made");
+        assert_eq!(
+            node(&c, view).frame.size,
+            size_pt(300.0, 5.0),
+            "view {view}"
+        );
+    }
+}
+
 #[test]
 fn display_none_hides_and_restores_view_style() {
     let mut c = core();

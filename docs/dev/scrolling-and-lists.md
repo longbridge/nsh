@@ -149,7 +149,11 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks
   mounted hide the stack, and its pages are laid out at the hidden stack's size of none. Updated there, a list would
   take that for its viewport and width, let its cells go and measure its rows at no width (a row as tall as a share
-  of its width, a picture's, at none), and keep those sizes once the tab shows again.
+  of its width, a picture's, at none), and keep those sizes once the tab shows again. Hiding gives its cells and their
+  views empty frames (`Core::emit_frames_in`, `Core::cull_frames_in` for a cell still waiting to be made) and marks
+  each cell `relaid`, so the list emits its views' frames again as it places the cell on showing: a clean cell whose
+  list kept its cross size (in a box of a fixed width) can skip layout, and its views would otherwise stay of no
+  size.
 - **Kept rows**: a row holding the keyboard focus, an open overlay (a row's menu or popover; not a hint) or an end of
   a text selection stays bound wherever the list scrolls, so the field keeps the focus and the menu stays open
   (`Core::sync_kept`, each commit before the lists update). Once none is left in it, the row is recycled as any other.
