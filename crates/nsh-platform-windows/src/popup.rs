@@ -88,6 +88,13 @@ thread_local! {
     static SHOWN: RefCell<Vec<(isize, Weak<Surface>)>> = const { RefCell::new(Vec::new()) };
     /// The cursor's timer, while a popup shows.
     static TIMER: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PRESS_BEYOND_LOG: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_press_beyond_for_test() -> Vec<NodeId> {
+    PRESS_BEYOND_LOG.with_borrow_mut(std::mem::take)
 }
 
 /// Starts the cursor's timer while a popup shows, stops it otherwise.
@@ -357,6 +364,16 @@ fn any_beyond(surface: &Surface) -> bool {
 /// Whether `hwnd` is the popup window of one of `surface`'s overlays.
 pub(crate) fn is_popup_of(surface: &Surface, hwnd: HWND) -> bool {
     surface.popups.list.borrow().iter().any(|p| p.hwnd == hwnd)
+}
+
+/// Whether `hwnd` is a popup window belonging specifically to host window `host`.
+pub(crate) fn is_popup_of_host(surface: &Surface, host: HWND, hwnd: HWND) -> bool {
+    surface
+        .popups
+        .list
+        .borrow()
+        .iter()
+        .any(|p| p.hwnd == hwnd && p.host.hwnd == host)
 }
 
 /// An open popup as UI Automation exposes it: a tree of its own under its
@@ -639,6 +656,8 @@ pub(crate) fn press_beyond(surface: &Surface, hwnd: HWND) {
         Points((p.x - origin.x) as f32 / scale),
         Points((p.y - origin.y) as f32 / scale),
     );
+    #[cfg(test)]
+    PRESS_BEYOND_LOG.with_borrow_mut(|log| log.push(root));
     surface.control(|c| c.press_beyond_root_of(root, page));
 }
 
