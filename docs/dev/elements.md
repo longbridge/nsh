@@ -781,7 +781,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
   shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
-  `Core::set_root_overlay_area`: Windows' work area of the window's display, below). An anchored overlay is laid out in
+  `Core::set_root_overlay_area`: Windows' work area of the window's display, macOS's screen less the menu bar and the
+  Dock unless the window is above them, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
   within that area less the frame drawn a Cell outside its box. A side placement (`"left"`, `"right"`) is laid out in
   the whole area too: the side's room is the `available` of `onPosition`, which an overlay follows to fit it. Rust's
