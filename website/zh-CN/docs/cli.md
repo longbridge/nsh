@@ -276,7 +276,6 @@ nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web|t
 | `--run` | 打包完成后安装并启动应用：在模拟器中（`ios-simulator`）或在已连接的 Android 设备上；`macos`、`linux` 和 `windows` 则直接启动它；`tui` 在当前终端中运行它；`web` 在本机提供站点服务，并打印其地址。 |
 | `--device <DEVICE>` | 配合 `--run`：在哪个模拟器里运行应用（`ios-simulator`），按名称或 UDID 指定，与 `nsh run` 相同；或者装到哪台 Android 设备或模拟器上，按序列号（`adb devices` 列出的）指定。Android 的默认：`ANDROID_SERIAL` 指定的那台，否则第一台。 |
 | `--asset-url <URL>` | Web：站点文件所在的 http(s) 地址（CDN），页面按它引用这些文件；`index.html` 和 `manifest.webmanifest` 仍在页面自己的地址下（和不带它时一样按相对路径引用），CDN 要返回 `Access-Control-Allow-Origin`。默认：放在页面旁边，用相对路径引用。`--run` 从本机直接提供站点，所以不带它。 |
-| `--precompress <MODE>` | Web：在可压缩文件旁写出哪些预压缩副本：`all`（默认，同时写出 `.br` 和 `.gz`）、`gzip`（仅写 `.gz`，适用于只提供 gzip 的主机）或 `none`（不写预压缩副本）。 |
 
 ```sh
 nsh package my-app --target ios-simulator --run

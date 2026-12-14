@@ -280,7 +280,6 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | `--run` | Install and launch the app afterwards: in the simulator (`ios-simulator`) or on the connected Android device; `macos`, `linux` and `windows` launch it; `tui` runs it in this terminal; `web` serves the site on this machine at the address it prints. |
 | `--device <DEVICE>` | With `--run`: the simulator to run the app in (`ios-simulator`), by name or UDID, as `nsh run`'s; or the Android device or emulator to install it on, by its serial (as `adb devices` lists it). Default for Android: the one `ANDROID_SERIAL` names, else the first one. |
 | `--asset-url <URL>` | Web: the http(s) URL the site's files are served from, a CDN, as the page names them; `index.html` and `manifest.webmanifest` stay at the page's address (named relatively, as without the flag), and the CDN answers with `Access-Control-Allow-Origin`. Default: next to the page, named relatively. `--run` serves the site from this machine as it is, so it goes without it. |
-| `--precompress <MODE>` | Web: which precompressed sidecars to write next to compressible files: `all` (default, `.br` and `.gz`), `gzip` (`.gz` only, skipping Brotli 11 when the host serves gzip only), or `none` (no sidecars). |
 
 ```sh
 nsh package my-app --target ios-simulator --run
