@@ -39,6 +39,7 @@ mod event;
 mod ffi;
 #[cfg(feature = "browser-core")]
 mod filesystem;
+mod gpu;
 mod net;
 mod shader;
 mod storage;

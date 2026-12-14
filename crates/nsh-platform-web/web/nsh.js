@@ -4014,6 +4014,7 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
+    this.dropGpu(el, id);
     this.dropComponent(el);
     this.dropValue(el);
     this.contentChanged(el);
@@ -5392,6 +5393,77 @@ class Player {
     this.shaderViews.add(el);
     this.watchInputs(el);
     this.shaderDirty(el);
+  }
+
+  /**
+   * A GPU view (`gpu`): while the app's runtime runs its renderer (`drawn`),
+   * a WebGPU canvas first among its children, inheriting its corners, which
+   * the renderer draws into (`nsh-gpu`, `globalThis.__nshGpuCanvases`). Its
+   * size in device pixels (`devicePixelContentBoxSize` where there is one,
+   * times zoom) and whether it is in sight go back to the runtime, which
+   * renders on its own animation frames.
+   */
+  op_gpu([, id, drawn]) {
+    const el = this.view(id);
+    if (!el) return;
+    if (!drawn) {
+      this.dropGpu(el, id);
+      return;
+    }
+    if (el._gpuCanvas) return;
+    const canvas = document.createElement("canvas");
+    canvas.className = "nsh-fill nsh-shader nsh-gpu";
+    canvas.dataset.nshGpu = String(id);
+    el.insertBefore(canvas, el.firstChild);
+    el._gpuCanvas = canvas;
+    (globalThis.__nshGpuCanvases ??= new Map()).set(id, canvas);
+    const report = (width, height) => {
+      if (el._gpuCanvas !== canvas) return;
+      const zoom = Math.min(4, this.zoomOf(el));
+      const pw = Math.max(1, Math.round(width * zoom));
+      const ph = Math.max(1, Math.round(height * zoom));
+      canvas.width = pw;
+      canvas.height = ph;
+      this.wasm.nsh_gpu_size(id, pw, ph, (devicePixelRatio || 1) * zoom);
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      el._gpuResize = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        const device = entry.devicePixelContentBoxSize?.[0];
+        if (device) report(device.inlineSize, device.blockSize);
+        else {
+          const box = entry.contentBoxSize?.[0];
+          const ratio = devicePixelRatio || 1;
+          report((box?.inlineSize ?? canvas.clientWidth) * ratio, (box?.blockSize ?? canvas.clientHeight) * ratio);
+        }
+      });
+      try {
+        el._gpuResize.observe(canvas, { box: "device-pixel-content-box" });
+      } catch {
+        el._gpuResize.observe(canvas);
+      }
+    } else {
+      const ratio = devicePixelRatio || 1;
+      report(canvas.clientWidth * ratio, canvas.clientHeight * ratio);
+    }
+    if (typeof IntersectionObserver !== "undefined") {
+      el._gpuObserver = new IntersectionObserver((entries) => {
+        if (el._gpuCanvas === canvas) this.wasm.nsh_gpu_visible(id, entries[entries.length - 1].isIntersecting ? 1 : 0);
+      });
+      el._gpuObserver.observe(el);
+    }
+  }
+
+  /** Takes a GPU view's canvas and watchers away. */
+  dropGpu(el, id) {
+    if (!el._gpuCanvas) return;
+    if (globalThis.__nshGpuCanvases?.get(id) === el._gpuCanvas) globalThis.__nshGpuCanvases.delete(id);
+    el._gpuCanvas.remove();
+    el._gpuCanvas = null;
+    el._gpuResize?.disconnect();
+    el._gpuResize = null;
+    el._gpuObserver?.disconnect();
+    el._gpuObserver = null;
   }
 
   /** The element a shader view's pictures and output are of: the view, or the root for a screen's. */

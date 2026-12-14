@@ -6706,8 +6706,9 @@
 			});
 			return node;
 		};
-		nsh.gpuView = (_name, spec = {}) => (props = {}) => {
-			const node = dom.rt.element("view");
+		nsh.gpuView = (name, spec = {}) => (props = {}) => {
+			const node = dom.rt.element("gpuview");
+			dom.rt.prop(node, "component", name);
 			const own = new Set(spec.props ?? []), eventNames = new Set((spec.events ?? []).map((name) => "on" + name[0].toUpperCase() + name.slice(1)));
 			const forwarded = new Proxy(props, {
 				ownKeys: (target) => Reflect.ownKeys(target).filter((key) => key !== "children" && !own.has(key) && !eventNames.has(key)),
@@ -6717,6 +6718,11 @@
 				})
 			});
 			dom.rt.spread(node, forwarded);
+			for (const key of own) dom.rt.bindProp(node, "$" + key, () => props[key]);
+			if (eventNames.size) dom.rt.prop(node, "onNativeEvent", (event) => {
+				const handler = props["on" + event.name[0].toUpperCase() + event.name.slice(1)];
+				if (typeof handler === "function") handler(event.data);
+			});
 			if ("children" in props) dom.rt.insert(node, () => props.children);
 			return node;
 		};
