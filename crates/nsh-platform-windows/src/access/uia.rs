@@ -42,7 +42,7 @@ use windows::{
     },
 };
 
-use super::{Control, Exposed, Part, part, toggled};
+use super::{Control, Exposed, Part, is_selected, part, toggled_as};
 use crate::{
     geom::Mat4,
     surface::Surface,
@@ -998,14 +998,14 @@ fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
             // Checkable menu items keep Invoke beside Toggle, per Microsoft's
             // MenuItem control-type guidance, so UIA clients and the
             // LegacyIAccessible bridge can invoke every enabled item.
-            (toggled(a).is_none() || control == Control::MenuItem)
+            (toggled_as(a, Some(control)).is_none() || control == Control::MenuItem)
                 && (s.events.contains(nsh_core::EventKind::Press)
                     || a.actions.iter().any(|x| &*x.name == "activate"))
         }
-        UIA_TogglePatternId => toggled(a).is_some(),
+        UIA_TogglePatternId => toggled_as(a, Some(control)).is_some(),
         UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),
         UIA_SelectionItemPatternId => {
-            a.state.selected
+            is_selected(a, Some(control))
                 || matches!(
                     control,
                     Control::TabItem | Control::RadioButton | Control::ListItem | Control::TreeItem
@@ -1391,7 +1391,11 @@ impl IToggleProvider_Impl for Element_Impl {
 
     fn ToggleState(&self) -> Result<ToggleState> {
         let t = self.target()?;
-        Ok(toggle_state(toggled(&t.view.state().props.accessibility)))
+        let s = t.view.state();
+        Ok(toggle_state(toggled_as(
+            &s.props.accessibility,
+            control_of(&t.view),
+        )))
     }
 }
 
@@ -1417,7 +1421,7 @@ impl Element_Impl {
     /// Selects (or deselects) as a tap would.
     fn select(&self, select: bool) -> Result<()> {
         let t = self.enabled()?;
-        if t.view.state().props.accessibility.state.selected == select {
+        if is_selected(&t.view.state().props.accessibility, control_of(&t.view)) == select {
             return Ok(());
         }
         if super::activate(&t.surface, &t.view) {
@@ -1460,7 +1464,7 @@ impl ISelectionItemProvider_Impl for Element_Impl {
 
     fn IsSelected(&self) -> Result<BOOL> {
         let t = self.target()?;
-        Ok(t.view.state().props.accessibility.state.selected.into())
+        Ok(is_selected(&t.view.state().props.accessibility, control_of(&t.view)).into())
     }
 
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
@@ -2032,6 +2036,64 @@ mod tests {
                 supports_pattern(&v.state(), UIA_TogglePatternId),
                 "{role:?}"
             );
+        }
+    }
+
+    /// A radio button reports its `checked` through SelectionItem alone, as
+    /// UI Automation's RadioButton type has it, whether or not it is
+    /// selected too; a toggle button keeps Toggle while selected (#5896).
+    #[test]
+    fn radios_select_and_toggle_buttons_toggle() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, EventKind, ViewProps,
+        };
+        let make = |role, state| {
+            let v = NshView::new(2, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                *s.props = ViewProps {
+                    accessibility: Accessibility {
+                        role,
+                        state,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                s.events.set(EventKind::Press, true);
+            }
+            v
+        };
+        for checked in [Checked::False, Checked::True] {
+            let radio = make(
+                Role::Radio,
+                AccessibilityState {
+                    checked: Some(checked),
+                    ..Default::default()
+                },
+            );
+            let s = radio.state();
+            assert!(supports_pattern(&s, UIA_SelectionItemPatternId));
+            assert!(!supports_pattern(&s, UIA_TogglePatternId));
+            assert!(supports_pattern(&s, UIA_InvokePatternId));
+            assert_eq!(
+                is_selected(&s.props.accessibility, Some(Control::RadioButton)),
+                checked == Checked::True
+            );
+        }
+        for selected in [false, true] {
+            let toggle = make(
+                Role::Button,
+                AccessibilityState {
+                    selected,
+                    pressed: Some(if selected {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    }),
+                    ..Default::default()
+                },
+            );
+            assert!(supports_pattern(&toggle.state(), UIA_TogglePatternId));
         }
     }
 

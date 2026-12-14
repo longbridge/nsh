@@ -375,6 +375,24 @@ pub(crate) fn toggled(a: &Accessibility) -> Option<Checked> {
     a.state.checked.or(a.state.pressed)
 }
 
+/// The toggle state of an element of type `control`: none for a radio
+/// button, which UI Automation's RadioButton type reports through
+/// SelectionItem alone (its `checked` is [`is_selected`]).
+pub(crate) fn toggled_as(a: &Accessibility, control: Option<Control>) -> Option<Checked> {
+    if control == Some(Control::RadioButton) {
+        None
+    } else {
+        toggled(a)
+    }
+}
+
+/// Whether an element of type `control` is selected: its `selected`
+/// state, or a radio button's `checked`.
+pub(crate) fn is_selected(a: &Accessibility, control: Option<Control>) -> bool {
+    a.state.selected
+        || (control == Some(Control::RadioButton) && a.state.checked == Some(Checked::True))
+}
+
 /// How the view of `s` takes part in the tree (its own state only).
 pub(crate) fn part(s: &ViewState) -> Part {
     let a = &s.props.accessibility;
@@ -594,8 +612,8 @@ fn spec_of(s: &ViewState) -> Spec {
         help: help_of(a, control),
         description: a.description.clone(),
         disabled: a.state.disabled,
-        selected: a.state.selected,
-        checked: toggled(a),
+        selected: is_selected(a, control),
+        checked: toggled_as(a, control),
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
