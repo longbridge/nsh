@@ -1417,15 +1417,15 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
             e.int(0);
         }
     }
-    // `glassEffect` (0 none, 1 regular, 2 clear), then its tint. The press
-    // response (`interactive`) has no Android counterpart: the plain
-    // material is drawn.
+    // `glassEffect` (0 none, 1 regular, 2 clear), its tint, then whether it
+    // reacts to presses (`interactive`).
     e.int(match s.glass_effect {
         GlassEffect::None => 0,
         GlassEffect::Regular => 1,
         GlassEffect::Clear => 2,
     });
     opt_color(e, s.glass_tint_color);
+    e.bool(s.glass_interactive);
 }
 
 /// An [`nsh_core::EventMask`]: a bit set indexed by `EventKind as u8`, as
@@ -2253,9 +2253,10 @@ mod tests {
         );
     }
 
-    /// The glass material and its tint close the effects record, in the
-    /// order `Effects.read` takes its last three ints: the material, whether
-    /// there is a tint, then its ARGB.
+    /// The glass material, its tint and `interactive` close the effects
+    /// record, in the order `Effects.read` takes its last four ints: the
+    /// material, whether there is a tint, its ARGB, then whether the glass
+    /// reacts to presses.
     #[test]
     fn glass_and_its_tint_close_the_effects_record() {
         let tail = |style: &ViewStyle| {
@@ -2268,15 +2269,16 @@ mod tests {
                 .iter()
                 .map(|chunk| i32::from_le_bytes(*chunk))
                 .collect();
-            words[words.len() - 3..].to_vec()
+            words[words.len() - 4..].to_vec()
         };
-        assert_eq!(tail(&ViewStyle::default()), vec![0, 0, 0]);
+        assert_eq!(tail(&ViewStyle::default()), vec![0, 0, 0, 0]);
         let style = ViewStyle {
             glass_effect: nsh_core::GlassEffect::Clear,
             glass_tint_color: Some(Color::rgba(0x3b, 0x82, 0xf6, 0x80)),
+            glass_interactive: true,
             ..ViewStyle::default()
         };
-        assert_eq!(tail(&style), vec![2, 1, 0x803b_82f6_u32 as i32]);
+        assert_eq!(tail(&style), vec![2, 1, 0x803b_82f6_u32 as i32, 1]);
     }
 
     /// `drawImage(uri, 1, 2)` encoded for `CanvasPainter.java`: the URI,

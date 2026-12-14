@@ -1477,7 +1477,8 @@ final class Mounter {
             decor.clip(v, false);
         }
         if (v instanceof Box) {
-            ((Box) v).clip = overflow;
+            // Interactive glass clips its content to its shape whatever `overflow` says, as on iOS and macOS.
+            ((Box) v).clip = overflow || decor != null && decor.pressesGlass();
             ((Box) v).updateClip();
         } else if (v instanceof ScrollBox) {
             decor.clip(v, true);

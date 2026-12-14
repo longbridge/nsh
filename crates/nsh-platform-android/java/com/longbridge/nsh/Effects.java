@@ -54,6 +54,8 @@ final class Effects {
     /** `glassTintColor`, when {@code hasGlassTint}. */
     boolean hasGlassTint;
     int glassTint;
+    /** `glassEffect`'s `interactive`: the glass reacts to presses. */
+    boolean glassInteractive;
 
     /** Color filters (one composed matrix), blur and a drop shadow. */
     static final class Filters {
@@ -160,6 +162,7 @@ final class Effects {
         e.glass = b.getInt();
         e.hasGlassTint = b.getInt() != 0;
         e.glassTint = b.getInt();
+        e.glassInteractive = b.getInt() != 0;
         return e;
     }
 

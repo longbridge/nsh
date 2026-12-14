@@ -31,7 +31,7 @@
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
   Liquid Glass on iOS 26 / macOS 26, NSH's own glass material on Android 13, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, the plain material on Android, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
+  glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, NSH's press response on Android 13 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
@@ -637,5 +637,17 @@ resolution: the edge band refracts and gathers what is behind towards the center
 shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
 view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
 an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
-style, tint, density). The outline is the view's box, since nothing is drawn outside it. `interactive` has no press
-response on Android. Below API 33 the view draws `backdropFilter`'s blur as before.
+style, tint, density). The outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws
+`backdropFilter`'s blur as before.
+
+With `interactive`, `Box.dispatchTouchEvent` hands every touch event to `Glass.touch`, with whether the box or a view
+inside it took the touch's DOWN; a box with interactive glass and no handler of its own takes the touches that land on
+it (`Box.onTouchEvent`), as UIKit's interactive glass does, and clips its children to its shape whatever `overflow`
+says. Held, springs stepped on the UI thread (`postOnAnimation`, stopped once settled; at once with animations off)
+swell the view so its longest side grows by 16 pt, its shape kept, and move the shader's `press` (0 to 1) and `glow`
+(the finger, pt). The swell is the view's animation matrix, around its center as its transform places it, so the
+style's transform properties stay its own; the backdrop is not recorded again for it, so what shows through grows
+with the view. `press` mixes regular's body towards the held curve (nearly white over light content), drops the
+resaturation and the thickness shade, moves the rim in and adds a warm band inside the top edge; clear only swells and
+moves its rim. The springs and the curve come from recordings of iOS's interactive glass. Content on the glass is not
+softened while held, as it is on iOS.
