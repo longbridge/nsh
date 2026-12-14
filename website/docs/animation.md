@@ -918,7 +918,7 @@ use nsh_core::element::{LayoutTransition, Spring};
 region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).damping_ratio(0.6)));
 ```
 
-`configureNext`'s `onEnd` runs after the config's `duration`, so give it the spring's settle time when something waits for it.
+For a physical spring, `configureNext` accounts for its settling time automatically when scheduling `onEnd`.
 
 ## Shared elements
 

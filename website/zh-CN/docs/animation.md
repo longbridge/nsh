@@ -918,7 +918,7 @@ use nsh_core::element::{LayoutTransition, Spring};
 region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).damping_ratio(0.6)));
 ```
 
-`configureNext` 的 `onEnd` 在配置的 `duration` 之后调用；有逻辑要等弹簧停下时，把 `duration` 设为弹簧的停稳时间。
+使用物理弹簧时，`configureNext` 会自动将弹簧的停稳时间计入 `onEnd` 的调用时机。
 
 ## 共享元素
 
