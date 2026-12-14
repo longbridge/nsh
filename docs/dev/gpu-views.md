@@ -26,7 +26,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   props, children, the renderer's props (`spec.props`, plain or animated values) and its events (`spec.events` as
   `on<Name>`). Its declaration is generated with the module's.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
-  view starts a render thread that opens the device (high-performance adapter, the shaders' backend order, all of the
+  view starts a render thread that opens the device (high-performance adapter, the shaders' backend order and Android
+  `VulkanGuard`, all of the
   adapter's features except the experimental ones, its limits; no backend validation layer, in debug builds too: Direct3D
   12's is process-wide and would take the shaders' device away) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due

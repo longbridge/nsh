@@ -70,12 +70,13 @@ struct Device {
     instance: wgpu::Instance,
     #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
 /// Opens the device views render with: a high-performance adapter, the
 /// first backend whose device opens (the shaders' order), with all of the
 /// adapter's features and limits; `None` where no GPU answers.
-fn open_device() -> Option<Device> {
+fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> Option<Device> {
     let order = crate::shader::backend_order();
     let mut last = None;
     for (i, &backends) in order.iter().enumerate() {
@@ -100,8 +101,12 @@ fn open_device() -> Option<Device> {
                 }
             };
         let info = adapter.get_info();
-        if !crate::shader::takes(&info, i + 1 == order.len()) {
+        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref()) {
             continue;
+        }
+        let trying_vulkan = info.backend == wgpu::Backend::Vulkan;
+        if trying_vulkan && let Some(guard) = &vulkan_guard {
+            guard.begin_vulkan(&info);
         }
         // Every stable feature: experimental ones need an opt-in wgpu
         // refuses a device without. Exclude `MAPPABLE_PRIMARY_BUFFERS` on
@@ -141,10 +146,14 @@ fn open_device() -> Option<Device> {
                     instance,
                     #[cfg(target_os = "android")]
                     adapter,
+                    vulkan_guard: trying_vulkan.then_some(vulkan_guard).flatten(),
                 });
             }
             Err(e) => {
-                let backend = adapter.get_info().backend;
+                if trying_vulkan && let Some(guard) = &vulkan_guard {
+                    guard.cancel_vulkan();
+                }
+                let backend = info.backend;
                 last = Some(format!("no GPU device on {backend} ({e})"));
             }
         }
@@ -332,17 +341,28 @@ pub struct GpuViews {
     worker: Option<Worker>,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
 impl GpuViews {
     /// No views yet; read-back frames in `format`.
     pub fn new(format: PixelFormat) -> Self {
+        Self::new_with_vulkan_guard(format, None)
+    }
+
+    /// As [`Self::new`], consulting and updating Android's Vulkan crash guard.
+    #[doc(hidden)]
+    pub fn new_with_vulkan_guard(
+        format: PixelFormat,
+        vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    ) -> Self {
         Self {
             format,
             views: FxHashMap::default(),
             worker: None,
             outbox: Default::default(),
             wake: Default::default(),
+            vulkan_guard,
         }
     }
 
@@ -356,9 +376,14 @@ impl GpuViews {
     }
 
     fn send(&mut self, command: Command) {
-        let worker = self
-            .worker
-            .get_or_insert_with(|| start(self.format, self.outbox.clone(), self.wake.clone()));
+        let worker = self.worker.get_or_insert_with(|| {
+            start(
+                self.format,
+                self.outbox.clone(),
+                self.wake.clone(),
+                self.vulkan_guard.clone(),
+            )
+        });
         // The thread ends only when `tx` drops: it is there.
         let _ = worker.tx.send(command);
     }
@@ -701,6 +726,7 @@ fn start(
     format: PixelFormat,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
     let device: Arc<OnceLock<Option<Device>>> = Arc::default();
@@ -708,7 +734,7 @@ fn start(
     let spawned = std::thread::Builder::new()
         .name("nsh-gpu-views".into())
         .spawn(move || {
-            let device = opened.get_or_init(open_device).as_ref();
+            let device = opened.get_or_init(|| open_device(vulkan_guard)).as_ref();
             run(device, format, &rx, &outbox, &wake);
         });
     let thread = match spawned {
@@ -1073,6 +1099,9 @@ fn render(
         .frames()
         .target
         .submit(&device.queue, destination, encoder);
+    if let Some(guard) = &device.vulkan_guard {
+        guard.note_frame_succeeded();
+    }
     if !on_gpu_done.is_empty() {
         pending_gpu_done.fetch_add(1, Ordering::AcqRel);
         let pending = Arc::clone(pending_gpu_done);

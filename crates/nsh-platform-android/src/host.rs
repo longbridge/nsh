@@ -720,6 +720,13 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
     let mut ui = UiAnimation::default();
     ui.gpu.set_view(view.clone());
+    #[cfg(feature = "shader")]
+    {
+        let vulkan_guard =
+            crate::vulkan_guard::init(&mut env, view.as_obj(), support_dir.as_deref());
+        ui.shaders.set_vulkan_guard(vulkan_guard.clone());
+        ui.gpu.set_vulkan_guard(vulkan_guard);
+    }
     let host = Arc::new(Host {
         view,
         density: Density::new(density),

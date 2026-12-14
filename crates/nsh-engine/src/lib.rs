@@ -41,6 +41,8 @@ mod storage;
 mod symbolicate;
 #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
 pub mod updates;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 // The typed API check (docs/dev/geometry.md, "Typed API"): the scan is
 // nsh-core's; this crate's lists are `unitless.txt` and `untyped.txt`.
