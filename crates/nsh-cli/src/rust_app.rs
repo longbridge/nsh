@@ -2533,15 +2533,71 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
     Ok(CargoModules { modules, app_root })
 }
 
-/// [`stale_nsh_core`] for the workspace at `workspace`, `None` when Cargo
-/// cannot describe it.
-fn workspace_stale_nsh_core(workspace: &Path) -> Option<String> {
+/// What stops a build of the workspace at `workspace` that links two
+/// `nsh-core` (its `Cargo.lock` holds both): a crate it reaches through
+/// another (an nshm a local crate depends on, which nsh does not build for
+/// this version as it does those `nsh.json` lists) asks for another one.
+/// The build succeeds, and the copy whose runtime never starts panics at
+/// its first call ("no reactive runtime"). `None` with one `nsh-core`.
+fn linked_twice(workspace: &Path, triple: Option<&str>) -> Option<String> {
+    let lock = fs::read_to_string(workspace.join("Cargo.lock")).ok()?;
+    let mut versions = nsh_core_versions(&lock);
+    if versions.len() < 2 {
+        return None;
+    }
+    versions.sort();
+    let which = workspace_stale_nsh_core(workspace, triple).unwrap_or_else(|| {
+        "a crate of the app's dependencies asks for another nsh-core than this nsh's".to_owned()
+    });
+    Some(format!(
+        "the app would link nsh-core {}: the older one's runtime never starts, so its calls panic\n{which}",
+        versions.join(" and ")
+    ))
+}
+
+/// The target this machine's Rust compiles for (`rustc -vV`'s `host`).
+fn host_triple() -> Option<String> {
+    let output = Command::new("rustc").arg("-vV").output().ok()?;
+    String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+}
+
+/// The versions of `nsh-core` in Cargo.lock text `lock`.
+fn nsh_core_versions(lock: &str) -> Vec<String> {
+    let mut lines = lock.lines().map(str::trim);
+    let mut versions = Vec::new();
+    while let Some(line) = lines.next() {
+        if line == "name = \"nsh-core\""
+            && let Some(version) = lines
+                .next()
+                .and_then(|l| l.strip_prefix("version = \""))
+                .and_then(|v| v.strip_suffix('"'))
+        {
+            versions.push(version.to_owned());
+        }
+    }
+    versions
+}
+
+/// [`stale_nsh_core`] for the workspace at `workspace` as built for
+/// `triple` (`None`: this machine), `None` when Cargo cannot describe it.
+/// Offline, Cargo has the packages of the targets built already only: the
+/// description is of the one built.
+fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -> Option<String> {
+    let triple = match triple {
+        Some(triple) => triple.to_owned(),
+        None => host_triple()?,
+    };
     let output = Command::new(cargo())
         .args([
             "metadata",
             "--format-version",
             "1",
             "--offline",
+            "--filter-platform",
+            &triple,
             "--manifest-path",
         ])
         .arg(workspace.join("Cargo.toml"))
@@ -5638,7 +5694,7 @@ opt-level = \"s\"
             put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
-            if let Some(message) = workspace_stale_nsh_core(workspace) {
+            if let Some(message) = workspace_stale_nsh_core(workspace, triple) {
                 return Err(error.context(message));
             }
             // A development session that ran: a mistake in the code just
@@ -5654,6 +5710,11 @@ opt-level = \"s\"
         for (_, old) in &aside {
             // Gone unless it still runs; the next build tries again.
             let _ = fs::remove_file(old);
+        }
+        // Two nsh-core build side by side without an error, and calls into
+        // the one that never started panic when the app runs.
+        if let Some(message) = linked_twice(workspace, triple) {
+            bail!("{message}");
         }
         let path = place(self.target_dir()?);
         // A cargo that keeps its own target directory (a wrapper ignoring
@@ -11984,6 +12045,36 @@ panic = \"abort\"
 #[cfg(test)]
 mod stale_nsh_core_tests {
     use super::stale_nsh_core;
+
+    /// A workspace's `Cargo.lock` with an nshm built for nsh 0.8 beside
+    /// this nsh's `nsh-core`: the build links both, which `linked_twice`
+    /// stops, naming both versions.
+    #[test]
+    fn a_workspace_linking_two_nsh_core_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("nsh-linked-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = |versions: &[&str]| {
+            let mut text = String::from("version = 4\n");
+            for v in versions {
+                text.push_str(&format!(
+                    "\n[[package]]\nname = \"nsh-core\"\nversion = \"{v}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+                ));
+            }
+            text.push_str("\n[[package]]\nname = \"nsh-core-extra\"\nversion = \"1.0.0\"\n");
+            text
+        };
+        std::fs::write(dir.join("Cargo.lock"), lock(&["0.9.0", "0.8.1"])).unwrap();
+        assert_eq!(
+            super::nsh_core_versions(&lock(&["0.9.0", "0.8.1"])),
+            ["0.9.0", "0.8.1"]
+        );
+        let message = super::linked_twice(&dir, None).expect("two nsh-core");
+        assert!(message.contains("nsh-core 0.8.1 and 0.9.0"), "{message}");
+        std::fs::write(dir.join("Cargo.lock"), lock(&["0.9.0"])).unwrap();
+        assert!(super::linked_twice(&dir, None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn names_an_nshm_built_for_another_nsh() {
