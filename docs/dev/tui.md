@@ -804,7 +804,13 @@ scroll, to the content endpoints for Home/End. Page selection uses the next comp
 never presses an off-screen control. These user-driven offsets keep the applied count unchanged; only core
 ScrollBy and ScrollTo increment it.
 
-Each wheel step moves three rows vertically, or six columns horizontally (three columns times two). Shift sends
+The nearest enabled `onWheel` on the hit path receives raw notches as `WheelDelta::Lines`, with the
+pointer at the center of its Cell. The painter records each view's index in the frame's geometry.
+If the listener has no matching entry in this frame, the wheel falls through to native scrolling.
+The core's `input::wheel_listener` and `input::wheel_along` decide whether the listener takes the wheel.
+A listener on or around a Scroll observes the event and lets the Scroll move.
+
+Each native scroll step moves three rows vertically, or six columns horizontally (three columns times two). Shift sends
 vertical wheel steps horizontally. The core's
 `input::scroll_target` selects the innermost Scroll under the pointer that can move; at an edge the same-axis
 parent can take the event. This search stays inside the newest modal. A vertical wheel uses a horizontal view
