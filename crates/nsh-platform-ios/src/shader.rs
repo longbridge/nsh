@@ -298,6 +298,22 @@ impl Shaders {
         }
     }
 
+    /// The app went to the background: lets go of the bitmaps pictures are
+    /// drawn into (a shared backdrop's, and each view's children and
+    /// backdrop canvases), kept only so the next picture at the same size
+    /// does not allocate. The shaders were given their pixels already, and
+    /// the next picture makes its canvas again. The device and the views'
+    /// frames stay, so nothing shows differently or compiles again on
+    /// return.
+    pub(crate) fn trim(&mut self) {
+        drop_canvases(
+            &mut self.shared_canvas,
+            self.views
+                .values_mut()
+                .map(|s| (&mut s.canvas, &mut s.backdrop_canvas)),
+        );
+    }
+
     /// Whether `id` is a shader view.
     pub(crate) fn has(&self, id: NodeId) -> bool {
         self.views.contains_key(&id)
@@ -1139,6 +1155,19 @@ fn children_picture<'a>(
 /// A picture's pixels: premultiplied RGBA, its width, height and stride.
 type Pixels<'a> = (&'a [u8], u32, u32, u32);
 
+/// Empties `shared` and every view's `(children, backdrop)` canvases
+/// ([`Shaders::trim`]).
+fn drop_canvases<'a>(
+    shared: &mut Option<Canvas>,
+    views: impl IntoIterator<Item = (&'a mut Option<Canvas>, &'a mut Option<Canvas>)>,
+) {
+    *shared = None;
+    for (canvas, backdrop) in views {
+        *canvas = None;
+        *backdrop = None;
+    }
+}
+
 /// A bitmap context and the pixels it draws into, kept so that a picture
 /// taken again at the same size draws into them again: a picture as large
 /// as the renderer draws is 64 MB, too much to allocate on every display
@@ -1601,6 +1630,20 @@ mod tests {
         }
         let fill = ShaderRole::Fill;
         assert!(!reads_children(fill, &reading(fill, content)));
+    }
+
+    #[test]
+    fn trim_drops_the_shared_and_views_canvases() {
+        let size = (8, 4, 2.0);
+        let mut shared = None;
+        let (mut canvas, mut backdrop) = (None, None);
+        assert!(Canvas::shared(&mut shared, size).is_some());
+        assert!(Canvas::of(&mut canvas, size).is_some());
+        assert!(Canvas::of(&mut backdrop, size).is_some());
+        drop_canvases(&mut shared, [(&mut canvas, &mut backdrop)]);
+        assert!(shared.is_none() && canvas.is_none() && backdrop.is_none());
+        // The next picture makes its canvas again.
+        assert_eq!(Canvas::of(&mut canvas, size).unwrap().size, size);
     }
 
     #[test]

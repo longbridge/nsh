@@ -1722,6 +1722,26 @@ pub(crate) fn wake(surface: &Surface) {
     }
 }
 
+/// The app went to the background: lets go of the bitmaps pictures are
+/// drawn into (a shared backdrop's, and each reading view's children and
+/// backdrop canvases), kept only so the next picture at the same size
+/// does not allocate. The shaders were given their pixels already, and the
+/// next picture makes its canvas again. The device and the views' frames
+/// stay, so nothing shows differently or compiles again on return.
+pub(crate) fn trim(shaders: &Shaders) {
+    shaders.shared_canvas.borrow_mut().take();
+    for view in shaders.pictured.borrow().iter() {
+        // A view whose state is borrowed is drawing a picture, which puts
+        // its canvases back afterwards: it keeps them this time.
+        if let Some(mut state) = view.try_state_mut()
+            && let Some(shader) = state.shader.as_mut()
+        {
+            shader.canvas = None;
+            shader.backdrop_canvas = None;
+        }
+    }
+}
+
 /// The app stopped: its views render no more, and the screen effects'
 /// and transitions' frames leave the root (which the next app keeps),
 /// showing its children again.
@@ -2897,6 +2917,22 @@ mod tests {
         keep_shareable(&mut members, &root, |(area, over)| (*area, &over[..]));
         let kept: Vec<_> = members.iter().map(|(area, _)| *area).collect();
         assert_eq!(kept, [area_a, area_c]);
+    }
+
+    #[test]
+    fn trim_drops_the_shared_canvas() {
+        let shaders = Shaders::default();
+        let mut slot = shaders.shared_canvas.borrow_mut();
+        assert!(Canvas::shared(&mut slot, (64, 32, 2.0)).is_some());
+        drop(slot);
+        trim(&shaders);
+        assert!(shaders.shared_canvas.borrow().is_none());
+        // The next shared picture makes it again.
+        let mut slot = shaders.shared_canvas.borrow_mut();
+        assert_eq!(
+            Canvas::shared(&mut slot, (64, 32, 2.0)).unwrap().cap,
+            (64, 32)
+        );
     }
 
     #[test]

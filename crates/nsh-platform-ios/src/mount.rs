@@ -6565,6 +6565,12 @@ impl Mounter {
         self.gpu.ready(&self.control);
     }
 
+    /// The app went to the background: the shaders let go of their
+    /// picture canvases ([`crate::shader::Shaders::trim`]).
+    pub(crate) fn trim_shaders(&mut self) {
+        self.shaders.trim();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
