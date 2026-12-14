@@ -708,8 +708,11 @@ pub(crate) struct RustApp {
 struct IosSimulatorConfig {
     /// The app's bundle identifier for `ios-app` and `rust-ios` (from
     /// `nsh.json` `"id"` or derived from the app's name/directory; overridden
-    /// by `nsh package --id`). `ios-host` always uses [`crate::run::BUNDLE_ID`].
+    /// by `nsh package --id`).
     app_id: String,
+    /// `nsh.json` `"id"`, which `ios-host`'s is ([`crate::run::dev_host_id`]):
+    /// `nsh run` installs the development host as the app.
+    id: Option<String>,
     /// `nsh.json` `ios.entitlements`.
     entitlements: serde_json::Map<String, serde_json::Value>,
     /// `nsh.json` `links`, whose web hosts become `applinks:<host>` in
@@ -740,6 +743,7 @@ impl IosSimulatorConfig {
         let links = config.and_then(|c| c.get("links")).cloned();
         Self {
             app_id,
+            id: minimal.id,
             entitlements,
             links,
         }
@@ -3683,7 +3687,8 @@ const SIMULATOR_ENTITLEMENTS_FILE: &str = "simulator.xcent";
 /// Which generated iOS binary package is being linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IosBinary {
-    /// Development host (`ios-host`, `CFBundleIdentifier = com.longbridge.nsh.host`).
+    /// Development host (`ios-host`, `CFBundleIdentifier = app id`, or
+    /// `com.longbridge.nsh.host` for an app without one).
     Host,
     /// Packaged release runner (`ios-app`, `CFBundleIdentifier = app id`).
     App,
@@ -5513,7 +5518,7 @@ opt-level = \"s\"
         let xcent = dir.join(SIMULATOR_ENTITLEMENTS_FILE);
         if crate::apple::is_ios_simulator_triple(triple) {
             let bundle_id = match kind {
-                IosBinary::Host => crate::run::BUNDLE_ID,
+                IosBinary::Host => crate::run::dev_host_id(self.ios_simulator.id.as_deref()),
                 IosBinary::App | IosBinary::RustApp => {
                     package_id.unwrap_or(&self.ios_simulator.app_id)
                 }
@@ -8029,6 +8034,7 @@ mod tests {
         let mut app = app(&dir, &[("app_native", native)], None);
         app.ios_simulator = super::IosSimulatorConfig {
             app_id: "com.acme.notes".to_owned(),
+            id: None,
             entitlements: serde_json::json!({
                 "com.apple.security.application-groups": ["group.com.acme.notes"],
                 "keychain-access-groups": ["TEAMID.com.acme.shared"]
@@ -8043,8 +8049,9 @@ mod tests {
         meta.ios_entitlements
             .insert("aps-environment".to_owned(), "development".into());
 
-        // 1. `ios-host` on arm64 simulator uses `com.longbridge.nsh.host`,
-        //    ignores `--id` overrides and package-only crate entitlements/links.
+        // 1. `ios-host` on arm64 simulator of an app without an `nsh.json`
+        //    id uses `com.longbridge.nsh.host`, ignores `--id` overrides and
+        //    package-only crate entitlements/links.
         let host_dir = dir.join("ios-host");
         app.prepare_ios_link_in(
             &host_dir,
@@ -8079,6 +8086,34 @@ mod tests {
         assert!(host_script.contains("cargo:rerun-if-changed=simulator.xcent"));
         assert!(host_script.contains("\"-sectcreate\""));
         assert!(host_script.contains("\"-ObjC\""));
+
+        // An app with an id runs its host under it (`nsh run`): the keychain
+        // is the app's own.
+        app.ios_simulator.id = Some("com.acme.notes".to_owned());
+        app.prepare_ios_link_in(
+            &host_dir,
+            super::IosBinary::Host,
+            "aarch64-apple-ios-sim",
+            Some("com.override.ignored"),
+            &meta,
+        )
+        .unwrap();
+        let host_xcent = plist::Value::from_file(host_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            host_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.acme.notes")
+        );
+        assert_eq!(
+            host_xcent["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.acme.notes".into(),
+            ])
+        );
+        app.ios_simulator.id = None;
 
         // 2. `ios-app` on x86_64 simulator uses `--id` override and merges
         //    crate `ios.entitlements` + `links` associated domains.
