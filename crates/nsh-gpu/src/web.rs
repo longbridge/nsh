@@ -23,6 +23,7 @@ use std::{
 
 use nsh_core::{
     JsonValue, NodeId,
+    animation::AnimatedPropValue,
     gpu::{
         GpuSource,
         web::{EventSink, WebGpuViews},
@@ -423,11 +424,18 @@ impl WebGpuViews for Runtime {
         this.request_frame();
     }
 
-    fn set_animated_number(&self, id: NodeId, name: &str, value: f64) {
+    fn set_animated(&self, id: NodeId, name: &str, value: AnimatedPropValue) {
         let this: &'static Runtime = RUNTIME.with(|rt| *rt);
         if let Some(view) = this.views.borrow_mut().get_mut(&id) {
             if let Some(renderer) = view.renderer.as_mut() {
-                renderer.set_animated_number(name, value);
+                match value {
+                    AnimatedPropValue::Number(n) => renderer.set_animated_number(name, n),
+                    // `0xAARRGGBB`, as the core's `rgba` takes `0xRRGGBBAA`.
+                    AnimatedPropValue::Color(argb) => renderer
+                        .set_animated_color(name, nsh_core::color::rgba(argb.rotate_left(8))),
+                    #[allow(unreachable_patterns)]
+                    _ => return,
+                }
             }
             view.dirty = true;
         } else {

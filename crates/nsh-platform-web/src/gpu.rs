@@ -7,9 +7,15 @@
 
 use std::{cell::Cell, sync::Arc};
 
-use nsh_core::{EventKind, EventPayload, JsonValue, NodeId, gpu::GpuSource};
+use nsh_core::{
+    EventKind, EventPayload, JsonValue, NodeId, animation::AnimatedPropValue, gpu::GpuSource,
+};
 
 thread_local! {
+    /// The names of the GPU views' animated props, by view and slot
+    /// (`MountItem::ComponentPropSlots`).
+    static SLOTS: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, Vec<Arc<str>>>> =
+        std::cell::RefCell::default();
     /// Whether the runtime has the event sink.
     static SINK_SET: Cell<bool> = const { Cell::new(false) };
     /// Whether a view without a runtime was already reported.
@@ -47,6 +53,39 @@ pub(crate) fn set_props(id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]) {
     if let Some(runtime) = nsh_core::gpu::web::runtime() {
         runtime.set_props(id, props);
     }
+}
+
+/// The names of view `id`'s animated props (`MountItem::ComponentPropSlots`),
+/// when a runtime runs GPU views.
+pub(crate) fn set_slots(id: NodeId, names: &[Arc<str>]) {
+    if nsh_core::gpu::web::runtime().is_some() {
+        SLOTS.with(|s| {
+            let mut slots = s.borrow_mut();
+            if names.is_empty() {
+                slots.remove(&id);
+            } else {
+                slots.insert(id, names.to_vec());
+            }
+        });
+    }
+}
+
+/// Animated prop slot `slot` of view `id` moved to `value` (a number, or a
+/// color `0xRRGGBBAA`).
+pub(crate) fn set_animated(id: NodeId, slot: usize, value: nsh_core::animation::AnimationValue) {
+    let Some(runtime) = nsh_core::gpu::web::runtime() else {
+        return;
+    };
+    let Some(name) = SLOTS.with(|s| s.borrow().get(&id).and_then(|n| n.get(slot).cloned())) else {
+        return;
+    };
+    let value = match value {
+        nsh_core::animation::AnimationValue::Color(rgba) => {
+            AnimatedPropValue::Color(rgba.rotate_right(8))
+        }
+        other => AnimatedPropValue::Number(f64::from(other.number())),
+    };
+    runtime.set_animated(id, &name, value);
 }
 
 /// The canvas of GPU view `id` is `width` × `height` device pixels at

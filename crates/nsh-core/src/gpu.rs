@@ -70,8 +70,8 @@ pub mod web {
         fn set(&self, id: NodeId, source: Option<GpuSource>);
         /// Props set (`None`: removed) before its next frame.
         fn set_props(&self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]);
-        /// Prop `name`, bound to an animated number, moved to `value`.
-        fn set_animated_number(&self, id: NodeId, name: &str, value: f64);
+        /// Prop `name`, bound to an animated value, moved to `value`.
+        fn set_animated(&self, id: NodeId, name: &str, value: crate::animation::AnimatedPropValue);
         /// The page's canvas of view `id` is `width` × `height` device
         /// pixels at `scale` pixels per point.
         fn set_size(&self, id: NodeId, width: u32, height: u32, scale: f32);

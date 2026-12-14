@@ -621,8 +621,11 @@ fn emit_view(
             }
             // The scroll view's (`sticky` below), never bound.
             AnimationProp::StickyTop | AnimationProp::StickyLeft => {}
-            // No registered native components on the web.
-            AnimationProp::ComponentSlot(_) => {}
+            // A GPU view's animated prop goes to its renderer; the web has
+            // no other native components.
+            AnimationProp::ComponentSlot(slot) => {
+                crate::gpu::set_animated(view, slot as usize, value)
+            }
         }
     }
     if transformed {

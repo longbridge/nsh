@@ -1865,8 +1865,9 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // Browsers hit-test what overflows a box themselves; the keymap
         // stays in Rust (`nsh_key`). Web components take no slots (they
         // draw their own content).
-        MountItem::ComponentPropSlots { .. }
-        | MountItem::Keymap(_)
+        // A GPU view's animated props, by slot (`crate::gpu::set_animated`).
+        MountItem::ComponentPropSlots { id, names } => crate::gpu::set_slots(*id, names),
+        MountItem::Keymap(_)
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Overflow { .. }
