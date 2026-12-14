@@ -1790,7 +1790,8 @@ pub struct WorkCounts {
     /// core prepares one: in a batch, to measure or lay out, to fit the
     /// font, to sample a line's height, to break lines narrower, and the
     /// empty text of a hidden block. A text showing a string it showed
-    /// before should not add one.
+    /// before in the same box should not add one. A new text is prepared in
+    /// the batch even when its content has a layout kept in another box.
     pub text_prepares: u64,
     /// Final layouts of a text taken from the measure cache, where another
     /// slot, or the same one earlier, laid out the same content in the

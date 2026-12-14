@@ -1,6 +1,5 @@
 use std::{
     any::Any,
-    collections::BTreeMap,
     fmt,
     hash::{Hash, Hasher},
     ops::Range,
@@ -2513,9 +2512,8 @@ pub(crate) struct MeasureCache<P> {
     /// Final layouts of plain text by content, in two generations like the
     /// sizes: a text equal to the one laid out (colors aside), in a box of
     /// the same size, shows the same layout ([`MeasureCache::laid_out`]).
-    /// Ordered, to ask for a hash in boxes of any size.
-    laid: BTreeMap<(u64, u32, u32), SharedLayout>,
-    laid_previous: BTreeMap<(u64, u32, u32), SharedLayout>,
+    laid: FxHashMap<(u64, u32, u32), SharedLayout>,
+    laid_previous: FxHashMap<(u64, u32, u32), SharedLayout>,
     pixel_ratio: f32,
     cell: Option<Size<Points>>,
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
@@ -2694,8 +2692,8 @@ impl<P> Default for MeasureCache<P> {
         Self {
             current: FxHashMap::default(),
             previous: FxHashMap::default(),
-            laid: BTreeMap::new(),
-            laid_previous: BTreeMap::new(),
+            laid: FxHashMap::default(),
+            laid_previous: FxHashMap::default(),
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
@@ -2935,14 +2933,6 @@ impl<P> MeasureCache<P> {
         self.laid.insert(key, entry);
     }
 
-    /// Whether a final layout is kept for `layout_hash` in a box of any size.
-    #[cfg(test)]
-    pub(crate) fn has_laid(&self, layout_hash: u64) -> bool {
-        let range = (layout_hash, 0, 0)..=(layout_hash, u32::MAX, u32::MAX);
-        self.laid.range(range.clone()).next().is_some()
-            || self.laid_previous.range(range).next().is_some()
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
@@ -3009,6 +2999,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_kept_layout_overwritten_in_a_full_generation_keeps_the_older_ones() {
+        let mut cache = MeasureCache::<()>::default();
+        let text = Arc::new(AttributedText::default());
+        let options = TextOptions::default();
+        let boxed = Size::new(Points(10.0), Points(10.0));
+        let layout = || TextLayout(Arc::new(()));
+        let key = |hash| MeasureCache::<()>::laid_key(hash, boxed);
+        // 0..512 fill a generation; 1000..1512 push them to the older one.
+        for hash in (0..512).chain(1000..1512) {
+            cache.insert_laid(hash, boxed, &text, &options, layout());
+        }
+        assert!(cache.laid.contains_key(&key(1511)));
+        assert!(cache.laid_previous.contains_key(&key(0)));
+        // Overwriting a layout of the full current generation takes no new place.
+        cache.insert_laid(1000, boxed, &text, &options, layout());
+        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (512, 512));
+        assert!(
+            cache.laid_previous.contains_key(&key(0)),
+            "the older generation stands"
+        );
+        // A new key does push it out, from both generations.
+        cache.insert_laid(2000, boxed, &text, &options, layout());
+        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (1, 512));
+        assert!(!cache.laid_previous.contains_key(&key(0)));
+        assert!(!cache.laid.contains_key(&key(0)));
+    }
+
+    #[test]
     fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
         let mut cache = MeasureCache::<()>::default();
         let size = Size::new(Points(1.0), Points(1.0));
@@ -3020,10 +3038,21 @@ mod tests {
         // Overwriting a size of the full current generation takes no new place.
         cache.insert(1000, None, Size::new(Points(2.0), Points(2.0)));
         assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
-        assert!(cache.get(0, None).is_some(), "the older generation stands");
-        // A new key does push it out.
+        assert!(
+            cache
+                .previous
+                .contains_key(&MeasureCache::<()>::key(0, None)),
+            "the older generation stands"
+        );
+        // A new key does push it out. Checked without `get`: a hit there
+        // promotes its key and pushes the generation out by itself.
         cache.insert(2000, None, size);
-        assert!(cache.get(1, None).is_none());
+        assert_eq!((cache.current.len(), cache.previous.len()), (1, 512));
+        assert!(
+            !cache
+                .previous
+                .contains_key(&MeasureCache::<()>::key(1, None))
+        );
     }
 
     #[test]

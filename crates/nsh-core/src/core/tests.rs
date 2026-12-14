@@ -2874,26 +2874,6 @@ fn texts_new_to_the_tree_are_prepared_in_a_batch_whatever_layouts_are_kept() {
 }
 
 #[test]
-fn a_kept_layout_overwritten_in_a_full_generation_keeps_the_older_ones() {
-    let mut cache = crate::text::MeasureCache::<()>::default();
-    let text = Arc::new(AttributedText::default());
-    let options = crate::TextOptions::default();
-    let boxed = Size::new(Points(10.0), Points(10.0));
-    let layout = || TextLayout(Arc::new(()));
-    // 0..512 fill a generation; 1000..1512 push them to the older one.
-    for hash in (0..512).chain(1000..1512) {
-        cache.insert_laid(hash, boxed, &text, &options, layout());
-    }
-    assert!(cache.has_laid(0) && cache.has_laid(1511));
-    // Overwriting a layout of the full current generation takes no new place.
-    cache.insert_laid(1000, boxed, &text, &options, layout());
-    assert!(cache.has_laid(0), "the older generation stands");
-    // A new one does push it out.
-    cache.insert_laid(2000, boxed, &text, &options, layout());
-    assert!(!cache.has_laid(0));
-}
-
-#[test]
 fn a_text_that_shows_an_earlier_content_again_is_not_typeset_again() {
     let mut c = Core::new(
         FakeEngine {
