@@ -149,3 +149,18 @@ test("randomFillSync of a Uint8Array subarray leaves the rest of its buffer alon
   assert.ok(target.some(byte => byte !== 0));
   assert.ok(buffer.subarray(16).every(byte => byte === 0));
 });
+
+test("both UTF-16BE labels preserve byte order, ranges, and the original storage", () => {
+  const { Buffer } = createStandard(() => {}, () => true).get("buffer");
+  for (const label of ["utf16be", "UTF-16BE"]) {
+    assert.equal(Buffer.isEncoding(label), true);
+    const text = "A中🌍";
+    assert.equal(Buffer.byteLength(text, label), 8);
+    assert.equal(Buffer.from(text, label).toString("hex"), "00414e2dd83cdf0d");
+    const target = Buffer.alloc(10, "A", label);
+    assert.equal(target.write(text, 1, 8, label), 8);
+    assert.equal(target.toString(label, 1, 9), text);
+    assert.equal(target.toString("hex"), "0000414e2dd83cdf0d41");
+    assert.equal(Buffer.from([0xfe, 0xff, 0]).toString(label), "\ufeff\ufffd");
+  }
+});
