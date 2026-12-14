@@ -1478,6 +1478,10 @@ struct TextContext<P> {
     near_screen: u32,
     /// Its size or layout waits for the resize to end.
     held: bool,
+    /// [`Self::prepared`] outlives its commit: the text was laid out at
+    /// another width, and the burst of width changes that did it has not
+    /// ended ([`Core::set_resizing`]).
+    kept: bool,
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
@@ -1633,6 +1637,7 @@ impl<P> TextContext<P> {
             no_ahead: false,
             near_screen: 0,
             held: false,
+            kept: false,
             deferred: false,
             estimated: false,
             min_content: None,
@@ -3048,6 +3053,9 @@ impl<M: TextEngine> Core<M> {
     /// it keeps its height, and catches up in the commit after the end. A
     /// window's drag gets its frames from what the user sees; a long page
     /// has far more text than the screen shows.
+    ///
+    /// Ending one drops every text's typesetting state, what texts kept for
+    /// the next width included ([`Core::take_text_kept`]).
     pub fn set_resizing(&mut self, resizing: bool) {
         if resizing == self.measure_cache.resizing.is_some() {
             return;
@@ -3059,6 +3067,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.measure_cache.resizing = None;
         self.measure_cache.clear_prepared();
+        self.measure_cache.kept.clear();
         let keys: Vec<(Key, LayoutId)> = self
             .nodes
             .iter()
@@ -3069,6 +3078,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             cx.prepared = None;
+            cx.kept = false;
             if let Some(field) = &mut cx.field {
                 field.prepared = None;
             }
@@ -3079,6 +3089,46 @@ impl<M: TextEngine> Core<M> {
                 self.queue_text(key);
             }
         }
+    }
+
+    /// Whether a commit since the last call kept a text's typesetting state
+    /// past the commit: it laid the text out at another width than its last
+    /// layout, whatever changed it (the window, or the app itself, as a
+    /// sidebar's drag or an animated width does), so a burst of width
+    /// changes is under way. Each width of the burst then re-breaks the
+    /// text's lines from that state instead of typesetting it again.
+    ///
+    /// Whoever drives the core lets the state go once the widths settle
+    /// ([`Core::release_kept_text`]), or a long page's typesetting stays in
+    /// memory: only the end of a burst of resizes ([`Core::set_resizing`])
+    /// drops it otherwise. The engine lets it go a short quiet gap after the
+    /// last commit this returned true for; a core driven directly (a test, a
+    /// benchmark) keeps it until its driver does.
+    pub fn take_text_kept(&mut self) -> bool {
+        std::mem::take(&mut self.measure_cache.kept_by_commit)
+    }
+
+    /// Lets go of the typesetting state texts kept for a burst of width
+    /// changes ([`Core::take_text_kept`]). It changes no layout: a text laid
+    /// out at another width after it is typeset again. Meant for between
+    /// bursts of resizes, which keep every text's state until they end.
+    pub fn release_kept_text(&mut self) {
+        if self.measure_cache.kept.is_empty() {
+            return;
+        }
+        let mut kept = std::mem::take(&mut self.measure_cache.kept);
+        for layout in kept.drain(..) {
+            // Its node may be gone, and the id another text's since.
+            if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout)
+                && std::mem::take(&mut cx.kept)
+            {
+                cx.prepared = None;
+            }
+        }
+        if kept.capacity() > MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP {
+            kept.shrink_to(MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP);
+        }
+        self.measure_cache.kept = kept;
     }
 
     /// Marks the text within a screen's height of the screen, from where
@@ -14265,6 +14315,14 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
+            // The width its text was last laid out at. Out of the layout
+            // (`display: none`, below) it was laid out at none: shown again,
+            // it takes a width, which continues no burst of widths.
+            let last_width = cx
+                .laid_out
+                .as_ref()
+                .filter(|l| Arc::ptr_eq(&l.text, &cx.text) && l.content != Bounds::default())
+                .map(|l| l.content.size.width);
             'text: {
                 let no_wrap = cx.text.no_wrap;
                 let typeset = |rounded: Points| match measured_width {
@@ -14459,9 +14517,25 @@ impl<M: TextEngine> Core<M> {
             // Release the platform typesetting state (CTFramesetter, PangoLayout,
             // IDWriteTextLayout) once final layout is produced. Live window
             // resizes keep it until `set_resizing(false)` to avoid re-preparing
-            // near-screen text on every drag frame.
+            // near-screen text on every drag frame. So does a text laid out at
+            // another width, whatever changed it: the next width of the burst
+            // re-breaks its lines from that state (`take_text_kept`).
             if cache.resizing.is_none() {
-                cx.prepared = None;
+                let reflowed = !hidden
+                    && cx.prepared.is_some()
+                    && last_width.is_some_and(|width| {
+                        cx.laid_out
+                            .as_ref()
+                            .is_some_and(|l| l.content.size.width != width)
+                    });
+                if reflowed {
+                    cache.kept_by_commit = true;
+                    if !std::mem::replace(&mut cx.kept, true) {
+                        cache.kept.push(layout);
+                    }
+                } else if !cx.kept {
+                    cx.prepared = None;
+                }
             }
         }
         pending.clear();
@@ -14473,7 +14547,9 @@ impl<M: TextEngine> Core<M> {
         {
             let mut prepared = std::mem::take(&mut self.measure_cache.prepared_layouts);
             for layout in prepared.drain(..) {
-                if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout) {
+                if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout)
+                    && !cx.kept
+                {
                     cx.prepared = None;
                 }
             }
