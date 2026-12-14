@@ -3,6 +3,15 @@ import * as buffer from "./buffer.js";
 const { Buffer } = buffer;
 const bytes = (value, encoding) => typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 export function createStandard(invoke, live) {
+  // Browser base64 functions need the app's Window as their receiver, even
+  // when called as methods of the default export. Strings have no Web API
+  // for their limit; use V8's 64-bit limit as a portable ceiling.
+  const helpers = {
+    atob: globalThis.atob.bind(globalThis),
+    btoa: globalThis.btoa.bind(globalThis),
+    constants: { MAX_LENGTH: buffer.kMaxLength, MAX_STRING_LENGTH: 2 ** 29 - 24 },
+  };
+  const bufferModule = { ...buffer, ...helpers, Blob, File, default: { ...buffer.default, ...helpers } };
   const nativeCrypto = globalThis.crypto;
   const finalizers = new FinalizationRegistry(id => { if (live()) invoke(905, [id]); });
   const hash = (algorithm, key, crc = false) => {
@@ -98,5 +107,5 @@ export function createStandard(invoke, live) {
       return result;
     },
   };
-  return new Map([["path", { ...path, default: path }], ["buffer", { ...buffer, Blob, File }], ["crypto", { ...crypto, default: crypto }], ["zlib", { ...zlib, default: zlib }], ["url", { ...url, default: url }], ["console", { ...console, default: console }]]);
+  return new Map([["path", { ...path, default: path }], ["buffer", bufferModule], ["crypto", { ...crypto, default: crypto }], ["zlib", { ...zlib, default: zlib }], ["url", { ...url, default: url }], ["console", { ...console, default: console }]]);
 }

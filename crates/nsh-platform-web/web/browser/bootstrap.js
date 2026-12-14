@@ -1943,6 +1943,24 @@
 	const { Buffer: Buffer$1 } = buffer_exports;
 	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
+		const helpers = {
+			atob: globalThis.atob.bind(globalThis),
+			btoa: globalThis.btoa.bind(globalThis),
+			constants: {
+				MAX_LENGTH: kMaxLength,
+				MAX_STRING_LENGTH: 2 ** 29 - 24
+			}
+		};
+		const bufferModule = {
+			...buffer_exports,
+			...helpers,
+			Blob,
+			File,
+			default: {
+				...buffer,
+				...helpers
+			}
+		};
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
 			if (live()) invoke(905, [id]);
@@ -2138,11 +2156,7 @@
 				...path_default,
 				default: path_default
 			}],
-			["buffer", {
-				...buffer_exports,
-				Blob,
-				File
-			}],
+			["buffer", bufferModule],
 			["crypto", {
 				...crypto,
 				default: crypto
