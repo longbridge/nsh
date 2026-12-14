@@ -52,9 +52,9 @@ What is kept:
 - everything is kept when the bundle computes an import (`import(name)`), or when it could not be analyzed.
 
 The parts of `nsh/base` a release runner registers follow the same imports (`native_features::part_gates`). A desktop
-runner also keeps `text_view` when the bundle may call `promptForUpdate`: that part's setup installs the prompt's
-window (`nsh-base`'s `updater_prompt.rs`, which shows the notes in a `TextView`), and without it the core asks in the
-system's alert.
+runner also keeps `text_view` when the bundle may call `promptForUpdate`, or the app's own Rust code spells
+`prompt_for_update` (`rust_app.rs` `rust_code_use`): that part's setup installs the prompt's window (`nsh-base`'s
+`updater_prompt.rs`, which shows the notes in a `TextView`), and without it the core asks in the system's alert.
 
 What only the app's Rust code or a dynamic access needs, it keeps in `nsh.json`: `"features": ["plot"]`. Rust code that
 depends on `nsh-base` with its default features keeps them through Cargo's feature unification anyway. Development

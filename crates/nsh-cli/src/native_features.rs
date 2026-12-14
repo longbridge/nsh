@@ -239,7 +239,8 @@ const UPDATE_PROMPT_GATE: &str = "nsh_part_text_view";
 /// The gates of the parts of `nsh/base` a runner linked for the app keeps:
 /// those its bundle links ([`linked_gates`]), those of the part
 /// features [`choose`] keeps, and on the desktops the update prompt's
-/// ([`UPDATE_PROMPT_GATE`]) when the bundle may call `promptForUpdate`.
+/// ([`UPDATE_PROMPT_GATE`]) when the bundle may call `promptForUpdate` or
+/// the app's Rust code `prompt_for_update`.
 pub(crate) fn part_gates(
     uses: Option<&nsh_bundler::NativeUse>,
     keep: &[String],
@@ -253,11 +254,12 @@ pub(crate) fn part_gates(
         target,
         PackageTarget::Linux | PackageTarget::Macos | PackageTarget::Windows
     );
-    let prompts = uses.is_some_and(|u| {
-        u.imports
-            .get("nsh/updater")
-            .is_some_and(|i| i.has("promptForUpdate"))
-    });
+    let prompts = rust.prompt_for_update
+        || uses.is_some_and(|u| {
+            u.imports
+                .get("nsh/updater")
+                .is_some_and(|i| i.has("promptForUpdate"))
+        });
     if desktop && prompts && !gates.iter().any(|g| g == UPDATE_PROMPT_GATE) {
         gates.push(UPDATE_PROMPT_GATE.to_owned());
     }
@@ -408,6 +410,25 @@ mod tests {
         // iOS and Android ask in the system's alert.
         assert!(!has_window_on(PackageTarget::Ios, prompt));
         assert!(!has_window_on(PackageTarget::Android, prompt));
+        // The app's own Rust code may prompt where its bundle does not.
+        let rust_prompts = |target| {
+            let rust = RustCodeUse {
+                prompt_for_update: true,
+                ..Default::default()
+            };
+            let gates = part_gates(
+                Some(&bundle("import { View } from 'nsh'; View;")),
+                &[],
+                rust,
+                target,
+            );
+            gates.iter().any(|g| g == "nsh_part_text_view")
+        };
+        assert!(rust_prompts(PackageTarget::Macos));
+        assert!(rust_prompts(PackageTarget::Windows));
+        assert!(rust_prompts(PackageTarget::Linux));
+        assert!(!rust_prompts(PackageTarget::Ios));
+        assert!(!rust_prompts(PackageTarget::Android));
     }
 
     #[test]

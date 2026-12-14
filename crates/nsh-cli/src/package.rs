@@ -1963,14 +1963,17 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // (`link_macos_runner`): set before `trimmed_runner` writes it. So does
     // an app with crates, whose workspace is written already: its Rust
     // code makes `nsh/base`'s components by type (`by_name` too, off the
-    // web), which links them where used, not by the set.
+    // web), which links them where used, not by the set. What that code
+    // calls by name counts as well (`prompt_for_update`'s window).
     if !crate::rust_app::is_root(&entry)
         && let Some(uses) = built.native_use.as_ref()
     {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
-            Default::default(),
+            crate::rust_app::current()
+                .map(|app| crate::rust_app::rust_code_use(&app))
+                .unwrap_or_default(),
             options.target,
         ));
         if let Some(app) = crate::rust_app::current() {
