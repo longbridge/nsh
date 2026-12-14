@@ -8,22 +8,41 @@
 //! `NSH_GC_BENCH_SECS` seconds, 20 by default; `NSH_GC_BENCH_VISIBLE` list rows,
 //! 40 by default, scrolling by one row a frame; `NSH_GC_BENCH_CYCLES` cyclic
 //! objects the app drops a frame, 300 by default, 0 for none;
-//! `NSH_GC_BENCH_TRACE` prints each automatic collection).
+//! `NSH_GC_BENCH_SCENE` `rows` (default) scrolls from the frame callback,
+//! `scroll` from the host's scroll reports through `onScroll`, `list` a
+//! recycled `List` from the host; `NSH_GC_BENCH_TRACE` prints each automatic
+//! collection).
 
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use nsh_core::{ApproxTextEngine, MountBatch};
+use nsh_core::{
+    ApproxTextEngine, MountBatch, MountItem, NodeId, ViewKind,
+    geometry::{point, px},
+};
 use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
 
 /// Batches as they arrive, and the engine's requests for a frame.
 struct DisplaySink {
     batches: Sender<Instant>,
     frames: Sender<()>,
+    /// The first scroll view the app mounts.
+    scroll: std::sync::Arc<std::sync::Mutex<Option<NodeId>>>,
 }
 
 impl MountSink for DisplaySink {
-    fn submit(&self, _batch: MountBatch) {
+    fn submit(&self, batch: MountBatch) {
+        let mut scroll = self.scroll.lock().unwrap();
+        if scroll.is_none() {
+            *scroll = batch.items.iter().find_map(|item| match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            });
+        }
+        drop(scroll);
         let _ = self.batches.send(Instant::now());
     }
 
@@ -32,9 +51,54 @@ impl MountSink for DisplaySink {
     }
 }
 
-fn app(rows: usize, visible: usize, cycles: usize) -> String {
+/// The scenes: `rows` scrolls an `Each` window from the frame callback,
+/// `scroll` scrolls it from the host's scroll reports through `onScroll`,
+/// `list` scrolls a recycled `List` from the host.
+fn app(scene: &str, rows: usize, visible: usize, cycles: usize) -> String {
+    let row = r#"<View onPress={() => (globalThis.pressed = row().id)} style={{ padding: 8, height: 36, opacity: 0.5 + (frames() % 10) / 20 }}>
+          <Text>{`${row().name} · ${row().price} · ${frames()}`}</Text>
+        </View>"#;
+    let (advance, screen) = match scene {
+        "scroll" => (
+            "",
+            format!(
+                r#"<Scroll style={{{{ flex: 1 }}}} onScroll={{(e) => offset.set(Math.floor(e.offset.y / 36))}}>
+    <Text>{{`${{frames()}} frames`}}</Text>
+    <Each of={{page()}}>
+      {{(row) => (
+        {row}
+      )}}
+    </Each>
+    <View style={{{{ height: 10000000 }}}} />
+  </Scroll>"#
+            ),
+        ),
+        "list" => (
+            "",
+            format!(
+                r#"<List each={{rows}} estimatedItemSize={{36}} style={{{{ flex: 1 }}}}>
+    {{(row) => (
+      {row}
+    )}}
+  </List>"#
+            ),
+        ),
+        _ => (
+            "offset.set(offset() + 1);",
+            format!(
+                r#"<Scroll style={{{{ flex: 1 }}}}>
+    <Text>{{`${{frames()}} frames`}}</Text>
+    <Each of={{page()}}>
+      {{(row) => (
+        {row}
+      )}}
+    </Each>
+  </Scroll>"#
+            ),
+        ),
+    };
     format!(
-        r#"import {{ mount, signal, Scroll, Text, View }} from "nsh";
+        r#"import {{ List, mount, signal, Scroll, Text, View }} from "nsh";
 
 // What the app holds: {rows} rows of two GC objects each.
 const rows = [];
@@ -60,21 +124,12 @@ const loop = () => {{
     a.b = b;
   }}
   frames.set(frames() + 1);
-  offset.set(offset() + 1);
+  {advance}
   requestAnimationFrame(loop);
 }};
 requestAnimationFrame(loop);
 mount(() => (
-  <Scroll style={{{{ flex: 1 }}}}>
-    <Text>{{`${{frames()}} frames`}}</Text>
-    <Each of={{page()}}>
-      {{(row) => (
-        <View onPress={{() => (globalThis.pressed = row().id)}} style={{{{ padding: 8, opacity: 0.5 + (frames() % 10) / 20 }}}}>
-          <Text>{{`${{row().name}} · ${{row().price}} · ${{frames()}}`}}</Text>
-        </View>
-      )}}
-    </Each>
-  </Scroll>
+  {screen}
 ));
 "#
     )
@@ -94,10 +149,11 @@ fn bench_gc_animation() {
     let secs = env("NSH_GC_BENCH_SECS", 20);
     let visible = env("NSH_GC_BENCH_VISIBLE", 40) as usize;
     let cycles = env("NSH_GC_BENCH_CYCLES", 300) as usize;
+    let scene = std::env::var("NSH_GC_BENCH_SCENE").unwrap_or_else(|_| "rows".into());
     let dir = crate::temporary_root().join(format!("nsh-gc-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
-    std::fs::write(&entry, app(rows, visible, cycles)).unwrap();
+    std::fs::write(&entry, app(&scene, rows, visible, cycles)).unwrap();
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
@@ -109,15 +165,13 @@ fn bench_gc_animation() {
     let (batches_tx, batches) = crossbeam_channel::unbounded();
     let (frames_tx, frames) = crossbeam_channel::unbounded();
     let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
-    let engine = Engine::start(
-        config,
-        || ApproxTextEngine,
-        DisplaySink {
-            batches: batches_tx,
-            frames: frames_tx,
-        },
-    )
-    .unwrap();
+    let scroll = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = DisplaySink {
+        batches: batches_tx,
+        frames: frames_tx,
+        scroll: scroll.clone(),
+    };
+    let engine = Engine::start(config, || ApproxTextEngine, sink).unwrap();
     let monitor = std::sync::Arc::new(nsh_engine::perf::PerfMonitor::new());
     engine.control().set_perf_monitor(Some(monitor.clone()));
 
@@ -143,6 +197,8 @@ fn bench_gc_animation() {
     let mut pending: Option<Instant> = None;
     let mut requested = true;
     let mut next = start;
+    let scrolls = scene != "rows";
+    let mut y = 0.0f32;
     while next < end {
         // The refresh: a frame answered by now made it, one still pending
         // missed this refresh.
@@ -158,8 +214,13 @@ fn bench_gc_animation() {
         refreshes += 1;
         if pending.is_some() {
             missed += 1;
-        } else if requested {
+        } else if requested || scrolls {
             requested = false;
+            // The host's scroll report for this refresh: one row further.
+            if scrolls && let Some(id) = *scroll.lock().unwrap() {
+                y += 36.0;
+                engine.control().scroll(id, point(px(0.0), px(y)), u32::MAX);
+            }
             pending = Some(Instant::now());
             engine.control().frame();
         }
@@ -189,7 +250,7 @@ fn bench_gc_animation() {
     std::thread::sleep(Duration::from_millis(1500));
     let after = monitor.snapshot().gc;
     eprintln!(
-        "rows {rows}, {visible} list rows, {cycles} cycles a frame ({} objects) over {:.1} s: {refreshes} refreshes, {answered} frames, \
+        "{scene}: rows {rows}, {visible} list rows, {cycles} cycles a frame ({} objects) over {:.1} s: {refreshes} refreshes, {answered} frames, \
          {missed} missed ({:.1}%), longest frame {:.1} ms; automatic collections during \
          the animation {autos}, longest {:.1} ms; idle collections during the \
          animation (most in 10 s) {gcs}, longest {:.1} ms; 1.5 s after it stopped {} (longest {:.1} ms)",
