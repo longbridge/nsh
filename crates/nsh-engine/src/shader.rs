@@ -208,19 +208,22 @@ pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
 /// Imagination's PCI vendor id.
 const IMAGINATION: u32 = 0x1010;
 
-/// Whether `adapter` is Vulkan on one of the low-end PowerVR Rogue GE8xxx
-/// GPUs (GE8300, GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35
-/// and their kin), whose driver opens a device fine and then dereferences
-/// a null pointer inside `vkQueueSubmit`, taking the app's main thread
-/// with it (#5057; Unity, Flutter and Godot route around the same parts).
-/// A crash in the driver leaves nothing to fall back from, so the adapter
-/// is passed over before its device opens. Matched by name, not vendor:
-/// later Imagination GPUs (the PowerVR D-Series of the Pixel 10) share the
-/// vendor id and run Vulkan well.
+/// Whether `adapter` is Vulkan on a PowerVR GPU whose driver opens a device
+/// fine and then dereferences a null pointer inside `vkQueueSubmit`, taking
+/// the app's main thread with it: the low-end Rogue GE8xxx parts (GE8300,
+/// GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35 and their kin;
+/// #5057; Unity, Flutter and Godot route around the same parts) and the
+/// B-Series BXM-8-256 of MediaTek's MT6855 (Dimensity 930 / 7020 / 7025),
+/// which older drivers name `PowerVR BXM-8-256` and newer ones
+/// `PowerVR B-Series BXM-8-256`. A crash in the driver leaves nothing to
+/// fall back from, so the adapter is passed over before its device opens.
+/// Matched by name, not vendor: other Imagination GPUs (the PowerVR D-Series
+/// of the Pixel 10) share the vendor id and run Vulkan well, and stay on it
+/// until a crash report covers them.
 fn broken_vulkan(adapter: &wgpu::AdapterInfo) -> bool {
     adapter.backend == wgpu::Backend::Vulkan
         && adapter.vendor == IMAGINATION
-        && adapter.name.contains("PowerVR Rogue GE8")
+        && (adapter.name.contains("PowerVR Rogue GE8") || adapter.name.contains("BXM-8-256"))
 }
 
 impl Renderer {
@@ -2851,7 +2854,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_vulkan_driver_of_powervr_rogue_ge8_parts_is_passed_over() {
+    fn only_the_vulkan_driver_of_crashing_powervr_parts_is_passed_over() {
         let integrated = wgpu::DeviceType::IntegratedGpu;
         let info = |backend, vendor, name| adapter_info(backend, vendor, name, integrated);
         use wgpu::Backend::{Gl, Vulkan};
@@ -2859,6 +2862,8 @@ mod tests {
             "PowerVR Rogue GE8320",
             "PowerVR Rogue GE8322",
             "PowerVR Rogue GE8300",
+            "PowerVR BXM-8-256",
+            "PowerVR B-Series BXM-8-256",
         ] {
             assert!(broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
             assert!(
@@ -2869,7 +2874,7 @@ mod tests {
         for name in [
             // The Pixel 10's: same vendor, a working driver.
             "PowerVR D-Series DXT-48-1536",
-            "PowerVR B-Series BXM-8-256",
+            "PowerVR B-Series BXM-4-64 MC1",
             "PowerVR Rogue GM9446",
         ] {
             assert!(!broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
