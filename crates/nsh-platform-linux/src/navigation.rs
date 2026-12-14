@@ -1266,7 +1266,8 @@ impl Nav {
     }
 
     /// Keeps the presented modals (and those leaving) over the app's
-    /// views.
+    /// views, and the system's alerts over them: an alert shown from a
+    /// dialog is the newest thing in its window.
     fn raise_modals(&self, surface: &Surface) {
         // Per window: the root view each shows in.
         let mut tails: Vec<(NshView, Vec<gtk::Widget>)> = Vec::new();
@@ -1285,7 +1286,8 @@ impl Nav {
                 push(host.clone(), layer.clone().upcast());
             }
         }
-        for (host, tail) in tails {
+        for (host, mut tail) in tails {
+            tail.extend(crate::system::overlays_on(&host));
             keep_last(&host, &tail);
         }
     }
@@ -1921,6 +1923,41 @@ mod tests {
     fn close_modal_by_remove(surface: &Rc<Surface>, id: NodeId) {
         apply(surface, &[MountItem::Remove { id }]);
         end_batch(surface);
+    }
+
+    #[test]
+    fn an_alert_shown_from_a_dialog_stays_over_it() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            surface.root.state_mut().frame = frame(0.0, 0.0, 390.0, 844.0);
+            mount_modal(&surface, 20, ModalConfig::default());
+            crate::system::command(
+                &surface,
+                ROOT_ID,
+                &nsh_core::Command::Dialog(Box::new(nsh_core::AlertDialogRequest {
+                    id: 1,
+                    title: Some("Discard changes?".into()),
+                    message: None,
+                    buttons: vec![nsh_core::DialogButton {
+                        text: "Discard".into(),
+                        style: nsh_core::DialogButtonStyle::Default,
+                    }],
+                    cancelable: true,
+                    sheet: false,
+                    input: None,
+                })),
+            );
+            let alert = surface.root.last_child().expect("the alert");
+            assert!(alert.has_css_class("nsh-dialog-backdrop"));
+            // Any batch that follows raises the dialog again (in an app,
+            // the one reporting the focus the alert took).
+            end_batch(&surface);
+            assert_eq!(
+                surface.root.last_child(),
+                Some(alert),
+                "the alert is drawn over the dialog"
+            );
+        });
     }
 
     #[test]
