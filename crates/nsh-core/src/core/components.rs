@@ -3847,15 +3847,31 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
-    /// The window the component that runs once under `owner` shows in (its
-    /// root node), the main window's when there is none.
-    fn window_of_owner(&self, owner: crate::element::Owner) -> NodeId {
-        if self.window_ids.is_empty() {
-            return crate::ROOT_ID;
+    /// The window component host `host` shows in (`None` while detached from
+    /// the live tree).
+    fn window_of_host(&self, host: NodeId) -> Option<NodeId> {
+        let key = self.key(host).ok()?;
+        if !self.in_tree(key) {
+            return None;
         }
-        self.host_of_owner(owner)
-            .and_then(|host| self.key(host).ok())
-            .map_or(crate::ROOT_ID, |key| self.key_window(key))
+        Some(if self.window_ids.is_empty() {
+            crate::ROOT_ID
+        } else {
+            self.key_window(key)
+        })
+    }
+
+    /// The component host (if any) and window of the component that runs once
+    /// under `owner` (the main window's when there is no component host).
+    fn host_and_window_of_owner(
+        &self,
+        owner: crate::element::Owner,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        if let Some(host) = self.host_of_owner(owner) {
+            (Some(host), self.window_of_host(host))
+        } else {
+            (None, Some(crate::ROOT_ID))
+        }
     }
 
     /// Makes `inst`'s view on `host` (once: a view made already takes its
@@ -9938,18 +9954,22 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.escape_to_focus = escape_to_focus;
             self.components.executor.keys.borrow_mut().changed = true;
         }
-        let rust = {
-            // The windows' refs read the graph.
-            let _entered = self.components.runtime.enter();
+        let needs_update = {
             let mut keys = self.components.executor.keys.borrow_mut();
+            let changed = std::mem::take(&mut keys.changed);
+            let tree_changed = std::mem::take(&mut keys.tree_changed);
             // A binding of a window that was not mounted yet is placed
-            // once it is.
-            if !std::mem::take(&mut keys.changed) && !keys.unplaced {
-                return;
-            }
-            !keys.list.is_empty()
+            // once it is; a tracked host detached/re-inserted updates its
+            // bindings without scanning component instances.
+            changed
+                || keys.unplaced
+                || (tree_changed && keys.hosts_changed(|host| self.window_of_host(host)))
         };
+        if !needs_update {
+            return;
+        }
         let keymap = self.keymap();
+        let has_keys = !keymap.is_empty();
         let _ = self.apply_op(Op::SetProp {
             id: crate::ROOT_ID,
             prop: Prop::Keymap(keymap),
@@ -9957,7 +9977,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
+            enabled: has_keys || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
         });
     }
 
@@ -9968,21 +9988,12 @@ impl<M: TextEngine> Core<M> {
         let overlay = self.overlay_key_bindings();
         if keys.list.is_empty() && overlay.is_empty() {
             keys.unplaced = false;
+            keys.clear_host_windows();
             return self.components.js_keymap.clone();
         }
         let (views, typed) = {
             let _entered = self.components.runtime.enter();
-            // Bindings share a few owners (a component's effect binds many):
-            // each is looked up once.
-            let mut known: Vec<(crate::element::Owner, NodeId)> = Vec::new();
-            keys.bindings(|owner| {
-                if let Some(&(_, window)) = known.iter().find(|(o, _)| *o == owner) {
-                    return window;
-                }
-                let window = self.window_of_owner(owner);
-                known.push((owner, window));
-                window
-            })
+            keys.bindings(|owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
         // The overlays' Escape ids, counting down from `u32::MAX` by window
