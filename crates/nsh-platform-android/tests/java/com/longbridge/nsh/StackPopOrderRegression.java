@@ -96,12 +96,15 @@ public final class StackPopOrderRegression extends Instrumentation {
         android.view.ViewTreeObserver.OnDrawListener record =
                 () -> drawn[0] = Math.max(drawn[0], host.stack.depthAmount());
         onMain(() -> host.stack.getViewTreeObserver().addOnDrawListener(record));
-        routes(LIST, PAGE);
-        settled(PAGE);
+        try {
+            routes(LIST, PAGE);
+            settled(PAGE);
+        } finally {
+            onMain(() -> host.stack.getViewTreeObserver().removeOnDrawListener(record));
+        }
         onMain(() -> {
             require(drawn[0] > 0, "a push dims the page it covers in a frame it draws");
             require(host.stack.depthAmount() == 0, "a settled push leaves no scrim");
-            host.stack.getViewTreeObserver().removeOnDrawListener(record);
         });
 
         onMain(() -> {

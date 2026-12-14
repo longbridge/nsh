@@ -173,7 +173,7 @@ final class StackBox extends FrameLayout implements Node {
             s.setAlpha(1);
         }
         // The shader draws its own motion: no scrim or edge shadow from a back gesture's preview.
-        depth(null, 0);
+        depthCue(null, 0);
         View[] both = {lower, upper}, one = {lower};
         navLeaving = leaving;
         navPending = new android.view.ViewTreeObserver.OnPreDrawListener() {
@@ -262,7 +262,7 @@ final class StackBox extends FrameLayout implements Node {
             s.setLayerType(LAYER_TYPE_NONE, null);
             s.setVisibility(top ? VISIBLE : GONE);
         }
-        depth(null, 0);
+        depthCue(null, 0);
         transition = null;
         mounter.updateBack();
     }
@@ -345,11 +345,11 @@ final class StackBox extends FrameLayout implements Node {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
             upper.setAlpha(1 - t);
-            depth(null, 0);
+            depthCue(null, 0);
         } else {
             upper.setTranslationX(Math.round(t * w));
             lower.setTranslationX(Math.round(-(1 - t) * w * 0.25f));
-            depth(upper, t);
+            depthCue(upper, t);
         }
     }
 
@@ -368,6 +368,8 @@ final class StackBox extends FrameLayout implements Node {
     private final android.graphics.Paint scrimPaint = new android.graphics.Paint();
     private final android.graphics.Paint edgePaint = new android.graphics.Paint();
     private float edgeShadowWidth = -1;
+    /** The display density the edge shadow's gradient was built for. */
+    private float edgeShadowDensity;
 
     /**
      * Marks where a sliding page ends, as the platform's own page motion
@@ -377,7 +379,7 @@ final class StackBox extends FrameLayout implements Node {
      * The stack draws them between the two pages ({@link #drawChild}), so the
      * pages keep their layers and only the stack redraws each frame.
      */
-    private void depth(View upper, float t) {
+    private void depthCue(View upper, float t) {
         if (depthUpper == upper && depthT == t) return;
         depthUpper = upper;
         depthT = t;
@@ -402,7 +404,9 @@ final class StackBox extends FrameLayout implements Node {
         float top = upper.getTop() + upper.getTranslationY(), bottom = upper.getBottom() + upper.getTranslationY();
         scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * SCRIM_ALPHA * amount), 0, 0, 0));
         canvas.drawRect(0, top, edge, bottom, scrimPaint);
-        if (edgeShadowWidth < 0) {
+        float density = getResources().getDisplayMetrics().density;
+        if (edgeShadowWidth < 0 || density != edgeShadowDensity) {
+            edgeShadowDensity = density;
             edgeShadowWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, EDGE_SHADOW_DP,
                     getResources().getDisplayMetrics());
             int dark = android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA), 0, 0, 0);
