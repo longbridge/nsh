@@ -199,39 +199,52 @@ impl FilePatch {
     }
 
     /// The changed blocks of the texts of [`FilePatch::texts`]: each run of deleted and added lines between context
-    /// lines, as the old and the new lines of the texts it spans (either may be empty). Hunks that follow one
-    /// another without a context line between them make one block, as their lines do in the texts.
+    /// lines, as the old and the new lines of the texts it spans (either may be empty). Hunks that touch (the
+    /// headers leave no line between them on either side) make one block, as their lines do in the texts; a gap
+    /// between the headers (lines the patch skips, as `git diff -U0` does) ends the block.
     pub(crate) fn blocks(&self) -> Vec<Hunk> {
         let (mut old, mut new) = (0, 0);
         let mut blocks = Vec::new();
         let mut block: Option<Hunk> = None;
-        for line in self.hunks.iter().flat_map(|hunk| &hunk.lines) {
-            match line {
-                PatchLine::Context(_) => {
-                    blocks.extend(block.take());
-                    (old, new) = (old + 1, new + 1);
+        // Where the last hunk ends in the files.
+        let mut end: Option<(usize, usize)> = None;
+        for hunk in &self.hunks {
+            let start = (
+                file_line(hunk.old_start, hunk.old_count),
+                file_line(hunk.new_start, hunk.new_count),
+            );
+            if end.is_some_and(|end| start.0 > end.0 || start.1 > end.1) {
+                blocks.extend(block.take());
+            }
+            end = Some((start.0 + hunk.old_count, start.1 + hunk.new_count));
+            for line in &hunk.lines {
+                match line {
+                    PatchLine::Context(_) => {
+                        blocks.extend(block.take());
+                        (old, new) = (old + 1, new + 1);
+                    }
+                    PatchLine::Deleted(_) => {
+                        block
+                            .get_or_insert(Hunk {
+                                old: old..old,
+                                new: new..new,
+                            })
+                            .old
+                            .end = old + 1;
+                        old += 1;
+                    }
+                    PatchLine::Added(_) => {
+                        block
+                            .get_or_insert(Hunk {
+                                old: old..old,
+                                new: new..new,
+                            })
+                            .new
+                            .end = new + 1;
+                        new += 1;
+                    }
+                    PatchLine::NoNewline => {}
                 }
-                PatchLine::Deleted(_) => {
-                    block
-                        .get_or_insert(Hunk {
-                            old: old..old,
-                            new: new..new,
-                        })
-                        .old
-                        .end = old + 1;
-                    old += 1;
-                }
-                PatchLine::Added(_) => {
-                    block
-                        .get_or_insert(Hunk {
-                            old: old..old,
-                            new: new..new,
-                        })
-                        .new
-                        .end = new + 1;
-                    new += 1;
-                }
-                PatchLine::NoNewline => {}
             }
         }
         blocks.extend(block);
@@ -626,12 +639,16 @@ index 3b18e51..a8c2f3d 100644
                 .collect()
         };
         assert_eq!(blocks(MODIFIED), vec![(1..2, 1..3), (5..6, 6..7)]);
-        // Hunks with no context line between them make one block.
+        // Hunks that touch make one block.
         let adjacent = "--- a/u\n+++ b/u\n@@ -2 +2 @@\n-b\n+B\n@@ -3 +3,2 @@\n-c\n+C\n+D\n";
         assert_eq!(blocks(adjacent), vec![(0..2, 0..3)]);
         // A one-sided block, and one with "\ No newline at end of file".
         let ends = "--- a/e\n+++ b/e\n@@ -1,2 +1,2 @@\n-x\n a\n+y\n\\ No newline at end of file\n";
         assert_eq!(blocks(ends), vec![(0..1, 0..0), (2..2, 1..2)]);
+        // Hunks with skipped lines between their headers (`git diff -U0`) make blocks of their own.
+        let moved =
+            "--- a/m\n+++ b/m\n@@ -2 +1,0 @@ head\n-move me\n@@ -5,0 +5 @@ anchor c\n+move me\n";
+        assert_eq!(blocks(moved), vec![(0..1, 0..0), (1..1, 0..1)]);
     }
 
     #[test]

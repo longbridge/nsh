@@ -1057,6 +1057,37 @@ deleted file mode 100644
     }
 
     #[test]
+    fn hunks_with_skipped_lines_between_stay_apart() {
+        // `git diff -U0` of a line moved down three lines: the lines between
+        // the headers are not in the texts, so only the headers say the
+        // delete and the add are not one change.
+        let moved =
+            "--- a/m\n+++ b/m\n@@ -2 +1,0 @@ head\n-move me\n@@ -5,0 +5 @@ anchor c\n+move me\n";
+        let joined = join(moved, None, false);
+        let hunks: Vec<_> = joined
+            .model
+            .hunks
+            .iter()
+            .map(|h| (h.old.clone(), h.new.clone()))
+            .collect();
+        assert_eq!(hunks, vec![(0..1, 0..0), (1..1, 0..1)]);
+    }
+
+    #[test]
+    fn a_malformed_missing_newline_leaves_no_hunk_outside_the_text() {
+        let patch = "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+\n\\ No newline at end of file\n";
+        let joined = join(patch, None, false);
+        let lines = joined.model.new_lines;
+        assert!(
+            joined
+                .model
+                .hunks
+                .iter()
+                .all(|h| h.new.end <= lines && h.old.end <= joined.model.old_lines)
+        );
+    }
+
+    #[test]
     fn ignoring_whitespace_still_diffs_the_whole_texts() {
         let patch = "--- a/w\n+++ b/w\n@@ -1,3 +1,3 @@\n a\n-b  c\n+b c\n d\n";
         assert_eq!(join(patch, None, false).model.hunks.len(), 1);

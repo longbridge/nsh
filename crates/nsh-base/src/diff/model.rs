@@ -277,9 +277,19 @@ impl DiffModel {
     pub(crate) fn within(old: &str, new: &str, blocks: &[Hunk]) -> DiffModel {
         let mut model = DiffModel::joined(old, new, Vec::new());
         let mut hunks = Vec::with_capacity(blocks.len());
+        // A malformed patch can count a line the text does not have.
+        let clamp =
+            |lines: &Range<usize>, count: usize| lines.start.min(count)..lines.end.min(count);
         for block in blocks {
+            let block = Hunk {
+                old: clamp(&block.old, model.old_lines),
+                new: clamp(&block.new, model.new_lines),
+            };
+            if block.old.is_empty() && block.new.is_empty() {
+                continue;
+            }
             if block.old.is_empty() || block.new.is_empty() {
-                hunks.push(block.clone());
+                hunks.push(block);
                 continue;
             }
             let before = &old[lines_span(old, &model.old_starts, block.old.clone())];
