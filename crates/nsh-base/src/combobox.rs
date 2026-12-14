@@ -41,7 +41,7 @@ use nsh_core::{
 };
 
 use crate::{
-    SelectEntry, SelectGroup, SelectItem,
+    MenuPresentation, SelectEntry, SelectGroup, SelectItem,
     listbox::{self, Footer, Hooks, Listbox, Move, Parts, Query, Shown},
     popup::{DropdownFrame, OpenChangeReason, OpenState},
     terminal::{CLEAR, SELECT_ARROW, is_terminal, mark_slot},
@@ -94,45 +94,52 @@ pub struct ComboboxProps {
     /// error or help line), read after its name each time it is focused, as
     /// a view's `accessibilityDescribedBy`.
     pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
-    /// Desktops: the side of the trigger the list goes on (default
+    /// How the list presents itself: `"auto"` (default, a popup at the
+    /// trigger on the desktops, a sheet at the bottom on phones and
+    /// tablets), `"popover"` (always a popup at the trigger) or `"sheet"`
+    /// (always a sheet at the bottom over a backdrop), as `Menu`'s
+    /// `presentation`. A change while it is open or on its way out applies
+    /// at its next opening.
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
+    /// As a popup: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
     pub placement: Prop<Placement>,
-    /// Desktops: how it lines up with the trigger (default `"start"`).
+    /// As a popup: how it lines up with the trigger (default `"start"`).
     #[prop(default = Align::Start)]
     pub align: Prop<Align>,
-    /// Desktops: the gap between the trigger and the list.
+    /// As a popup: the gap between the trigger and the list.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// Desktops: the distance it keeps from the edges of the safe area.
+    /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
-    /// The classes of the popup (desktops: at least as wide as the
-    /// trigger, never taller than the room beside it) or of the sheet
-    /// (touch screens) the list is in.
+    /// The classes of the popup (at least as wide as the trigger, never
+    /// taller than the room beside it) or of the sheet the list is in.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
-    /// Desktops: classes the popup has in its first frame, which its
+    /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
     /// `popupClass` and `popupStyle`, as a state's styles do. A sheet
     /// comes in with its own motion.
     pub popup_starting_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup in its first frame, over
+    /// As a popup: the inline style of the popup in its first frame, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_starting_style: Prop<Style>,
-    /// Desktops: classes the popup has while it goes: it stays, taking no
+    /// As a popup: classes the popup has while it goes: it stays, taking no
     /// presses, until the transitions it has then ran (`onClose` after),
     /// so they run its exit.
     pub popup_ending_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup while it goes, over
+    /// As a popup: the inline style of the popup while it goes, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_ending_style: Prop<Style>,
-    /// Touch screens: the classes of the backdrop behind the sheet
+    /// As a sheet: the classes of the backdrop behind the sheet
     /// (pressing it closes the list).
     pub backdrop_class: Prop<Option<SharedString>>,
     /// The inline style of the backdrop, over its classes.
@@ -323,7 +330,8 @@ enum Opening {
 /// a title each, optionally disabled or in a section), typed into an input
 /// that filters them: typing, Down or Up, or a press on `triggerButton`
 /// opens the list, as a popup under the field and as wide as it on the
-/// desktops and as a sheet at the bottom on phones and tablets. Up and Down move the
+/// desktops and as a sheet at the bottom on phones and tablets
+/// (`presentation` picks one on any device). Up and Down move the
 /// highlight by one item, Page Up and Page Down by a page. Home and End stay with
 /// the focused input for text editing. Return or a press choose (with
 /// `multiple`, toggle and stay open), Cmd+Return confirms and closes,
@@ -613,9 +621,13 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         }),
         // Back to the input, unless a press outside, Tab, disabling the
         // combobox or the app's `onChange` took the keyboard somewhere else.
+        // Only on the desktops: on a touch screen (a popup there is the
+        // app's `presentation`) the focus would bring the software
+        // keyboard up and open the list again, as a tap on the input does.
         back: Rc::new(move |popup| {
             let reason = open.take_closed_by();
-            if !props.disabled.get_untracked()
+            if is_desktop()
+                && !props.disabled.get_untracked()
                 && !matches!(
                     reason,
                     Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
@@ -627,6 +639,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     };
     let parts = Parts {
         frame: DropdownFrame {
+            presentation: props.presentation,
             placement: props.placement,
             align: props.align,
             offset: props.offset,

@@ -1647,12 +1647,14 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
         .into_element()
 }
 
-/// How a [`Menu`] or [`ContextMenu`] presents itself (TS: `"auto" | "popover" | "sheet"`).
+/// How a [`Menu`] or [`ContextMenu`], or the list or calendar of a
+/// `Select`, `Combobox` or `DatePicker`, presents itself (TS: `"auto" |
+/// "popover" | "sheet"`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum MenuPresentation {
-    /// Follows the device and size class: a popup on desktops and tablets in
-    /// a regular width, a bottom sheet on phones and tablets in a compact
-    /// width (the default).
+    /// Follows the device (the default): a popup on the desktops, a bottom
+    /// sheet on phones and tablets. A menu also follows a tablet's size
+    /// class: a popup in a regular width, a sheet in a compact one.
     #[default]
     Auto,
     /// Always a popup anchored at the trigger or pointer.

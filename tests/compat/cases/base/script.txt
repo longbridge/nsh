@@ -6020,6 +6020,35 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-dropdown-presentation
+tap id:case-base-dropdown-presentation
+expect Presentation: popover
+# "popover" on a phone: the select's list is a popup under its trigger and
+# as wide as it (100 points tall: its popupStyle), not the phone's sheet.
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 20 99 120 100
+tap text:DpApple
+absent DpApple
+# "sheet": the sheet at the bottom of the screen, as wide as it.
+tap id:toggle-presentation
+expect Presentation: sheet
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 0 744 390 100
+tap text:DpApple
+absent DpApple
+# A combobox's list and a date picker's calendar take it too.
+tap id:dp-combobox
+expect DpRust
+frame parent:scroll:label:DpRust 20 133 370 100
+tap id:dp-combobox
+absent DpRust
+tap id:dp-date
+expect DpDateHeader
+frame parent:parent:text:DpDateHeader 20 167 120 100
+tap id:dp-date
+absent DpDateHeader
 # base-text-view-search
 tap id:case-base-text-view-search
 # The plain text the ranges are of: the filler paragraph (40 times 34

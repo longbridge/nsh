@@ -15,6 +15,10 @@ combobox does. It is [Select](./select.md)'s sibling and shares its list, presen
   to the room beside it.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
+`presentation` picks one of the two on any device, for a host whose conventions differ from the device's:
+`"popover"` anchors the list at the trigger on phones and tablets too (a mobile web page that follows the web's
+drop-down lists), `"sheet"` opens it as a sheet on the desktops too. `"auto"`, the default, is the way above.
+
 The combobox owns the behavior: the value (the app's, or its own), the open state, the keyboard, search, sections,
 the highlighted row and what screen readers hear. With `multiple`, a choice toggles the item in the value and the
 list stays open, so several are picked in one go. The look is the app's: it styles the field, the popup, the list,
@@ -202,7 +206,8 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed and takes no presses or keyboard focus. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What the choice is about, for screen readers. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the field (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
-| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | Desktops: where the popup goes against the field. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the list presents itself: `"auto"` a popup on the desktops and a sheet on phones and tablets, `"popover"` always a popup at the trigger, `"sheet"` always a sheet at the bottom over a backdrop, as [Menu](./menu.md)'s. A change while it is open applies at its next opening. |
+| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | As a popup: where the popup goes against the field. |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens). |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look once closed, over its own: it stays while its transitions run. |
