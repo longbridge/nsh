@@ -297,6 +297,15 @@ interface Theme {
     dark?: Record<string, string | number>;
   };
 }
+
+// Each section may also hold `syntax`, the colors of code (see Theme tokens):
+// { comment?: SyntaxStyle; keyword?: SyntaxStyle; string?: SyntaxStyle; number?: SyntaxStyle;
+//   title?: SyntaxStyle; attribute?: SyntaxStyle; type?: SyntaxStyle; operator?: SyntaxStyle }
+interface SyntaxStyle {
+  color?: string;
+  font_style?: "italic" | "normal";
+  font_weight?: number;
+}
 ```
 
 Makes `theme` the app's theme while it runs, in place of `"theme"` in `nsh.json`: a theme of the same format, over
