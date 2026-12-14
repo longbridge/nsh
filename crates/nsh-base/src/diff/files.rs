@@ -1104,4 +1104,132 @@ deleted file mode 100644
         });
         println!("diff join ({lines} patch lines): join {whole:.3}ms, parse {parse:.3}ms");
     }
+
+    /// `NSH_E7_PATCHES=<dir> cargo test --release -p nsh-base --lib measure_block_diff_against_full_diff -- --ignored
+    /// --nocapture`: how often `DiffModel::within` (the patch's own blocks) differs from `DiffModel::compute_with`
+    /// (the full diff) over every non-binary file section of the patch files in `<dir>`.
+    #[test]
+    #[ignore]
+    fn measure_block_diff_against_full_diff() {
+        use std::ops::Range;
+
+        type Row = (String, String, (Vec<Range<usize>>, Vec<Range<usize>>));
+
+        let dir = std::env::var("NSH_E7_PATCHES")
+            .expect("set NSH_E7_PATCHES to a directory of patch files");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read the patch directory")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        paths.sort();
+
+        let (mut patches, mut skipped_patches, mut sections) = (0usize, 0usize, 0usize);
+        let (mut full_hunks, mut within_hunks) = (0usize, 0usize);
+        let (mut hunks_differ, mut pairs_differ, mut inline_differ) = (0usize, 0usize, 0usize);
+        let mut examples = Vec::new();
+
+        for path in &paths {
+            let text = String::from_utf8_lossy(&std::fs::read(path).expect("read a patch file"))
+                .into_owned();
+            let files = match patch::parse_patch(&text) {
+                Ok(files) => files,
+                Err(e) => {
+                    skipped_patches += 1;
+                    if skipped_patches <= 5 {
+                        println!("unparsable: {} {e}", path.display());
+                    }
+                    continue;
+                }
+            };
+            patches += 1;
+            for file in files.iter().filter(|file| !file.binary) {
+                sections += 1;
+                let (old, new, _) = file.texts();
+                let within = DiffModel::within(&old, &new, &file.blocks());
+                let full = DiffModel::compute_with(&old, &new, false);
+                full_hunks += full.hunks.len();
+                within_hunks += within.hunks.len();
+
+                // The paired lines of hunk `index` as the view shows them: both texts and their inline word ranges.
+                let rows = |model: &DiffModel, index: usize| -> Vec<Row> {
+                    model
+                        .pairs(index, &old, &new)
+                        .into_iter()
+                        .filter_map(|pair| {
+                            let (Some(o), Some(n)) = (pair.old, pair.new) else {
+                                return None;
+                            };
+                            let (ol, nl) = (model.old_line(&old, o), model.new_line(&new, n));
+                            Some((
+                                ol.to_string(),
+                                nl.to_string(),
+                                DiffModel::inline(ol, nl, InlineMode::WordAlt),
+                            ))
+                        })
+                        .collect()
+                };
+                let n = within.hunks.len().max(full.hunks.len());
+                let (mut pair_diff, mut inline_diff) = (false, false);
+                for index in 0..n {
+                    pair_diff |= within.pairs(index, &old, &new) != full.pairs(index, &old, &new);
+                    inline_diff |= rows(&within, index) != rows(&full, index);
+                }
+                let hunks_diff = within.hunks != full.hunks;
+                hunks_differ += usize::from(hunks_diff);
+                pairs_differ += usize::from(pair_diff);
+                inline_differ += usize::from(inline_diff);
+
+                if (hunks_diff || pair_diff || inline_diff) && examples.len() < 5 {
+                    let at = (0..n)
+                        .find(|&i| {
+                            within.hunks.get(i) != full.hunks.get(i)
+                                || within.pairs(i, &old, &new) != full.pairs(i, &old, &new)
+                                || rows(&within, i) != rows(&full, i)
+                        })
+                        .unwrap_or(0);
+                    let hunk = full
+                        .hunks
+                        .get(at)
+                        .or(within.hunks.get(at))
+                        .map(|h| (h.old.clone(), h.new.clone()));
+                    let starts = file.text_starts();
+                    let header = hunk
+                        .as_ref()
+                        .and_then(|(old_range, _)| {
+                            let idx = starts
+                                .iter()
+                                .rposition(|&(old_start, _)| old_start <= old_range.start)?;
+                            let ph = file.hunks.get(idx)?;
+                            Some(format!(
+                                "@@ -{},{} +{},{} @@",
+                                ph.old_start, ph.old_count, ph.new_start, ph.new_count
+                            ))
+                        })
+                        .unwrap_or_default();
+                    let name = file
+                        .new_path
+                        .clone()
+                        .or_else(|| file.old_path.clone())
+                        .unwrap_or_default();
+                    examples.push(format!(
+                        "{} {name} {header} model hunk {hunk:?} (within {} hunks, full {})",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        within.hunks.len(),
+                        full.hunks.len(),
+                    ));
+                }
+            }
+        }
+
+        println!(
+            "block diff vs full diff: {patches} patches ({skipped_patches} unparsable), {sections} non-binary sections"
+        );
+        println!("hunks: full {full_hunks}, within {within_hunks}");
+        println!(
+            "sections whose hunks differ: {hunks_differ}; whose pairs differ: {pairs_differ}; whose inline word ranges differ: {inline_differ}"
+        );
+        for example in &examples {
+            println!("example: {example}");
+        }
+    }
 }
