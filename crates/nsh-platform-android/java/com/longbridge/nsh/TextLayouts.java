@@ -669,9 +669,13 @@ final class TextLayouts {
      * end, the highlight and the handles landed elsewhere, and a tap could
      * miss its link. Positions at span boundaries (backgrounds, underlines)
      * are right, so drawing keeps the measured layout.
+     *
+     * <p>Android 8 has no {@code PrecomputedText} ({@link #prepare} does not
+     * make one there): naming the class throws {@code NoClassDefFoundError},
+     * so the level is checked first.
      */
     static Layout geometry(Layout l) {
-        if (l == null || !(l.getText() instanceof PrecomputedText)) return l;
+        if (l == null || android.os.Build.VERSION.SDK_INT < 28 || !(l.getText() instanceof PrecomputedText)) return l;
         Spanned text = (Spanned) l.getText();
         Owner[] owner = text.getSpans(0, text.length(), Owner.class);
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
