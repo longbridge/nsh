@@ -4919,14 +4919,23 @@ fn set_hidden(input: &InputState, hidden: bool) {
     }
 }
 
-/// `view` is leaving its parent (`crate::view::NshView::unparent`): a pad
+/// `view` is leaving its window (`crate::view::NshView::unparent`): a pad
 /// hosted above it is not in its subtree and would stay where it was, so
-/// hide it. A sync places it again once it is attached somewhere.
+/// hide it. A pad still in the subtree stays unhidden (ready for autofocus
+/// if attached to another window before the next sync) while resigning focus
+/// so AppKit commits any marked text before `removeFromSuperview` detaches it.
 pub(crate) fn left(view: &NshView) {
     // Hiding reaches AppKit, which may end the edit before it returns.
     let input = view.state().input.clone();
     if let Some(input) = input {
-        set_hidden(&input, true);
+        let lifted = input.lift.borrow().is_some();
+        if lifted {
+            set_hidden(&input, true);
+        } else {
+            // AppKit can detach a multiline editor without calling its
+            // resign handler, which commits any marked text and clears focus.
+            input.cx.unfocus();
+        }
     }
     if view.state().input_count == 0 {
         return;
@@ -6202,5 +6211,105 @@ mod tests {
             // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
             let _: () = unsafe { msg_send![pb, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn reparenting_input_keeps_in_tree_pad_visible_and_hides_lifted_pad() {
+        use nsh_core::MountItem;
+        use nsh_engine::Environment;
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(120.0), Points(40.0)),
+        );
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 11,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 12,
+                before: None,
+            },
+            MountItem::Input {
+                id: 12,
+                config: Box::new(InputConfig::default()),
+            },
+            MountItem::Frame { id: 10, frame },
+            MountItem::Frame { id: 11, frame },
+            MountItem::Frame { id: 12, frame },
+        ]);
+        let input_view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&12)
+            .cloned()
+            .expect("input");
+        let parent_view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&11)
+            .cloned()
+            .expect("parent");
+        let input = input_view.state().input.clone().expect("input state");
+
+        // Simulate a visible in-tree pad (as when hosted in a window) being reparented.
+        set_hidden(&input, false);
+        apply(&[MountItem::Insert {
+            parent: 11,
+            child: 12,
+            before: None,
+        }]);
+        assert!(
+            !input.pad.isHidden(),
+            "in-tree pad must stay visible after reparenting"
+        );
+
+        // Simulate a lifted pad leaving its parent: it must still be hidden.
+        *input.lift.borrow_mut() = Some(Lift {
+            host: objc2::rc::Weak::from(parent_view.ns()),
+            anchor: objc2::rc::Weak::from(input_view.ns()),
+            rect: frame,
+            alpha: 1.0,
+        });
+        set_hidden(&input, false);
+        apply(&[MountItem::Insert {
+            parent: 10,
+            child: 12,
+            before: None,
+        }]);
+        assert!(
+            input.pad.isHidden(),
+            "lifted pad must hide when leaving its parent"
+        );
     }
 }

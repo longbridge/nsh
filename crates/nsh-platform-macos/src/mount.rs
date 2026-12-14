@@ -501,7 +501,7 @@ impl Mounter {
                 {
                     return;
                 }
-                if child.has_parent() {
+                if child.has_parent() && !child.detach_for_same_window_insert(parent) {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
