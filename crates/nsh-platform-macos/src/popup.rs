@@ -3,9 +3,10 @@
 //! in a borderless panel of its own, a child window of the window it
 //! belongs to, as the system's menus show over the screen.
 //!
-//! The core places these overlays in the visible area of the window's
-//! screen, in its root view's coordinates ([`sync`] gives it as each batch
-//! ends and as the window moves, [`window_moved`]). The overlay's `NSView`
+//! The core places these overlays in the part of the window's screen that
+//! nothing of the system's covers at the window's level ([`overlay_area`]),
+//! in its root view's coordinates ([`sync`] gives it as each batch ends and
+//! as the window moves, [`window_moved`]). The overlay's `NSView`
 //! moves into the panel's [`PopupHost`], whose bounds start at the panel's
 //! place in the root view's coordinates, so the overlay's frame (the
 //! core's, relative to the root view) stays as it is; its logical parent
@@ -48,9 +49,10 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
     NSPanel, NSResponder, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
+use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -153,8 +155,8 @@ fn shows_beyond(view: &NshView) -> bool {
     s.props().beyond_root && s.props().overlay_anchor.is_some() && !s.style().hidden
 }
 
-/// Gives each root view the visible area of its window's screen, in its
-/// coordinates (none while it has no screen).
+/// Gives each root view the area of its window's screen its overlays show
+/// in ([`work_area`]), in its coordinates (none while it has no screen).
 fn tell_areas(surface: &Surface, roots: &[NshView]) {
     let mut areas = surface.popups.areas.borrow_mut();
     let ids: Vec<NodeId> = roots.iter().map(NshView::id).collect();
@@ -173,17 +175,59 @@ fn tell_areas(surface: &Surface, roots: &[NshView]) {
     }
 }
 
-/// The visible area (the menu bar and the Dock left out) of the screen
-/// `root`'s window is on, in `root`'s coordinates.
+/// The area of the screen `root`'s window is on that its overlays show in
+/// at the window's level ([`overlay_area`]), in `root`'s coordinates.
 fn work_area(root: &NshView) -> Option<Bounds<Points>> {
     let window = root.ns().window()?;
     let screen = window.screen()?;
-    let in_window = window.convertRectFromScreen(screen.visibleFrame());
+    let area = overlay_area(
+        screen.frame(),
+        screen.visibleFrame(),
+        screen.safeAreaInsets(),
+        window.level(),
+    );
+    let in_window = window.convertRectFromScreen(area);
     let r = root.ns().convertRect_fromView(in_window, None);
     Some(Bounds::new(
         point(Points(r.origin.x as f32), Points(r.origin.y as f32)),
         nsh_core::Size::new(Points(r.size.width as f32), Points(r.size.height as f32)),
     ))
+}
+
+/// The part of a screen of `frame` that a window at `level` shows its
+/// overlays in, in screen coordinates. The menu bar and the Dock, which the
+/// screen's `visible` frame leaves out (the menu bar at its top, the Dock
+/// at its bottom, left or right), are drawn over the windows up to their
+/// levels, so those windows' overlays stay clear of them. A window above
+/// the Dock (`aboveDock`, `screenSaver`, or a level its app gave it) is
+/// drawn over it, as an overlay of the window is: there its overlays reach
+/// the screen's edge, so a tooltip of a button over the Dock stays next to
+/// the button. Above the menu bar too, they reach the screen's top, less
+/// what the camera housing takes (`safe`, the screen's safe area).
+fn overlay_area(
+    frame: NSRect,
+    visible: NSRect,
+    safe: NSEdgeInsets,
+    level: NSWindowLevel,
+) -> NSRect {
+    let edges = |r: NSRect| {
+        let (x, y) = (r.origin.x, r.origin.y);
+        (x, y, x + r.size.width, y + r.size.height)
+    };
+    let (mut left, mut bottom, mut right, mut top) = edges(visible);
+    let (frame_left, frame_bottom, frame_right, frame_top) = edges(frame);
+    if level > kCGDockWindowLevel as NSWindowLevel {
+        left = frame_left + safe.left;
+        bottom = frame_bottom + safe.bottom;
+        right = frame_right - safe.right;
+    }
+    if level > kCGMainMenuWindowLevel as NSWindowLevel {
+        top = frame_top - safe.top;
+    }
+    NSRect::new(
+        NSPoint::new(left, bottom),
+        NSSize::new((right - left).max(0.0), (top - bottom).max(0.0)),
+    )
 }
 
 fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
@@ -1044,4 +1088,92 @@ pub(crate) fn clear(surface: &Surface) {
     }
     surface.popups.areas.borrow_mut().clear();
     follow_while_open();
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_app_kit::{
+        NSFloatingWindowLevel, NSNormalWindowLevel, NSScreenSaverWindowLevel, NSStatusWindowLevel,
+    };
+
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    fn insets(top: f64) -> NSEdgeInsets {
+        NSEdgeInsets {
+            top,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        }
+    }
+
+    /// A 1512 × 982 screen, as its frame and its visible frame: the menu
+    /// bar's 24 points at its top and a Dock of 70 at its bottom left out.
+    fn screen() -> (NSRect, NSRect) {
+        (
+            rect(0.0, 0.0, 1512.0, 982.0),
+            rect(0.0, 70.0, 1512.0, 888.0),
+        )
+    }
+
+    #[test]
+    fn windows_up_to_the_docks_level_keep_their_overlays_clear_of_the_dock_and_the_menu_bar() {
+        for level in [
+            NSNormalWindowLevel,
+            NSFloatingWindowLevel,
+            kCGDockWindowLevel as NSWindowLevel,
+        ] {
+            let (frame, visible) = screen();
+            let area = overlay_area(frame, visible, insets(0.0), level);
+            assert_eq!(area, visible, "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_window_above_the_dock_and_the_menu_bar_shows_its_overlays_on_the_whole_screen() {
+        for level in [NSStatusWindowLevel, NSScreenSaverWindowLevel, 1001] {
+            let (frame, visible) = screen();
+            let area = overlay_area(frame, visible, insets(0.0), level);
+            assert_eq!(area, frame, "level {level}");
+        }
+    }
+
+    /// The menu bar is drawn over a window between the Dock's level and its
+    /// own: the Dock's side reaches the screen's edge, the top does not.
+    #[test]
+    fn a_window_above_the_dock_only_keeps_clear_of_the_menu_bar() {
+        for level in [
+            kCGDockWindowLevel as NSWindowLevel + 1,
+            kCGMainMenuWindowLevel as NSWindowLevel,
+        ] {
+            let (frame, visible) = screen();
+            let area = overlay_area(frame, visible, insets(0.0), level);
+            assert_eq!(area, rect(0.0, 0.0, 1512.0, 958.0), "level {level}");
+        }
+    }
+
+    /// The camera housing's strip stays out of the area of a window above
+    /// the menu bar.
+    #[test]
+    fn a_notch_stays_out_of_a_window_above_the_menu_bars_area() {
+        let frame = rect(0.0, 0.0, 1512.0, 982.0);
+        let visible = rect(0.0, 70.0, 1512.0, 875.0);
+        let area = overlay_area(frame, visible, insets(37.0), NSStatusWindowLevel);
+        assert_eq!(area, rect(0.0, 0.0, 1512.0, 945.0));
+    }
+
+    /// A Dock on the left of a screen right of the main one, lower than it.
+    #[test]
+    fn a_dock_on_a_side_of_another_screen_is_left_out_only_below_its_level() {
+        let frame = rect(1512.0, -200.0, 1920.0, 1080.0);
+        let visible = rect(1576.0, -200.0, 1856.0, 1055.0);
+        let normal = overlay_area(frame, visible, insets(0.0), NSNormalWindowLevel);
+        assert_eq!(normal, visible);
+        let above = overlay_area(frame, visible, insets(0.0), NSStatusWindowLevel);
+        assert_eq!(above, frame);
+    }
 }

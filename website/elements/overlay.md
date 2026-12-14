@@ -102,7 +102,8 @@ With `anchor`, NSH places it next to the anchor:
   content wider than it, such as a paragraph, wraps to fit, and its percentage sizes and insets (`w-full`,
   `max-w-[50%]`) are against that room. On the desktops the room is the screen the window is on, less the taskbar,
   the menu bar or the Dock: an anchored overlay reaches past the window's edges, as the system's own menus do (see
-  the platform notes).
+  the platform notes). On macOS a window above the Dock and the menu bar (`level: "aboveDock"` or `"screenSaver"`) is
+  drawn over them, and its overlays reach over them too, short of the camera housing.
 
 An anchored overlay follows its anchor: when the anchor scrolls, moves or changes size, the overlay moves with it in
 the same frame NSH lays it out. `onPosition` tells where it went, so an arrow can point at the anchor or a long menu can

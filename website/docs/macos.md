@@ -309,7 +309,8 @@ cache directory and 256 MiB of images by default).
 
 The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
 window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows
-of your window and move with it.
+of your window, at its level, and move with it. They stay clear of the menu bar and the Dock, unless your window is
+above them: then they reach over them too.
 
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
