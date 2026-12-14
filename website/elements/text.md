@@ -237,7 +237,8 @@ Besides the [common props](./index.md#common-props) (with `style` typed as `Text
 | `onTextLayout` | | `(e: { lines: TextLayoutLine[] }) => void` | | The laid-out lines after each layout. |
 
 The Tailwind classes `select-text`, `select-none` and `select-auto` set `userSelect`, `line-clamp-*` sets `numberOfLines`, `text-ellipsis` and `text-clip` set `textOverflow`, and `truncate` is one line cut with an ellipsis. The selection's highlight and handles take the style key
-`selectionColor` (`selection:bg-*`), the platform's accent by default.
+`selectionColor` (`selection:bg-*`), the platform's accent by default. On iOS a single selectable text shows UIKit's
+highlight, which UIKit draws from this color as the text's tint.
 
 ## Text styles
 
