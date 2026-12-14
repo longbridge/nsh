@@ -1491,7 +1491,7 @@ final class Mounter {
         if (decor != null) {
             for (int i = 0; i < 4; i++) {
                 decor.radii[i] = radii[i] * density;
-                decor.borderWidths[i] = borderWidths[i] * density;
+                decor.borderWidths[i] = Decor.snapWidth(borderWidths[i] * density);
                 decor.borderColors[i] = borderColors[i];
             }
             // A RippleDrawable rasterizes its mask once; a shape change here
@@ -1631,7 +1631,7 @@ final class Mounter {
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
                         decor.radii[i] = from.radii[i] + (radii[i] - from.radii[i]) * t;
-                        decor.borderWidths[i] = from.borderWidths[i] + (widths[i] - from.borderWidths[i]) * t;
+                        decor.borderWidths[i] = Decor.snapWidth(from.borderWidths[i] + (widths[i] - from.borderWidths[i]) * t);
                     }
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
