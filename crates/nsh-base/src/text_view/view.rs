@@ -697,8 +697,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                                     ordered,
                                     start,
                                     loose,
+                                    items,
                                     ..
-                                } if r.block.tasks() == 0 => Some((*ordered, *start, *loose)),
+                                } if r.block.tasks() == 0 && !items.is_empty() => {
+                                    Some((*ordered, *start, *loose))
+                                }
                                 _ => None,
                             })
                         })
@@ -713,15 +716,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
                         if !is_terminal()
                             && props.options.get().streaming
-                            && cx.caret.is_none()
                             && cx.render_table_actions.is_none()
                             && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
                         {
                             return cx.streaming_grid(row, width, align);
                         }
-                        if let Some(shape) = list_shape.and_then(|shape| shape.get())
-                            && cx.caret.is_none()
-                        {
+                        if let Some(shape) = list_shape.and_then(|shape| shape.get()) {
                             return cx.streaming_list(row, shape);
                         }
                         if let Some(code) = streamed_code
@@ -945,6 +945,11 @@ impl Cx {
         &self,
         url: Option<SharedString>,
     ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        if let Some(ref href) = url
+            && !has_link_url(href)
+        {
+            return None;
+        }
         context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
@@ -1193,7 +1198,7 @@ impl Cx {
                     false => self.blocks(
                         column
                             .text_color(move || theme().foreground.opacity(0.8))
-                            .border_l(px(2.0))
+                            .border_s(px(2.0))
                             .border_color(strong_border)
                             .ps(px(BODY_SIZE * 0.9)),
                         children,
@@ -1510,7 +1515,8 @@ impl Cx {
                 };
                 // In the indent before the content, its end against
                 // it, as a browser places CSS `::marker`: wider numbers
-                // reach further left and the content stays in line. Kept
+                // reach further into the indent and the content stays in
+                // line, on the right in a right-to-left layout. Kept
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
@@ -1518,10 +1524,10 @@ impl Cx {
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
-                    .right(relative(1.0))
+                    .end(relative(1.0))
                     .w(px(MARKER_BOX))
                     .pe(px(6.0))
-                    .text_right()
+                    .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
                 self.part(marker, Part::ListMarker).into_element()
@@ -1888,8 +1894,12 @@ impl Cx {
         // The padding is the code's, inside the scroll view: the code
         // scrolls to the edges, and the scroll bar sits in the bottom
         // padding rather than over the last line.
+        // Code reads left to right in every language, as a browser shows
+        // `<pre>` in an RTL page with `dir="ltr"`: unpinned, the bidi
+        // algorithm moves a line's trailing punctuation to its other end.
         let body = self.caret_after(
             body.font_family(mono_font)
+                .writing_direction(WritingDirection::Ltr)
                 .px(px(16.0))
                 .py(px(14.0))
                 .when(self.selectable, |t| t.select_text()),
@@ -1897,6 +1907,7 @@ impl Cx {
         );
         let block = view()
             .flex_col()
+            .direction(LayoutDirection::Ltr)
             .when(hover, |b| b.group())
             .rounded(px(8.0))
             .border_1()
@@ -2226,7 +2237,7 @@ impl Cx {
 
     /// Keep the grid and the cells of completed Markdown rows mounted while
     /// their last sibling is being written. Other document shapes (including
-    /// spanning HTML cells), action slots and carets use the general renderer.
+    /// spanning HTML cells) and action slots use the general renderer.
     fn streaming_grid(
         &self,
         row: ReadSignal<Row>,
@@ -2234,12 +2245,15 @@ impl Cx {
         align: Vec<ColumnAlign>,
     ) -> AnyElement {
         let cache = std::cell::RefCell::new(GridRowCache::default());
+        let has_caret = self.caret.is_some();
         let projection = computed(move || {
             row.with(|r| {
                 let Block::Table(table) = &*r.block else {
                     return Vec::new();
                 };
-                cache.borrow_mut().update(table, columns)
+                cache
+                    .borrow_mut()
+                    .update(table, columns, has_caret && r.last)
             })
         });
         let floors = computed(move || {
@@ -2289,13 +2303,17 @@ impl Cx {
                             cells.push(
                                 cell.child(dynamic(move || {
                                     item.with(|record| {
+                                        let end = record.tail && c + 1 == columns;
+                                        if end {
+                                            cx.caret_placed.set(false);
+                                        }
                                         cx.grid_content(
                                             record
                                                 .cells
                                                 .get(c)
                                                 .map_or(&[], |cell| cell.content.as_slice()),
                                             &text_key,
-                                            false,
+                                            end,
                                             alignment,
                                         )
                                     })
@@ -2321,7 +2339,36 @@ impl Cx {
             .border_t_1()
             .border_l_1()
             .border_color(move || theme().border);
-        self.table_frame(self.part(frame, Part::TableGrid).child(blocks), None)
+        let grid = self.table_frame(self.part(frame, Part::TableGrid).child(blocks), None);
+        if self.caret.is_none() {
+            return grid;
+        }
+        // A last cell of images alone has no text to carry the caret. As in
+        // the general renderer it goes on a line after the table; the tail
+        // cell's content decides this, so no render-pass state can race it.
+        let image_tail = computed(move || {
+            projection.with(|rows| {
+                rows.last().is_some_and(|r| {
+                    r.tail
+                        && r.cells
+                            .get(columns.saturating_sub(1))
+                            .is_some_and(|cell| only_images(&cell.content).is_some())
+                })
+            })
+        });
+        let cx = self.clone();
+        view()
+            .flex_col()
+            .__pass_position(true)
+            .child(grid)
+            .child(dynamic(move || {
+                if image_tail.get() {
+                    vec![cx.chrome(text("")).slot(cx.caret, |s| s).into_element()]
+                } else {
+                    Vec::new()
+                }
+            }))
+            .into_element()
     }
 
     /// Keep the column and the items of a list mounted while its last item
@@ -2354,6 +2401,9 @@ impl Cx {
                 let key = key.clone();
                 dynamic(move || {
                     item.with(|r| {
+                        if r.tail {
+                            cx.caret_placed.set(false);
+                        }
                         cx.list_depth.set(depth.saturating_add(1));
                         let el = cx.list_item(
                             (ordered, start, loose),
@@ -2364,7 +2414,20 @@ impl Cx {
                             r.tail,
                         );
                         cx.list_depth.set(depth);
-                        el
+                        // An empty tail item runs no block whose fallback
+                        // takes the caret: as in `Cx::block` it goes on a
+                        // line of its own after the list. Decided here, in
+                        // the item's own render pass, so no state read
+                        // across passes can race it.
+                        if r.tail && cx.caret.is_some() && !cx.caret_placed.get() {
+                            return view()
+                                .flex_col()
+                                .__pass_position(true)
+                                .child(el)
+                                .child(cx.caret_after(cx.chrome(text("")), true))
+                                .into_element();
+                        }
+                        el.into_element()
                     })
                 })
             },
@@ -2836,6 +2899,9 @@ impl Cx {
                 HintAt::Link,
             ))
         });
+        let link_menu = link
+            .as_ref()
+            .and_then(|(url, _)| self.link_menu(Some(url.clone())));
         let link = link.map(|(url, _)| self.link_press(url));
         // In a link it is the link's; else a press reports the image.
         let press = Some(move |e: &PressEvent| match &link {
@@ -2854,6 +2920,7 @@ impl Cx {
                     .role(role)
                     .label(SharedString::from(image.alt.clone()))
                     .on_press(press)
+                    .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                     // On its own, as wide as the text: the app's image
                     // sizes against this view, so a `w_full()` of its own
                     // fills the column and a `max_w(relative(1.0))` holds
@@ -2945,7 +3012,9 @@ impl Cx {
                     Some(press) => el.role(role).on_press(press),
                     None => el.role(AccessibilityRole::Image),
                 };
-                let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+                let el = el
+                    .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+                    .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
                 return view()
                     .w(box_width)
@@ -2970,7 +3039,9 @@ impl Cx {
             Some(press) => el.role(role).on_press(press),
             None => el.role(AccessibilityRole::Image),
         };
-        let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+        let el = el
+            .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            .when_some(hint, |el, hint| el.tooltip(hint));
         let alt = image.alt.clone();
         view()
             .flex_row()
@@ -3033,6 +3104,13 @@ fn press_link(
     }
 }
 
+/// Only empty or whitespace-only hrefs omit the link context menu; scheme
+/// validation belongs to link opening (`open_url` / host routing), while
+/// copying a link only writes plain text.
+fn has_link_url(url: &str) -> bool {
+    !url.trim().is_empty()
+}
+
 /// What a right click shows of `items`: over the link to `url`, every
 /// item; outside links, all but the link's. None when that is nothing, so
 /// the platform's own menu shows.
@@ -3058,10 +3136,10 @@ fn context_menu(
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
                             press_link(scope, links, url, Modifiers::default())
                         }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
                             drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}
@@ -3429,6 +3507,8 @@ fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
 struct GridRow {
     index: usize,
     cells: Rc<[super::TableCell]>,
+    // The document's last row, whose last cell the caret follows.
+    tail: bool,
     // Column floors through this row, so replacing even the widest last
     // cell restores the right minimum without measuring earlier cells.
     floors: Rc<[f32]>,
@@ -3450,7 +3530,7 @@ struct GridChunk {
 struct GridRowCache(Vec<GridRow>);
 
 impl GridRowCache {
-    fn update(&mut self, table: &Table, columns: usize) -> Vec<GridRow> {
+    fn update(&mut self, table: &Table, columns: usize, last: bool) -> Vec<GridRow> {
         let rows = std::iter::once(&table.head).chain(&table.rows);
         let same = self
             .0
@@ -3471,9 +3551,16 @@ impl GridRowCache {
             self.0.push(GridRow {
                 index,
                 cells: cells.clone().into(),
+                tail: false,
                 floors: floors.into(),
                 widths: widths.into(),
             });
+        }
+        // Cells can compare equal while the table stops being last (or
+        // shrinks): the document's last row changes independently of them.
+        let n = self.0.len();
+        for (i, r) in self.0.iter_mut().enumerate() {
+            r.tail = last && i + 1 == n;
         }
         self.0.clone()
     }
@@ -3958,18 +4045,18 @@ mod tests {
             ..Default::default()
         };
         let mut cache = GridRowCache::default();
-        let initial = cache.update(&table, 1);
+        let initial = cache.update(&table, 1, true);
         table.rows.push(vec![cell(&"宽".repeat(40))]);
-        let wider = cache.update(&table, 1);
+        let wider = cache.update(&table, 1, true);
         assert!(Rc::ptr_eq(&initial[1].cells, &wider[1].cells));
         assert!(wider[2].floors[0] > initial[1].floors[0]);
         table.rows[1] = vec![cell("")];
-        let narrower = cache.update(&table, 1);
+        let narrower = cache.update(&table, 1, true);
         assert!(Rc::ptr_eq(&initial[1].cells, &narrower[1].cells));
         assert_eq!(narrower[2].floors, initial[1].floors);
         assert_eq!(narrower[2].widths, initial[1].widths);
         table.rows.clear();
-        let truncated = cache.update(&table, 1);
+        let truncated = cache.update(&table, 1, true);
         assert_eq!(truncated.len(), 1);
         assert!(Rc::ptr_eq(&initial[0].cells, &truncated[0].cells));
     }

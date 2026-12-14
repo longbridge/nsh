@@ -873,6 +873,7 @@ mod streaming {
 
     use std::{
         cell::RefCell,
+        sync::Mutex,
         time::{Duration, Instant},
     };
 
@@ -880,10 +881,21 @@ mod streaming {
     use nsh_core::{
         ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size, prelude::*,
     };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
 
     thread_local! {
         /// The reply the view streams.
         static REPLY: RefCell<String> = const { RefCell::new(String::new()) };
+        /// Whether the streamed view is given a caret.
+        static USE_CARET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Images rendered in the stepped view since asked.
+        static IMAGE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The caret the streaming tests follow through the document.
+    fn caret() -> impl IntoElement {
+        view().test_id("caret-view").child(text("CARET"))
     }
 
     /// Shows 24 bytes more of [`REPLY`] with each press.
@@ -904,7 +916,8 @@ mod streaming {
                     .options(MarkdownOptions {
                         streaming: true,
                         ..MarkdownOptions::default()
-                    }),
+                    })
+                    .streaming_caret(when(USE_CARET.with(|c| c.get()), caret)),
             )
     }
 
@@ -918,6 +931,18 @@ mod streaming {
             String::from("Here are the fields:\n\n| Name | Type | Notes |\n|---|---|---|\n");
         for n in 0..rows {
             text.push_str(&format!("| `field_{n}` | `Option<u32>` | see `docs` |\n"));
+        }
+        text
+    }
+
+    /// A table whose first row is wider than anything the tail adds, so
+    /// streaming into the tail does not resize every column.
+    fn stable_table(rows: usize) -> String {
+        let mut text = String::from(
+            "| Name | Type | Notes |\n|---|---|---|\n| `a_field_with_a_much_longer_name_than_any_other` | `Option<VeryLongTypeName>` | see the unusually wide documentation notes |\n",
+        );
+        for n in 1..rows {
+            text.push_str(&format!("| `f{n}` | `u32` | docs |\n"));
         }
         text
     }
@@ -944,10 +969,16 @@ mod streaming {
     /// `source` streamed: the time of every update and the mount items it
     /// sent.
     fn stream(source: &str) -> (Vec<Duration>, Vec<usize>) {
+        stream_with_caret(source, false)
+    }
+
+    fn stream_with_caret(source: &str, caret: bool) -> (Vec<Duration>, Vec<usize>) {
         REPLY.set(source.to_owned());
+        USE_CARET.with(|c| c.set(caret));
         let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
         core.mount_root(&nsh_testing::windowed_root_with::<Streamed>(|| ()));
         let batch = core.commit().expect("the first frame");
+        USE_CARET.with(|c| c.set(false));
         let host = batch
             .items
             .iter()
@@ -1016,16 +1047,25 @@ mod streaming {
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             v[((v.len() - 1) as f64 * p).round() as usize]
         };
-        for (name, source) in [
-            ("ends in a 400-row table", table(400)),
-            ("ends in a 400-item list", list(400)),
-            ("typical, 20 KB", reply(20_000)),
+        for (name, source, caret) in [
+            ("ends in a 400-row table", table(400), false),
+            ("ends in a stable 400-row table", stable_table(400), false),
+            (
+                "ends in a stable 400-row table, caret",
+                stable_table(400),
+                true,
+            ),
+            ("ends in a 400-item list", list(400), false),
+            ("ends in a 400-item list, caret", list(400), true),
+            ("typical, 20 KB", reply(20_000), false),
         ] {
             REPLY.set(source.clone());
+            USE_CARET.with(|c| c.set(caret));
             let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
             core.set_phase_timing(true);
             core.mount_root(&nsh_testing::windowed_root_with::<Streamed>(|| ()));
             let batch = core.commit().expect("the first frame");
+            USE_CARET.with(|c| c.set(false));
             let host = batch
                 .items
                 .iter()
@@ -1116,16 +1156,52 @@ mod streaming {
                     .options(MarkdownOptions {
                         streaming: true,
                         ..MarkdownOptions::default()
-                    }),
+                    })
+                    .streaming_caret(when(USE_CARET.with(|c| c.get()), caret))
+                    .render_image(
+                        |InContext(image, _): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            IMAGE_RENDERS.with(|c| c.set(c.get() + 1));
+                            view()
+                                .test_id(&format!("image:{}", image.alt))
+                                .w(px(1.0))
+                                .h(px(1.0))
+                        },
+                    ),
             )
     }
 
     fn run_steps(snapshots: Vec<String>) -> Vec<usize> {
+        run_steps_with_caret(snapshots, false)
+    }
+
+    fn run_steps_with_caret(snapshots: Vec<String>, caret: bool) -> Vec<usize> {
+        run_steps_measured_with_caret(snapshots, caret).0
+    }
+
+    fn run_steps_measured_with_caret(
+        snapshots: Vec<String>,
+        caret: bool,
+    ) -> (Vec<usize>, nsh_core::WorkCounts, usize) {
         let count = snapshots.len();
         STEPS.set(snapshots);
-        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        USE_CARET.with(|c| c.set(caret));
+        // Caret mount-count tests use a viewport that holds the long cases:
+        // overflow culling would add a bounded, alignment-dependent row or
+        // two and hide the per-token delta they assert.
+        let size = if caret {
+            Size::new(px(800.0), px(8000.0))
+        } else {
+            Size::new(px(390.0), px(844.0))
+        };
+        let mut core = Core::new(ApproxTextEngine, size);
         core.mount_root(&nsh_testing::windowed_root_with::<Stepped>(|| ()));
         let batch = core.commit().expect("the first frame");
+        USE_CARET.with(|c| c.set(false));
+        let start_work = core.work_counts();
+        IMAGE_RENDERS.with(|c| c.set(0));
         let host = batch
             .items
             .iter()
@@ -1144,7 +1220,11 @@ mod streaming {
             let batch = core.commit();
             items.push(batch.map_or(0, |b| b.items.len()));
         }
-        items
+        (
+            items,
+            core.work_counts().since(start_work),
+            IMAGE_RENDERS.with(|c| c.get()),
+        )
     }
 
     #[test]
@@ -1199,6 +1279,269 @@ mod streaming {
         let long = run_steps(snapshots(200));
         assert_eq!(short, long);
         assert!(short.iter().all(|&n| n > 0), "each step updates: {short:?}");
+    }
+
+    #[test]
+    fn streaming_list_with_caret_keeps_settled_items_mounted() {
+        let image = "![i](https://example.com/i.png)";
+        let snapshots = |items: usize| {
+            let base: String = (0..items)
+                .map(|n| format!("- item `{n}` {image}\n"))
+                .collect();
+            vec![
+                format!("Intro.\n\n{base}- tail"),
+                format!("Intro.\n\n{base}- tail with more"),
+                format!("Intro.\n\n{base}- tail with more and more"),
+                format!("Intro.\n\n{base}- tail with more and more and more"),
+                format!("Intro.\n\n{base}- tail with more\n- next"),
+                format!("Intro.\n\n{base}- tail with more\n- next item\n  - nested"),
+            ]
+        };
+        // Rendering a settled item again is what the mount-item diff alone
+        // cannot show (reconciliation keeps its node either way): count the
+        // images their rows render. Before the streaming list took the caret,
+        // every token rendered every item again.
+        let (short, short_work, short_images) = run_steps_measured_with_caret(snapshots(60), true);
+        let (long, long_work, long_images) = run_steps_measured_with_caret(snapshots(200), true);
+        assert_eq!(short, vec![2, 2, 2, 26, 34]);
+        assert_eq!(short, long);
+        assert_eq!(short_images, 0);
+        assert_eq!(short_images, long_images);
+        assert_eq!(short_work.layouts, long_work.layouts);
+        assert_eq!(short_work.text_measures, long_work.text_measures);
+        assert!(short.iter().all(|&n| n > 0), "each step updates: {short:?}");
+    }
+
+    #[test]
+    fn streaming_table_with_caret_keeps_settled_rows_mounted() {
+        let image = "![i](https://example.com/i.png)";
+        let snapshots = |rows: usize| {
+            let mut base = String::from(
+                "| Name | Value |\n|---|---|\n| wide | a value wider than anything the tail adds |\n",
+            );
+            for n in 1..rows {
+                base.push_str(&format!("| row {n} | value {n} {image} |\n"));
+            }
+            vec![
+                format!("{base}| tail | one |"),
+                format!("{base}| tail | one and more |"),
+                format!("{base}| tail | one and more and more |"),
+                format!("{base}| tail | one and more and more and more |"),
+                format!("{base}| tail | one and more |\n| next | two |"),
+                format!("{base}| tail | one and more |\n| next | two |\n\nAfter the table"),
+                format!("{base}| tail | one and more |"),
+            ]
+        };
+        // The first row keeps the column widths stable, so width relayout
+        // does not hide the row cache's mount-item delta. As in the list,
+        // the image count proves settled rows are not rendered again.
+        let (short, _, short_images) = run_steps_measured_with_caret(snapshots(40), true);
+        let (long, _, long_images) = run_steps_measured_with_caret(snapshots(200), true);
+        assert_eq!(short, vec![2, 2, 2, 30, 13, 20]);
+        assert_eq!(short, long);
+        assert_eq!(short_images, 0);
+        assert_eq!(short_images, long_images);
+        assert!(short.iter().all(|&n| n > 0), "each step updates: {short:?}");
+    }
+
+    /// The snapshots [`CaretStepped`] reads on the engine thread, and the
+    /// lock serializing the tests that share them.
+    static HEADLESS_STEPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static HEADLESS_TEST: Mutex<()> = Mutex::new(());
+
+    /// Advances [`HEADLESS_STEPS`] in a headless window, with the caret passed.
+    #[component]
+    fn CaretStepped() -> impl IntoElement {
+        let step = signal(0usize);
+        view()
+            .flex_col()
+            .child(text("Advance").on_press(move || step.update(|n| *n += 1)))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let i = step.get();
+                        HEADLESS_STEPS
+                            .lock()
+                            .unwrap()
+                            .get(i)
+                            .cloned()
+                            .map(SharedString::from)
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    })
+                    .streaming_caret(caret()),
+            )
+    }
+
+    fn caret_count(app: &Headless) -> usize {
+        app.screen()
+            .texts()
+            .iter()
+            .filter(|t| **t == "CARET")
+            .count()
+    }
+
+    fn assert_one_caret_through(snapshots: Vec<String>) {
+        let _serial = HEADLESS_TEST.lock().unwrap();
+        let count = snapshots.len();
+        *HEADLESS_STEPS.lock().unwrap() = snapshots;
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<CaretStepped>());
+        config.viewport = Size::new(px(800.0), px(4000.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("Advance").unwrap();
+        app.wait_for("CARET").unwrap();
+        assert_eq!(
+            caret_count(&app),
+            1,
+            "initial caret: {:?}",
+            app.screen().texts()
+        );
+        for step in 1..count {
+            app.press("Advance").unwrap();
+            assert_eq!(caret_count(&app), 1, "caret after step {step}");
+        }
+    }
+
+    #[test]
+    fn streaming_table_caret_stays_unique_across_rows_chunks_blocks_and_shrink() {
+        let rows = |n: usize| {
+            let mut table = String::from("| Name | Value |\n|---|---|\n");
+            for row in 0..n {
+                table.push_str(&format!("| row {row} | value {row} |\n"));
+            }
+            table
+        };
+        // Thirty generated rows put the tail in the first 32-row chunk;
+        // the thirty-first moves it into the second.
+        assert_one_caret_through(vec![
+            format!("{}| tail | one |", rows(30)),
+            format!("{}| tail | one and more |", rows(30)),
+            format!("{}| row 30 | value 30 |\n| tail | one and more |", rows(30)),
+            format!(
+                "{}| row 30 | value 30 |\n| tail | one and more |\n\nAfter the table",
+                rows(30)
+            ),
+            format!("{}| tail | one and more |", rows(30)),
+        ]);
+    }
+
+    #[test]
+    fn streaming_list_caret_stays_unique_across_items_nesting_blocks_and_shrink() {
+        assert_one_caret_through(vec![
+            "- before\n- tail one".into(),
+            "- before\n- tail one and more".into(),
+            "- before\n- tail one and more\n- next".into(),
+            "- before\n- tail one and more\n- next\n  - nested tail".into(),
+            "- before\n- tail one and more\n- next\n  - nested tail\n\nAfter the list".into(),
+            "- before\n- tail one and more".into(),
+        ]);
+    }
+
+    #[test]
+    fn streaming_caret_stays_unique_through_non_text_tails_and_short_rows() {
+        // An image-only table cell has no text to carry the caret: it is on
+        // a line after the table, as the general renderer puts it, until the
+        // cell has text again. A short row uses the general table renderer.
+        assert_one_caret_through(vec![
+            "| A |\n|---|\n| ![pixel](https://example.com/p.png) |".into(),
+            "| A |\n|---|\n| text |".into(),
+            "| A |\n|---|\n| ![pixel](https://example.com/p.png) |".into(),
+            "| A | B |\n|---|---|\n| short |".into(),
+            "| A |\n|---|\n| text |\n\nAfter the table".into(),
+        ]);
+        // So does an image-only paragraph ending a streaming list's last
+        // item, and a horizontal rule that becomes the document's tail.
+        assert_one_caret_through(vec![
+            "- before\n- ![pixel](https://example.com/p.png)".into(),
+            "- before\n- text".into(),
+            "- before\n- ![pixel](https://example.com/p.png)".into(),
+            "- before\n- ![pixel](https://example.com/p.png)\n\n---".into(),
+            "- before\n- text".into(),
+        ]);
+    }
+
+    /// The same stepped document, with a switch passing or omitting the
+    /// caret at runtime.
+    #[component]
+    fn ToggledCaretStepped() -> impl IntoElement {
+        let step = signal(0usize);
+        let shown = signal(true);
+        view()
+            .flex_col()
+            .child(text("Advance").on_press(move || step.update(|n| *n += 1)))
+            .child(text("Toggle").on_press(move || shown.update(|s| *s = !*s)))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let i = step.get();
+                        HEADLESS_STEPS
+                            .lock()
+                            .unwrap()
+                            .get(i)
+                            .cloned()
+                            .map(SharedString::from)
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    })
+                    .streaming_caret(when(shown, caret)),
+            )
+    }
+
+    #[test]
+    fn streaming_list_caret_survives_empty_tail_items() {
+        // An empty last item has no block to carry the caret: as in the
+        // general renderer it goes on a line after the list.
+        assert_one_caret_through(vec![
+            "- before\n- tail one".into(),
+            "- before\n- tail one\n-".into(),
+            "- before\n- tail one\n- ".into(),
+            "- before\n- tail one\n-\n".into(),
+            "- before\n- tail one\n-".into(),
+            "- before\n- tail one\n- text".into(),
+            "- before\n- tail one\n-\n".into(),
+        ]);
+    }
+
+    #[test]
+    fn streaming_list_caret_survives_empty_items_and_empty_lists() {
+        // HTML items without content, and a list without items at all.
+        assert_one_caret_through(vec![
+            "- before\n- tail one".into(),
+            "- before\n- tail one\n<ul><li></li></ul>".into(),
+            "- before\n- tail one".into(),
+        ]);
+        assert_one_caret_through(vec![
+            "Before".into(),
+            "Before\n\n<ul></ul>".into(),
+            "Before".into(),
+        ]);
+    }
+
+    #[test]
+    fn streaming_caret_can_be_toggled_off_and_on() {
+        let _serial = HEADLESS_TEST.lock().unwrap();
+        *HEADLESS_STEPS.lock().unwrap() = vec![
+            "| A |\n|---|\n| tail one |".into(),
+            "| A |\n|---|\n| tail one and more |".into(),
+        ];
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<ToggledCaretStepped>());
+        config.viewport = Size::new(px(800.0), px(1000.0));
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("CARET").unwrap();
+        assert_eq!(caret_count(&app), 1);
+        app.press("Toggle").unwrap();
+        assert_eq!(caret_count(&app), 0);
+        app.press("Toggle").unwrap();
+        assert_eq!(caret_count(&app), 1);
+        app.press("Advance").unwrap();
+        assert_eq!(caret_count(&app), 1);
+        app.press("Toggle").unwrap();
+        assert_eq!(caret_count(&app), 0);
     }
 }
 
@@ -2889,6 +3232,103 @@ fn no_items_leave_a_links_right_click_to_the_platform() {
 }
 
 #[component]
+fn DynamicLinkMenu() -> impl IntoElement {
+    let heard = signal(Vec::<String>::new());
+    let outer_hits = signal(0u32);
+    let mode = signal(0u8);
+    let menu = move || match mode.get() {
+        0 => vec![
+            TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open link"),
+            TextViewMenuItem::new(TextViewMenuItem::COPY_LINK).with_label("Copy link"),
+        ],
+        1 => Vec::new(),
+        _ => vec![TextViewMenuItem::new(TextViewMenuItem::COPY_LINK)],
+    };
+    let markdown = concat!(
+        "Visit [**bold** and `code` link](https://example.com/nested?a=1&b=2), ",
+        "[blank link](<>), and ",
+        "[![linked logo](https://example.com/logo.png)](https://example.com/home)."
+    );
+    let doc = text_view()
+        .markdown(markdown)
+        .context_menu(menu)
+        .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
+            let line = format!("{} {}", e.id, e.url.as_deref().unwrap_or("-"));
+            heard.update(|h| h.push(line));
+        });
+    view()
+        .child(
+            view()
+                .on_context_menu(move |_: &ContextMenuEvent| outer_hits.update(|n| *n += 1))
+                .child(doc),
+        )
+        .child(
+            view()
+                .on_press(move |_: &PressEvent| mode.set(1))
+                .child(text("clear menu")),
+        )
+        .child(
+            view()
+                .on_press(move |_: &PressEvent| mode.set(2))
+                .child(text("restore menu")),
+        )
+        .child(text(move || format!("Mode: {} Outer: {}", mode.get(), outer_hits.get())))
+        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
+}
+
+#[test]
+fn link_context_menu_handles_nested_formatting_blank_hrefs_linked_images_and_toggle() {
+    let mut app = desktop::<DynamicLinkMenu>();
+    app.wait_for("bold and code link").unwrap();
+
+    // Right-clicking a link with nested strong/code spans opens the link menu and copies the URL.
+    app.right_click("bold and code link").unwrap();
+    assert_eq!(labels(&app), ["Open link", "Copy link"]);
+    app.choose_menu_item("Copy link").unwrap();
+    app.wait_for("Heard: copyLink https://example.com/nested?a=1&b=2")
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://example.com/nested?a=1&b=2")
+    );
+
+    // Empty hrefs must not open a link context menu and must fall through without consuming.
+    app.right_click("blank link").unwrap();
+    assert!(
+        app.menu().is_none(),
+        "empty href links must not open a link context menu"
+    );
+    app.wait_for("Mode: 0 Outer: 1").unwrap();
+
+    // Linked image exposes the link context menu too.
+    app.right_click("linked logo").unwrap();
+    assert_eq!(labels(&app), ["Open link", "Copy link"]);
+    app.choose_menu_item("Copy link").unwrap();
+    app.wait_for(
+        "Heard: copyLink https://example.com/nested?a=1&b=2, copyLink https://example.com/home",
+    )
+    .unwrap();
+    assert_eq!(app.screen().clipboard(), Some("https://example.com/home"));
+
+    // Clearing contextMenu at runtime detaches link handlers instead of swallowing right-clicks.
+    app.press("clear menu").unwrap();
+    app.wait_for("Mode: 1 Outer: 1").unwrap();
+    app.right_click("bold and code link").unwrap();
+    assert!(
+        app.menu().is_none(),
+        "clearing contextMenu must leave link right-clicks to the platform"
+    );
+    app.wait_for("Mode: 1 Outer: 2").unwrap();
+
+    // Restoring contextMenu at runtime re-attaches link handlers with the updated items.
+    app.press("restore menu").unwrap();
+    app.wait_for("Mode: 2 Outer: 2").unwrap();
+    app.right_click("bold and code link").unwrap();
+    assert_eq!(labels(&app), ["Copy Link"]);
+    app.wait_for("Mode: 2 Outer: 2").unwrap();
+}
+
+#[component]
 fn DeferredMixedList() -> impl IntoElement {
     let markdown = (0..350)
         .map(|i| {
@@ -3349,4 +3789,54 @@ fn inline_custom_render_flattens_text_spans_and_keeps_view_attachments() {
     );
     assert!(app.screen().matches("id:custom-chip").unwrap());
     assert!(app.screen().view_style("id:custom-chip").unwrap().is_some());
+}
+
+#[test]
+fn a_list_marker_sits_in_the_indent_on_the_leading_side_of_a_local_rtl_layout() {
+    #[derive(Clone, PartialEq, Props)]
+    struct DirectionProps {
+        rtl: bool,
+    }
+    #[component]
+    fn DirectedList(props: DirectionProps) -> impl IntoElement {
+        view()
+            // Room on both sides, so a marker on the wrong side stays on screen.
+            .px(px(64.0))
+            .w(px(320.0))
+            .direction(if props.rtl {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            })
+            .child(text_view().markdown("- Point one\n\n1. Step one"))
+    }
+    for rtl in [false, true] {
+        let mut config =
+            EngineConfig::new(nsh_testing::windowed_root_with::<DirectedList>(move || {
+                DirectionProps { rtl }
+            }));
+        config.environment.os = Os::MacOs;
+        // The root lays out left to right: only the list's container is RTL.
+        config.environment.rtl = false;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Step one").unwrap();
+        let bounds = |app: &mut Headless, selector: &str| {
+            app.screen().layout(selector).unwrap().unwrap().bounds
+        };
+        for (marker, item) in [("text:•", "text:Point one"), ("text:1.", "text:Step one")] {
+            let marker = bounds(&mut app, marker);
+            let item = bounds(&mut app, item);
+            if rtl {
+                assert!(
+                    marker.left() >= item.right(),
+                    "RTL marker {marker:?} must be after the item's text {item:?}"
+                );
+            } else {
+                assert!(
+                    marker.right() <= item.left(),
+                    "LTR marker {marker:?} must be before the item's text {item:?}"
+                );
+            }
+        }
+    }
 }

@@ -8,6 +8,7 @@ use nsh_core::{
     prelude::*,
 };
 
+use self::SliderThumb as Thumb;
 use crate::{
     keys::bind_while,
     numeric::{self, Range},
@@ -276,12 +277,37 @@ pub enum SliderEvent {
     ChangeEnd(SliderValue),
 }
 
-/// One of a slider's thumbs: a range's start, or the end (a single
-/// value's only thumb).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Thumb {
+/// Which thumb of a range to focus, in value order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum SliderThumb {
+    /// The lower value.
     Start,
+    /// The upper value, or a single slider's only value.
     End,
+}
+
+/// The methods of a [`Slider`]'s ref.
+pub struct SliderApi {
+    start: ElementRef,
+    end: ElementRef,
+    disabled: Prop<bool>,
+}
+
+#[methods]
+impl SliderApi {
+    /// Moves keyboard focus to the thumb without changing its value.
+    /// A range defaults to its start, the first Tab stop. A single
+    /// value always focuses its only thumb. A disabled slider does nothing.
+    pub fn focus(&self, thumb: Option<SliderThumb>) {
+        if self.disabled.get_untracked() {
+            return;
+        }
+        if thumb != Some(Thumb::End) && self.start.node().is_some() {
+            self.start.focus();
+        } else {
+            self.end.focus();
+        }
+    }
 }
 
 /// What a key or a screen reader's action does to the focused thumb.
@@ -480,9 +506,21 @@ impl Ctl {
         }
     }
 
+    /// Drops any active drag without emitting `ChangeEnd`.
+    fn cancel_drag(self) {
+        self.drag.replace(None);
+        self.set_dragging(None);
+        if self.pending.get_untracked().is_some() {
+            self.pending.set(None);
+        }
+    }
+
     /// A press on the track: the nearer thumb (a single value's only one)
     /// jumps to the value under the pointer, and a drag goes on from there.
     fn press_track(self, e: &ResponderEvent) {
+        if self.disabled.get_untracked() {
+            return;
+        }
         let now = self.current();
         let at = self.along(e.location);
         let thumb = match now {
@@ -511,6 +549,9 @@ impl Ctl {
 
     /// A press on `thumb`: a drag moves it by the pointer's offset.
     fn press_thumb(self, thumb: Thumb) {
+        if self.disabled.get_untracked() {
+            return;
+        }
         let now = self.current();
         let from = untracked(|| self.fraction(thumb)) * self.length();
         let undecided = matches!(now, SliderValue::Range(start, end) if start == end);
@@ -526,6 +567,10 @@ impl Ctl {
 
     /// The drag moved `offset` points toward `max` since it started.
     fn drag_to(self, offset: f64) {
+        if self.disabled.get_untracked() {
+            self.cancel_drag();
+            return;
+        }
         let Some(mut drag) = self.drag.get() else {
             return;
         };
@@ -558,6 +603,10 @@ impl Ctl {
 
     /// The pointer lifted (or the system took the drag): the change ends.
     fn release(self) {
+        if self.disabled.get_untracked() {
+            self.cancel_drag();
+            return;
+        }
         if let Some(drag) = self.drag.replace(None)
             && drag.moved
         {
@@ -618,7 +667,7 @@ impl Ctl {
 /// row of `─` as wide as the slider, `━` from `min` to the value (a range:
 /// between its thumbs), and a `●` for each thumb on the Cell of its value;
 /// a vertical slider is a column of `│` and `┃` ([`crate::terminal`]).
-#[component]
+#[component(methods = SliderApi)]
 pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
     let track_ref = (axis == Axis::Horizontal).then(element_ref);
@@ -646,16 +695,47 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let disabled = props.disabled;
     // In a terminal: the Cell grid the terminal's slider is drawn on.
     let grid = is_terminal().then(Grid::new);
+    let start = element_ref();
+    let end = element_ref();
+    cx.methods(SliderApi {
+        start,
+        end,
+        disabled,
+    });
     let focused = signal(None::<Thumb>);
     let nudge = move |nudge| {
         if let Some(thumb) = focused.get_untracked() {
             ctl.nudge(thumb, nudge);
         }
     };
+    // Disabling cancels any active drag immediately and drops keyboard focus
+    // so no thumb stays dragging or holds key bindings while disabled.
+    effect(move || {
+        if disabled.get() {
+            untracked(|| {
+                ctl.cancel_drag();
+                if let Some(which) = focused.get_untracked() {
+                    focused.set(None);
+                    match which {
+                        Thumb::Start => start.blur(),
+                        Thumb::End => end.blur(),
+                    }
+                }
+            });
+        }
+    });
     // A horizontal slider runs along the reading direction, a vertical one
     // keeps Right raising (WAI-ARIA's keys).
-    bind_while(move || focused.get().is_some(), KEYS, nudge);
+    bind_while(
+        move || focused.get().is_some() && !disabled.get(),
+        KEYS,
+        nudge,
+    );
     let thumb = move |which: Thumb| {
+        let thumb_ref = match which {
+            Thumb::Start => start,
+            Thumb::End => end,
+        };
         let label = move || match which {
             Thumb::Start => props
                 .start_accessibility_label
@@ -669,6 +749,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         };
         let said = stored(None::<AccessibilityValue>);
         view()
+            .element_ref(&thumb_ref)
             .absolute()
             .map(|v| match grid {
                 // On the Cell the value falls on, one glyph.
@@ -728,7 +809,13 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             // platforms that move it between pressables; the drag is the
             // responder's.
             .on_press(|| {})
-            .on_focus(move || focused.set(Some(which)))
+            .on_focus(move || {
+                if disabled.get_untracked() {
+                    thumb_ref.blur();
+                    return;
+                }
+                focused.set(Some(which));
+            })
             .on_blur(move || {
                 if focused.get_untracked() == Some(which) {
                     focused.set(None);

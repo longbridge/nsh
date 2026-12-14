@@ -3838,9 +3838,10 @@
 				};
 			}
 		});
-		const spread = (node, props) => {
+		const spread = (node, source) => {
 			let keys = [];
 			reactive.renderEffect(() => {
+				const props = typeof source === "function" ? source() ?? {} : source;
 				const next = Object.keys(props);
 				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
 				for (const key of next) prop(node, key, props[key]);
@@ -5671,6 +5672,14 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
+		let requestedFontScale = null;
+		const setFontScale = (scale) => {
+			const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
+			requestedFontScale = scale === "system" ? null : scale;
+			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+			invoke(410, [requestedFontScale]);
+		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
 			verticalSizeClass: () => fields.verticalSizeClass(),
@@ -5683,6 +5692,7 @@
 			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
+			setFontScale,
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
 			localeSettings: () => fields.localeSettings(),
@@ -5734,8 +5744,13 @@
 				});
 				reactive.batch(() => {
 					for (const [name, signal] of Object.entries(fields)) {
-						const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (!same(value, reactive.untracked(signal), 4)) signal.set(value);
+						let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+						if (name === "fontScale" && requestedFontScale !== null) {
+							if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
+							else requestedFontScale = null;
+						}
+						const previous = reactive.untracked(signal);
+						if (!same(value, previous, 4)) signal.set(value);
 					}
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);
@@ -6688,6 +6703,20 @@
 				const handler = props["on" + event.name[0].toUpperCase() + event.name.slice(1)];
 				if (typeof handler === "function") handler(event.data);
 			});
+			return node;
+		};
+		nsh.gpuView = (_name, spec = {}) => (props = {}) => {
+			const node = dom.rt.element("view");
+			const own = new Set(spec.props ?? []), eventNames = new Set((spec.events ?? []).map((name) => "on" + name[0].toUpperCase() + name.slice(1)));
+			const forwarded = new Proxy(props, {
+				ownKeys: (target) => Reflect.ownKeys(target).filter((key) => key !== "children" && !own.has(key) && !eventNames.has(key)),
+				getOwnPropertyDescriptor: () => ({
+					configurable: true,
+					enumerable: true
+				})
+			});
+			dom.rt.spread(node, forwarded);
+			if ("children" in props) dom.rt.insert(node, () => props.children);
 			return node;
 		};
 		nsh.nativeModule = (specifier) => {

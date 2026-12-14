@@ -1480,6 +1480,16 @@ pub fn set_color_scheme(appearance: Appearance) {
     act(Action::Appearance(appearance));
 }
 
+/// Shows the app's text at `scale` times its size whatever the user's text
+/// size (TS: `setFontScale`): [`font_scale`] reads it and every text that
+/// allows font scaling is laid out again, as when the user changes the
+/// setting, until `None` follows the user's again. It holds over an
+/// embedding app's text size too. A scale that is not finite and positive
+/// counts as `None`.
+pub fn set_font_scale(scale: Option<f32>) {
+    act(Action::FontScale(scale));
+}
+
 /// Draws the bar of every scroll view and list whose `scrollbar` is `true`
 /// with the built-in bar `source` makes of `theme` (the UI set's, which
 /// `source` gets back: [`BuiltInScrollbar::app_theme`](super::BuiltInScrollbar::app_theme)),
@@ -1618,10 +1628,12 @@ pub fn set_timeout(delay: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
 pub fn set_interval(period: Duration, f: impl Fn() + 'static) -> Spawned<()> {
     let owner = Owner::current();
     spawn(async move {
-        let mut next = crate::time::now() + period;
-        loop {
-            timer_until(next).await;
-            next = (next + period).max(crate::time::now());
+        let mut next = crate::time::now().checked_add(period);
+        while let Some(at) = next {
+            timer_until(at).await;
+            next = at
+                .checked_add(period)
+                .map(|next| next.max(crate::time::now()));
             owner.run(&f);
         }
     })
@@ -1639,13 +1651,20 @@ pub fn request_animation_frame(f: impl FnOnce(Instant) + 'static) -> Spawned<()>
 
 /// Waits `delay` (in a task; TS: what `setTimeout` waits for).
 pub fn timer(delay: Duration) -> Delay {
-    timer_until(crate::time::now() + delay)
+    // A duration no instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
+    Delay {
+        at,
+        timer: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        elsewhere: None,
+    }
 }
 
 /// Waits until `at` (in a task).
 pub fn timer_until(at: Instant) -> Delay {
     Delay {
-        at,
+        at: Some(at),
         timer: None,
         #[cfg(not(target_arch = "wasm32"))]
         elsewhere: None,
@@ -1658,7 +1677,7 @@ pub fn timer_until(at: Instant) -> Delay {
 /// thread (in [`background`]), it is tokio's.
 #[derive(Debug)]
 pub struct Delay {
-    at: Instant,
+    at: Option<Instant>,
     /// Its timer in the core, which dropping the delay takes back (a task
     /// cancelled before its time).
     timer: Option<task::TimerKey>,
@@ -1677,7 +1696,10 @@ impl Future for Delay {
         if let Some(sleep) = &mut self.elsewhere {
             return sleep.as_mut().poll(cx);
         }
-        if crate::time::now() >= self.at {
+        let Some(at) = self.at else {
+            return std::task::Poll::Pending;
+        };
+        if crate::time::now() >= at {
             // Its timer goes too if it has not fired yet (the task was
             // polled for something else).
             self.timer = None;
@@ -1689,12 +1711,11 @@ impl Future for Delay {
         }
         match super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten() {
             Some(executor) => {
-                self.timer = Some(executor.add_timer(self.at, cx.waker().clone()));
+                self.timer = Some(executor.add_timer(at, cx.waker().clone()));
                 std::task::Poll::Pending
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
-                let at = self.at;
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));
@@ -2450,5 +2471,34 @@ mod tests {
             text_measurer()
         };
         assert_eq!(measure("16px sans-serif", "选择 text"), px(7.0));
+    }
+
+    #[test]
+    fn a_timer_no_instant_can_hold_stays_pending() {
+        let mut delay = Box::pin(timer(Duration::MAX));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(delay.as_mut().poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn an_interval_no_instant_can_hold_exits_without_leaking() {
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+        let runs = Rc::new(Cell::new(0));
+        let interval_runs = runs.clone();
+        let spawned = set_interval(Duration::MAX, move || {
+            interval_runs.set(interval_runs.get() + 1);
+        });
+
+        assert!(executor.poll_ready());
+        assert_eq!(executor.task_count(), 0);
+        assert_eq!(executor.next_timer(), None);
+        assert!(executor.take_failures().is_empty());
+        assert!(executor.take_actions().is_empty());
+        assert_eq!(runs.get(), 0);
+        drop(spawned);
     }
 }

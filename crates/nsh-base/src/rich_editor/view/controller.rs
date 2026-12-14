@@ -445,6 +445,12 @@ pub(crate) struct Rv {
     doc_frames_pending: Rc<Cell<bool>>,
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
+    /// True while [`Self::sync_state`] is applying session states, preventing
+    /// re-entrant `take_state` calls from `on_change` / `on_selection_change`.
+    taking_state: Rc<Cell<bool>>,
+    /// True while [`Self::sink_edited`] is replaying an input edit into the
+    /// session, deferring [`Self::sync_state`] until sink bookkeeping finishes.
+    in_sink_edit: Rc<Cell<bool>>,
     pub(crate) focused: Signal<bool>,
     pub(crate) blink: Signal<bool>,
     pub(crate) composition: Signal<Option<String>>,
@@ -582,6 +588,8 @@ impl Rv {
             doc_frames_rev: signal(0),
             doc_frames_pending: Rc::default(),
             notified: signal(0),
+            taking_state: Rc::default(),
+            in_sink_edit: Rc::default(),
             focused: signal(false),
             blink: signal(true),
             composition: signal(None),
@@ -687,8 +695,7 @@ impl Rv {
             let requests: Vec<ViewRequest> =
                 std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
             untracked(|| {
-                let state = rv.session.state();
-                rv.take_state(state);
+                rv.sync_state();
                 for request in requests {
                     match request {
                         ViewRequest::Focus => rv.focus(),
@@ -705,7 +712,7 @@ impl Rv {
         });
         let rv = self.clone();
         effect(move || {
-            if !rv.focused.get() {
+            if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
             for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
@@ -744,7 +751,7 @@ impl Rv {
             })
         };
         effect(move || {
-            if !rv.focused.get() {
+            if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
             let empty = empty.get();
@@ -808,6 +815,32 @@ impl Rv {
                         .emit(RichEditorEvent::ContentSizeChange { content_size: size });
                 })
             });
+        });
+    }
+
+    /// Synchronizes the view with any session state not yet applied by
+    /// [`Self::take_state`]. Runs in a bounded loop so transactions dispatched
+    /// by `on_change` / `on_selection_change` listeners are also reflected
+    /// before the next event in the same turn.
+    pub(crate) fn sync_state(&self) {
+        if self.in_sink_edit.get() || self.taking_state.replace(true) {
+            return;
+        }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&self.taking_state);
+        batch(|| {
+            for _ in 0..16 {
+                let state = self.session.state();
+                if self.st.borrow().ptr_eq(&state) {
+                    break;
+                }
+                self.take_state(state);
+            }
         });
     }
 
@@ -974,40 +1007,7 @@ impl Rv {
                 let (from, to) = (sel.from(), sel.to());
                 let doc = state.doc();
                 let mode = self.props.focus_mode.get_untracked();
-                if from == to {
-                    if let Ok(rp) = doc.resolve(from) {
-                        let deepest = rp.depth.max(1);
-                        for d in 1..=rp.depth {
-                            let keep = match mode.as_deref() {
-                                Some("shallowest") => d == 1,
-                                Some("deepest") => d == deepest,
-                                _ => true,
-                            };
-                            if keep && let Some(id) = tree.id_at(rp.before(d)) {
-                                new_focused.insert(id);
-                            }
-                        }
-                    }
-                } else {
-                    let depth = |pos: usize| doc.resolve(pos).map(|r| r.depth).unwrap_or(0);
-                    let from_depth = depth(from).max(1);
-                    doc.nodes_between(from, to, &mut |n, pos, _, _| {
-                        if n.is_inline() {
-                            return false;
-                        }
-                        if let Some(id) = tree.id_at(pos) {
-                            let keep = match mode.as_deref() {
-                                Some("shallowest") => depth(pos) == 0,
-                                Some("deepest") => depth(pos) + 1 == from_depth,
-                                _ => true,
-                            };
-                            if keep {
-                                new_focused.insert(id);
-                            }
-                        }
-                        true
-                    });
-                }
+                focused_blocks_in(doc, &tree, from, to, mode.as_deref(), &mut new_focused);
             }
             (new_selected, new_focused, sel_pos)
         };
@@ -1435,6 +1435,14 @@ impl Rv {
         if !edit.inserted.is_empty() && !self.editable() {
             self.cx.emit(RichEditorEvent::ReadonlyInput);
         }
+        let was_in_sink_edit = self.in_sink_edit.replace(true);
+        struct ResetSinkEdit<'a>(&'a Cell<bool>, bool);
+        impl Drop for ResetSinkEdit<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let sink_edit_guard = ResetSinkEdit(&self.in_sink_edit, was_in_sink_edit);
         let edit = match replaced {
             Some((before, after))
                 if self.sink_replace(&before, &after, &edit.inserted, composed) =>
@@ -1482,6 +1490,8 @@ impl Rv {
         if refill {
             self.empty_sink();
         }
+        drop(sink_edit_guard);
+        self.sync_state();
     }
 
     /// A change of the sink that replaces its text `before` the caret and
@@ -1703,6 +1713,8 @@ impl Rv {
         // caret that edit leaves would not be followed (`sink_selection`).
         sink.deletion = None;
         sink.replacement = None;
+        drop(sink);
+        self.sync_state();
     }
 
     /// Empties the sink, unless an input method is composing there or its
@@ -1827,9 +1839,17 @@ impl Rv {
     /// An input method's composition started, changed or ended: its text
     /// shows at the caret, the document waits for the commit (one
     /// transaction, grouped in the history with the composition's).
-    pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
+    pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
+            if composing
+                && !sink.composing
+                && let Some(start) = start
+            {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
+                sink.emptied.retain(|old| utf16_len(old) == start);
+            }
             let changed = sink.composing != composing;
             if composing {
                 // A new composition: what an ended one composed is no
@@ -1937,6 +1957,12 @@ impl Rv {
         if self.sink.borrow().composing {
             return;
         }
+        self.sync_state();
+        self.key_inner(event);
+        self.sync_state();
+    }
+
+    fn key_inner(&self, event: &KeyEvent) {
         let state = self.session.state();
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
@@ -2071,6 +2097,7 @@ impl Rv {
         let target = if apple && event.meta {
             let geo = self.geo.borrow();
             geo.line_edge(head, sel.affinity(), dir > 0)
+                .map(|(pos, _)| pos)
         } else if (apple && event.alt) || (!apple && event.ctrl) {
             self.word_step(&doc, head, dir)
         } else {
@@ -2132,6 +2159,7 @@ impl Rv {
         tr.delete_selection();
         tr.scroll_into_view();
         self.dispatch(tr);
+        self.sync_state();
     }
 
     pub(crate) fn select_all(&self) {
@@ -2139,6 +2167,7 @@ impl Rv {
         let mut tr = state.tr();
         tr.set_selection(crate::rich_editor::state::AllSelection::new(state.doc()).into());
         self.dispatch(tr);
+        self.sync_state();
     }
 
     /// Moves (or extends) the selection.
@@ -2198,15 +2227,36 @@ impl Rv {
                 .word_step(&doc, head, m.dir)
                 .map(|p| (p, Affinity::Downstream, None)),
             Unit::LineEdge => {
-                let geo = self.geo.borrow();
-                geo.line_edge(head, affinity, m.dir > 0).map(|p| {
-                    let side = if m.dir > 0 {
-                        Affinity::Upstream
+                let head = if sel.as_text().is_none() {
+                    let (edge, bias) = if m.extend {
+                        (head, -m.dir)
+                    } else if sel.is_all() {
+                        if m.dir < 0 {
+                            (sel.from(), 1)
+                        } else {
+                            (sel.to(), -1)
+                        }
+                    } else if m.dir < 0 {
+                        (sel.from(), -1)
                     } else {
-                        Affinity::Downstream
+                        (sel.to(), 1)
                     };
-                    (p, side, None)
-                })
+                    let Ok(pos) = doc.resolve(edge) else {
+                        return;
+                    };
+                    match Selection::find_from(&pos, bias, true)
+                        .or_else(|| Selection::find_from(&pos, -bias, true))
+                    {
+                        Some(text_sel) => text_sel.head(),
+                        None => return,
+                    }
+                } else {
+                    head
+                };
+                self.geo
+                    .borrow()
+                    .line_edge(head, affinity, m.dir > 0)
+                    .map(|(p, side)| (p, side, None))
             }
             Unit::Doc => {
                 let s = if m.dir < 0 {
@@ -2653,6 +2703,7 @@ impl Rv {
             slice = plugin.transform_pasted(&state, slice);
         }
         if self.some_hook(&state, |p, d| p.handle_paste(&state, &slice, d)) {
+            self.sync_state();
             return;
         }
         self.insert_paste(&state, slice);
@@ -2680,6 +2731,7 @@ impl Rv {
     fn insert_paste(&self, state: &EditorState, slice: Slice) {
         self.dispatch(paste_transaction(state, slice));
         self.empty_sink();
+        self.sync_state();
     }
 
     /// Pastes the waiting pastes in order, each once its JS hooks answered.
@@ -2771,6 +2823,7 @@ impl Rv {
                     }
                 };
                 if handled {
+                    self.sync_state();
                     return;
                 }
             }
@@ -6487,6 +6540,257 @@ mod tests {
         let after_time = at.elapsed() / 5;
         assert_eq!(before, after);
         eprintln!("4,000 words: counted per word {before_time:?}, counted once {after_time:?}");
+    }
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_cmd_a_active_blocks() {
+        use std::{hint::black_box, time::Instant};
+
+        use crate::rich_editor::extensions::starter;
+
+        let schema = starter::schema();
+        let para_blocks: Vec<Node> = (0..2000)
+            .map(|i| {
+                schema
+                    .node(
+                        "paragraph",
+                        None,
+                        Fragment::from(vec![
+                            schema.text(&format!("paragraph {i} content"), vec![]),
+                        ]),
+                        vec![],
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let doc = schema
+            .node("doc", None, Fragment::from(para_blocks), vec![])
+            .unwrap();
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        sync_blocks(&mut tree, &mut geo, &NodeViews::default(), &doc);
+        let size = doc.content().size();
+
+        let rounds = 30u32;
+        for mode in [Some("shallowest"), Some("deepest"), None] {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                let mut out = FxHashSet::default();
+                focused_blocks_in(&doc, &tree, 0, size, mode, &mut out);
+                black_box(out);
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+            eprintln!("Cmd+A focused_blocks_in (2000 paragraphs, mode={mode:?}): {us:.1} us");
+        }
+    }
+
+    #[test]
+    fn focused_blocks_in_matches_nodes_between_reference() {
+        use crate::rich_editor::extensions::starter;
+
+        let schema = starter::schema();
+        let p = |s: &str| {
+            schema
+                .node(
+                    "paragraph",
+                    None,
+                    Fragment::from(vec![schema.text(s, vec![])]),
+                    vec![],
+                )
+                .unwrap()
+        };
+        let bq = |children: Vec<Node>| {
+            schema
+                .node("blockquote", None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let li = |children: Vec<Node>| {
+            schema
+                .node("listItem", None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let ul = |items: Vec<Node>| {
+            schema
+                .node("bulletList", None, Fragment::from(items), vec![])
+                .unwrap()
+        };
+        let doc = schema
+            .node(
+                "doc",
+                None,
+                Fragment::from(vec![
+                    p("first"),
+                    bq(vec![p("quoted one"), bq(vec![p("deep")])]),
+                    ul(vec![li(vec![p("a")]), li(vec![p("b")])]),
+                    p("last"),
+                ]),
+                vec![],
+            )
+            .unwrap();
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        sync_blocks(&mut tree, &mut geo, &NodeViews::default(), &doc);
+        let size = doc.content().size();
+
+        let reference = |from: usize, to: usize, mode: Option<&str>| -> FxHashSet<u64> {
+            let mut out = FxHashSet::default();
+            let depth = |pos: usize| doc.resolve(pos).map(|r| r.depth).unwrap_or(0);
+            let from_depth = depth(from).max(1);
+            doc.nodes_between(from, to, &mut |n, pos, _, _| {
+                if n.is_inline() {
+                    return false;
+                }
+                if let Some(id) = tree.id_at(pos) {
+                    let keep = match mode {
+                        Some("shallowest") => depth(pos) == 0,
+                        Some("deepest") => depth(pos) + 1 == from_depth,
+                        _ => true,
+                    };
+                    if keep {
+                        out.insert(id);
+                    }
+                }
+                true
+            });
+            out
+        };
+
+        for mode in [None, Some("shallowest"), Some("deepest")] {
+            for from in (0..size).step_by(3) {
+                for to in ((from + 1)..=size).step_by(5) {
+                    let mut got = FxHashSet::default();
+                    focused_blocks_in(&doc, &tree, from, to, mode, &mut got);
+                    assert_eq!(got, reference(from, to, mode), "{from}..{to} mode={mode:?}");
+                }
+            }
+            let mut all = FxHashSet::default();
+            focused_blocks_in(&doc, &tree, 0, size, mode, &mut all);
+            assert_eq!(all, reference(0, size, mode), "all mode={mode:?}");
+        }
+    }
+}
+
+fn focused_blocks_in(
+    doc: &Node,
+    tree: &Tree,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    out: &mut FxHashSet<u64>,
+) {
+    if from == to {
+        if let Ok(rp) = doc.resolve(from) {
+            let deepest = rp.depth.max(1);
+            for d in 1..=rp.depth {
+                let keep = match mode {
+                    Some("shallowest") => d == 1,
+                    Some("deepest") => d == deepest,
+                    _ => true,
+                };
+                if keep && let Some(id) = tree.id_at(rp.before(d)) {
+                    out.insert(id);
+                }
+            }
+        }
+    } else {
+        let from_depth = if mode == Some("deepest") {
+            doc.resolve(from).map(|r| r.depth).unwrap_or(0).max(1)
+        } else {
+            1
+        };
+        let mut by_pos_idx = None;
+        collect_focused_blocks(
+            doc,
+            0,
+            0,
+            from,
+            to,
+            mode,
+            from_depth,
+            &tree.by_pos,
+            &mut by_pos_idx,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "recursive tree walk state")]
+fn collect_focused_blocks(
+    node: &Node,
+    node_start: usize,
+    depth: usize,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    from_depth: usize,
+    by_pos: &[(usize, u64)],
+    by_pos_idx: &mut Option<usize>,
+    out: &mut FxHashSet<u64>,
+) {
+    if node.is_leaf() || node.is_textblock() {
+        return;
+    }
+    let content = node.content();
+    let child_count = content.child_count();
+    if child_count == 0 {
+        return;
+    }
+    let rel_from = from.saturating_sub(node_start);
+    let (mut i, mut off) = if rel_from > 0 {
+        content.find_index(rel_from, -1)
+    } else {
+        (0, 0)
+    };
+    let keep_level = match mode {
+        Some("shallowest") => depth == 0,
+        Some("deepest") => depth + 1 == from_depth,
+        _ => true,
+    };
+    let descend = match mode {
+        Some("shallowest") => false,
+        Some("deepest") => depth + 1 < from_depth,
+        _ => true,
+    };
+    while i < child_count {
+        let child = content.child(i);
+        let pos = node_start + off;
+        if pos >= to {
+            break;
+        }
+        let size = child.node_size();
+        let end = pos + size;
+        if end > from && !child.is_inline() {
+            if keep_level {
+                let idx = match *by_pos_idx {
+                    Some(idx) if by_pos.get(idx).is_some_and(|&(p, _)| p <= pos) => idx,
+                    _ => by_pos.partition_point(|&(p, _)| p < pos),
+                };
+                let mut cur = idx;
+                while cur < by_pos.len() && by_pos[cur].0 < pos {
+                    cur += 1;
+                }
+                *by_pos_idx = Some(cur);
+                if let Some(&(p, id)) = by_pos.get(cur)
+                    && p == pos
+                {
+                    out.insert(id);
+                }
+            }
+            if descend {
+                collect_focused_blocks(
+                    child,
+                    pos + 1,
+                    depth + 1,
+                    from,
+                    to,
+                    mode,
+                    from_depth,
+                    by_pos,
+                    by_pos_idx,
+                    out,
+                );
+            }
+        }
+        off += size;
+        i += 1;
     }
 }
 

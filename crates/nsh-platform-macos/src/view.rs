@@ -4191,7 +4191,11 @@ impl NshView {
         } else if parent.is_leaf_layer()
             && let Some(grand) = parent.parent_view()
         {
-            // A leaf has no children: one getting a child becomes a view.
+            // An inline attachment needs the text and its enclosing box in
+            // the view hierarchy, not a child view of a layer-only box.
+            if grand.is_cell_leaf() {
+                grand.materialize_cell();
+            }
             grand.materialize_leaves();
         }
         let is_view = self.kind() == ViewKind::View;
@@ -4906,6 +4910,46 @@ impl NshView {
             }
             parent.materialize_leaves();
         }
+    }
+
+    /// Detaches parent bookkeeping without calling `removeFromSuperview` or
+    /// blurring inputs when `self` holds inputs and moves to another parent
+    /// in the same `NSWindow`. AppKit's `addSubview:` then transfers the view
+    /// directly so first responder, field editors, and active IME compositions
+    /// stay intact. Returns `true` when detached in place.
+    pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
+        if self.is_leaf_layer()
+            || self.state().input_count == 0
+            || self.parent_view().as_ref() == Some(parent)
+        {
+            return false;
+        }
+        let Some(from_window) = self.ns().window() else {
+            return false;
+        };
+        let Some(target) = std::iter::successors(Some(parent.clone()), NshView::parent_view)
+            .find(|v| !v.is_leaf_layer())
+        else {
+            return false;
+        };
+        let target_container = target.container();
+        let Some(to_window) = target_container.window() else {
+            return false;
+        };
+        if !std::ptr::eq(&*from_window, &*to_window)
+            || target_container.isHiddenOrHasHiddenAncestor()
+            || parent.state().style().hidden
+        {
+            return false;
+        }
+        if let Some(old_parent) = self.parent_view() {
+            old_parent.forget_order(self);
+            old_parent.track_inputs(self.state().input_count, false);
+            old_parent.adjust_waiting(self.ivars().waiting.get(), false);
+        }
+        self.ivars().parent.borrow_mut().take();
+        self.ivars().parent_id.set(None);
+        true
     }
 
     /// Takes it out of its parent.

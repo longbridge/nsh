@@ -21,7 +21,7 @@ use windows::{
         System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, PostQuitMessage},
         },
     },
     core::HSTRING,
@@ -833,7 +833,23 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::linking::launch(view.surface());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
-        AppSource::Bundle(bundle) => view.load(App::Js(bundle)),
+        AppSource::Bundle(bundle) => {
+            // A bundle that fails to load runs no JS, so nothing opens the
+            // app's windows: say so and quit, rather than leave a process
+            // with no window (a bundle that calls a runtime it was not
+            // built for: an export of `nsh:rt` this runner does not have).
+            let title = options.title.clone();
+            view.surface().set_load_failed(Box::new(move |message| {
+                fatal_error(&format!(
+                    "{title} could not start.
+
+{message}"
+                ));
+                // SAFETY: a plain call on this, the UI thread.
+                unsafe { PostQuitMessage(1) };
+            }));
+            view.load(App::Js(bundle))
+        }
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => crate::dev::start(&view, url),
     }

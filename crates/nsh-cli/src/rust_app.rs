@@ -42,8 +42,11 @@
 //! The workspace takes nsh's crates where the app's crates do
 //! ([`Nsh::of`]): from crates.io at this `nsh`'s version ([`VERSION`]: the
 //! generated code calls their API), or from the checkout they depend on by
-//! path or Git, with the app's crates.io and Git dependencies on nsh patched
-//! to that checkout. A direct Git pin Cargo resolves to a checkout must name
+//! path or Git (declared, or through a `[patch]`), with the app's crates.io
+//! and Git dependencies on nsh patched to that checkout. Crates that ask for
+//! crates.io, built by a nightly or a checkout `nsh`, take that `nsh`'s own
+//! commit instead ([`Nsh::for_app`]): the runner runs the bundle this `nsh`
+//! compiles, so it is the runtime of the same commit. A direct Git pin Cargo resolves to a checkout must name
 //! this `nsh`'s own revision (or, when either revision is unknown, its
 //! version): a mismatch stops the command before it writes a workspace,
 //! instead of silently rewriting the app's manifests. A crates.io
@@ -983,7 +986,25 @@ impl Nsh {
         if crates.is_empty() {
             Self::installed()
         } else {
-            Self::of(crates)
+            Self::of(crates)?.or_installed(Self::installed)
+        }
+    }
+
+    /// `self`, or for crates that ask for nsh from crates.io
+    /// ([`Nsh::Registry`]) while this command line is a nightly or a
+    /// checkout, `installed`: this `nsh` compiles the app's bundle, whose
+    /// code calls the runtime of its own commit (`nsh:rt`'s exports among
+    /// it), so the runner links nsh's crates from that commit too. From
+    /// crates.io, they would be the last release's, and a bundle that
+    /// imports what was added since fails to load. The crates' crates.io
+    /// requirement is patched to it (or rewritten, [`retargeted`]).
+    fn or_installed(
+        self,
+        installed: impl FnOnce() -> anyhow::Result<Self>,
+    ) -> anyhow::Result<Self> {
+        match self {
+            Self::Registry => installed(),
+            nsh => Ok(nsh),
         }
     }
 
@@ -1638,9 +1659,12 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     let watched = watched(&[], nsh.source());
     // A TSX app packaged from flags alone has no `nsh.json`: the runtime's.
     let manifest: Option<serde_json::Value> =
-        match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
-            Ok(text) => Some(serde_json::from_str(&text).context("nsh.json is not JSON")?),
-            Err(_) => None,
+        match nsh_bundler::app_dir::read_optional(&dir.join("nsh.json")) {
+            Ok(Some(text)) => Some(serde_json::from_str(&text).context("nsh.json is not JSON")?),
+            Ok(None) => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read {}", dir.join("nsh.json").display()));
+            }
         };
     let minimums = match &manifest {
         Some(config) => AppleMinimums::of(config)?,
@@ -1681,7 +1705,9 @@ pub(crate) fn of(
         .with_context(|| format!("entry not found: {}", entry.display()))?;
     // The app's directory: its `nsh.json`'s (`entry` may be below it).
     let dir = &nsh_bundler::app_dir::app_dir_of(&entry);
-    let Ok(text) = nsh_bundler::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+    else {
         return Ok(None);
     };
     let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
@@ -1719,7 +1745,10 @@ pub(crate) fn of(
     // The nshm the app's own crates depend on through Cargo: linked after
     // those `nsh.json` lists, so their entries run as an installed nshm's
     // do.
-    let found = cargo_nshm(&crates)?;
+    let CargoModules {
+        modules: found,
+        app_root,
+    } = cargo_nshm(&crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
             .iter()
@@ -1794,6 +1823,17 @@ pub(crate) fn of(
         ios_simulator,
         shared,
     };
+    // Only the app's own crates contribute roots. Installed modules alone
+    // have none, and retargeted crates use rewritten dependencies.
+    // Seed before write_workspace invokes Cargo for patches and feature
+    // unification. If staging or publishing fails, Cargo can still resolve
+    // the workspace from scratch.
+    if !retargeted
+        && let Some(root) = &app_root
+        && let Err(error) = seed_lock(&app.workspace, root)
+    {
+        ui::debug(format!("could not seed the generated Cargo.lock: {error}"));
+    }
     app.write_workspace()?;
     Ok(Some(app))
 }
@@ -1871,6 +1911,37 @@ const PREBUILD_LOG: &str = "prebuild.log";
 /// shared build while it builds.
 const PREBUILD_LOCK: &str = ".prebuild.lock";
 
+/// The lock [`RustApp::describe`] holds while it builds and runs the
+/// describing program, in the generated workspace.
+const DESCRIBE_LOCK: &str = ".describe.lock";
+
+/// Opens `path` (created when missing) and waits until this process holds
+/// it alone; released when the returned file is dropped.
+fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {}", path.display()));
+        }
+    }
+    // Held by another nsh building the same app, or by a development
+    // session waiting for a fix to its code: say so, then wait.
+    ui::note(format!("waiting for another nsh using {}", ui::path(path)));
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
 /// Starts building, in the background, what `nsh run` builds for the app
 /// in `app_dir` when its Rust is installed nshm only ([`shared_workspace`]),
 /// with the nsh at `exe`: `nsh add` and `nsh upgrade` call it, so the
@@ -1888,7 +1959,9 @@ pub(crate) fn spawn_prebuild(exe: &Path, app_dir: &Path) {
     {
         return;
     }
-    let Ok(text) = nsh_bundler::app_dir::read(&app_dir.join("nsh.json")) else {
+    // A prebuild is a best-effort background optimization; the command that
+    // builds or runs the app reports an unreadable manifest.
+    let Ok(Some(text)) = nsh_bundler::app_dir::read_optional(&app_dir.join("nsh.json")) else {
         return;
     };
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2399,6 +2472,11 @@ fn closing_bracket(attr: &str) -> Option<usize> {
     None
 }
 
+struct CargoModules {
+    modules: Vec<(String, AppCrate)>,
+    app_root: Option<PathBuf>,
+}
+
 /// The nshm the app's `crates` depend on through Cargo, transitively,
 /// each with how errors name it: the packages of their dependency graph
 /// (normal dependencies, on any target; not nsh's own crates) that depend
@@ -2406,9 +2484,10 @@ fn closing_bracket(attr: &str) -> Option<usize> {
 /// how `nsh add` tells an nshm ([`specifier_of`]). Each package once, in
 /// the order of their names (then of Cargo's ids: versions and sources),
 /// linked from where Cargo takes it for the app's crates ([`Link::Cargo`]).
-fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
+fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
+    let mut app_root = None;
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
-    for c in crates {
+    for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
         let output = Command::new(cargo())
             .args(["metadata", "--format-version", "1", "--manifest-path"])
@@ -2427,6 +2506,13 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
         if let Some(message) = stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION")) {
             bail!("{message}");
         }
+        // A missing root or any disagreement rules out sharing the lock.
+        let root = metadata["workspace_root"].as_str().map(Path::new);
+        if i == 0 {
+            app_root = root.filter(|path| path.is_absolute()).map(Path::to_owned);
+        } else if root != app_root.as_deref() {
+            app_root = None;
+        }
         for (id, label, krate) in nshm_in(&metadata, &manifest)? {
             if !found.iter().any(|(seen, ..)| *seen == id) {
                 found.push((id, label, krate));
@@ -2434,10 +2520,11 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
         }
     }
     found.sort_by(|(a, _, x), (b, _, y)| (&x.package, a).cmp(&(&y.package, b)));
-    Ok(found
+    let modules = found
         .into_iter()
         .map(|(_, label, krate)| (label, krate))
-        .collect())
+        .collect();
+    Ok(CargoModules { modules, app_root })
 }
 
 /// [`stale_nsh_core`] for the workspace at `workspace`, `None` when Cargo
@@ -2915,6 +3002,8 @@ fn root_config(
         component,
         theme,
         appearance,
+        // The already-read `config` above is authoritative; this re-read is
+        // only a fallback for the id, so a race leaves it out as before.
         app_id: android_id.or_else(|| crate::package::app_id(&entry).ok()),
         status_bar,
         url_schemes,
@@ -3059,11 +3148,24 @@ fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
         })
         .cloned()
         .collect();
-    if dependencies.iter().any(|dep| {
+    let git = dependencies.iter().any(|dep| {
         dep["source"]
             .as_str()
             .is_some_and(|s| s.starts_with("git+"))
-    }) {
+    });
+    // A crates.io declaration can still build another nsh: the workspace's
+    // `[patch]` (or a `.cargo/config.toml`'s, which Cargo.lock records)
+    // sends it to Git or a path. Taken for crates.io, the generated runner
+    // would link nsh's crates from crates.io beside a patched `nsh-core`,
+    // and run bundles this nsh compiled on an older runtime.
+    let registry = dependencies
+        .iter()
+        .any(|dep| dep["path"].is_null() && !dep["source"].is_null());
+    let patched = registry
+        && metadata["workspace_root"]
+            .as_str()
+            .is_some_and(|root| nsh_patched(Path::new(root)));
+    if git || patched {
         // --no-deps reports declarations, not the locked Git checkout or
         // registry dependencies redirected by the app's [patch] tables.
         let output = Command::new(cargo())
@@ -3083,6 +3185,39 @@ fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
         resolve_git_dependencies(&mut dependencies, &resolved, &c.package)?;
     }
     Ok(dependencies)
+}
+
+/// Whether the Cargo workspace at `root` may take nsh's crates from
+/// elsewhere than where its members declare them: its manifest has a
+/// `[patch]` table, or its Cargo.lock has one of nsh's crates from Git or
+/// a path (a `[patch]` in a `.cargo/config.toml` leaves only that).
+fn nsh_patched(root: &Path) -> bool {
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+    has_patch_table(&manifest) || locks_nsh_elsewhere(&lock)
+}
+
+/// Whether the manifest `text` has a `[patch.<source>]` table.
+fn has_patch_table(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("[patch.") || line.starts_with("[patch]")
+    })
+}
+
+/// Whether the lock file `text` has one of nsh's crates from anywhere but a
+/// registry: Git (`source = "git+…"`) or a path (no `source`).
+fn locks_nsh_elsewhere(text: &str) -> bool {
+    text.split("[[package]]").skip(1).any(|package| {
+        let value = |key: &str| {
+            package.lines().find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
+            })
+        };
+        value("name").is_some_and(|name| NSH_CRATES.contains(&name.as_str()))
+            && value("source").is_none_or(|source| !source.starts_with("registry+"))
+    })
 }
 
 /// Replace Git declarations and patched registry declarations with Cargo's
@@ -3156,6 +3291,17 @@ fn resolve_git_dependencies(
             if let Some(revision) = revision {
                 dep["rev"] = revision.into();
             }
+        } else if resolved["source"].is_null() && dep["path"].is_null() {
+            // A crates.io declaration a `[patch]` sends to a path: the
+            // checkout there, as a path declaration would be.
+            let path = Path::new(
+                resolved["manifest_path"]
+                    .as_str()
+                    .context("patched manifest path")?,
+            )
+            .parent()
+            .context("patched crate directory")?;
+            dep["path"] = path.to_string_lossy().as_ref().into();
         }
     }
     Ok(())
@@ -3443,6 +3589,34 @@ fn bin_name(packages: &[&str], what: &str) -> String {
     }
 }
 
+/// Start Cargo from versions the app already built. Once the workspace
+/// has its own lock, even a changed app lock must leave the runner's
+/// additional dependencies alone.
+fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write as _};
+
+    let lock = workspace.join("Cargo.lock");
+    if lock.try_exists()? {
+        return Ok(());
+    }
+    let source = root.join("Cargo.lock");
+    let contents = match fs::read(&source) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    fs::create_dir_all(workspace)?;
+    // Publish a complete, independent copy without replacing a lock a
+    // concurrent build has already created. Never link the app lock itself.
+    let partial = partial_path(&lock);
+    let mut file = fs::File::create_new(&partial)?;
+    let written = file.write_all(&contents);
+    drop(file);
+    let result = written.and_then(|()| fs::hard_link(&partial, &lock));
+    let _ = fs::remove_file(partial);
+    result
+}
+
 /// Writes `path` when its contents differ (Cargo rebuilds on changes).
 ///
 /// The contents go to a file beside `path` first, then renamed over it:
@@ -3720,6 +3894,12 @@ impl RustApp {
     /// runtime made for a TSX app links it ([`SetSplit`]).
     pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
+        // Another `nsh` describing the same app (parallel `nsh test`) builds
+        // the same program in the same target directory: Cargo relinks it
+        // there, removing the former file first, so between this build and
+        // the run below the program may be missing (#5950). Building,
+        // stamping and running it hold the workspace's describe lock.
+        let _lock = lock_file(&self.workspace.join(DESCRIBE_LOCK))?;
         let program = self.build_profiled(
             &self.workspace,
             &self.bin("describe"),
@@ -4005,12 +4185,20 @@ incremental = false
     /// the patches its manifest has for them ([`crate::nsh_lock`]), when it
     /// has any: built against a checkout, or a nightly with nshm.
     fn follow_nsh_patches(&self, ws: &Path) {
-        let patched = self.nsh.source().is_some()
-            || matches!(self.nsh, Nsh::Nightly(_)) && !self.modules.is_empty();
+        let patched = self.nsh.source().is_some() || self.nightly_patched();
         if patched {
             let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
             crate::nsh_lock::follow_patches(ws, &names, VERSION);
         }
+    }
+
+    /// Whether the workspace sends crates.io's nsh to a nightly's commit:
+    /// built with a nightly ([`Nsh::Nightly`]), crates other than nsh's own
+    /// ask for nsh from crates.io (the app's own crates, [`Nsh::for_app`],
+    /// or its nshm).
+    fn nightly_patched(&self) -> bool {
+        matches!(self.nsh, Nsh::Nightly(_))
+            && (!self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh()))
     }
 
     /// The dependency on `<ws>/hack` ([`Self::unify_features`]).
@@ -5034,11 +5222,9 @@ opt-level = \"s\"
                 // too so its types and the generated hosts share one core.
                 manifest.push_str(&format!("\n[patch.{url:?}]\n{patches}"));
             }
-        } else if let Nsh::Nightly(_) = &self.nsh
-            && !self.modules.is_empty()
-        {
-            // A Rust nshm from crates.io or Git asks for nsh's crates from
-            // crates.io.
+        } else if self.nightly_patched() {
+            // The app's crates and a Rust nshm from crates.io or Git ask for
+            // nsh's crates from crates.io.
             for name in nsh_crates {
                 crates_io.push_str(&format!("{name} = {}\n", self.nsh.dep(name, "")));
             }
@@ -5460,7 +5646,13 @@ opt-level = \"s\"
                 .chain([workspace.join("target")])
                 .map(place)
                 .find(|candidate| candidate.exists())
-                .unwrap_or(path)
+                .with_context(|| {
+                    format!(
+                        "Cargo built {package} but {} is missing (another build \
+                         in the same target directory may have replaced it)",
+                        path.display()
+                    )
+                })?
         };
         if let Some(once) = once {
             once.record(&path);
@@ -6596,7 +6788,8 @@ impl BuiltOnce {
         if let Some(dir) = self.record.parent()
             && fs::create_dir_all(dir).is_ok()
         {
-            let _ = fs::write(&self.record, record.to_string());
+            // Renamed into place: a reader never sees a record cut short.
+            let _ = write(&self.record, &record.to_string());
         }
     }
 }
@@ -6866,6 +7059,119 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Parallel `nsh test` runs describing one app (#5950): a peer's Cargo
+    /// relinks the describing program (removes it, then links the new
+    /// one) while this run stamps and runs it. Holding the describe lock
+    /// on both sides, this run never finds it missing; without it, it does.
+    #[test]
+    fn the_describe_lock_keeps_a_peers_relink_out_of_a_run() {
+        fn race(locked: bool) -> usize {
+            let dir = std::env::temp_dir()
+                .join(format!("nsh-describe-lock-{}-{locked}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("deps")).unwrap();
+            let (built, program) = (dir.join("deps/describe"), dir.join("describe"));
+            std::fs::write(&built, "program").unwrap();
+            std::fs::hard_link(&built, &program).unwrap();
+            let lock = dir.join(super::DESCRIBE_LOCK);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let peer = {
+                let (lock, built, program, stop) =
+                    (lock.clone(), built.clone(), program.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _held = locked.then(|| super::lock_file(&lock).unwrap());
+                        // Cargo's uplift: remove, then link the new one.
+                        std::fs::remove_file(&program).unwrap();
+                        std::thread::yield_now();
+                        std::fs::hard_link(&built, &program).unwrap();
+                    }
+                })
+            };
+            let mut missing = 0;
+            for _ in 0..5000 {
+                let _held = locked.then(|| super::lock_file(&lock).unwrap());
+                if super::stamp(&program).is_err() || std::fs::read(&program).is_err() {
+                    missing += 1;
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            peer.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            missing
+        }
+        // Windows refuses to remove a file open for reading: no race to
+        // show there without the lock.
+        if cfg!(unix) {
+            assert!(
+                race(false) > 0,
+                "the unlocked race should show the missing program"
+            );
+        }
+        assert_eq!(race(true), 0);
+    }
+
+    #[test]
+    fn only_a_new_workspace_starts_from_the_app_lock() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("nsh-app-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        let entry = app.join("App.tsx");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(&entry, "").unwrap();
+        fs::write(app.join("nsh.json"), r#"{"rust":["../a","../b"]}"#).unwrap();
+        write_crate(&dir.join("a"), "a", "", "");
+        write_crate(&dir.join("b"), "b", "", "");
+        let generate = || {
+            super::of(&entry, false, None)
+                .unwrap()
+                .unwrap()
+                .workspace
+                .join("Cargo.lock")
+        };
+
+        // No root lock to inherit, then two crates with separate locks.
+        super::seed_lock(&app, &dir).unwrap();
+        assert!(!app.join("Cargo.lock").exists());
+        assert!(!generate().exists());
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        let generated = generate();
+        let source = dir.join("Cargo.lock");
+        let initial = fs::read(&source).unwrap();
+        assert_eq!(fs::read(&generated).unwrap(), initial);
+
+        // A later app change must not discard the runner's own resolution.
+        let runner = "version = 4\n\n[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n";
+        fs::write(&generated, runner).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), initial);
+        write_crate(&dir.join("a"), "a", "", "b = { path = \"../b\" }\n");
+        assert_eq!(fs::read_to_string(generate()).unwrap(), runner);
+        assert_ne!(fs::read(&source).unwrap(), initial);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_config_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-app-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = super::of(&entry, false, None).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        let error = super::runner_only(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn retargeted_dependency_keeps_library_name() {
         let dep = serde_json::json!({
@@ -9911,6 +10217,100 @@ mod tests {
         );
     }
 
+    /// A `[patch]` in the workspace's manifest, or one Cargo.lock shows
+    /// (a `.cargo/config.toml`'s), may send crates.io's nsh elsewhere.
+    #[test]
+    fn patches_of_nsh_are_found_in_the_manifest_or_the_lock() {
+        assert!(super::has_patch_table(
+            "[package]\nname = \"a\"\n\n[patch.crates-io]\nnsh-core = { git = \"x\" }\n"
+        ));
+        assert!(super::has_patch_table(
+            "  [patch.\"https://example.com/x\"]\n"
+        ));
+        assert!(!super::has_patch_table(
+            "[package]\nname = \"patch\"\n# [patch.crates-io]\n"
+        ));
+        let lock = |source: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"nsh-core\"\nversion = \"0.9.0\"\n{source}\n\
+                 [[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        };
+        assert!(super::locks_nsh_elsewhere(&lock(
+            "source = \"git+https://github.com/longbridge/nsh?tag=nightly#4a2c6963e7cf00aa086faa58795e6becf2c2e2c8\"\n"
+        )));
+        // By path: no `source`.
+        assert!(super::locks_nsh_elsewhere(&lock("")));
+        assert!(!super::locks_nsh_elsewhere(&lock(
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        )));
+    }
+
+    /// Crates that ask for nsh from crates.io build with this command
+    /// line's nsh when it is a nightly or a checkout: the bundle it compiles
+    /// calls that runtime. A release keeps crates.io; a pin stays a pin.
+    #[test]
+    fn crates_io_nsh_takes_a_nightly_or_checkout_command_lines_own() {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let checkout = PathBuf::from("checkout");
+        assert_eq!(
+            Nsh::Registry
+                .or_installed(|| Ok(Nsh::Nightly(rev)))
+                .unwrap(),
+            Nsh::Nightly(rev)
+        );
+        assert_eq!(
+            Nsh::Registry
+                .or_installed(|| Ok(Nsh::Source(checkout.clone())))
+                .unwrap(),
+            Nsh::Source(checkout.clone())
+        );
+        assert_eq!(
+            Nsh::Registry.or_installed(|| Ok(Nsh::Registry)).unwrap(),
+            Nsh::Registry
+        );
+        let pinned = Nsh::Source(checkout);
+        assert_eq!(
+            pinned
+                .clone()
+                .or_installed(|| panic!("a pin is not replaced"))
+                .unwrap(),
+            pinned
+        );
+    }
+
+    /// Built with a nightly, the app's own crates' crates.io requirement on
+    /// nsh is patched to the nightly's commit, as the hosts' dependencies
+    /// are: the runner links the runtime of the `nsh` that compiled the
+    /// bundle, never crates.io's beside it.
+    #[test]
+    fn a_nightly_patches_the_app_crates_crates_io_nsh() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-nightly-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let native = dir.join("native");
+        write_crate(
+            &native,
+            "nightly-app",
+            "",
+            &format!("nsh-core = \"{}\"\n", super::VERSION),
+        );
+        let mut app = app(&dir, &[("nightly-app", native)], None);
+        app.nsh = Nsh::Nightly(rev);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("[patch.crates-io]\n"), "{manifest}");
+        assert!(
+            manifest.contains(&format!(
+                "\nnsh-core = {{ git = \"https://github.com/longbridge/nsh\", rev = \"{rev}\" }}\n"
+            )),
+            "{manifest}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Git dependency whose library is named apart from its package
     /// (`nsh-platform-android`'s is `nsh`) is found by its package, not
     /// taken for one from crates.io beside the others from Git.
@@ -9960,6 +10360,91 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The app declares nsh from crates.io and its workspace's `[patch]`
+    /// sends it to Git (a nightly's tag): the crates build that checkout,
+    /// so the runner does too, and its locked revision must be this nsh's
+    /// (POBT 0.15.0 linked crates.io's runtime beside a nightly's bundle).
+    #[test]
+    fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-patched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        write_crate(&repo.join("crates/nsh-core"), "nsh-core", "", "");
+        std::fs::write(
+            repo.join("crates/nsh-core/Cargo.toml"),
+            format!(
+                "[package]\nname = \"nsh-core\"\nversion = {:?}\n",
+                super::VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=NSH test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+            vec!["tag", "nightly"],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let repo_path = dunce::canonicalize(&repo).unwrap();
+        let url = format!(
+            "{}{}",
+            if cfg!(windows) { "file:///" } else { "file://" },
+            repo_path.to_string_lossy().replace('\\', "/")
+        );
+        let native = dir.join("app/native");
+        write_crate(
+            &native,
+            "patched-app",
+            "",
+            &format!(
+                "nsh-core = \"{}\"\n\n[patch.crates-io]\nnsh-core = {{ git = {url:?}, tag = \"nightly\" }}\n",
+                super::VERSION
+            ),
+        );
+        let app_crate = AppCrate::new("patched-app".into(), native);
+        let nsh = Nsh::resolve(std::slice::from_ref(&app_crate)).unwrap();
+        let Nsh::Git {
+            url: resolved_url,
+            rev: Some(rev),
+            ..
+        } = &nsh
+        else {
+            panic!("a patched crates.io dependency is the patch's checkout: {nsh:?}");
+        };
+        assert_eq!(resolved_url, &url);
+        assert_eq!(super::checkout_rev(&repo).as_deref(), Some(rev.as_str()));
+        let error = Nsh::of_with(std::slice::from_ref(&app_crate), &"0".repeat(40))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(rev.as_str()), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10883,7 +11368,7 @@ panic = \"abort\"
         let mut zeta = AppCrate::new("zeta".into(), canonical("zeta"));
         zeta.link = Link::Cargo(None);
         assert_eq!(
-            found,
+            found.modules,
             vec![
                 ("probe 0.1.0 (a Cargo dependency of app)".to_owned(), probe),
                 ("zeta 0.1.0 (a Cargo dependency of app)".to_owned(), zeta),
@@ -10891,7 +11376,7 @@ panic = \"abort\"
         );
         // A crate whose graph has no nshm links nothing more.
         let shared = AppCrate::new("probe".into(), canonical("probe"));
-        assert_eq!(super::cargo_nshm(&[shared]).unwrap(), Vec::new());
+        assert!(super::cargo_nshm(&[shared]).unwrap().modules.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

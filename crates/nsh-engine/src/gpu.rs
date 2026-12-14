@@ -81,6 +81,11 @@ fn open_device() -> Option<Device> {
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
+            // Release-build flags in every build: keep indirect-call
+            // validation (renderers are app code), but never enable backend
+            // validation layers; D3D12's debug layer is process-wide and
+            // removes the shaders' existing device.
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter =
@@ -94,14 +99,20 @@ fn open_device() -> Option<Device> {
                     continue;
                 }
             };
-        if !crate::shader::takes(&adapter.get_info(), i + 1 == order.len()) {
+        let info = adapter.get_info();
+        if !crate::shader::takes(&info, i + 1 == order.len()) {
             continue;
         }
         // Every stable feature: experimental ones need an opt-in wgpu
-        // refuses a device without.
+        // refuses a device without. Exclude `MAPPABLE_PRIMARY_BUFFERS` on
+        // discrete GPUs where wgpu warns that it is a performance footgun.
+        let mut required_features = adapter.features() - wgpu::Features::all_experimental_mask();
+        if info.device_type == wgpu::DeviceType::DiscreteGpu {
+            required_features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        }
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("nsh GPU views"),
-            required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
+            required_features,
             required_limits: adapter.limits(),
             // The default (`Performance`) reserves memory in blocks of 64 MB
             // and more; a view's buffers and textures rarely fill one, and
@@ -121,7 +132,7 @@ fn open_device() -> Option<Device> {
                     lost_cb.store(true, Ordering::Release);
                     log::warn!("GPU views: device lost ({reason:?}): {msg}");
                 });
-                log::debug!("GPU views: {:?}", adapter.get_info());
+                log::debug!("GPU views: {info:?}");
                 return Some(Device {
                     device,
                     queue,
@@ -1263,9 +1274,10 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(
-            views.with_surface(1, |_| ()).is_none(),
-            "the new pool has no collected frame"
+        assert_eq!(
+            views.with_surface(1, |s| (s.width(), s.height())),
+            Some((2, 2)),
+            "the previous size's surface stays shown while the resized frame is pending"
         );
 
         views.set_size(1, size(px(0.0), px(0.0)), 1.0);

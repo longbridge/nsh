@@ -2594,6 +2594,103 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
 }
 
+const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
+
+const refused = [0, -1, NaN, Infinity, 1e300, "large", null].map((scale) => {
+  try {
+    setFontScale(scale as number);
+    return "taken";
+  } catch (e) {
+    return (e as Error).name;
+  }
+});
+const steps = [1.3, "system"] as const;
+const step = signal(0);
+
+mount(() => (
+  <View
+    onPress={() => {
+      setFontScale(steps[step()]);
+      step.set(step() + 1);
+    }}
+  >
+    <Text>{`scale ${fontScale()} ${colorScheme()}`}</Text>
+    <Text>Sample</Text>
+    <Text>{`refused ${refused.join(" ")}`}</Text>
+  </View>
+));
+"#;
+
+/// The app's text size holds whatever the platform reports until it
+/// follows the system's again.
+#[test]
+fn the_apps_font_scale_overrides_the_systems() {
+    let (engine, rx) = start(FONT_SCALE);
+    // The size `Sample` was last laid out at.
+    let sample = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Text { text, .. } if text.text == "Sample" => {
+                    Some(text.spans[0].style.font_size.0)
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "scale 1 light"));
+    assert!(first.iter().any(|b| shows(b, "scale 1 light")), "{first:?}");
+    let refused = "refused TypeError TypeError TypeError TypeError TypeError TypeError TypeError";
+    assert!(first.iter().any(|b| shows(b, refused)), "{first:?}");
+    let size = sample(&first).expect("Sample laid out");
+    let press = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the press target");
+
+    // `setFontScale(1.3)`: `fontScale()` and the text follow at once.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let larger = until(&rx, |b| shows(b, "scale 1.3 light"));
+    assert!(
+        larger.iter().any(|b| shows(b, "scale 1.3 light")),
+        "{larger:?}"
+    );
+    let scaled = sample(&larger).expect("Sample laid out again");
+    assert!((scaled - size * 1.3).abs() < 0.01, "{size} -> {scaled}");
+
+    // The system's text size changes: the app's holds.
+    engine.control().set_environment(Environment {
+        font_scale: 2.0,
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        ..Environment::default()
+    });
+    let held = until(&rx, |b| shows(b, "scale 1.3 dark"));
+    assert!(held.iter().any(|b| shows(b, "scale 1.3 dark")), "{held:?}");
+    assert!(
+        sample(&held).is_none_or(|s| s == scaled),
+        "{scaled} -> {:?}",
+        sample(&held)
+    );
+
+    // `setFontScale("system")`: the system's again.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let system = until(&rx, |b| shows(b, "scale 2 dark"));
+    assert!(
+        system.iter().any(|b| shows(b, "scale 2 dark")),
+        "{system:?}"
+    );
+    assert_eq!(sample(&system), Some(size * 2.0));
+}
+
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
 mount(() => (
@@ -13499,4 +13596,60 @@ fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
         }
     }
     assert_eq!(last, "log hold|button|after");
+}
+
+const BASE_BUTTON_FOCUS: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <Button testID="save" onFocusIn={() => note("in")} onFocusOut={() => note("out")}>
+        <Text>Save</Text>
+      </Button>
+      <View testID="c" focusable style={{ height: 20 }} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's host hears `onFocusIn` / `onFocusOut` as a view
+/// does: the app acts on the keyboard focus reaching the control itself.
+#[test]
+fn a_component_host_hears_the_focus_come_in_and_leave() {
+    let (engine, rx) = start(BASE_BUTTON_FOCUS);
+    let first = until(&rx, |b| shows(b, "log "));
+    let id = |wanted: &str| -> nsh_core::NodeId {
+        first
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (save, c) = (id("save"), id("c"));
+    let control = engine.control();
+    control.set_states(save, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(save, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in")).last().unwrap(),
+        "log in"
+    ));
+    control.set_states(save, 0);
+    control.dispatch_event(save, EventKind::Blur, EventPayload::None);
+    control.set_states(c, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(c, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in|out")).last().unwrap(),
+        "log in|out"
+    ));
 }

@@ -498,10 +498,8 @@ struct PlotContext {
     band_axis: Memo<Option<Axis>>,
     /// The colors of the marks' categories and of the cells' values.
     color_scale: Prop<Option<ColorScale>>,
-    /// The categories outside `color_scale`'s domain the marks have met,
-    /// in order, and the scale they were met for (d3's implicit domain:
-    /// they keep their colors while the scale stays).
-    met: Stored<(Option<OrdinalScale>, Vec<SharedString>)>,
+    /// Explicit and implicit color positions stay with this plot while the scale stays.
+    ordinal: Stored<scale::OrdinalColors>,
     /// Its cells, which name the bands' categories and whose values the
     /// ramps of `color_scale` spread over.
     cells: Signal<Vec<CellEntry>>,
@@ -722,14 +720,13 @@ impl PlotContext {
     /// scale), a category met first taking the next color (d3's implicit
     /// domain).
     fn colors(&self, categories: &[SharedString]) -> Option<std::sync::Arc<[Option<Hsla>]>> {
-        let scale = self.color_scale.with(|s| s.as_ref()?.ordinal().cloned())?;
-        Some(self.met.with(|(of, met)| {
-            if of.as_ref() != Some(&scale) {
-                *of = Some(scale.clone());
-                met.clear();
-            }
-            categories.iter().map(|c| scale.color(met, c)).collect()
-        }))
+        self.color_scale.with(|s| {
+            let scale = s.as_ref()?.ordinal()?;
+            Some(
+                self.ordinal
+                    .with(|ordinal| ordinal.colors(scale, categories)),
+            )
+        })
     }
 
     /// The colors a ramp of `colorScale` (`sequential`, `diverging`) gives
@@ -1067,7 +1064,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         },
         band_axis,
         color_scale: props.color_scale,
-        met: stored((None, Vec::new())),
+        ordinal: stored(scale::OrdinalColors::default()),
         cells,
         x_categories,
         y_categories,

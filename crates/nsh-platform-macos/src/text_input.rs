@@ -191,9 +191,9 @@ impl Editor {
         input_text(&string, NSRange::new(0, string.length()))
     }
 
-    /// The text an input method is composing in the editor (its marked
-    /// text), while a composition is in progress.
-    fn marked_text(&self) -> Option<String> {
+    /// The UTF-16 start offset and text an input method is composing in
+    /// the editor (its marked text), while a composition is in progress.
+    fn marked_text(&self) -> Option<(usize, String)> {
         let editing = self.editing()?;
         let view = editing.downcast_ref::<NSTextView>()?;
         if !view.hasMarkedText() {
@@ -211,7 +211,7 @@ impl Editor {
         {
             return None;
         }
-        Some(input_text(&string, range))
+        Some((range.location, input_text(&string, range)))
     }
 
     fn is_empty(&self) -> bool {
@@ -434,9 +434,9 @@ pub(crate) struct InputState {
     /// (`onChangeText`) or set from JS. A callback that sees another text
     /// comes before the change that reports it.
     known: RefCell<String>,
-    /// The text an input method is composing, while a composition is in
-    /// progress.
-    composition: RefCell<Option<String>>,
+    /// The UTF-16 start offset and text an input method is composing,
+    /// while a composition is in progress.
+    composition: RefCell<Option<(usize, String)>>,
     /// A value from JS (text, count) that came during a composition,
     /// applied when it ends.
     pending_value: RefCell<Option<(String, u32)>>,
@@ -599,13 +599,12 @@ impl Ctx {
 
     /// Records the composition `marked` (`None`: none) and reports it if
     /// it changed; its end applies a value JS wrote meanwhile.
-    fn compose(&self, input: &InputState, marked: Option<String>) {
+    fn compose(&self, input: &InputState, marked: Option<(usize, String)>) {
         if *input.composition.borrow() == marked {
             return;
         }
-        let text = marked.clone().unwrap_or_default();
         let composing = marked.is_some();
-        *input.composition.borrow_mut() = marked;
+        *input.composition.borrow_mut() = marked.clone();
         if !composing {
             if let Some((value, count)) = input.pending_value.take() {
                 // Only if JS saw every edit (a commit that changed the text was
@@ -646,11 +645,19 @@ impl Ctx {
                 });
             }
         }
+        // AppKit can report marked text without textDidChange: until commit.
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
-                ("composing", PayloadValue::Bool(composing)),
-                ("text", PayloadValue::Str(text)),
-            ])
+            EventPayload::Map(match marked {
+                Some((start, text)) => vec![
+                    ("composing", PayloadValue::Bool(true)),
+                    ("text", PayloadValue::Str(text)),
+                    ("start", PayloadValue::Number(start as f64)),
+                ],
+                None => vec![
+                    ("composing", PayloadValue::Bool(false)),
+                    ("text", PayloadValue::Str(String::new())),
+                ],
+            })
         });
     }
 
@@ -1236,6 +1243,82 @@ impl Ctx {
     }
 }
 
+/// AppKit has a separate key view loop for each window. Join a popover's
+/// panel to its owner's loop for this Tab only, leaving AppKit's links
+/// alone. Each pair replaces one forward link and its reverse.
+#[derive(Default)]
+struct KeyLoop {
+    links: Vec<(Retained<NSView>, Retained<NSView>)>,
+}
+
+impl KeyLoop {
+    fn new(surface: &Surface, window: &objc2_app_kit::NSWindow) -> Self {
+        // A window that recalculates its loop does so only in its own
+        // `selectNextKeyView:`: the views' links are empty until then.
+        window.recalculateKeyViewLoop();
+        let mut order = Self::default();
+        if !crate::popup::any_open() {
+            return order;
+        }
+        let root = crate::input::event_root(surface);
+        let panels = crate::popup::overlays_of(&root);
+        // A nested panel can follow a view in another panel. All their
+        // loops need to be current before we read the first link.
+        for view in std::iter::once(&root).chain(&panels) {
+            if let Some(other) = view.ns().window()
+                && &*other != window
+            {
+                other.recalculateKeyViewLoop();
+            }
+        }
+        // Insert from the last back so panels with the same predecessor
+        // keep their order.
+        for overlay in panels.into_iter().rev() {
+            let first = overlay.ns();
+            if let Some(after) = tab_predecessor(surface, &overlay)
+                && let Some(next) = order.next(&after, false)
+                && let Some(last) = order.next(first, true)
+            {
+                order.links.push((after, Retained::from(first)));
+                order.links.push((last, next));
+            }
+        }
+        order
+    }
+
+    fn next(&self, at: &NSView, backward: bool) -> Option<Retained<NSView>> {
+        for (prev, next) in self.links.iter().rev() {
+            let (from, to) = if backward { (next, prev) } else { (prev, next) };
+            if &**from == at {
+                return Some(to.clone());
+            }
+        }
+        // SAFETY: plain getters of the key view loop, on the main thread.
+        unsafe {
+            if backward {
+                at.previousKeyView()
+            } else {
+                at.nextKeyView()
+            }
+        }
+    }
+}
+
+/// The last view before the overlay in the app's tree can be just a
+/// layer (often the trigger's text). Its parent is in the key view loop.
+fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
+    let id = overlay.state().props().tab_after?;
+    let mut view = surface.mounter.try_borrow().ok()?.views.get(&id)?.clone();
+    while view.is_leaf_layer() {
+        view = view.parent_view()?;
+    }
+    // A field's editor follows its input in the loop unless raised.
+    if view.kind() == ViewKind::Input && raised_editor(view.ns()).is_none() {
+        return Some(accessibility_element(&view));
+    }
+    Some(Retained::from(view.ns()))
+}
+
 /// Moves the keyboard focus from `from` to the next (or previous) view of
 /// the window's key view loop inside the focus scope
 /// ([`crate::navigation::focus_scope`]): the window's loop holds every
@@ -1246,9 +1329,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
         return false;
     };
     let scope = crate::navigation::focus_scope(surface);
-    // A window that recalculates its loop does so only in its own
-    // `selectNextKeyView:`: the views' links are empty until then.
-    window.recalculateKeyViewLoop();
+    let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
     // the loop is walked from the input's place, and a raised editor is
@@ -1263,18 +1344,12 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
-        // SAFETY: plain getters of the key view loop, on the main thread.
-        let next = unsafe {
-            if backward {
-                at.previousKeyView()
-            } else {
-                at.nextKeyView()
-            }
-        };
-        let Some(next) = next else {
+        let Some(next) = order.next(&at, backward) else {
             return false;
         };
-        if next == start || &*next == from {
+        // A raised field can come between its input and the end of the
+        // panel. Pass over it until we return to the input's own place.
+        if next == start {
             return false;
         }
         if raised_input(&next).is_some() {
@@ -1300,7 +1375,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
         // A text view's clip view comes right before it in the loop and
         // gives the focus back to it: skip the views around `from`.
         if stop
-            && next.isDescendantOf(&scope)
+            && crate::view::is_descendant(&next, &scope)
             && !from.isDescendantOf(&next)
             && !start.isDescendantOf(&next)
         {
@@ -2132,13 +2207,25 @@ define_text_view!(
             let rect: NSRect = unsafe {
                 msg_send![super(self), firstRectForCharacterRange: range, actualRange: actual]
             };
-            if rect != NSRect::ZERO {
+            let length = self.string().length();
+            if rect.size.height != 0.0
+                || range.location > length
+                || range.length > length - range.location
+            {
                 return rect;
             }
+            let visible = self.visibleRect();
             let Some(window) = self.window() else {
                 return rect;
             };
-            window.convertRectToScreen(self.convertRect_toView(self.visibleRect(), None))
+            if visible.size.width <= 0.0 || visible.size.height <= 0.0 {
+                return rect;
+            }
+            if !actual.is_null() {
+                // SAFETY: the caller supplies a writable range pointer or null.
+                unsafe { actual.write(range) };
+            }
+            window.convertRectToScreen(self.convertRect_toView(visible, None))
         }
 
         /// A paste (Edit > Paste, Command+V, the context menu): reported,
@@ -4832,14 +4919,23 @@ fn set_hidden(input: &InputState, hidden: bool) {
     }
 }
 
-/// `view` is leaving its parent (`crate::view::NshView::unparent`): a pad
+/// `view` is leaving its window (`crate::view::NshView::unparent`): a pad
 /// hosted above it is not in its subtree and would stay where it was, so
-/// hide it. A sync places it again once it is attached somewhere.
+/// hide it. A pad still in the subtree stays unhidden (ready for autofocus
+/// if attached to another window before the next sync) while resigning focus
+/// so AppKit commits any marked text before `removeFromSuperview` detaches it.
 pub(crate) fn left(view: &NshView) {
     // Hiding reaches AppKit, which may end the edit before it returns.
     let input = view.state().input.clone();
     if let Some(input) = input {
-        set_hidden(&input, true);
+        let lifted = input.lift.borrow().is_some();
+        if lifted {
+            set_hidden(&input, true);
+        } else {
+            // AppKit can detach a multiline editor without calling its
+            // resign handler, which commits any marked text and clears focus.
+            input.cx.unfocus();
+        }
     }
     if view.state().input_count == 0 {
         return;
@@ -6115,5 +6211,105 @@ mod tests {
             // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
             let _: () = unsafe { msg_send![pb, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn reparenting_input_keeps_in_tree_pad_visible_and_hides_lifted_pad() {
+        use nsh_core::MountItem;
+        use nsh_engine::Environment;
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(120.0), Points(40.0)),
+        );
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 11,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 12,
+                before: None,
+            },
+            MountItem::Input {
+                id: 12,
+                config: Box::new(InputConfig::default()),
+            },
+            MountItem::Frame { id: 10, frame },
+            MountItem::Frame { id: 11, frame },
+            MountItem::Frame { id: 12, frame },
+        ]);
+        let input_view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&12)
+            .cloned()
+            .expect("input");
+        let parent_view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&11)
+            .cloned()
+            .expect("parent");
+        let input = input_view.state().input.clone().expect("input state");
+
+        // Simulate a visible in-tree pad (as when hosted in a window) being reparented.
+        set_hidden(&input, false);
+        apply(&[MountItem::Insert {
+            parent: 11,
+            child: 12,
+            before: None,
+        }]);
+        assert!(
+            !input.pad.isHidden(),
+            "in-tree pad must stay visible after reparenting"
+        );
+
+        // Simulate a lifted pad leaving its parent: it must still be hidden.
+        *input.lift.borrow_mut() = Some(Lift {
+            host: objc2::rc::Weak::from(parent_view.ns()),
+            anchor: objc2::rc::Weak::from(input_view.ns()),
+            rect: frame,
+            alpha: 1.0,
+        });
+        set_hidden(&input, false);
+        apply(&[MountItem::Insert {
+            parent: 10,
+            child: 12,
+            before: None,
+        }]);
+        assert!(
+            input.pad.isHidden(),
+            "lifted pad must hide when leaving its parent"
+        );
     }
 }

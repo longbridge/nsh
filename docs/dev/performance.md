@@ -4,6 +4,53 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+RichEditor code blocks, TableMap, and `Cmd+A` selection hot paths (`nsh-base` `rich_editor/{model/mod,tables/map,view/{controller,render,table}}.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
+
+- **`RichEditor::inline_of` & span reuse (`render.rs`, `model/mod.rs`)**: replaced linear `tokens.iter().find` and
+  `inline.iter().filter` inside the cut loop with O(T + cuts) / O(D log D + cuts) cursor/active-set sweeps; added
+  ASCII fast paths to `utf16_len`, `utf16_to_byte`, `utf16_slice`, and `utf16_tokens`; replaced per-keystroke `pass`
+  incrementing in `text_block` with `SpanKeys` common-prefix/common-suffix keying (preserving `SpanKey::Leaf` for
+  inline leaves) and skipped empty `.app_class`/`.inline_style` reactive bindings on unmarked spans.
+- **`RichEditor` `TableMap` & `Cmd+A` (`tables/map.rs`, `view/table.rs`, `view/controller.rs`)**: cached sorted
+  `rects` and `col_widths` during `TableMap::compute`, making `try_find_cell`/`col_count` O(log C), `cells()` a clone,
+  `column_widths_in` O(W), and `place_cells` lockstep without an intermediate `FxHashMap`; replaced `doc.resolve(pos)`
+  inside `doc.nodes_between` in `focused_blocks_in` (`sync_active_blocks`) with a single recursive walk tracking
+  `depth` and advancing a `by_pos` cursor.
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| `RichEditor::inline_of` 500-line code (4,000 tokens) | 8,479.2 µs | 325.3 µs | 26.1× |
+| `RichEditor::inline_of` 1,000 inline decorations | 795.5 µs | 122.0 µs | 6.5× |
+| `RichEditor` code block keystroke `each` + `commit` (4,000 spans) | 23,662.5 µs (4,000 created) | 2,475.1 µs (1 created) | 9.6× (4,000× spans) |
+| `TableMap` 128×8 `try_find_cell` / `col_count` × 1,024 | 107.4 / 108.2 µs | 8.1 / 7.7 µs | 13.3× / 14.1× |
+| `TableMap` 128×8 `cells()` / `column_widths_in` / `cells_content` | 12.6 / 48.6 / 252.1 µs | 0.5 / <0.1 / 48.2 µs | 25.2× / >1,000× / 5.2× |
+| `TableMap` 128×8 `bench_table_map_keystroke` | 285.5 µs | 190.5 µs | 1.50× |
+| `RichEditor` `Cmd+A` 2,000 paras (`shallowest` / `deepest` / `None`) | 114.7 / 127.9 / 58.1 µs | 25.4 / 25.5 / 30.6 µs | 4.5× / 5.0× / 1.9× |
+
+`TextView` non-paragraph streaming boundaries and link-definition appends (`nsh-base` `text_view/markdown/incremental.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
+
+- `boundary()` and `Edit::apply` previously only settled blocks after a `Paragraph`, leaving `boundary == 0` for
+  alternating headings/code blocks/lists and preventing `CodePrefix`, `ListPrefix` and `TablePrefix` from activating
+  when a heading precedes a long code block, list, or table. `clean_boundaries` now settles headings, closed fenced
+  code blocks, tables, thematic breaks, display math and frontmatter whenever no prior blockquote in the tail has left
+  container state dirty.
+- `Edit::apply` now prepends link-only reference definitions before the tail when appending at EOF so unclosed fenced
+  code blocks no longer swallow trailing definitions and trigger full re-parses.
+- Verified across 50,000 random non-definition documents (1,175,403 incremental reads, 0 mismatches against whole parses).
+
+| Workload (24-byte chunks) | Before | After | Speedup |
+|---|---:|---:|---:|
+| `heading+code 40 KB` (1,667 updates) | 7,765.1 ms (11.532 ms tail) | 19.0 ms (0.011 ms tail) | 409× / 1,048× |
+| `heading+list 40 KB` (1,667 updates) | 11,453.8 ms (14.992 ms tail) | 43.5 ms (0.028 ms tail) | 263× / 535× |
+| `def + heading+code 40 KB` (1,669 updates) | 7,971.5 ms (11.675 ms tail) | 169.3 ms (0.186 ms tail) | 47.1× / 62.8× |
+| `a definition first, 40 KB` (`bench_streaming`) | 2,359.6 ms (1.981 ms tail) | 113.8 ms (0.108 ms tail) | 20.7× / 18.3× |
+| `typical, 40 KB` (`bench_streaming`) | 72.5 ms (0.046 ms tail) | 43.3 ms (0.028 ms tail) | 1.67× |
+| `heading -> 400-line code` (893 updates) | 371.5 ms (0.828 ms tail) | 10.3 ms (0.022 ms tail) | 36.1× / 37.6× |
+| `heading -> 400-item list` (680 updates) | 1,013.4 ms (2.851 ms tail) | 65.7 ms (0.172 ms tail) | 15.4× / 16.6× |
+| `heading -> 400-row table` (748 updates) | 2,418.8 ms (7.863 ms tail) | 69.5 ms (0.164 ms tail) | 34.8× / 47.9× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first commit 735 µs, first frame 5,025 µs).
+
 Shared typesetting (`nsh-core` `core/mod.rs`, `text.rs`; `nsh-platform-macos` `text.rs`): equal texts in a commit
 share one typesetting state, and a layout's new texts reach CoreText in one `prepare_batch` call. No timing is recorded for
 the batch yet; the counts below are what the tests hold.
@@ -1310,6 +1357,27 @@ stream smoothing enabled. Ranges are the final four one-second FPS samples durin
 A separate `nsh test --target macos --release --trace --fps` run of the 800-row case recorded a
 median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
 contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
+
+Streaming tables and lists with `streamingCaret` (2026-12-13, macOS arm64, release, LTO off,
+against `a0cb025ec`; `bench_text_view_streaming_phases`, 24-byte updates, 390 × 844): the caret
+used to opt both renderers out of their incremental row/item caches, so every token rendered the
+whole table or list again. The stable table's first row is wider than anything its tail adds, so
+column resizing does not hide the row cache's cost. Totals over the stream / p50 / p95 commit
+times are milliseconds; layouts are misses with cache hits in parentheses.
+
+| Reply | Before | After | Mount items before → after | Layouts before → after |
+|---|---|---|---|---|
+| Stable 400-row table, no caret | 81.1 / 0.19 / 0.28 | 81.9 / 0.19 / 0.29 | 16,771 → 16,771 | 20,372 (148,378) → 20,372 (148,378) |
+| Stable 400-row table, caret | 1,754.0 / 3.21 / 9.83 | 92.0 / 0.21 / 0.32 | 15,652 → 16,890 | 24,211 (3,357,999) → 27,879 (285,032) |
+| 400-item list, no caret | 100.1 / 0.15 / 0.25 | 98.6 / 0.15 / 0.26 | 10,156 → 10,156 | 6,752 (242,573) → 6,752 (242,573) |
+| 400-item list, caret | 873.3 / 1.25 / 2.69 | 107.1 / 0.16 / 0.27 | 11,349 → 11,349 | 10,387 (414,732) → 10,387 (414,732) |
+
+Reconciliation already reused many of the nodes the whole-block render made again, so mount items
+do not measure the wasted renders by themselves (the table's caret case also relaid out fewer wide
+columns before). The regression tests count renders of content in settled rows/items directly; the
+benchmark's commit and component times show the end-to-end cost. With a caret the table is now
+close to its no-caret control rather than 17–35× slower at p50/p95, and the list within
+about 9% rather than 8–10× slower; both no-caret controls are unchanged.
 
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition

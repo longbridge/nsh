@@ -14,7 +14,7 @@ use std::{
 
 use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox};
 use nsh_core::{
-    AccessibilityRole, Command, MountItem, NodeId, Size,
+    AccessibilityRole, Command, MountItem, NodeId, Size, ViewProps,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -42,6 +42,17 @@ struct HarnessProps {
     refuse_press_outside: bool,
     /// With `controlled`, the app hears `onChange` and keeps its value.
     keep_value: bool,
+    /// Controlled `open`, set to `true` by F12 and `false` by F9.
+    controlled_open: bool,
+    /// Initial `disabled`, toggled by F10.
+    disabled: bool,
+    /// Initial `defaultOpen`.
+    default_open: bool,
+    /// Log `onOpen` / `onClose` lifecycle events.
+    log_lifecycle: bool,
+    /// Give the desktop popup an exit transition so tests can exercise the
+    /// closing window.
+    exit_transition: bool,
 }
 
 fn props() -> HarnessProps {
@@ -54,6 +65,11 @@ fn props() -> HarnessProps {
         cleanable: false,
         refuse_press_outside: false,
         keep_value: false,
+        controlled_open: false,
+        disabled: false,
+        default_open: false,
+        log_lifecycle: false,
+        exit_transition: false,
     }
 }
 
@@ -99,11 +115,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     };
     let controlled = props.controlled && !props.keep_value;
     let open = signal(false);
+    let disabled = signal(props.disabled);
     on_key("f9", move |_| open.set(false));
+    on_key("f10", move |_| disabled.update(|d| *d = !*d));
+    on_key("f12", move |_| open.set(true));
     let refuse_press_outside = props.refuse_press_outside;
+    let controlled_open = props.controlled_open || refuse_press_outside;
+    let log_lifecycle = props.log_lifecycle;
     let mut el = combobox()
         .items(tags())
         .multiple(props.multiple)
+        .disabled(disabled)
+        .default_open(props.default_open)
         .placeholder("Search")
         .accessibility_label("Tags")
         .input_test_id("tags-input")
@@ -133,8 +156,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 }
             }
         })
+        .on_open(move || {
+            if log_lifecycle {
+                push("open".into());
+            }
+        })
         .on_close(move || {
-            if refuse_press_outside {
+            if refuse_press_outside || log_lifecycle {
                 push("close".into());
             }
         })
@@ -150,8 +178,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
     }
-    if refuse_press_outside {
+    if controlled_open {
         el = el.open(move || Some(open.get()));
+    }
+    if props.exit_transition {
+        el = el
+            .popup_class("transition-opacity duration-200")
+            .popup_ending_class("opacity-0");
     }
     view()
         .pt(px(100.0))
@@ -172,9 +205,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Log: {}", log.get().join(" "))))
 }
 
-/// The app, what screen readers last heard as the combobox's value, and
-/// the rows mounted.
-struct App(Headless, Arc<Mutex<Option<String>>>, Arc<Mutex<Options>>);
+/// The app, what screen readers last heard as the combobox's value, the
+/// rows mounted, and the combobox input's latest props.
+struct App(
+    Headless,
+    Arc<Mutex<Option<String>>>,
+    Arc<Mutex<Options>>,
+    Arc<Mutex<Option<ViewProps>>>,
+);
 
 impl std::ops::Deref for App {
     type Target = Headless;
@@ -231,6 +269,22 @@ impl App {
         self.0.wait_for("role:listbox").unwrap();
     }
 
+    fn input_props(&self) -> ViewProps {
+        self.3
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the combobox input props")
+    }
+
+    fn sent(&self, to: NodeId, command: &Command) -> bool {
+        self.0
+            .screen()
+            .commands()
+            .iter()
+            .any(|(id, c)| *id == to && c == command)
+    }
+
     /// Waits until the log ends with `end`.
     fn log_ends(&mut self, end: &str) {
         let end = end.to_owned();
@@ -269,6 +323,8 @@ fn start_on(os: Os, idiom: Idiom, props: HarnessProps) -> App {
     let into = heard.clone();
     let options = Arc::new(Mutex::new(Options::default()));
     let rows = options.clone();
+    let input_props = Arc::new(Mutex::new(None));
+    let into_props = input_props.clone();
     app.observe(move |_, batch| {
         for item in &batch.items {
             rows.lock().unwrap().apply(item);
@@ -280,12 +336,13 @@ fn start_on(os: Os, idiom: Idiom, props: HarnessProps) -> App {
                     .value
                     .as_ref()
                     .and_then(|v| v.text.as_deref().map(str::to_owned));
+                *into_props.lock().unwrap() = Some((**props).clone());
             }
         }
     });
     app.first_render().unwrap();
     app.wait_for("text:Pick").unwrap();
-    App(app, heard, options)
+    App(app, heard, options, input_props)
 }
 
 #[test]
@@ -1030,4 +1087,253 @@ fn focusing_the_ref_on_a_phone_leaves_the_list_closed_and_a_tap_opens_it() {
     app.press("role:combobox[Tags]").unwrap();
     app.wait_for("role:listbox").unwrap();
     app.wait_for("text:Events: open:true").unwrap();
+}
+
+#[test]
+fn disabling_an_open_combobox_closes_it_blurs_the_input_and_blocks_interaction() {
+    for multiple in [false, true] {
+        let mut app = start(HarnessProps {
+            value: vec!["rust".into()],
+            controlled: true,
+            multiple,
+            cleanable: true,
+            log_lifecycle: true,
+            ..props()
+        });
+        let input = app.screen().id("role:combobox").unwrap();
+        // Focus the input and open the list.
+        app.press("role:combobox").unwrap();
+        app.wait_for("role:listbox").unwrap();
+        app.log_ends("open");
+        assert_eq!(app.input_props().accessibility.state.expanded, Some(true));
+        assert!(
+            app.screen()
+                .accessibility_controls("role:combobox")
+                .unwrap()
+                .is_some()
+        );
+        app.key("down");
+        app.see_row(">Ruby");
+        assert!(
+            app.screen()
+                .active_descendant("role:combobox")
+                .unwrap()
+                .is_some()
+        );
+
+        // Turning disabled while open closes the list, blurs the input, drops
+        // expanded/controls/active_descendant, and does not refocus the input.
+        app.clear_commands();
+        app.key("f10");
+        app.gone("role:listbox");
+        app.log_ends("close");
+        assert!(app.sent(input, &Command::Blur), "multiple {multiple}");
+        assert!(!app.sent(input, &Command::Focus), "multiple {multiple}");
+        let state = app.input_props().accessibility.state;
+        assert_eq!(state.expanded, Some(false), "multiple {multiple}");
+        assert!(state.disabled, "multiple {multiple}");
+        assert_eq!(
+            app.screen().accessibility_controls("role:combobox"),
+            Ok(None),
+            "multiple {multiple}"
+        );
+        assert_eq!(
+            app.screen().active_descendant("role:combobox"),
+            Ok(None),
+            "multiple {multiple}"
+        );
+
+        // Keyboard, text input, trigger button and clear button are all blocked.
+        let log_after_disable = app.log();
+        assert!(app.press("role:combobox").is_err(), "multiple {multiple}");
+        assert!(app.press("text:Pick").is_err(), "multiple {multiple}");
+        assert!(app.press("text:Clear").is_err(), "multiple {multiple}");
+        assert!(
+            app.type_text("role:combobox", "sw").is_err(),
+            "multiple {multiple}"
+        );
+        app.key("down");
+        app.key("up");
+        app.key("enter");
+        app.key("cmd+enter");
+        app.key("tab");
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert_eq!(app.log(), log_after_disable, "multiple {multiple}");
+        assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+        app.see("Value: rust");
+
+        // Re-enabling must not ghost-reopen an uncontrolled list.
+        app.key("f10");
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            app.screen().count("role:listbox").unwrap(),
+            0,
+            "multiple {multiple}: re-enabling does not ghost-reopen"
+        );
+        assert!(!app.shows("Swift"));
+
+        // Afterwards the combobox opens, chooses and clears normally.
+        app.open_list();
+        app.see("Swift");
+        app.press("role:option[Swift]").unwrap();
+        if !multiple {
+            app.gone("role:listbox");
+            app.see("Value: swift");
+        } else {
+            app.see("Value: rust,swift");
+            app.key("escape");
+            app.gone("role:listbox");
+        }
+        app.press("text:Clear").unwrap();
+        app.see("Value: none");
+    }
+
+    // Disabling while a desktop exit transition keeps the list mounted still
+    // blocks selecting a row or confirming edits during the closing window.
+    let mut app = start(HarnessProps {
+        controlled: true,
+        log_lifecycle: true,
+        exit_transition: true,
+        ..props()
+    });
+    app.open_list();
+    app.log_ends("open");
+    app.key("f10");
+    let _ = app.press("role:option[Ruby]");
+    app.key("down");
+    app.key("enter");
+    app.key("cmd+enter");
+    app.gone("role:listbox");
+    app.log_ends("close");
+    assert!(!app.log().contains("change:"), "the log: {}", app.log());
+    app.see("Value: none");
+}
+
+#[test]
+fn a_disabled_combobox_with_default_open_stays_closed_and_blocks_interaction() {
+    let mut app = start(HarnessProps {
+        value: vec!["rust".into()],
+        controlled: true,
+        cleanable: true,
+        disabled: true,
+        default_open: true,
+        log_lifecycle: true,
+        ..props()
+    });
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(!app.shows("Swift"));
+    let state = app.input_props().accessibility.state;
+    assert_eq!(state.expanded, Some(false));
+    assert!(state.disabled);
+    assert_eq!(app.log(), "");
+
+    assert!(app.press("role:combobox").is_err());
+    assert!(app.press("text:Pick").is_err());
+    assert!(app.press("text:Clear").is_err());
+    assert!(app.type_text("role:combobox", "sw").is_err());
+    app.key("down");
+    app.key("up");
+    app.key("enter");
+    app.key("cmd+enter");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), "");
+    app.see("Value: rust");
+
+    // Enabling later must not ghost-open a `defaultOpen` list suppressed while
+    // disabled.
+    app.key("f10");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(!app.shows("Swift"));
+
+    app.open_list();
+    app.see("Ruby");
+    app.press("role:option[Ruby]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: ruby");
+}
+
+#[test]
+fn a_controlled_open_combobox_hides_and_blocks_interaction_while_disabled() {
+    // Disabling while controlled `open` is true hides the list and blocks
+    // interaction; re-enabling while `open` is still true shows it cleanly.
+    let mut app = start(HarnessProps {
+        controlled: true,
+        controlled_open: true,
+        log_lifecycle: true,
+        ..props()
+    });
+    let input = app.screen().id("role:combobox").unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.log_ends("open");
+
+    app.clear_commands();
+    app.key("f10");
+    app.gone("role:listbox");
+    app.log_ends("close");
+    assert!(app.sent(input, &Command::Blur));
+    assert!(!app.sent(input, &Command::Focus));
+    let state = app.input_props().accessibility.state;
+    assert_eq!(state.expanded, Some(false));
+    assert!(state.disabled);
+
+    let log_after_disable = app.log();
+    assert!(app.press("role:combobox").is_err());
+    assert!(app.press("text:Pick").is_err());
+    assert!(app.type_text("role:combobox", "ru").is_err());
+    app.key("down");
+    app.key("enter");
+    app.key("cmd+enter");
+    app.key("tab");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), log_after_disable);
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    app.see("Value: none");
+
+    // Re-enabling shows the still-open controlled list cleanly.
+    app.key("f10");
+    app.wait_for("role:listbox").unwrap();
+    app.see("Ruby");
+    app.log_ends("open");
+    app.press("role:option[Ruby]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: ruby");
+    app.log_ends("change:ruby openChange:false:Select confirm:ruby close");
+
+    // Setting controlled `open = true` while already disabled stays hidden and
+    // blocks interaction until re-enabled.
+    let mut app = start(HarnessProps {
+        controlled: true,
+        controlled_open: true,
+        disabled: true,
+        log_lifecycle: true,
+        ..props()
+    });
+    app.key("f12");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(!app.shows("Ruby"));
+    assert_eq!(app.input_props().accessibility.state.expanded, Some(false));
+
+    assert!(app.press("role:combobox").is_err());
+    assert!(app.press("text:Pick").is_err());
+    assert!(app.type_text("role:combobox", "sw").is_err());
+    app.key("down");
+    app.key("enter");
+    app.key("cmd+enter");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), "");
+    app.see("Value: none");
+
+    app.key("f10");
+    app.wait_for("role:listbox").unwrap();
+    app.see("Swift");
+    app.log_ends("open");
+    app.type_text("role:combobox", "sw").unwrap();
+    app.see_row(">Swift");
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: swift");
 }

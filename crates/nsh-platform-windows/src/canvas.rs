@@ -981,6 +981,7 @@ pub(crate) fn clear_thread_cache() {
 
 /// Replays `ops` into a new command list; the ones before `from` only set
 /// the state (they are painted by another list).
+#[cfg(test)]
 fn record(
     gfx: &Gfx,
     ops: &[CanvasOp],
@@ -989,7 +990,8 @@ fn record(
     images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>,
     text: &mut TextCache,
 ) -> windows::core::Result<ID2D1CommandList> {
-    let text_params = crate::text::rendering_params(windows::Win32::Foundation::HWND::default());
+    let text_params =
+        crate::text::rendering_params(windows::Win32::Foundation::HWND::default(), 1.0);
     record_with_params(gfx, ops, from, args, images, text, text_params.as_ref())
 }
 

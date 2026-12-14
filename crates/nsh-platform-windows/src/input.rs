@@ -1345,7 +1345,43 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Mod
             }
         })
         .collect();
-    match nsh_core::input::context_menu_target(&hops) {
+    let target = nsh_core::input::context_menu_target(&hops);
+    if hit.item.is_none() && !matches!(target, Some(nsh_core::input::ContextMenuTarget::Dismiss(_)))
+    {
+        let has_links = views[0]
+            .state()
+            .text
+            .as_ref()
+            .is_some_and(|text| !text.text.links.is_empty());
+        if has_links {
+            let (lx, ly) = local(&views[0], x, y);
+            let span = {
+                let state = views[0].state();
+                crate::text::char_at(&state, lx, ly).and_then(|at| {
+                    state
+                        .text
+                        .as_ref()
+                        .and_then(|text| nsh_core::input::context_menu_link(&text.text.links, at))
+                })
+            };
+            if let Some(link) = span {
+                surface.chrome.context_area.replace(menu_area(&views[0]));
+                let event = nsh_core::ContextMenuEvent::new(
+                    point(Points(lx), Points(ly)),
+                    point(Points(x), Points(y)),
+                    modifiers.core(),
+                    Some(nsh_core::PointerType::Mouse),
+                );
+                surface.event(
+                    link.node,
+                    EventKind::ContextMenu,
+                    EventPayload::ContextMenu(event),
+                );
+                return true;
+            }
+        }
+    }
+    match target {
         Some(nsh_core::input::ContextMenuTarget::Listener(i)) => {
             let v = &views[i];
             surface.chrome.context_area.replace(menu_area(&views[0]));
@@ -2408,9 +2444,12 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                 if cancelled {
                     press_out(surface, &mut press, false, at);
                 } else {
-                    // A quick tap inside a scroll view: the press in now.
-                    press_in(surface, &mut press, at);
-                    let inside = released_inside(&press.view, p.x, p.y);
+                    let can_release = can_release_press(surface, &press.view);
+                    if can_release {
+                        // A quick tap inside a scroll view: the press in now.
+                        press_in(surface, &mut press, at);
+                    }
+                    let inside = can_release && released_inside(&press.view, p.x, p.y);
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2490,8 +2529,8 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
     };
     let event = TouchEvent {
         phase,
-        // `PointerEvent::time` is in seconds, a touch's in milliseconds.
-        timestamp: changed.time * 1000.0,
+        // `Pointer::time` is already in milliseconds (`pointer()` converted `PointerEvent::time`).
+        timestamp: changed.time,
         points,
         modifiers: changed.modifiers.core(),
         activated,
@@ -2620,6 +2659,36 @@ fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
     if let Some(mut press) = p.press.take() {
         press_out(surface, &mut press, false, (p.x, p.y));
     }
+}
+
+/// Whether `view` is still eligible to complete a press at pointer release:
+/// enabled, attached under the active input root, and neither itself nor any
+/// ancestor hidden, concealed, animating out, or blocking pointer events.
+fn can_release_press(surface: &Surface, view: &NshView) -> bool {
+    if view.state().props.accessibility.state.disabled {
+        return false;
+    }
+    let root = surface.input_root();
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        let s = v.state();
+        if s.style.hidden
+            || s.concealed
+            || s.props.pointer_events == PointerEvents::None
+            || s.live.as_ref().is_some_and(|l| l.dying())
+        {
+            return false;
+        }
+        if v != *view && s.props.pointer_events == PointerEvents::BoxOnly {
+            return false;
+        }
+        drop(s);
+        if v == root {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Whether a release at `(x, y)` (root coordinates) is on `view`, its hit
@@ -3471,6 +3540,85 @@ mod tests {
     }
 
     use crate::geom::rect;
+
+    #[test]
+    fn touch_event_timestamps_stay_in_milliseconds() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let listener = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 400.0, 400.0),
+        );
+        listener.state_mut().events.set(EventKind::Touch, true);
+        surface.record_events();
+        let event = |kind, x, y, time, buttons| PointerEvent {
+            kind,
+            x,
+            y,
+            button: 0,
+            buttons,
+            pointer: 3,
+            touch: true,
+            pen: false,
+            time,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+        };
+        pointer(&surface, event(PointerKind::Down, 10.0, 20.0, 1.0, 1));
+        pointer(&surface, event(PointerKind::Move, 30.0, 40.0, 2.0, 1));
+        pointer(&surface, event(PointerKind::Up, 60.0, 80.0, 3.0, 0));
+        let timestamps: Vec<f64> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, _, payload)| match payload {
+                EventPayload::Touch(touch) => Some(touch.timestamp),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(timestamps, [1000.0, 2000.0, 3000.0]);
+
+        let sample = |merged| PenSample {
+            pen: true,
+            pressure: Some(0.5),
+            tilt: (1.0, 2.0),
+            eraser: false,
+            barrel: false,
+            merged,
+        };
+        set_pen_sample(3, Some(sample(Vec::new())));
+        pointer(&surface, event(PointerKind::Down, 10.0, 20.0, 4.0, 1));
+        set_pen_sample(
+            3,
+            Some(sample(vec![MergedSample {
+                x: 35.0,
+                y: 45.0,
+                pressure: Some(0.25),
+                tilt: (1.0, 2.0),
+                time: 4.5,
+            }])),
+        );
+        pointer(&surface, event(PointerKind::Move, 40.0, 50.0, 5.0, 1));
+        pointer(&surface, event(PointerKind::Cancel, 90.0, 100.0, 6.0, 0));
+        set_pen_sample(3, None);
+        let touches: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, _, payload)| match payload {
+                EventPayload::Touch(touch) => Some(*touch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            touches.iter().map(|t| t.timestamp).collect::<Vec<_>>(),
+            [4000.0, 5000.0, 6000.0]
+        );
+        let moved = touches[1].points.iter().find(|p| p.changed).unwrap();
+        assert_eq!(moved.coalesced.len(), 1);
+        assert_eq!(moved.coalesced[0].timestamp, 4500.0);
+        assert_eq!(touches[2].phase, TouchPhase::Cancel);
+    }
 
     /// Selectable text shows its edit menu, unless its selectable view, or
     /// a view between them, listens to `onContextMenu`, which hears the
@@ -4686,5 +4834,311 @@ mod tests {
         );
         surface.tick();
         assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+    }
+
+    #[test]
+    fn right_click_on_inline_link_dispatches_to_link_span_and_respects_dismiss() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, EventMask, ResolvedTextStyle, TextEngine, TextLink, TextPosition,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 120.0);
+
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Text,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: 2,
+                    child: 20,
+                    before: None,
+                },
+            );
+        }
+        let outer = surface.view(2).expect("mounted outer view");
+        outer.state_mut().frame = rect(0.0, 0.0, 300.0, 120.0);
+        outer.state_mut().events.set(EventKind::ContextMenu, true);
+        let text_view = surface.view(20).expect("mounted text view");
+        text_view.state_mut().frame = rect(0.0, 0.0, 300.0, 40.0);
+
+        let mut link_events = EventMask::default();
+        link_events.set(EventKind::ContextMenu, true);
+        let mut hover_only = EventMask::default();
+        hover_only.set(EventKind::MouseEnter, true);
+
+        let mut attributed = AttributedText::default();
+        attributed.push(
+            "Plain link end",
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                ..Default::default()
+            },
+        );
+        // Outer link spans "link" (6..10); inner hover-only span covers "in" (7..9).
+        attributed.links = vec![
+            TextLink {
+                start: 6,
+                end: 10,
+                node: 99,
+                events: link_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 7,
+                end: 9,
+                node: 100,
+                events: hover_only,
+                focus_stop: false,
+            },
+        ];
+
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let prepared = engine.prepare(&attributed);
+        let measured = engine.measure(&prepared, Some(Points(300.0)));
+        let layout = engine.layout(&prepared, measured);
+        let link_caret = engine
+            .caret_rect(
+                &layout,
+                TextPosition::new(7, nsh_core::Affinity::Downstream),
+            )
+            .expect("caret inside link");
+        let plain_caret = engine
+            .caret_rect(
+                &layout,
+                TextPosition::new(1, nsh_core::Affinity::Downstream),
+            )
+            .expect("caret inside plain text");
+
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Text {
+                id: 20,
+                text: Arc::new(attributed),
+                layout,
+                content: rect(0.0, 0.0, measured.width.0, measured.height.0),
+            },
+        );
+        let _ = text_view;
+
+        let link_x = link_caret.origin.x.0 + 1.0;
+        let link_y = link_caret.origin.y.0 + link_caret.size.height.0 * 0.5;
+        let plain_x = plain_caret.origin.x.0 + 1.0;
+        let plain_y = plain_caret.origin.y.0 + plain_caret.size.height.0 * 0.5;
+
+        // 1. Right-click inside the nested hover-only span dispatches to the enclosing link span (99).
+        assert!(context_menu(&surface, link_x, link_y, Modifiers::default()));
+        let events = surface.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ContextMenu)
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![99],
+            "expected inline link span 99 to receive ContextMenu: {events:?}"
+        );
+
+        // 2. Right-click on plain text falls through to outer View (2).
+        assert!(context_menu(
+            &surface,
+            plain_x,
+            plain_y,
+            Modifiers::default()
+        ));
+        let events = surface.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ContextMenu)
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "expected outer view 2 to receive ContextMenu on non-link text: {events:?}"
+        );
+
+        // 3. When root is watching PressOutside (an open overlay), right-clicking the link only dismisses it.
+        surface
+            .root
+            .state_mut()
+            .events
+            .set(EventKind::PressOutside, true);
+        assert!(context_menu(&surface, link_x, link_y, Modifiers::default()));
+        let events = surface.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, kind, _)| *kind == EventKind::ContextMenu)
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![ROOT_ID],
+            "expected Dismiss on ROOT_ID while overlay watches PressOutside: {events:?}"
+        );
+    }
+
+    #[test]
+    fn release_suppresses_press_when_target_becomes_disabled_hidden_non_interactive_or_detached() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let container = view(
+            &surface.root,
+            40,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        let button = view(&container, 50, ViewKind::View, rect(10.0, 10.0, 80.0, 40.0));
+        button.state_mut().events.set(EventKind::Press, true);
+        button.state_mut().events.set(EventKind::PressDown, true);
+        button.state_mut().events.set(EventKind::PressUp, true);
+
+        let take_kinds = |surface: &Surface| -> Vec<EventKind> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter(|(id, kind, _)| {
+                    *id == 50
+                        && matches!(
+                            kind,
+                            EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                        )
+                })
+                .map(|(_, kind, _)| kind)
+                .collect()
+        };
+
+        // Control: enabled, visible, attached button fires PressDown, PressUp, Press.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 10.0, false);
+        assert_eq!(
+            take_kinds(&surface),
+            vec![EventKind::PressDown, EventKind::PressUp, EventKind::Press]
+        );
+
+        // pointerEvents="box-none" on the pressed container itself remains eligible.
+        button.state_mut().props.pointer_events = PointerEvents::BoxNone;
+        assert!(can_release_press(&surface, &button));
+        button.state_mut().props.pointer_events = PointerEvents::Auto;
+
+        // Disabled before release emits PressUp to pair with PressDown but suppresses Press.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            20.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().props.accessibility.state.disabled = true;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 30.0, false);
+        assert_eq!(
+            take_kinds(&surface),
+            vec![EventKind::PressDown, EventKind::PressUp]
+        );
+        button.state_mut().props.accessibility.state.disabled = false;
+
+        // Hidden on self or ancestor suppresses Press.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            40.0,
+            1,
+            Modifiers::default(),
+        );
+        container.state_mut().style.hidden = true;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 50.0, false);
+        assert_eq!(
+            take_kinds(&surface),
+            vec![EventKind::PressDown, EventKind::PressUp]
+        );
+        container.state_mut().style.hidden = false;
+
+        // pointerEvents="none" on self or "box-only" on ancestor suppresses Press.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            60.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().props.pointer_events = PointerEvents::None;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 70.0, false);
+        assert_eq!(
+            take_kinds(&surface),
+            vec![EventKind::PressDown, EventKind::PressUp]
+        );
+        button.state_mut().props.pointer_events = PointerEvents::Auto;
+
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            80.0,
+            1,
+            Modifiers::default(),
+        );
+        container.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 90.0, false);
+        assert_eq!(
+            take_kinds(&surface),
+            vec![EventKind::PressDown, EventKind::PressUp]
+        );
+        container.state_mut().props.pointer_events = PointerEvents::Auto;
+
+        // Detaching before release suppresses Press.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            100.0,
+            1,
+            Modifiers::default(),
+        );
+        button.unparent();
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 110.0, false);
+        assert_eq!(
+            take_kinds(&surface),
+            vec![EventKind::PressDown, EventKind::PressUp]
+        );
     }
 }

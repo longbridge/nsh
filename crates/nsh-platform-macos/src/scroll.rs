@@ -1025,6 +1025,7 @@ pub(crate) fn can_scroll(view: &NshView, dx: f32, dy: f32) -> bool {
 /// one has no room: no gesture moves it. The test agent asks it before it
 /// scrolls a view near an edge into view, so it does not pull a list
 /// already at that end ([`nsh_testing::agent::Native::scroll_room`]).
+#[cfg(feature = "dev")]
 pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
     let state = view.state();
     let s = state.scroll.as_ref()?;
@@ -1036,6 +1037,7 @@ pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
 }
 
 /// [`room`] for scroll state `s` in a viewport of `viewport` points.
+#[cfg(any(feature = "dev", test))]
 fn room_in(s: &ScrollState, viewport: (f32, f32), horizontal: bool) -> (f32, f32) {
     if !s.behavior.enabled {
         return (0.0, 0.0);
@@ -2579,12 +2581,8 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
             return;
         };
         s.content = (size.width.0, size.height.0);
-        let (p, zooms) = (pos(s), s.behavior.zooms());
-        let (min, max) = limits(&state);
-        (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
-            zooms,
-        )
+        let zooms = s.behavior.zooms();
+        (past_end(&state), zooms)
     };
     if zooms {
         // Centered content moves with its size.
@@ -2595,6 +2593,28 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
     }
     update_overlays(view);
     crate::access::scroll_bar::moved(view);
+}
+
+/// Whether the offset of `state` lies past the far end of its content.
+fn past_end(state: &ViewState) -> bool {
+    let Some(s) = state.scroll.as_deref() else {
+        return false;
+    };
+    let p = pos(s);
+    let (min, max) = limits(state);
+    p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5
+}
+
+/// The scroll view's frame changed size. A viewport that grew past the
+/// end of the content (scrolled to the bottom, then the window made
+/// taller) pulls the offset back on the next frame, as content that
+/// shrank does ([`content`]); otherwise the space below the content
+/// shows empty until the next scroll. Waits for the frame, not now: a
+/// `ScrollContent` later in the batch may grow the content with it.
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    if past_end(&view.state()) {
+        ensure_ticking(surface, view);
+    }
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above

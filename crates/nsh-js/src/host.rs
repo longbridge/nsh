@@ -722,6 +722,12 @@ impl Host {
                     {
                         video_load(&cx, fields)
                     }
+                    // `onCompositionChange({ composing, text })`: backend-only
+                    // sink fields (such as macOS's marked-text offset) stay
+                    // internal and do not reach JS.
+                    (EventKind::CompositionChange, EventPayload::Map(fields)) => {
+                        composition_change(&cx, fields)
+                    }
                     _ => payload_object(&cx, payload),
                 };
                 let result = payload.and_then(|payload| {
@@ -1453,6 +1459,20 @@ impl Drop for Host {
 fn mark_handled(cx: &Ctx<'_>, promise: &rquickjs::Promise<'_>) {
     // SAFETY: a live promise of this context.
     unsafe { qjs::JS_PromiseMarkAsHandled(cx.as_raw().as_ptr(), promise.as_raw()) };
+}
+
+/// An input's `onCompositionChange` payload: `{ composing, text }`.
+fn composition_change<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        if matches!(*key, "composing" | "text") {
+            obj.set(*key, payload_value(cx, value)?)?;
+        }
+    }
+    Ok(obj.into_value())
 }
 
 /// A video's `onLoad` payload: `{ duration, size: { width, height } }`.
@@ -4905,6 +4925,57 @@ const report = (v) => text(String(v));
         assert_eq!(
             seen,
             "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+        );
+    }
+
+    #[test]
+    fn composition_change_exposes_only_composing_and_text() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("input");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onCompositionChange", (e) => {
+                globalThis.seen.push(JSON.stringify(e));
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(
+            id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str("a".into())),
+                ("start", PayloadValue::Number(0.0)),
+            ]),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            r#"{"composing":true,"text":"a"}|{"composing":false,"text":""}"#
         );
     }
 

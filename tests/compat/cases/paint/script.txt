@@ -790,9 +790,9 @@ covers [styles] verticalAlign
 # A box 20 pt tall with no text stands on its bottom edge: it fills the
 # line from its top. A chip as tall whose label's baseline is 14 pt below
 # its top (2 of padding, a 12 pt line) stands on the line by that
-# baseline, 2.8 pt down.
+# baseline, 2.8 pt down. It follows the 7.7 pt letter and the 6 pt box.
 frame id:chip-edge 7.7 0 6 20
-frame id:chip-first 15.4 2.8 6 20
+frame id:chip-first 13.7 2.8 6 20
 
 # paint-tailwind
 tap id:case-paint-tailwind

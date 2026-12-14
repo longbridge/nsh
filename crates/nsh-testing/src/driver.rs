@@ -76,6 +76,13 @@ pub(crate) trait Driver: Send {
         }))
     }
     fn hover(&mut self, selector: &str) -> Result<(), String>;
+    /// A mouse wheel turns over the middle of `selector` by `delta` points
+    /// (positive: content moves up / left, as DOM's `deltaY`/`deltaX`),
+    /// carrying the modifier keys `hold_keys` holds.
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        let _ = (selector, delta);
+        Err(headless_only("wheel"))
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String>;
     /// Pastes `content` into the input `selector` names, as the user's
     /// paste does with it on the clipboard.
@@ -118,6 +125,12 @@ pub(crate) trait Driver: Send {
     fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
         let _ = regions;
         Err(headless_only("setReservedRegions"))
+    }
+    /// The software keyboard over the viewport becomes `height` points tall
+    /// (`keyboardFrame()`), as the platform reports it.
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let _ = height;
+        Err(headless_only("setKeyboardHeight"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -337,6 +350,9 @@ impl Driver for Headless {
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         Headless::hover(self, selector)
     }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        Headless::wheel(self, selector, delta)
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
         Headless::right_click(self, selector)
     }
@@ -396,6 +412,10 @@ impl Driver for Headless {
         self.set_environment(&what, |e| {
             e.reserved_regions = ReservedRegions::new(regions)
         })
+    }
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let what = format!("setKeyboardHeight({})", height.0);
+        self.set_environment(&what, |e| e.keyboard_height = height)
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)

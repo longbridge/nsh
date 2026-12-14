@@ -17,16 +17,17 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{SliderThumbContext, SliderValue, slider};
+use nsh_base::{Slider, SliderApi, SliderThumb, SliderThumbContext, SliderValue, slider};
 use nsh_core::{
-    EventKind, EventPayload, MountItem, NodeId, PayloadValue, PointerType, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountItem, NodeId, PayloadValue, PointerType, ROOT_ID, Size,
     TouchEvent, TouchPhase, TouchPoint,
     geometry::{Axis, point},
+    keymap::When,
     platform::Os,
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DragOptions, Headless};
+use nsh_testing::{DragOptions, Headless, TouchAction, TouchPointer};
 
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
@@ -75,7 +76,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         Axis::Horizontal
     };
     let range = props.value.is_range();
+    let control = component_ref::<Slider>();
+    for (key, thumb) in [
+        ("f5", None),
+        ("f6", Some(SliderThumb::Start)),
+        ("f7", Some(SliderThumb::End)),
+    ] {
+        on_key(key, move |_| {
+            control.api::<SliderApi>().unwrap().focus(thumb)
+        });
+    }
     let el = slider()
+        .component_ref(&control)
         .step(5.0)
         .axis(axis)
         .disabled(props.disabled)
@@ -240,6 +252,33 @@ fn a_ranges_thumbs_never_cross_and_part_the_way_the_pointer_goes() {
 }
 
 #[test]
+fn the_ref_focuses_the_only_thumb_without_changing_the_value() {
+    let mut app = start(controlled(40.0));
+    app.press_key("f5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 45").unwrap();
+    assert!(app.shows("Changes 45"));
+    assert!(app.shows("Ends 45"));
+}
+
+#[test]
+fn the_ref_focuses_either_endpoint_even_when_they_coincide() {
+    let mut app = start(controlled((40.0, 40.0)));
+    app.press_key("f7").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 40-45").unwrap();
+    app.press_key("f6").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:Value 35-45").unwrap();
+    // Re-entering without an endpoint follows Tab order.
+    app.press_key("f7").unwrap();
+    app.press_key("f5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 40-45").unwrap();
+    assert!(app.shows("Changes 40-45, 35-45, 40-45"));
+}
+
+#[test]
 fn keys_move_the_focused_thumb_and_each_is_a_whole_change() {
     let mut app = start(controlled((20.0, 60.0)));
     // Tab reaches the start thumb, then the end's.
@@ -335,10 +374,19 @@ fn a_disabled_slider_takes_no_drag_key_or_step() {
         DragOptions::default(),
     )
     .unwrap();
-    // No thumb to Tab to.
+    // Neither Tab nor the ref takes the focus into a disabled slider.
     app.press_key("tab").unwrap();
     app.press_key("right").unwrap();
+    app.clear_commands();
+    app.press_key("f5").unwrap();
+    app.press_key("right").unwrap();
     app.idle(std::time::Duration::from_millis(100)).unwrap();
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(_, c)| *c == Command::Focus)
+    );
     assert!(app.shows("Value 40"));
     assert!(app.shows("Changes"));
     assert!(app.shows("Ends"));
@@ -696,6 +744,10 @@ fn a_thumbs_content_follows_the_pointer_over_it_and_its_drag() {
 /// reaches the track inside it: the track is the view around the
 /// indicator around the thumbs.
 fn touch_track(app: &mut Headless, phase: TouchPhase, x: f32) {
+    touch_track_at(app, phase, x, 0.0);
+}
+
+fn touch_track_at(app: &mut Headless, phase: TouchPhase, x: f32, timestamp: f64) {
     let nodes = app.screen().layout_nodes();
     let parent = |id: NodeId| {
         nodes
@@ -718,7 +770,7 @@ fn touch_track(app: &mut Headless, phase: TouchPhase, x: f32) {
     let location = point(px(x), px(10.0));
     let payload = EventPayload::Touch(Box::new(TouchEvent {
         phase,
-        timestamp: 0.0,
+        timestamp,
         modifiers: Default::default(),
         activated: None,
         points: vec![TouchPoint {
@@ -819,4 +871,399 @@ fn its_help_line_is_read_on_each_thumb() {
     }
     // The thumbs take the focus: the slider around them is not described.
     assert_eq!(screen.accessibility_described_by("id:price"), Ok(None));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DynamicDisabledProps {
+    value: SliderValue,
+    refusing: bool,
+    disabled: bool,
+}
+
+/// A slider whose `disabled` flips on `f8`, with thumb state marks
+/// (`start-dragging`, `end-dragging`, `start-focus`, `end-focus`), ref
+/// focus shortcuts (`f5`/`f6`/`f7`), and outer key listeners to verify when
+/// slider keys are unbound.
+#[component]
+fn DynamicDisabledHarness(props: DynamicDisabledProps) -> impl IntoElement {
+    let value = signal(props.value);
+    let disabled = signal(props.disabled);
+    let changes = signal(Vec::<String>::new());
+    let ends = signal(Vec::<String>::new());
+    let outer_keys = signal(Vec::<String>::new());
+    let range = props.value.is_range();
+    let control = component_ref::<Slider>();
+    on_key("f8", move |_| disabled.update(|d| *d = !*d));
+    for (key, thumb) in [
+        ("f5", None),
+        ("f6", Some(SliderThumb::Start)),
+        ("f7", Some(SliderThumb::End)),
+    ] {
+        on_key(key, move |_| {
+            control.api::<SliderApi>().unwrap().focus(thumb)
+        });
+    }
+    for key in [
+        "right", "left", "up", "down", "pageup", "pagedown", "home", "end",
+    ] {
+        let name = key.to_owned();
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| outer_keys.update(|keys| keys.push(name.clone())),
+        );
+    }
+    let refusing = props.refusing;
+    let el = slider()
+        .component_ref(&control)
+        .step(5.0)
+        .disabled(move || disabled.get())
+        .accessibility_label(if range { "High" } else { "Volume" })
+        .start_accessibility_label("Low")
+        .track_style(|s| s.w(px(200.0)).h(px(20.0)).justify_center())
+        .indicator_style(|s| s.h(px(4.0)))
+        .thumb_style(|s| s.size(px(10.0)))
+        .value(move || value.get())
+        .on_change(move |v: &SliderValue| {
+            changes.update(|c| c.push(show(*v)));
+            if !refusing {
+                value.set(*v);
+            }
+        })
+        .on_change_end(move |v: &SliderValue| ends.update(|e| e.push(show(*v))))
+        .render_thumb(move |thumb: &SliderThumbContext| {
+            let name = if thumb.start { "start" } else { "end" };
+            let mut content = view();
+            for (state, variant) in STATES {
+                content = content.child(
+                    view()
+                        .test_id(&format!("{name}-{state}"))
+                        .size(px(2.0))
+                        .app_class(SharedString::from(format!("{variant}:bg-[#0000ff]"))),
+                );
+            }
+            content
+        });
+    view()
+        .child(view().p(px(20.0)).child(el))
+        .child(text(move || format!("Disabled {}", disabled.get())))
+        .child(text(move || format!("Value {}", show(value.get()))))
+        .child(text(move || {
+            format!("Changes [{}]", changes.get().join(", "))
+        }))
+        .child(text(move || format!("Ends [{}]", ends.get().join(", "))))
+        .child(text(move || {
+            format!("OuterKeys [{}]", outer_keys.get().join(", "))
+        }))
+}
+
+fn start_dynamic(props: DynamicDisabledProps) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<DynamicDisabledHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:OuterKeys []").unwrap();
+    app
+}
+
+#[test]
+fn disabling_during_thumb_drag_cancels_drag_and_blocks_subsequent_moves() {
+    // 1. Normal controlled single slider: disabling mid-drag clears dragging
+    //    and ignores subsequent moves and release (no Change or ChangeEnd).
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Single(40.0),
+        refusing: false,
+        disabled: false,
+    });
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(25.0), px(5.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_for("text:Value 50").unwrap();
+    assert!(app.shows("Changes [50]"));
+    assert!(app.shows("Ends []"));
+    assert!(marked(&mut app).contains(&"end-dragging".to_owned()));
+
+    // Flip `disabled = true` while the finger is still down.
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    assert!(
+        !marked(&mut app).iter().any(|m| m.ends_with("-dragging")),
+        "dragging state must clear immediately when disabled"
+    );
+
+    // Further moves and release on the active touch must not change the value
+    // or emit Change / ChangeEnd.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(65.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Value 50"));
+    assert!(app.shows("Changes [50]"));
+    assert!(app.shows("Ends []"));
+
+    // Re-enabling restores normal dragging.
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled false").unwrap();
+    app.drag(
+        "label:Volume",
+        point(px(20.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    app.wait_for("text:Ends [60]").unwrap();
+
+    // 2. Refusing controlled slider: disabling mid-drag clears `pending` so
+    //    the thumb snaps back to the app's value immediately.
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Single(40.0),
+        refusing: true,
+        disabled: false,
+    });
+    let thumb = app
+        .screen()
+        .press_target("label:Volume")
+        .unwrap()
+        .expect("a thumb");
+    let lefts = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let into = lefts.clone();
+    app.observe(move |_, batch| {
+        let mut lefts = into.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::Frame { id, frame } = item
+                && *id == thumb
+            {
+                lefts.push(frame.origin.x.0);
+            }
+        }
+    });
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(25.0), px(5.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_for("text:Changes [50]").unwrap();
+    assert_eq!(lefts.lock().unwrap().last(), Some(&100.0));
+
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        lefts.lock().unwrap().last(),
+        Some(&80.0),
+        "pending drag value must clear so thumb returns to controlled value"
+    );
+    assert!(!marked(&mut app).iter().any(|m| m.ends_with("-dragging")));
+
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(65.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Changes [50]"));
+    assert!(app.shows("Ends []"));
+    assert_eq!(lefts.lock().unwrap().last(), Some(&80.0));
+}
+
+#[test]
+fn disabling_during_track_drag_cancels_drag_for_range_slider() {
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Range(20.0, 60.0),
+        refusing: false,
+        disabled: false,
+    });
+    // Press the track at 75%: the end thumb jumps to 75 and begins dragging.
+    touch_track_at(&mut app, TouchPhase::Start, 150.0, 10.0);
+    app.wait_for("text:Value 20-75").unwrap();
+    assert!(app.shows("Changes [20-75]"));
+    assert!(app.shows("Ends []"));
+    assert_eq!(marked(&mut app), ["end-dragging"]);
+
+    // Disable while the track drag is active.
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    assert!(
+        marked(&mut app).is_empty(),
+        "track drag state must clear immediately when disabled"
+    );
+
+    // Continued movement and release on the track must do nothing.
+    touch_track_at(&mut app, TouchPhase::Move, 190.0, 26.0);
+    touch_track_at(&mut app, TouchPhase::End, 190.0, 42.0);
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Value 20-75"));
+    assert!(app.shows("Changes [20-75]"));
+    assert!(app.shows("Ends []"));
+
+    // Starting a new track or thumb press while disabled must also be ignored.
+    touch_track_at(&mut app, TouchPhase::Start, 20.0, 60.0);
+    touch_track_at(&mut app, TouchPhase::Move, 60.0, 76.0);
+    touch_track_at(&mut app, TouchPhase::End, 60.0, 92.0);
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![
+            TouchAction::Down {
+                target: "label:Low".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(35.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(marked(&mut app).is_empty());
+    assert!(app.shows("Value 20-75"));
+    assert!(app.shows("Changes [20-75]"));
+    assert!(app.shows("Ends []"));
+}
+
+#[test]
+fn disabling_drops_focus_unbinds_keys_and_rejects_focus_while_disabled() {
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Range(20.0, 60.0),
+        refusing: false,
+        disabled: false,
+    });
+    let start_thumb = app.screen().id("label:Low").unwrap();
+    let end_thumb = app.screen().id("label:High").unwrap();
+
+    // Focus the start thumb via Tab: keys step it and are consumed.
+    app.press_key("tab").unwrap();
+    assert_eq!(marked(&mut app), ["start-focus"]);
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 25-60").unwrap();
+    assert!(app.shows("OuterKeys []"));
+
+    // Disable while start thumb is focused: blur is sent, focus clears, and
+    // slider keys unbind so outer handlers receive them.
+    app.clear_commands();
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == start_thumb && *cmd == Command::Blur),
+        "disabling must blur the focused start thumb"
+    );
+    assert!(marked(&mut app).is_empty());
+
+    for key in ["right", "left", "pageup", "home", "end"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("text:OuterKeys [right, left, pageup, home, end]")
+        .unwrap();
+    assert!(app.shows("Value 25-60"));
+    assert!(app.shows("Changes [25-60]"));
+    assert!(app.shows("Ends [25-60]"));
+
+    // While disabled, ref focus and stray native focus events are rejected.
+    app.clear_commands();
+    app.press_key("f5").unwrap();
+    app.press_key("f6").unwrap();
+    app.press_key("f7").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(_, cmd)| *cmd == Command::Focus)
+    );
+
+    app.clear_commands();
+    app.engine()
+        .control()
+        .dispatch_event(start_thumb, EventKind::Focus, EventPayload::None);
+    app.engine()
+        .control()
+        .dispatch_event(end_thumb, EventKind::Focus, EventPayload::None);
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == start_thumb && *cmd == Command::Blur),
+        "stray Focus on disabled start thumb must blur"
+    );
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == end_thumb && *cmd == Command::Blur),
+        "stray Focus on disabled end thumb must blur"
+    );
+    app.press_key("right").unwrap();
+    app.wait_for("text:OuterKeys [right, left, pageup, home, end, right]")
+        .unwrap();
+    assert!(app.shows("Value 25-60"));
+
+    // Re-enable: remains unfocused until focused again; then focusing the end
+    // thumb and disabling drops focus on the end thumb too.
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled false").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:OuterKeys [right, left, pageup, home, end, right, right]")
+        .unwrap();
+    assert!(app.shows("Value 25-60"));
+
+    app.press_key("f7").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 25-65").unwrap();
+
+    app.clear_commands();
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == end_thumb && *cmd == Command::Blur),
+        "disabling must blur the focused end thumb"
+    );
+    assert!(marked(&mut app).is_empty());
+    app.press_key("left").unwrap();
+    app.wait_for("text:OuterKeys [right, left, pageup, home, end, right, right, left]")
+        .unwrap();
+    assert!(app.shows("Value 25-65"));
 }

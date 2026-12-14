@@ -3260,11 +3260,51 @@ fn radius(theme: &Theme, v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
         "none" => 0.0,
         "full" => 9999.0,
         v => match theme.radius.get(v) {
-            Some(r) => *r,
+            Some(r) => theme.tokens().step("radius", v).unwrap_or(*r),
             None => class_length(theme, &arbitrary(v)?)?,
         },
     };
     Some(keys.iter().map(|k| setn(*k, r)).collect())
+}
+
+/// The sides and corners of `rounded-<side>-<step>`.
+const RADIUS_SIDES: [&str; 14] = [
+    "t", "r", "b", "l", "s", "e", "tl", "tr", "br", "bl", "ss", "se", "ee", "es",
+];
+
+/// Whether `utility` (parsed) is a named step whose value a design token
+/// gives (`rounded-md`, `rounded-t-md` and `rounded`, which is `sm`, by
+/// `radius-<step>`; `text-sm` by `text-sm` or `text-sm--line-height`,
+/// `text-sm/6` by `text-sm`): its rule depends on the tokens, as one naming
+/// them does.
+pub(crate) fn reads_token(theme: &Theme, utility: &str) -> bool {
+    let tokens = theme.tokens();
+    if !tokens.has_steps() {
+        return false;
+    }
+    if let Some(v) = utility.strip_prefix("text-") {
+        // `text-sm/6`'s line height is its own: only the size reads one.
+        let (base, line) = v.split_once('/').map_or((v, None), |(b, l)| (b, Some(l)));
+        return theme.text.contains_key(base)
+            && (tokens.step("text", base).is_some()
+                || line.is_none() && tokens.step_line_height(base).is_some());
+    }
+    let step = if utility == "rounded" {
+        "sm"
+    } else if let Some(rest) = utility.strip_prefix("rounded-") {
+        match rest.split_once('-') {
+            _ if RADIUS_SIDES.contains(&rest) => "sm",
+            Some((side, step))
+                if RADIUS_SIDES.contains(&side) && theme.radius.contains_key(step) =>
+            {
+                step
+            }
+            _ => rest,
+        }
+    } else {
+        return false;
+    };
+    theme.radius.contains_key(step) && tokens.step("radius", step).is_some()
 }
 
 fn border(theme: &Theme, v: &str, widths: &[StyleKey], colors: &[StyleKey]) -> Option<Vec<Decl>> {
@@ -3343,17 +3383,22 @@ fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
     };
     let line_height = || line_height(theme, line?);
     if let Some(&(size, multiple)) = theme.text.get(base) {
+        // The `text-<step>` token is the size, `text-<step>--line-height`
+        // the line height; either left out is the step's, as in CSS when
+        // only `--text-sm` is set (its line height a multiple of the size).
+        let tokens = theme.tokens();
+        let size = tokens.step("text", base).unwrap_or(size);
         let mut out = vec![setn(K::FontSize, size)];
         match line {
             Some(_) => out.push(line_height()?),
             // `line-height: var(--tw-leading, var(--text-lg--line-height))`:
             // any `leading-*` wins, wherever it is and whatever its variant.
             None => {
-                if let Some(m) = multiple {
-                    out.push(Decl::Default(
-                        K::LineHeight,
-                        PropertyValue::LineHeight(LineHeight::Multiple(m)),
-                    ));
+                let step = tokens
+                    .step_line_height(base)
+                    .or(multiple.map(LineHeight::Multiple));
+                if let Some(l) = step {
+                    out.push(Decl::Default(K::LineHeight, PropertyValue::LineHeight(l)));
                 }
             }
         }

@@ -771,7 +771,7 @@ fn patch_funcs(
     Ok(())
 }
 
-/// A function's body with its function indices patched.
+/// A function's body with its function indices patched and table zero compacted.
 fn body(
     module: &Module<'_>,
     body_relocs: &[std::ops::Range<usize>],
@@ -780,6 +780,8 @@ fn body(
 ) -> anyhow::Result<Vec<u8>> {
     let range = &module.bodies[defined];
     let mut bytes = module.wasm[range.clone()].to_vec();
+    let mut compact = Vec::new();
+    let mut copied = 0;
     for entry in &module.code_relocs[body_relocs[defined].clone()] {
         let at = module.code_start + entry.offset as usize - range.start;
         let extent = entry.ty.extent();
@@ -787,9 +789,22 @@ fn body(
             at + extent <= bytes.len(),
             "a relocation past its function's end"
         );
-        patch_funcs(module, &mut bytes[at..at + extent], entry, index)?;
+        let immediate = &mut bytes[at..at + extent];
+        if entry.ty == RelocationType::TableNumberLeb && immediate == [0x80, 0x80, 0x80, 0x80, 0] {
+            // Engines without reference types require a single zero byte in call_indirect.
+            ensure!(at >= copied, "overlapping table number relocations");
+            compact.extend_from_slice(&bytes[copied..at]);
+            compact.push(0);
+            copied = at + extent;
+        } else {
+            patch_funcs(module, immediate, entry, index)?;
+        }
     }
-    Ok(bytes)
+    if copied == 0 {
+        return Ok(bytes);
+    }
+    compact.extend_from_slice(&bytes[copied..]);
+    Ok(compact)
 }
 
 /// An element section of one active segment per run of consecutive slots.
@@ -1257,10 +1272,10 @@ fn owners(
 #[cfg(test)]
 mod tests {
     /// A runtime as wasm-ld writes it with `--emit-relocs`, assembled by
-    /// hand: function `k` is gate `g<k>`, which calls itself, then runs
-    /// `sizes[k]` `nop`s.
-    fn gates_module(sizes: &[usize]) -> Vec<u8> {
-        use super::{put_uleb, put_uleb5};
+    /// hand: function `k` is gate `g<k>`. It can include a table call
+    /// before the self-call and `sizes[k]` `nop`s.
+    fn gates_module(sizes: &[usize], indirect: bool) -> Vec<u8> {
+        use super::{RelocationType, put_uleb, put_uleb5};
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -1290,15 +1305,34 @@ mod tests {
         exports.extend_from_slice(&[2, 0]);
         section(&mut wasm, 7, &exports);
         let mut code = Vec::new();
-        let mut calls = Vec::new();
+        let mut relocations = Vec::new();
         put_uleb(&mut code, count);
         for (k, &size) in sizes.iter().enumerate() {
-            let mut body = vec![0, 0x10, 0, 0, 0, 0, 0];
-            put_uleb5(&mut body[2..], k as u32);
+            let mut body = vec![0];
+            let table_at = if indirect {
+                // i32.const 0, call_indirect with type 0, padded table 0.
+                body.extend_from_slice(&[0x41, 0, 0x11, 0]);
+                let at = body.len();
+                body.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0]);
+                Some(at)
+            } else {
+                None
+            };
+            body.push(0x10);
+            let call_at = body.len();
+            body.extend_from_slice(&[0; 5]);
+            put_uleb5(&mut body[call_at..], k as u32);
             body.extend(std::iter::repeat_n(0x01, size));
             body.push(0x0b);
             put_uleb(&mut code, body.len() as u64);
-            calls.push(code.len() + 2);
+            if let Some(at) = table_at {
+                relocations.push((RelocationType::TableNumberLeb, code.len() + at, count));
+            }
+            relocations.push((
+                RelocationType::FunctionIndexLeb,
+                code.len() + call_at,
+                k as u64,
+            ));
             code.extend_from_slice(&body);
         }
         section(&mut wasm, 10, &code);
@@ -1307,11 +1341,15 @@ mod tests {
         name(&mut linking, "linking");
         linking.push(2);
         let mut symbols = Vec::new();
-        put_uleb(&mut symbols, count);
+        put_uleb(&mut symbols, count + u64::from(indirect));
         for k in 0..sizes.len() {
             symbols.extend_from_slice(&[0, 0]);
             put_uleb(&mut symbols, k as u64);
             name(&mut symbols, &format!("g{k}"));
+        }
+        if indirect {
+            symbols.extend_from_slice(&[5, 0, 0]);
+            name(&mut symbols, "__indirect_function_table");
         }
         linking.push(8);
         put_uleb(&mut linking, symbols.len() as u64);
@@ -1320,14 +1358,41 @@ mod tests {
         let mut reloc = Vec::new();
         name(&mut reloc, "reloc.CODE");
         reloc.push(5);
-        put_uleb(&mut reloc, count);
-        for (k, at) in calls.into_iter().enumerate() {
-            reloc.push(0);
+        put_uleb(&mut reloc, relocations.len() as u64);
+        for (kind, at, symbol) in relocations {
+            reloc.push(kind as u8);
             put_uleb(&mut reloc, at as u64);
-            put_uleb(&mut reloc, k as u64);
+            put_uleb(&mut reloc, symbol);
         }
         section(&mut wasm, 0, &reloc);
         wasm
+    }
+
+    #[test]
+    fn table_zero_uses_one_byte_in_the_main_and_side_modules() {
+        use wasmparser::{Parser, Payload, Validator};
+
+        let wasm = gates_module(&[0, 0, 0], true);
+        Validator::new().validate_all(&wasm).unwrap();
+        let split = super::split(&wasm, &["g1", "memory"], &["g2"], false).unwrap();
+        assert_eq!(split.sides.len(), 1);
+        for wasm in [&split.main, &split.sides[0].bytes] {
+            Validator::new().validate_all(wasm).unwrap();
+            let bodies: Vec<_> = Parser::new(0)
+                .parse_all(wasm)
+                .filter_map(|payload| match payload.unwrap() {
+                    Payload::CodeSectionEntry(body) => Some(body.as_bytes()),
+                    _ => None,
+                })
+                .collect();
+            // The following call's function index is still remapped to 0.
+            assert_eq!(
+                bodies,
+                [&[
+                    0, 0x41, 0, 0x11, 0, 0, 0x10, 0x80, 0x80, 0x80, 0x80, 0, 0x0b
+                ][..]]
+            );
+        }
     }
 
     #[test]
@@ -1336,7 +1401,7 @@ mod tests {
         // last: the last is not linked in because of where it is.
         let mut sizes: Vec<usize> = (0..=super::MAX_LAZY).map(|k| 100 + k).collect();
         sizes[5] = 1;
-        let wasm = gates_module(&sizes);
+        let wasm = gates_module(&sizes, false);
         wasmparser::Validator::new().validate_all(&wasm).unwrap();
         let module = super::Module::parse(&wasm).unwrap();
         let gates: Vec<u32> = (0..sizes.len() as u32).collect();

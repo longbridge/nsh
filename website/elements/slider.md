@@ -161,6 +161,21 @@ const price = signal<[number, number]>([200, 800]);
 | `onChange` | `.on_change(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | The user asked for a new value: a press on the track, a step of a drag, a key, a screen reader's increment or decrement. |
 | `onChangeEnd` | `.on_change_end(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | The change ended: the pointer lifted, a key or a screen reader's step was done. Once per change. |
 
+## Ref methods
+
+Use `SliderRef` from `nsh/base` to move the keyboard focus to a thumb. For example, a volume control can call
+`volume.focus()` when its popover opens so the arrow keys adjust the volume immediately. Focusing a thumb leaves
+the value unchanged. A disabled slider leaves the focus where it is.
+
+| TypeScript | Rust (`SliderApi`) | Target |
+|---|---|---|
+| `focus()` | `focus(None)` | The only thumb, or the first Tab stop of a range (its start). |
+| `focus("start")` | `focus(Some(SliderThumb::Start))` | The lower value. |
+| `focus("end")` | `focus(Some(SliderThumb::End))` | The upper value. |
+
+For a single value, all three calls focus the same thumb. For the slider's host view, use `ref.node` in TypeScript
+and `ComponentRef::node()` in Rust.
+
 ## Parts
 
 | Part | Inside | Styled with |

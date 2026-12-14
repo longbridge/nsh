@@ -296,4 +296,4 @@ None of its own.
 - Text decorations other than a solid single line (`double`, `dotted`, `dashed`, `wavy`) are drawn by NSH on iOS.
 - iOS texts draw solid backgrounds and outer shadows.
 - `fontScale()` from [`nsh`](../modules/nsh.md#device) (`font_scale()` in Rust) reports the current system text
-  scale.
+  scale, or the app's own while it sets one (`setFontScale`).

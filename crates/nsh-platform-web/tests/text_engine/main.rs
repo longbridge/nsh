@@ -145,6 +145,7 @@ mod bidi;
 mod canvas_font;
 mod clamp;
 mod edits;
+mod fit_content;
 mod line_box;
 mod padding_glue;
 mod register_font;

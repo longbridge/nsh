@@ -310,9 +310,13 @@ reasons: `reactive-components.md`.
   of them all decides, as before). The core likewise leaves the elements a run starts with, kept in their places,
   as they are while their item bindings update the content, and matches only what follows them
   (`reconcile_region`, `core/views.rs`). Region placement checks the actual child order before moving nodes
-  (`core/views.rs`), after updating anchors and slots. Regions that only populate or retain nodes skip listener and
-  binding cleanup. When nodes leave, affected views are cleaned once per binding batch; recycled list cells use the
-  same boundary when their static children leave.
+  (`core/views.rs`), after updating anchors and slots. A slot's content that moves between two placements in one
+  commit is inserted at its new place as the placement is reconciled. Placements are versioned and each placeholder
+  remembers the version it applied: an older placeholder leaving after a newer one cannot unplace the content. This
+  holds for both a Rust `.fill(..)` (`Part::Filled`) and a slot JS passes (`Part::Slot`, `componentSlot`).
+  Regions that only populate or retain
+  nodes skip listener and binding cleanup. When nodes leave, affected views are cleaned once per binding batch;
+  recycled list cells use the same boundary when their static children leave.
 - **Canvases** draw what a `Painter` recorded (the Canvas 2D operations: `.fill_style(..)` / `.stroke_style(..)` take
   colors, `CanvasGradient::linear` / `radial` / `conic` and animated values; `.stroke_path(&canvas::svg_path(d))`;
   `measure_text(font, text)` is `measureText`; `.fill_style_from_view(initial)`, `.stroke_style_from_view(initial)`,
@@ -850,7 +854,8 @@ region goes in the host view. Besides the component's own props, JS sets a view'
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
 accessibility, `tooltip`, `focusable`,
 `onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragLeave`, `onFileDrop`), the mouse over it
-(`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu` and the actions assistive
+(`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
+leaving (`onFocusIn`, `onFocusOut`) and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
 destination, and hears the mouse, only where the app listens. A component's own prop or event of one of these names
 takes its place (`ComponentSpec::host_props`: JS sets the rest on the host, in QuickJS and in the browser, and its

@@ -957,6 +957,23 @@ pub trait MountSink: Send + 'static {
     /// Called once per commit, in order.
     fn submit(&self, batch: MountBatch);
 
+    /// Platforms drawing their own text need the app's overrides from
+    /// this batch, including changes requested in the same turn. Only
+    /// sinks that requested content height receive it (`Some(None)` when
+    /// the root has left the flow).
+    #[doc(hidden)]
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        _app: &HostEnvironment,
+        height: Option<Option<Points>>,
+    ) {
+        match height {
+            Some(height) => self.submit_with_content_height(batch, height),
+            None => self.submit(batch),
+        }
+    }
+
     /// Include the settled logical in-flow content height with mount batches.
     fn needs_content_height(&self) -> bool {
         false
@@ -1448,6 +1465,9 @@ fn updater_redirect_allowed(from: &str, to: &str) -> bool {
     // that `to` cannot name a host or port other than the one that loads.
     from.get(..7)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        && to
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
         && nsh_core::access::is_same_origin(from, to)
 }
 
@@ -3350,7 +3370,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             pinned: config.pinned,
             environment: config.environment,
             shaders_unavailable: false,
-            app_locale: None,
+            app_environment: HostEnvironment::default(),
             host: config.host.clone(),
             url_opens: Vec::new(),
             host_requests: Vec::new(),
@@ -3594,6 +3614,16 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
+            // A flush or clock move inside `quit` drains the same queue;
+            // what it takes belongs to the next app exactly as what `quit`
+            // takes itself.
+            message @ Message::HostEvent(..) if self.quitting => {
+                self.host_attachment.keep(message);
+                true
+            }
+            // The quit is already a shutdown's doing; one repeated while it
+            // runs (the dropping engine's final interrupt) is not a new one.
+            Message::Shutdown if self.quitting => true,
             Message::ShaderPipelineRefused(id, revision)
             | Message::ShaderFirstFrame(id, revision) => {
                 let ready = matches!(message, Message::ShaderFirstFrame(..));
@@ -3945,7 +3975,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         let deadline = Instant::now() + QUIT_TIMEOUT;
         self.quitting = true;
         with_autorelease_pool(|| self.state.core.start_quit());
-        let mut kept = Vec::new();
         loop {
             let done = with_autorelease_pool(|| {
                 self.turn();
@@ -3957,7 +3986,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             let wake = self.deadline().map_or(deadline, |at| at.min(deadline));
             match rx.recv_deadline(wake) {
                 Ok(Message::Shutdown) => {}
-                Ok(message @ Message::HostEvent(..)) => kept.push(message),
+                Ok(message @ Message::HostEvent(..)) => self.host_attachment.keep(message),
                 Ok(message) => {
                     with_autorelease_pool(|| {
                         self.handle(message, rx);
@@ -3974,8 +4003,6 @@ impl<M: TextEngine + 'static> Driver<M> {
                 break;
             }
         }
-        // Older than anything that reached the queue since: they go first.
-        self.host_attachment.keep(kept);
     }
 
     /// When the next idle collection may run: a second after the last, once
@@ -4073,10 +4100,30 @@ struct ScrollEvent {
     viewport: Size<Points>,
     /// The zoom scale.
     zoom: f32,
-    throttle: Duration,
+    /// The throttle, when a `Duration` can hold it (`None`: never due).
+    throttle: Option<Duration>,
     last: Option<Instant>,
     /// An offset not reported yet.
     pending: bool,
+}
+
+impl ScrollEvent {
+    /// When this pending event is due; `None` when its throttle or deadline
+    /// is unrepresentable, a time that never comes.
+    fn due(&self) -> Option<Instant> {
+        self.last?.checked_add(self.throttle?)
+    }
+}
+
+/// A scroll event throttle in milliseconds as a duration. Non-positive and
+/// non-finite values count as none, as the core's prop sanitizes them;
+/// finite values keep their exact length unless no `Duration` can hold
+/// them, in which case no later event comes due.
+fn scroll_throttle(ms: f32) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f32(ms / 1000.0).ok()
 }
 
 /// Fonts the engine registered for the app that waited for a web runtime's
@@ -4125,13 +4172,16 @@ struct State<M: TextEngine> {
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
-    /// The environment given last, before the app's language is applied.
+    /// The environment given last, before the app's language and text size
+    /// are applied.
     environment: Environment,
     /// The platform found no GPU for shader views
     /// ([`EngineControl::shaders_unavailable`]).
     shaders_unavailable: bool,
-    /// The language the app shows in whatever the user's (`setLocale`).
-    app_locale: Option<nsh_core::platform::Locale>,
+    /// The language and the text size the app shows in whatever the
+    /// user's (`setLocale`, `setFontScale`), written over the platform's
+    /// as an embedding app's own are.
+    app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
     /// Commits in a row that ended with work left over
@@ -4801,7 +4851,7 @@ impl<M: TextEngine> State<M> {
         self.scroll_events
             .values()
             .filter(|e| e.pending)
-            .filter_map(|e| e.last.map(|t| t + e.throttle))
+            .filter_map(|e| e.due())
             .min()
     }
 
@@ -4816,7 +4866,10 @@ impl<M: TextEngine> State<M> {
         self.scroll_events
             .retain(|&id, _| core.scroll_listener(id).is_some());
         for (&id, e) in &mut self.scroll_events {
-            if !e.pending || e.last.is_some_and(|t| now < t + e.throttle) {
+            if !e.pending {
+                continue;
+            }
+            if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
             e.pending = false;
@@ -5132,16 +5185,14 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
-            // A language the app asked for reaches the core and JS, whose
-            // views follow it in another round.
-            let relocale = match self.core.take_locale_request() {
-                Some(locale) => {
-                    self.app_locale = locale;
-                    apply_environment(script, self, self.environment);
-                    true
-                }
-                None => false,
-            };
+            // A language or a text size the app asked for reaches the core
+            // and JS, whose views follow it in another round.
+            let reapplied = self
+                .core
+                .apply_environment_requests(&mut self.app_environment);
+            if reapplied {
+                apply_environment(script, self, self.environment);
+            }
             // Only a display frame binds overscan (the loop above), so a
             // turn between frames does not go round for it.
             let more_paced =
@@ -5154,7 +5205,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
-                && !relocale
+                && !reapplied
                 && !more_paced
                 && !urls
                 && !host
@@ -5220,12 +5271,16 @@ impl<M: TextEngine> State<M> {
         if sink.needs_content_height() {
             let height = self.core.content_height();
             if batch.is_some() || height != self.published_content_height {
-                sink.submit_with_content_height(batch.unwrap_or_default(), height);
+                sink.submit_with_app_environment(
+                    batch.unwrap_or_default(),
+                    &self.app_environment,
+                    Some(height),
+                );
                 self.published_content_height = height;
                 return true;
             }
         } else if let Some(batch) = batch {
-            sink.submit(batch);
+            sink.submit_with_app_environment(batch, &self.app_environment, None);
             return true;
         }
         false
@@ -5254,6 +5309,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
+        keyboard_cues: env.keyboard_cues,
         rtl: env.rtl,
         pixel_ratio: env.pixel_ratio,
         os: env.os,
@@ -5382,12 +5438,9 @@ fn apply_environment<M: TextEngine>(
 ) {
     state.environment = env;
     let mut env = env;
-    // The app's language (`set_locale`) over the platform's, as an
-    // embedding app's own is.
-    if let Some(locale) = state.app_locale {
-        env.locale = locale;
-        env.locale_settings.languages = env.locale_settings.languages.preferring(locale);
-    }
+    // The app's language and text size (`set_locale`, `set_font_scale`)
+    // over the platform's, an embedding app's included.
+    state.app_environment.apply(&mut env);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
@@ -5582,13 +5635,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     content,
                     viewport,
                     zoom,
-                    throttle: Duration::from_secs_f32(throttle_ms / 1000.0),
+                    throttle: scroll_throttle(throttle_ms),
                     last: None,
                     pending: true,
                 });
                 (event.x, event.y, event.content, event.viewport, event.zoom) =
                     (x, y, content, viewport, zoom);
-                event.throttle = Duration::from_secs_f32(throttle_ms / 1000.0);
+                event.throttle = scroll_throttle(throttle_ms);
                 event.pending = true;
             }
         }
@@ -6489,6 +6542,7 @@ mod updater_range_tests {
         assert!(is_updater_url("http://[::1]:8080/a.tar.gz"));
         assert!(!is_updater_url("http://example.com/a.tar.gz"));
         assert!(!is_updater_url("http://localhost.evil.dev/a.tar.gz"));
+        assert!(!is_updater_url("http://[::1]evil.com/a.tar.gz"));
         assert!(!is_updater_url("file:///etc/passwd"));
     }
 
@@ -6516,6 +6570,11 @@ mod updater_range_tests {
             "http://10.0.0.3:8080/latest.json"
         ));
         assert!(!updater_redirect_allowed(feed, "file:///etc/passwd"));
+        let blob_redirects = [
+            updater_redirect_allowed("http://10.0.0.2/a", "blob:http://10.0.0.2/uuid"),
+            updater_redirect_allowed("http://10.0.0.2/a", "BLOB:http://10.0.0.2/uuid"),
+        ];
+        assert_eq!(blob_redirects, [false, false]);
         // An empty port is the scheme's default one.
         assert!(updater_redirect_allowed(
             "http://10.0.0.2/a",
@@ -6524,6 +6583,10 @@ mod updater_range_tests {
         assert!(updater_redirect_allowed(
             "http://10.0.0.2:/a",
             "http://10.0.0.2/b"
+        ));
+        assert!(updater_redirect_allowed(
+            "http://[::1]/a",
+            "http://[::1]:/b"
         ));
         // Never from HTTPS down to plain HTTP, even on the same host.
         assert!(!updater_redirect_allowed(
