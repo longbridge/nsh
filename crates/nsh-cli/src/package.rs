@@ -2142,7 +2142,6 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         &app,
         &info,
         options.target == PackageTarget::IosSimulator,
-        None,
     )?;
     let localized = config.ios.localized_info(ApplePlatform::Ios, &info)?;
     crate::apple::write_localized_info(&app, &localized)?;
@@ -3724,7 +3723,7 @@ fn info_plist(
 
 /// The oldest iOS an app's `Info.plist` (`info`) declares: the app's own
 /// `MinimumOSVersion`, or the runtime's.
-fn minimum_os(info: &plist::Dictionary) -> &str {
+pub(crate) fn minimum_os(info: &plist::Dictionary) -> &str {
     info.get("MinimumOSVersion")
         .and_then(plist::Value::as_string)
         .unwrap_or(IOS_MINIMUM)
@@ -3822,7 +3821,7 @@ fn launch_screen_sets(screen: &crate::apple::LaunchScreen) -> Vec<CatalogSet> {
 /// `icon` and its `launch_screen`'s color and image, for `minimum`, the
 /// oldest iOS the app declares (as Xcode compiles it for the deployment
 /// target), returning the Info.plist keys it produces.
-fn compile_assets(
+pub(crate) fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
     app: &Path,
