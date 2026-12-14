@@ -15838,12 +15838,15 @@ impl<M: TextEngine> Core<M> {
         // bind, or one the frame's rounds did not reach), still show their
         // last one. Those in the render window (the data changed, the list
         // jumped) would show through: move them out of sight. They, the ones
-        // never placed and, once the items changed, all of them are hidden
-        // until placed again ([`Core::set_spare`]); the few the window leaves
-        // behind while scrolling are out of sight already and soon reused,
-        // so they stay drawn, but screen readers skip them: they would read
-        // rows out of the window, by frames rows measured since may have
-        // passed ([`Core::set_left_behind`]).
+        // never placed, any cell laid out again while unbound (the list
+        // resized across its cross axis, or styles/clipping/children changed
+        // inside it while its mounted frame stayed stale) and, once the items
+        // changed, all of them are hidden until placed again
+        // ([`Core::set_spare`]); the few the window leaves behind untouched
+        // while scrolling are out of sight already and soon reused, so they
+        // stay drawn, but screen readers skip them: they would read rows out
+        // of the window, by frames rows measured since may have passed
+        // ([`Core::set_left_behind`]).
         let (window_start, window_end) = list.render_window();
         let motion = outer.is_none() && self.list_motion.active();
         if motion {
@@ -15885,7 +15888,7 @@ impl<M: TextEngine> Core<M> {
                 (frame.origin.y.0 - inset.0, frame.size.height.0)
             };
             if start + size <= window_start || start >= window_end {
-                if changed {
+                if changed || self.nodes[cell as usize].relaid {
                     self.set_spare(cell, true);
                 } else {
                     self.set_left_behind(cell, true);
