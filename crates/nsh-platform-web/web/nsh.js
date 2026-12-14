@@ -4251,9 +4251,13 @@ class Player {
       const slot = Number(prop.slice(7));
       const v = isNaN(Number(value)) ? value : Number(value);
       // The animator sends every bound value with each batch: a value
-      // that stayed draws nothing again.
-      if (el._slots[slot] === v) return;
-      el._slots[slot] = v;
+      // that stayed draws nothing again. Only a canvas view creates
+      // `_slots`: a shader view whose layer drew nothing (a runtime
+      // without the shader gate) reaches this branch too, and keeps its
+      // slots nowhere instead of throwing out of the batch.
+      const slots = (el._slots ??= []);
+      if (slots[slot] === v) return;
+      slots[slot] = v;
       this.drawSoon(el);
       return;
     }
