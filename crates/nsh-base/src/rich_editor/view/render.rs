@@ -224,7 +224,15 @@ fn content(rv: Rv) -> impl IntoElement {
             // The presses below are the pointer's: a press focuses the
             // sink, which takes the keys and is the editor's one stop of
             // Tab, not this box.
-            .focusable(false),
+            .focusable(false)
+            // Nor is the box an element for screen readers, which have the
+            // sink as the editor's text box: the platforms make a view that
+            // takes presses a button, named by the text drawn in it, which
+            // the text box reads too. What else it holds is reached on its
+            // own: the controls the editor draws (a task's checkbox, a
+            // `details` marker, a block image's description), the app's
+            // block node views and its `content_layer`.
+            .accessible(false),
         &rv,
         Part::Content,
     )
@@ -1416,6 +1424,8 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
         Some(
             marker
                 .pointer_events(PointerEvents::None)
+                // Drawn for the eye, as the items' text is (`text_block`).
+                .accessibility_elements_hidden(true)
                 .inline_style(move || {
                     props
                         .styles
@@ -1923,6 +1933,12 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let (frame_rv, lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone(), rv);
     // The text's box: its selection boxes, then the text over them.
     let text = text("")
+        // The document's text as drawn: the sink's value is that text for
+        // screen readers (`DocText`), so it is not read a second time here.
+        // The inline images, node views and mark views drawn in it go with
+        // it; the value reads them (`read_leaf`: a node's text, an image's
+        // `alt`).
+        .accessibility_elements_hidden(true)
         // The engine's layout: its lines without the placeholders of
         // spans' padding, so their offsets are the text's, and its own hit
         // testing, caret edges and range boxes.
@@ -2963,7 +2979,17 @@ fn sink(rv: Rv) -> impl IntoElement {
                 ..Default::default()
             })
         })
-        .label(move || props.accessibility_label.get().unwrap_or_default())
+        // Without a label of the app's, the placeholder names the editor, as
+        // a text box's names it on the web: it is drawn in a textblock, and
+        // the blocks are hidden from screen readers (`text_block`).
+        .label(move || {
+            props
+                .accessibility_label
+                .get()
+                .filter(|label| !label.is_empty())
+                .or_else(|| props.placeholder.get())
+                .unwrap_or_default()
+        })
         // The keyboard is the sink's, so the editor's accessory is too;
         // unset, the empty id (as the label's).
         .input_accessory(move || {
@@ -3331,6 +3357,61 @@ mod tests {
             .map(|pos| cache.offset(pos))
             .collect();
         assert_eq!(offsets, [0, 3, 9, 10, 10, 11, 12, 12]);
+    }
+
+    #[test]
+    fn an_inline_image_reads_as_its_alt() {
+        let schema = starter::schema();
+        // "Look at " at 1..9, the image 9..10, " here" 10..15; the second
+        // paragraph's image, which has no `alt`, at 17..18, "!" 18..19.
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Look at "},
+                    {"type": "image", "attrs": {"src": "c.png", "alt": "Q3 revenue chart"}},
+                    {"type": "text", "text": " here"},
+                ]},
+                {"type": "paragraph", "content": [
+                    {"type": "image", "attrs": {"src": "d.png"}},
+                    {"type": "text", "text": "!"},
+                ]},
+            ]}))
+            .unwrap();
+        let mut cache = DocText::default();
+        // Its description where it stands; one without reads as nothing.
+        assert_eq!(&*cache.of(&d), "Look at Q3 revenue chart here\n!");
+        // Past it, a position counts the description.
+        let offsets: Vec<u32> = [9, 10, 15, 17, 18, 19]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [8, 24, 29, 30, 30, 31]);
+    }
+
+    #[test]
+    fn a_block_image_is_not_read_in_the_text() {
+        use crate::rich_editor::model::Schema;
+        // An app's image that is a block: an element of its own, which its
+        // `alt` names (`image_of`), not drawn in a textblock's text.
+        let mut spec = starter::schema_spec();
+        let (_, image) = spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "image")
+            .expect("the starter's image");
+        image.inline = false;
+        image.group = Some("block".into());
+        let schema = Schema::new(spec).unwrap();
+        let para =
+            |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                para("before"),
+                {"type": "image", "attrs": {"src": "c.png", "alt": "Q3 revenue chart"}},
+                para("after"),
+            ]}))
+            .unwrap();
+        assert_eq!(&*DocText::default().of(&d), "before\nafter");
     }
 
     #[test]
@@ -4202,9 +4283,10 @@ fn doc_reading(doc: &Node, from: usize, to: usize) -> (String, bool) {
 
 /// Writes what leaf `node` reads as: the text it is drawn as (a
 /// one-character `leaf_text`, as a line break draws it, else its type's
-/// `render_text`, a mention's `@name`), else its type's `leaf_text`. A
-/// leaf that a node view or an image draws reads as its text too
-/// ([`Rv::leaf_text`] draws none for it).
+/// `render_text`, a mention's `@name`), else its type's `leaf_text`, else
+/// an inline image's `alt` ([`inline_image_alt`]). A leaf that a node view
+/// or an image draws reads as its text too ([`Rv::leaf_text`] draws none
+/// for it).
 fn read_leaf(node: &Node, text: &mut String) {
     let spec = node.ty().spec();
     let leaf_text = spec.leaf_text.as_deref();
@@ -4215,8 +4297,21 @@ fn read_leaf(node: &Node, text: &mut String) {
     let drawn = spec.render_text.as_ref().map(|render| render.text(node));
     match drawn {
         Some(drawn) if !drawn.is_empty() => text.push_str(&drawn),
-        _ => text.push_str(leaf_text.unwrap_or("")),
+        _ => text.push_str(leaf_text.or_else(|| inline_image_alt(node)).unwrap_or("")),
     }
+}
+
+/// What an inline image reads as: its `alt`, the description [`image_of`]
+/// gives the image. Drawn in a textblock's text, which screen readers do
+/// not reach (`text_block`), it is read where it stands in the text, as a
+/// browser's editable text reads an `img`'s `alt`. A block image is drawn
+/// as an element of its own, which its `alt` names, so it reads as nothing
+/// here.
+fn inline_image_alt(node: &Node) -> Option<&str> {
+    if !node.is_inline() || render_kind(node) != Some("image") {
+        return None;
+    }
+    node.attrs().get("alt").and_then(Value::as_str)
 }
 
 impl DocText {

@@ -194,7 +194,14 @@ Selection reveal uses the preceding block's end, where a node selection's head c
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
-(`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
+(`focusable(false)`), and a press in it focuses the sink. For screen readers the sink is the editor's text box and the
+content box is no element (`accessible(false)`): every platform makes a view that takes presses a button, which VoiceOver
+on iOS read before the text box, named by the text drawn in it. The drawn text (each textblock's text view, a list's
+markers, with the inline images, node views and mark views drawn in that text) is hidden from accessibility, since the
+sink's value reads it: an inline image as its `alt`, an inline node view as its node's `render_text` (what a node view's
+own elements would say is not read). What else the box holds is reached on its own: a task's checkbox, a `details`
+marker, a block image's `alt`, the app's block node views and `content_layer`. Without an `accessibility_label`, the `placeholder` names the
+sink, as a text box's names it on the web. The keyboard is the sink's, so the editor's
 `input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize.
 Neither applies in a code block (a textblock whose spec is `code`): a memo over the selection, which it watches only
 while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
@@ -404,7 +411,8 @@ cell selection wake zero cells.
 
 Screen readers get the editor as its sink's text box (`render.rs` `DocText`, nsh#5292): the sink's accessibility value
 is the document as it shows, each leaf read as it is drawn (a one-character `leaf_text` such as a line break's, else
-the type's `render_text`, a mention's `@name`) and each textblock, or block leaf with text, a line of its own
+the type's `render_text`, a mention's `@name`, else an inline image's `alt`, `read_leaf`) and each textblock, or block
+leaf with text, a line of its own
 (`Fragment::text_between_with` with a `"\n"` separator), with the selection as UTF-16 offsets of it
 (`DocText::offset`). The text is kept per top-level block and read again only for the blocks a change replaced; the
 break before a block depends on a block before it taking a line, so a block leaf without text (a rule) takes none.
