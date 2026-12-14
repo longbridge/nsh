@@ -2146,6 +2146,10 @@ pub struct Core<M: TextEngine> {
     list_content_changed: Vec<NodeId>,
     /// Reused buffer of `(item index, cell)` for list updates.
     cells_scratch: Vec<(u32, Key)>,
+    /// List cells laid out in this commit's layout (`layout_cells`), sorted
+    /// as the lists update: a free cell among them is measured for the row
+    /// it still shows (`update_list`).
+    cells_laid_out: Vec<Key>,
     /// The list cells whose content waits for the app's render functions
     /// this round (sorted; [`Core::cells_awaiting_renders`]): not measured.
     awaiting_renders: Vec<Key>,
@@ -2600,6 +2604,7 @@ impl<M: TextEngine> Core<M> {
             events: Vec::new(),
             list_content_changed: Vec::new(),
             cells_scratch: Vec::new(),
+            cells_laid_out: Vec::new(),
             awaiting_renders: Vec::new(),
             root,
             viewport,
@@ -14296,6 +14301,7 @@ impl<M: TextEngine> Core<M> {
                 if resized || self.layout.dirty(cell_layout) {
                     self.layout_root(cell_layout, available(c));
                     self.nodes[cell as usize].relaid = true;
+                    self.cells_laid_out.push(cell);
                 }
             }
             self.nodes[key as usize].children = cells;
@@ -15427,6 +15433,7 @@ impl<M: TextEngine> Core<M> {
         let mut awaiting = std::mem::take(&mut self.awaiting_renders);
         self.cells_awaiting_renders(&mut awaiting);
         self.awaiting_renders = awaiting;
+        self.cells_laid_out.sort_unstable();
         for i in 0..self.lists.len() {
             let key = self.lists[i];
             // Lists in their parent's viewport come after, outer ones first.
@@ -15464,6 +15471,7 @@ impl<M: TextEngine> Core<M> {
         if !self.sticky_views.is_empty() {
             self.send_page_sticky();
         }
+        self.cells_laid_out.clear();
     }
 
     /// Hides the attachments of text `key` (views and images inside it) that
@@ -15599,13 +15607,15 @@ impl<M: TextEngine> Core<M> {
                 .filter_map(|s| s.ready().map(|i| (i, s.cell))),
         );
         // And of free cells the window left still showing their row, laid
-        // out again since: what the row shows changed while it was out of
-        // the window (its own width, bound to a signal, set after the first
-        // layout), and its cell's new size is the row's. Kept, the size
-        // measured before would place the rows after it, and size the
+        // out again in this layout: what the row shows changed while it was
+        // out of the window (its own width, bound to a signal, set after the
+        // first layout), and its cell's new size is the row's. Kept, the
+        // size measured before would place the rows after it, and size the
         // window that takes the cell back, by a row no longer there
-        // (#6061).
-        let nodes = &self.nodes;
+        // (#6061). Not a cell a splice just gave a new index (`moved`): its
+        // content is still the row it was laid out for until the runtime
+        // binds it again.
+        let laid_out = &self.cells_laid_out;
         ready.extend(list.slots.iter().filter_map(|s| {
             let i = s.rendered?;
             let shows = s.index.is_none()
@@ -15613,7 +15623,8 @@ impl<M: TextEngine> Core<M> {
                 && s.requested == Some(i)
                 && s.cell != u32::MAX
                 && !list.by_index.contains_key(&i)
-                && nodes.get(s.cell as usize).is_some_and(|c| c.relaid);
+                && !list.moved.iter().any(|&(_, m)| m == i)
+                && laid_out.binary_search(&s.cell).is_ok();
             shows.then_some((i, s.cell))
         }));
         let extras = list.extras;

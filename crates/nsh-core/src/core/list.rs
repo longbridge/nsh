@@ -859,7 +859,7 @@ pub(super) struct ListState {
     pending: Vec<(u32, PendingScroll)>,
     /// Cells whose item moved to another index (a splice): the runtime
     /// learns their new index with the next bindings.
-    moved: Vec<(u32, u32)>,
+    pub(super) moved: Vec<(u32, u32)>,
     /// The items changed (a splice, a new count) since the core last
     /// hid the cells without an item: the rows those show may be gone.
     pub(super) items_changed: bool,
