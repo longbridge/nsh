@@ -1169,55 +1169,63 @@ impl Screen {
         let selector = Selector::parse(selector)?;
         let scope = selector.scope().map(|s| self.resolve(&s));
         let last = selector.parts.last().expect("a selector has a part");
-        let mut hits = Vec::new();
-        for id in self.by_layer() {
-            if scope
-                .as_ref()
-                .is_some_and(|scope| !scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
-            {
-                continue;
-            }
-            let Some(text) = self.nodes.get(&id).and_then(|v| v.attributed.as_ref()) else {
-                continue;
-            };
-            let ranges = match &last.matcher {
-                Matcher::TestId(want) => text
-                    .test_ids
-                    .iter()
-                    .filter(|t| &*t.test_id == want)
-                    .map(|t| (t.start < t.end).then_some(t.start))
-                    .collect(),
-                // Hidden characters (`visibility: "hidden"`) are not seen.
-                Matcher::Text(want) => char_starts(&text.text, want)
-                    .into_iter()
-                    .filter(|&at| !text.hidden_at(at))
-                    .map(Some)
-                    .collect(),
-                Matcher::Any(want) => {
-                    let ids: Vec<Option<u32>> = text
-                        .test_ids
+        let texts: Vec<(NodeId, &nsh_core::AttributedText)> = self
+            .by_layer()
+            .into_iter()
+            .filter(|&id| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
+            })
+            .filter_map(|id| {
+                self.nodes
+                    .get(&id)
+                    .and_then(|v| v.attributed.as_deref())
+                    .map(|text| (id, text))
+            })
+            .collect();
+        let test_id_hits = |want: &str| -> Vec<(NodeId, Option<u32>)> {
+            texts
+                .iter()
+                .flat_map(|&(id, text)| {
+                    text.test_ids
                         .iter()
-                        .filter(|t| &*t.test_id == want)
-                        .map(|t| (t.start < t.end).then_some(t.start))
-                        .collect();
-                    if ids.is_empty() {
-                        char_starts(&text.text, &TextMatch::Exact(want.trim().to_owned()))
-                            .into_iter()
-                            .filter(|&at| !text.hidden_at(at))
-                            .map(Some)
-                            .collect()
-                    } else {
-                        ids
-                    }
+                        .filter(move |t| &*t.test_id == want)
+                        .map(move |t| (id, (t.start < t.end).then_some(t.start)))
+                })
+                .collect()
+        };
+        // Hidden characters (`visibility: "hidden"`) are not seen.
+        let text_hits = |want: &TextMatch| -> Vec<(NodeId, Option<u32>)> {
+            texts
+                .iter()
+                .flat_map(|&(id, text)| {
+                    char_starts(&text.text, want)
+                        .into_iter()
+                        .filter(move |&at| !text.hidden_at(at))
+                        .map(move |start| (id, Some(start)))
+                })
+                .collect()
+        };
+        let mut hits = match &last.matcher {
+            Matcher::TestId(want) => test_id_hits(want),
+            Matcher::Text(want) => text_hits(want),
+            // Match `testID` across every scoped text view before falling back to text,
+            // mirroring `Screen::resolve`.
+            Matcher::Any(want) => {
+                let ids = test_id_hits(want);
+                if ids.is_empty() {
+                    text_hits(&TextMatch::Exact(want.trim().to_owned()))
+                } else {
+                    ids
                 }
-                Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
-                    return Err(format!(
-                        "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
-                    ));
-                }
-            };
-            hits.extend(ranges.into_iter().map(|start| (id, start)));
-        }
+            }
+            Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
+                return Err(format!(
+                    "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
+                ));
+            }
+        };
         if let Some(n) = last.nth {
             hits = hits.get(n).copied().into_iter().collect();
         }
