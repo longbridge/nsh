@@ -621,23 +621,35 @@ pub(crate) fn device_lost(surface: &Surface) {
 
 /// Whether the overlay of popup `hwnd` is at `screen` (a point on the
 /// screen): its frame, where its views take the pointer. Elsewhere (its
-/// shadow, the room for motion) the popup lets the pointer through.
+/// shadow, the room for motion, or `pointerEvents: none`) the popup lets
+/// the pointer through.
+fn popup_takes_point(view: &NshView, origin: POINT, scale: f32, screen: POINT) -> bool {
+    let state = view.state();
+    if state.props.pointer_events == nsh_core::PointerEvents::None {
+        return false;
+    }
+    let (x, y) = (
+        (screen.x - origin.x) as f32 / scale,
+        (screen.y - origin.y) as f32 / scale,
+    );
+    let frame = state.frame;
+    x >= frame.origin.x.0
+        && y >= frame.origin.y.0
+        && x < frame.origin.x.0 + frame.size.width.0
+        && y < frame.origin.y.0 + frame.size.height.0
+}
+
 fn takes_point(surface: &Surface, hwnd: HWND, screen: POINT) -> bool {
     let list = surface.popups.list.borrow();
     let Some(popup) = list.iter().find(|p| p.hwnd == hwnd) else {
         return false;
     };
-    let origin = client_origin(popup.host.hwnd);
-    let scale = popup.scale.get();
-    let (x, y) = (
-        (screen.x - origin.x) as f32 / scale,
-        (screen.y - origin.y) as f32 / scale,
-    );
-    let frame = popup.view.state().frame;
-    x >= frame.origin.x.0
-        && y >= frame.origin.y.0
-        && x < frame.origin.x.0 + frame.size.width.0
-        && y < frame.origin.y.0 + frame.size.height.0
+    popup_takes_point(
+        &popup.view,
+        client_origin(popup.host.hwnd),
+        popup.scale.get(),
+        screen,
+    )
 }
 
 /// A press beyond window `hwnd`'s client area and its overlays' popups (its
@@ -1235,6 +1247,76 @@ mod tests {
 
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn pointer_events_none_popup_never_takes_point() {
+        let view = NshView::new(10, nsh_core::ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+        let origin = POINT { x: 100, y: 200 };
+        let inside = POINT { x: 140, y: 230 };
+
+        assert!(popup_takes_point(&view, origin, 1.0, inside));
+
+        view.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        assert!(!popup_takes_point(&view, origin, 1.0, inside));
+    }
+
+    #[test]
+    fn pointer_events_none_popup_nchittest_passes_through_without_forcing_layered() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+
+        let overlay = NshView::new(44, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        overlay.insert_before(&surface.root, None);
+
+        sync(&surface);
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+
+        // Must stay non-layered over its own window (#5984) while passing hits through.
+        let both = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        assert_eq!(ex(popup.hwnd) & both, 0);
+
+        let origin = client_origin(view.hwnd());
+        let scale = popup.scale.get();
+        let screen_x = origin.x + (50.0 * scale).round() as i32;
+        let screen_y = origin.y + (35.0 * scale).round() as i32;
+        let lparam = LPARAM(
+            ((screen_y as i16 as u16 as u32) << 16 | (screen_x as i16 as u16 as u32)) as isize,
+        );
+
+        // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
+        let hit_none = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
+        assert_eq!(hit_none, LRESULT(HTTRANSPARENT as isize));
+
+        // Restoring interactivity makes WM_NCHITTEST accept hits over the frame again.
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::Auto;
+        // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
+        let hit_auto = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
+        assert_eq!(hit_auto, LRESULT(HTCLIENT as isize));
+
+        // Switching back to `PointerEvents::None` immediately resumes pass-through.
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
+        let hit_none_again = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
+        assert_eq!(hit_none_again, LRESULT(HTTRANSPARENT as isize));
+
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test host window owned by this thread.
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 }
