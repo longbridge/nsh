@@ -1786,9 +1786,11 @@ pub struct WorkCounts {
     pub style_cache_misses: u64,
     /// List cells handed out to bind (JS's and the components' lists).
     pub list_binds: u64,
-    /// Texts the text engine prepared for typesetting, where the measure
-    /// cache is at hand (measuring, final layout, lines in a box). A text
-    /// showing a string it showed before should not add one.
+    /// Texts the text engine prepared for typesetting, in every place the
+    /// core prepares one: in a batch, to measure or lay out, to fit the
+    /// font, to sample a line's height, to break lines narrower, and the
+    /// empty text of a hidden block. A text showing a string it showed
+    /// before should not add one.
     pub text_prepares: u64,
     /// Final layouts of a text taken from the measure cache, where another
     /// slot, or the same one earlier, laid out the same content in the
@@ -12971,6 +12973,7 @@ impl<M: TextEngine> Core<M> {
         cx.metadata_changed = false;
         let same_layout =
             cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
+        let old_options = cx.options;
         cx.alignments = alignments;
         cx.options = options;
         cx.text = Arc::new(text);
@@ -12984,9 +12987,10 @@ impl<M: TextEngine> Core<M> {
         let outgoing = match cx.laid_out.take() {
             Some(LaidText {
                 layout,
+                text,
                 shared: Some((hash, box_size)),
                 ..
-            }) => Some((hash, box_size, layout, cx.cache)),
+            }) => Some((hash, box_size, text, layout, cx.cache)),
             _ => None,
         };
         if let Some(p) = &mut cx.pretty {
@@ -13014,8 +13018,9 @@ impl<M: TextEngine> Core<M> {
                 self.needs_layout = true;
             }
         }
-        if let Some((hash, box_size, layout, measured)) = outgoing {
-            self.measure_cache.insert_laid(hash, box_size, layout);
+        if let Some((hash, box_size, text, layout, measured)) = outgoing {
+            self.measure_cache
+                .insert_laid(hash, box_size, &text, &old_options, layout);
             if let Some((max_width, size)) = measured {
                 self.measure_cache.insert(hash, max_width.map(Points), size);
             }
@@ -14361,6 +14366,10 @@ impl<M: TextEngine> Core<M> {
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
+                    // Its final layout is kept (in the box it will have, if
+                    // it measures from its style): nothing to typeset.
+                    && !(shares_layout(&self.text_engine, &self.measure_cache, t)
+                        && self.measure_cache.has_laid(t.layout_hash))
                 {
                     found.push(node);
                 }
@@ -14614,6 +14623,7 @@ impl<M: TextEngine> Core<M> {
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
                         break 'text;
                     }
+                    cache.prepares += 1;
                     let layout =
                         engine.layout(&engine.prepare(&AttributedText::default()), content.size);
                     cx.laid_out = Some(LaidText {
@@ -14684,6 +14694,7 @@ impl<M: TextEngine> Core<M> {
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
                         break 'text;
                     }
+                    let trials = std::cell::Cell::new(0);
                     let text = Arc::new(fitted(
                         engine,
                         &cx.text,
@@ -14691,8 +14702,9 @@ impl<M: TextEngine> Core<M> {
                         &cx.options,
                         size,
                         min,
+                        &trials,
                     ));
-                    cache.prepares += 1;
+                    cache.prepares += trials.get() + 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                     let text_layout = engine.layout(&prepared, size);
                     commit_text(
@@ -14765,19 +14777,14 @@ impl<M: TextEngine> Core<M> {
                     // a window's resize does to most text, typeset for nothing.
                     Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false, l.shared),
                     _ => {
-                        // Plain text whose colors the platform draws from the
-                        // text: a box another text of the same content laid
-                        // out before shows the same layout, so it is not typeset
-                        // again. Attachments, spacers and `text-pretty` are
-                        // laid out per text, and a live resize shares nothing.
+                        // A box another text of the same content laid out
+                        // before shows the same layout (`shares_layout`).
                         let box_size = Size::new(typeset(size.width), size.height);
-                        let shareable = engine.draws_colors_from_text()
-                            && cx.pretty.is_none()
-                            && cx.spacers.is_empty()
-                            && cx.text.attachments.is_empty()
-                            && cache.resizing.is_none();
+                        let shareable = shares_layout(engine, cache, cx);
                         let shared = shareable
-                            .then(|| cache.laid_out(cx.layout_hash, box_size))
+                            .then(|| {
+                                cache.laid_out(cx.layout_hash, box_size, &cx.text, &cx.options)
+                            })
                             .flatten();
                         let layout = match shared {
                             Some(layout) => layout,
@@ -14785,7 +14792,13 @@ impl<M: TextEngine> Core<M> {
                                 let prepared = prepared_of(engine, cache, cx);
                                 let layout = engine.layout(&prepared, box_size);
                                 if shareable {
-                                    cache.insert_laid(cx.layout_hash, box_size, layout.clone());
+                                    cache.insert_laid(
+                                        cx.layout_hash,
+                                        box_size,
+                                        &cx.text,
+                                        &cx.options,
+                                        layout.clone(),
+                                    );
                                 }
                                 layout
                             }
@@ -16658,6 +16671,22 @@ fn keep_geometry(
     }
 }
 
+/// Whether the final layout of `cx`'s text may be taken from, and given to,
+/// another text of the same content ([`MeasureCache::laid_out`]): plain text
+/// whose colors the platform draws from the text. Attachments, spacers and
+/// `text-pretty` are laid out per text, and a live resize shares nothing.
+fn shares_layout<M: TextEngine>(
+    engine: &M,
+    cache: &MeasureCache<M::Prepared>,
+    cx: &TextContext<M::Prepared>,
+) -> bool {
+    engine.draws_colors_from_text()
+        && cx.pretty.is_none()
+        && cx.spacers.is_empty()
+        && cx.text.attachments.is_empty()
+        && cache.resizing.is_none()
+}
+
 /// Commits text block `key`'s final layout `layout` of `text` in its
 /// `content` box: kept in its context as what it was laid out as, its
 /// lines reported to its `TextLayout` listener when `report`, its
@@ -16774,7 +16803,7 @@ fn text_lines<M: TextEngine>(
 
 /// `text` with its fonts scaled down (to at least `min`) until it fits
 /// `size` within its line limit: the largest scale that fits, by
-/// bisection.
+/// bisection. Adds the texts it prepares to `prepares`.
 fn fitted<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
@@ -16782,6 +16811,7 @@ fn fitted<M: TextEngine>(
     options: &crate::TextOptions,
     size: Size<Points>,
     min: f32,
+    prepares: &std::cell::Cell<u64>,
 ) -> AttributedText {
     let scaled = |scale: f32| {
         let mut t = text.clone();
@@ -16803,11 +16833,13 @@ fn fitted<M: TextEngine>(
             max_lines: 0,
             ..t.clone()
         };
+        prepares.set(prepares.get() + 1);
         let full = engine.measure(
             &engine.prepare_with(&all, alignments, options),
             Some(size.width),
         );
         let limited = if t.max_lines > 0 {
+            prepares.set(prepares.get() + 1);
             engine
                 .measure(
                     &engine.prepare_with(t, alignments, options),
@@ -16907,6 +16939,7 @@ fn line_height<M: TextEngine>(
         paragraph_strut: text.paragraph_strut,
         ..Default::default()
     };
+    cache.prepares += 1;
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
     if let Some(started) = started {
@@ -17753,8 +17786,12 @@ fn narrower_lines<M: TextEngine>(
             own = prepared_of(engine, cache, cx);
             &*own
         }
-        Some(p) => &*p.unclamped.get_or_insert_with(unclamped),
+        Some(p) => &*p.unclamped.get_or_insert_with(|| {
+            cache.prepares += 1;
+            unclamped()
+        }),
         None => {
+            cache.prepares += 1;
             local = unclamped();
             &local
         }

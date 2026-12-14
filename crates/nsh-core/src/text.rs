@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::BTreeMap,
     fmt,
     hash::{Hash, Hasher},
     ops::Range,
@@ -2510,11 +2511,11 @@ pub(crate) struct MeasureCache<P> {
     current: FxHashMap<(u64, u32), Size<Points>>,
     previous: FxHashMap<(u64, u32), Size<Points>>,
     /// Final layouts of plain text by content, in two generations like the
-    /// sizes: a text with the same layout hash laid out in a box of the same
-    /// size shows the same layout ([`MeasureCache::laid_out`]). Keyed by the
-    /// hash alone, as sizes are.
-    laid: FxHashMap<(u64, u32, u32), TextLayout>,
-    laid_previous: FxHashMap<(u64, u32, u32), TextLayout>,
+    /// sizes: a text equal to the one laid out (colors aside), in a box of
+    /// the same size, shows the same layout ([`MeasureCache::laid_out`]).
+    /// Ordered, to ask for a hash in boxes of any size.
+    laid: BTreeMap<(u64, u32, u32), SharedLayout>,
+    laid_previous: BTreeMap<(u64, u32, u32), SharedLayout>,
     pixel_ratio: f32,
     cell: Option<Size<Points>>,
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
@@ -2580,6 +2581,14 @@ pub(crate) struct SharedPrepared<P> {
     previous: FxHashMap<u64, SharedEntry<P>>,
     /// How many times a block took a state another block prepared.
     pub(crate) hits: u64,
+}
+
+/// A final layout kept by [`MeasureCache::laid_out`], with the text and
+/// options it was laid out for.
+struct SharedLayout {
+    text: Arc<AttributedText>,
+    options: TextOptions,
+    layout: TextLayout,
 }
 
 struct SharedEntry<P> {
@@ -2685,8 +2694,8 @@ impl<P> Default for MeasureCache<P> {
         Self {
             current: FxHashMap::default(),
             previous: FxHashMap::default(),
-            laid: FxHashMap::default(),
-            laid_previous: FxHashMap::default(),
+            laid: BTreeMap::new(),
+            laid_previous: BTreeMap::new(),
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
@@ -2861,35 +2870,76 @@ impl<P> MeasureCache<P> {
     }
 
     /// The final layout kept for a text with `layout_hash` in a box of
-    /// `size`, when one is cached.
-    pub(crate) fn laid_out(&mut self, layout_hash: u64, size: Size<Points>) -> Option<TextLayout> {
+    /// `size`, when one is cached for a text that typesets and draws as
+    /// `text` does with `options`: colors aside, as [`SharedPrepared`]
+    /// matches texts, since the hash alone may collide and the platform keeps
+    /// what it draws other than colors (decorations) in the layout.
+    pub(crate) fn laid_out(
+        &mut self,
+        layout_hash: u64,
+        size: Size<Points>,
+        text: &Arc<AttributedText>,
+        options: &TextOptions,
+    ) -> Option<TextLayout> {
         let key = Self::laid_key(layout_hash, size);
-        if let Some(layout) = self.laid.get(&key) {
+        let fits = |e: &SharedLayout| {
+            e.options == *options && (Arc::ptr_eq(&e.text, text) || e.text.same_but_colors(text))
+        };
+        if let Some(e) = self.laid.get(&key) {
+            if !fits(e) {
+                return None;
+            }
             self.laid_shared += 1;
-            return Some(layout.clone());
+            return Some(e.layout.clone());
         }
-        let layout = self.laid_previous.remove(&key)?;
+        let e = self.laid_previous.remove(&key)?;
+        if !fits(&e) {
+            return None;
+        }
         self.laid_shared += 1;
-        self.insert_laid_key(key, layout.clone());
+        let layout = e.layout.clone();
+        self.insert_laid_key(key, e);
         Some(layout)
     }
 
-    /// Keeps `layout`, the final layout of a text with `layout_hash` in a
-    /// box of `size` ([`MeasureCache::laid_out`]).
-    pub(crate) fn insert_laid(&mut self, layout_hash: u64, size: Size<Points>, layout: TextLayout) {
-        self.insert_laid_key(Self::laid_key(layout_hash, size), layout);
+    /// Whether a final layout is kept for a text with `layout_hash` in a
+    /// box of any size: a text new to the tree may not need to be prepared.
+    pub(crate) fn has_laid(&self, layout_hash: u64) -> bool {
+        let range = (layout_hash, 0, 0)..=(layout_hash, u32::MAX, u32::MAX);
+        self.laid.range(range.clone()).next().is_some()
+            || self.laid_previous.range(range).next().is_some()
+    }
+
+    /// Keeps `layout`, the final layout of `text` with `options` (its
+    /// hash `layout_hash`) in a box of `size` ([`MeasureCache::laid_out`]).
+    pub(crate) fn insert_laid(
+        &mut self,
+        layout_hash: u64,
+        size: Size<Points>,
+        text: &Arc<AttributedText>,
+        options: &TextOptions,
+        layout: TextLayout,
+    ) {
+        self.insert_laid_key(
+            Self::laid_key(layout_hash, size),
+            SharedLayout {
+                text: text.clone(),
+                options: *options,
+                layout,
+            },
+        );
     }
 
     fn laid_key(layout_hash: u64, size: Size<Points>) -> (u64, u32, u32) {
         (layout_hash, size.width.0.to_bits(), size.height.0.to_bits())
     }
 
-    fn insert_laid_key(&mut self, key: (u64, u32, u32), layout: TextLayout) {
-        if self.laid.len() >= Self::LAYOUTS {
+    fn insert_laid_key(&mut self, key: (u64, u32, u32), entry: SharedLayout) {
+        // Taking the place of an entry of this generation fills nothing.
+        if self.laid.len() >= Self::LAYOUTS && !self.laid.contains_key(&key) {
             self.laid_previous = std::mem::take(&mut self.laid);
-            self.laid.reserve(Self::LAYOUTS);
         }
-        self.laid.insert(key, layout);
+        self.laid.insert(key, entry);
     }
 
     #[cfg(test)]

@@ -2700,9 +2700,10 @@ fn strings_moving_to_another_row_are_not_prepared_again() {
     }
     apply(&mut c, ops);
     c.commit().unwrap();
-    // Four ticks of the ticker: 520 layouts no row shows, more than the
-    // layout cache keeps in both its generations.
-    for tick in 0..4 {
+    // Ten ticks of the ticker: 1300 layouts no row shows, more than the
+    // layout cache keeps in both its generations (1024), so the rows' own
+    // layouts are out of it before the strings move.
+    for tick in 0..10 {
         apply(
             &mut c,
             (0..TICKER)
@@ -2742,6 +2743,133 @@ fn strings_moving_to_another_row_are_not_prepared_again() {
     );
     c.commit().unwrap();
     assert_eq!(c.work_counts().since(before).text_prepares, 1);
+}
+
+/// A fixed-box text block `id` (its raw text is `id + 1`).
+fn boxed_text(id: u32, text: &str) -> Vec<Op> {
+    styled_boxed_text(id, text, &[])
+}
+
+/// `boxed_text` with more style (a style op replaces the whole style).
+fn styled_boxed_text(id: u32, text: &str, more: &[(&str, StyleValue<'_>)]) -> Vec<Op> {
+    let mut ops = text_block(id, text);
+    let mut props = vec![
+        ("width", StyleValue::Number(120.0)),
+        ("height", StyleValue::Number(16.0)),
+    ];
+    props.extend_from_slice(more);
+    ops.push(style_op(id, &props));
+    ops
+}
+
+fn decoration(line: &'static str) -> (&'static str, StyleValue<'static>) {
+    ("textDecorationLine", StyleValue::Str(line))
+}
+
+#[test]
+fn a_changed_decoration_does_not_take_the_layout_kept_before_it() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(&mut c, boxed_text(10, "Open"));
+    let first = layout_of(&c.commit().unwrap(), 10).expect("mounted");
+    assert_eq!(c.text_engine.layouts.get(), 1);
+    let with = |line| {
+        styled_boxed_text(10, "Open", &[decoration(line)])
+            .pop()
+            .unwrap()
+    };
+    apply(&mut c, vec![with("underline")]);
+    let underlined = layout_of(&c.commit().unwrap(), 10).expect("mounted");
+    assert_eq!(c.text_engine.layouts.get(), 2, "laid out with the line");
+    assert!(!Arc::ptr_eq(&underlined.0, &first.0));
+    // And back: the layout of the plain text is not the underlined one.
+    apply(&mut c, vec![with("none")]);
+    let back = layout_of(&c.commit().unwrap(), 10).expect("mounted");
+    assert!(!Arc::ptr_eq(&back.0, &underlined.0));
+}
+
+#[test]
+fn texts_equal_but_for_their_decoration_do_not_share_a_layout() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(&mut c, boxed_text(10, "Open"));
+    apply(
+        &mut c,
+        styled_boxed_text(20, "Open", &[("color", StyleValue::Str("red"))]),
+    );
+    apply(
+        &mut c,
+        styled_boxed_text(30, "Open", &[decoration("underline")]),
+    );
+    let batch = c.commit().unwrap();
+    // Equal but for the color: one layout. The underline is another.
+    assert_eq!(c.text_engine.layouts.get(), 2);
+    let [a, b, d] = [10, 20, 30].map(|id| layout_of(&batch, id).expect("mounted"));
+    assert!(Arc::ptr_eq(&a.0, &b.0), "colors are drawn, not laid");
+    assert!(!Arc::ptr_eq(&a.0, &d.0));
+}
+
+#[test]
+fn texts_new_to_the_tree_with_a_kept_layout_are_not_prepared_in_a_batch() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            batches: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    const LABELS: u32 = 8;
+    let label = |n: u32| format!("label-{n}");
+    let mount = |base: u32| -> Vec<Op> {
+        (0..LABELS)
+            .flat_map(|n| boxed_text(base + n * 2, &label(n)))
+            .collect()
+    };
+    apply(&mut c, mount(10));
+    c.commit().unwrap();
+    assert_eq!(*c.text_engine.batched.borrow(), [LABELS as usize]);
+    let before = c.work_counts();
+    apply(&mut c, mount(100));
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(work.text_prepares, 0, "nothing prepared again");
+    assert_eq!(work.text_layout_shared, LABELS as u64);
+    assert_eq!(
+        *c.text_engine.batched.borrow(),
+        [LABELS as usize],
+        "no batch"
+    );
+}
+
+#[test]
+fn a_kept_layout_overwritten_in_a_full_generation_keeps_the_older_ones() {
+    let mut cache = crate::text::MeasureCache::<()>::default();
+    let text = Arc::new(AttributedText::default());
+    let options = crate::TextOptions::default();
+    let boxed = Size::new(Points(10.0), Points(10.0));
+    let layout = || TextLayout(Arc::new(()));
+    // 0..512 fill a generation; 1000..1512 push them to the older one.
+    for hash in (0..512).chain(1000..1512) {
+        cache.insert_laid(hash, boxed, &text, &options, layout());
+    }
+    assert!(cache.has_laid(0) && cache.has_laid(1511));
+    // Overwriting a layout of the full current generation takes no new place.
+    cache.insert_laid(1000, boxed, &text, &options, layout());
+    assert!(cache.has_laid(0), "the older generation stands");
+    // A new one does push it out.
+    cache.insert_laid(2000, boxed, &text, &options, layout());
+    assert!(!cache.has_laid(0));
 }
 
 #[test]
@@ -82916,7 +83044,7 @@ fn equal_texts_in_a_batch_share_one_request() {
     // And one line of their style, typeset once to know that a label
     // measured in its row is on one line (`fits_unbroken`).
     assert_eq!(batched.text_engine.prepares.get(), 4);
-    assert_eq!(batched.measure_cache.prepares, 3);
+    assert_eq!(batched.measure_cache.prepares, 4);
 
     let mut one_by_one = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
     rows_of(&mut one_by_one, 100, &labels);
