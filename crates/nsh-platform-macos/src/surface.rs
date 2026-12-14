@@ -971,6 +971,9 @@ impl Surface {
             // Core Animation's commit (drawing what changed) included.
             let cost = start.elapsed();
             monitor.record_work(cost, applied);
+            if applied && cost.as_secs_f64() > 0.004 && std::env::var_os("NSH_BENCH_MOUNT").is_some() {
+                log::info!(target: "nsh::bench", "drain total {:.2}", cost.as_secs_f64() * 1000.0);
+            }
             if applied {
                 crate::fps::drained(cost);
             }
@@ -1158,8 +1161,9 @@ impl Surface {
                 .collect();
             log::info!(
                 target: "nsh::bench",
-                "mount apply {apply_ms:.2} end_batch {end_ms:.2} flush {flush_ms:.2} views {} | {}",
+                "mount apply {apply_ms:.2} end_batch {end_ms:.2} flush {flush_ms:.2} views {} collapsed {} | {}",
                 self.mounter.borrow().views.len(),
+                crate::view::PROTO_COLLAPSED.with(|c| c.replace(0)),
                 parts.join(" ")
             );
         }

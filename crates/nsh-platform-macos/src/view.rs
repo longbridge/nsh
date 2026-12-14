@@ -631,6 +631,9 @@ pub(crate) struct Ivars {
     /// Its layer shows its shift, its `NSView` frame not yet
     /// ([`NshView::shift_layer`]).
     layer_shifted: Cell<bool>,
+    /// Local prototype (#2066, `NSH_PROTO_COLLAPSE`): a pass-through
+    /// wrapper whose only child view stands in its slot in its parent.
+    collapsed_kid: RefCell<Option<NshView>>,
     /// The address of the parent whose [`LeafChildren::leaves`] holds this view as
     /// a leaf layer (0: not a leaf layer).
     leaf_of: Cell<usize>,
@@ -2676,6 +2679,8 @@ thread_local! {
     /// or props a box cannot answer for: those come after their `Insert`
     /// too, and a view boxed meanwhile would become a view again (#2066).
     pub(crate) static VIEW_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+    /// Local prototype counter (#2066, `NSH_PROTO_COLLAPSE`).
+    pub(crate) static PROTO_COLLAPSED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
@@ -2815,6 +2820,7 @@ impl NshView {
             test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
             layer_shifted: Cell::new(false),
+            collapsed_kid: RefCell::new(None),
             leaf_of: Cell::new(0),
             leaf_kids: RefCell::new(None),
             listed_in: Cell::new(0),
@@ -3900,13 +3906,25 @@ impl NshView {
         if let Some(w) = mirror {
             x = w - x - f.size.width.0;
         }
-        let y = f.origin.y.0 + s.shift.1;
+        let mut y = f.origin.y.0 + s.shift.1;
+        drop(s);
+        if let Some(p) = self.parent_view()
+            && p.ivars().collapsed_kid.borrow().is_some()
+        {
+            let o = p.placed_rect().origin;
+            x += o.x as f32;
+            y += o.y as f32;
+        }
         ns_rect(x, y, f.size.width.0, f.size.height.0)
     }
 
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
+        let kid = self.ivars().collapsed_kid.borrow().clone();
+        if let Some(kid) = kid {
+            kid.place();
+        }
         let rect = self.placed_rect();
         self.ivars().layer_shifted.set(false);
         let root = {
@@ -4252,7 +4270,55 @@ impl NshView {
         true
     }
 
+    /// Local prototype (#2066): a bare, unclipped plain view with one child
+    /// view and nothing else, going into a plain view.
+    fn proto_collapsible(&self, parent: &NshView) -> Option<NshView> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("NSH_PROTO_COLLAPSE").is_some()) {
+            return None;
+        }
+        if self.kind() != ViewKind::View
+            || parent.kind() != ViewKind::View
+            || parent.state().scroll.is_some()
+            || parent.is_leaf_layer()
+            || self.has_leaves()
+            || parent.ivars().collapsed_kid.borrow().is_some()
+            || !self.box_style_ok(false)
+            || !crate::decor::bare(&self.state())
+        {
+            return None;
+        }
+        let subs = self.container().subviews();
+        if subs.count() != 1 {
+            return None;
+        }
+        let kid = NshView::from_ns(&subs.objectAtIndex(0))?;
+        PROTO_COLLAPSED.with(|c| c.set(c.get() + 1));
+        Some(kid)
+    }
+
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        if let Some(kid) = self.proto_collapsible(parent) {
+            *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
+            self.ivars().parent_id.set(Some(parent.id()));
+            *self.ivars().collapsed_kid.borrow_mut() = Some(kid.clone());
+            kid.ns().removeFromSuperview();
+            let container = parent.container();
+            match Self::stacked_under(parent, &container, before) {
+                Some(above) => container.addSubview_positioned_relativeTo(
+                    kid.ns(),
+                    NSWindowOrderingMode::Below,
+                    Some(&above),
+                ),
+                None => container.addSubview(kid.ns()),
+            }
+            parent.raise_natives();
+            let inputs = self.state().input_count;
+            parent.track_inputs(inputs, true);
+            parent.adjust_waiting(self.ivars().waiting.get(), true);
+            self.place();
+            return;
+        }
         self.ensure_backed();
         // The mounter places child views by frame alone. Once a window lays
         // out with Auto Layout (e.g. a glass or backdrop view), AppKit gives
