@@ -672,6 +672,12 @@ impl Editor {
         }
     }
 
+    /// The selection's background and text it draws with (`TxGetSysColor`'s
+    /// `COLOR_HIGHLIGHT` and `COLOR_HIGHLIGHTTEXT`), `None` for the system's.
+    pub(crate) fn highlight(&self) -> Option<(COLORREF, COLORREF)> {
+        self.host().props.borrow().highlight
+    }
+
     /// True when the control's rendered content needs re-recording.
     pub(crate) fn is_visual_dirty(&self) -> bool {
         self.host().visual_dirty.get()

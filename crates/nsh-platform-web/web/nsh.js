@@ -506,6 +506,9 @@ img.nsh-fill { pointer-events: none; }
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
 .nsh-field.nsh-inset { inset: 0; }
 .nsh-ph::placeholder { color: var(--ph); opacity: 1; }
+/* A field's selectionColor (--nsh-selection, set with it); without one
+   the browser's highlight stays. */
+.nsh-field.nsh-sel::selection { background: var(--nsh-selection); }
 .nsh-field { position: absolute; border: 0; outline: none; background: transparent; padding: 0; margin: 0;
   resize: none; font: inherit; color: inherit; -webkit-user-select: text; user-select: text; }
 .nsh-selectable, .nsh-selectable * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
@@ -7782,6 +7785,7 @@ class Player {
     const first = !el._config;
     el._config = config;
     field.classList.toggle("nsh-ph", !!config.placeholderColor);
+    field.classList.toggle("nsh-sel", !!config.selectionColor);
     // A built-in bar of the app's takes the textarea's indicator's place.
     field.classList.toggle("nsh-noindicator", !!config.noIndicator);
     this.inputScrolled(el, field);
@@ -9977,7 +9981,10 @@ class Player {
         break;
       }
       case "zoomTo": if (el) this.zoomCommand(el, ...args); break;
-      case "setResponder": this.responderBlocks = !!args[0]; break;
+      case "setResponder":
+        this.responderBlocks = !!args[0];
+        if (this.responderBlocks) this.blockPans(el);
+        break;
       case "clearResponder": this.responderBlocks = false; break;
       case "dialog":
         this.dialog(args[0], args[1], args[2], args[3], args[4] ?? [], args[5] ?? true, args[6] ?? false,
@@ -13900,6 +13907,24 @@ class Player {
       const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
       const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
       this.pressOut(p, inside && !cancelled);
+    }
+  }
+
+  /**
+   * A blocking JS responder (`el`) took the touches: the pans around it do
+   * not start for the pointers down now, and one that started before the
+   * grant came back is cancelled (a drag on a list's index in a sheet does
+   * not drag the sheet), as the native backends do. Only the pans of its
+   * ancestors stop: another finger's drag on a pan elsewhere goes on.
+   */
+  blockPans(el) {
+    for (const p of this.pointers.values()) {
+      if (!p.pan || !el || p.pan === el || !p.pan.contains(el)) continue;
+      if (p.mode === "pan") {
+        this.call((w) => w.nsh_pan(p.pan._id, 3, p.x - p.startX, p.y - p.startY, 0, 0, p.startX, p.startY));
+        p.mode = "blocked";
+      }
+      p.pan = null;
     }
   }
 

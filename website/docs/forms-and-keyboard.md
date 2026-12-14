@@ -249,7 +249,7 @@ Events:
 
 An input is styled like text: `fontSize`, `color`, `fontFamily`, `textAlign`, `letterSpacing` and the rest of [text styles](./text.md), plus borders, padding and backgrounds. The focus style (`.focus(|s| ..)` in Rust, the `focus:` Tailwind variant or `focusStyle` in TSX) applies while the input has focus. The placeholder's color is `.placeholder_color(..)` (the
 `placeholderColor` style key, `placeholder:text-*`), the caret's is `.caret_color(..)` (`caretColor`, `caret-*`), and the selection highlight's is `.selection_color(..)`
-(`selectionColor`, `selection:bg-*`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written); UIKit tints the caret and the selection with one color, the caret's when set:
+(`selectionColor`, `selection:bg-*`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written; on Windows it is blended over the color behind the field); UIKit tints the caret and the selection with one color, the caret's when set:
 
 ```tsx tabs
 <Input

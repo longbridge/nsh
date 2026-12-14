@@ -7776,6 +7776,7 @@ impl<M: TextEngine> Core<M> {
         if kind == EventKind::Touch && id == ROOT_ID {
             if let EventPayload::Touch(touch) = payload {
                 self.overlay_touches(touch);
+                self.drag_touches(touch);
                 self.touches(payload, touch);
             }
             return false;
@@ -7801,6 +7802,11 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // A list that follows its end tracks the scroll lifecycle for
+        // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
+        // hears the event when it subscribed to it, but it is never the
+        // event's only audience.
+        let scroll_owned = self.list_scroll_lifecycle(id, kind);
         if self.platform_event(id, kind, payload) {
             return true;
         }
@@ -7819,7 +7825,7 @@ impl<M: TextEngine> Core<M> {
             }
             let given = self.handle_given(base, kind, payload);
             // JS listening on the host hears it too.
-            return (own || given) && !self.js_listens(base, kind);
+            return (own || given || scroll_owned) && !self.js_listens(base, kind);
         }
         // A component's own list reports its viewable rows as they settle.
         if kind == EventKind::ViewableItemsChange && self.components.virtual_lists.contains_key(&id)
@@ -7847,8 +7853,36 @@ impl<M: TextEngine> Core<M> {
             self.handle(host, id, kind, payload);
         }
         // The core's nodes (odd ids) are the components': JS does not know
-        // them.
-        (slot_of.is_some() || owner.is_some()) && id % 2 == 1
+        // them. A lifecycle event a list watched internally goes on to JS
+        // only when JS subscribed to it.
+        let swallowed = scroll_owned
+            && self
+                .key(id)
+                .ok()
+                .is_some_and(|key| !self.nodes[key as usize].events.contains(kind));
+        (slot_of.is_some() || owner.is_some()) && id % 2 == 1 || swallowed
+    }
+
+    /// A scroll lifecycle event on a list that follows its end updates
+    /// who owns its scroll (`ListState::scroll_lifecycle`); returns
+    /// whether a watching list took it, so the caller keeps it from JS
+    /// when JS did not subscribe — the mask mounts these events for the
+    /// core, not for the app.
+    fn list_scroll_lifecycle(&mut self, id: NodeId, kind: EventKind) -> bool {
+        if !super::list::SCROLL_OWNERSHIP_EVENTS.contains(&kind) {
+            return false;
+        }
+        let Ok(key) = self.key(id) else {
+            return false;
+        };
+        let Some(list) = self.nodes[key as usize].list.as_mut() else {
+            return false;
+        };
+        if !list.watches_scroll_ownership() {
+            return false;
+        }
+        list.scroll_lifecycle(kind);
+        true
     }
 
     /// The JS name of the component whose view has node `id` (`Button`),
@@ -8444,6 +8478,13 @@ impl<M: TextEngine> Core<M> {
             }
             Action::ReportViewable(list) => self.report_viewable(list),
             Action::Hint(overlay) => self.hint_due(overlay),
+            Action::DragTick(session) => self.drag_tick(session),
+            Action::DropAnswer {
+                session,
+                target,
+                ask,
+                takes,
+            } => self.drop_answered(session, target, ask, takes),
             Action::SharedSettled(id) => self.settle_shared(id),
             Action::Frame(answer) => self.wait_frame(answer),
             Action::Appearance(appearance) => self.set_appearance(appearance),
@@ -9481,8 +9522,11 @@ impl<M: TextEngine> Core<M> {
                 }
                 // Escape in a window showing an overlay listening to
                 // `onCancel`: that window's top one hears it.
+                // A drag and drop going on there is cancelled first.
                 if let Some(window) = self.escape_window(binding) {
-                    self.overlay_cancel(window, false);
+                    if !self.cancel_drag_in(window) {
+                        self.overlay_cancel(window, false);
+                    }
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -9977,7 +10021,10 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: has_keys || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
+            enabled: has_keys
+                || self.components.js_keys
+                || !self.overlay_state.cancel.is_empty()
+                || self.drag.escape_window().is_some(),
         });
     }
 

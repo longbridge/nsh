@@ -777,7 +777,7 @@ No element has an inline style but its geometry (frames, a field's content box, 
 markers) and animated values (`["a", …]`, layout and page transitions): the same text in every
 element and every batch would be parsed again each time. Every visual style is a class. `src/encode.rs` turns a view's
 style, its border overlay's, each text run style (with its line height), a text's selection color and a field's text
-into CSS, and names each distinct text `nsh-` and 8 hex digits of its 32-bit FNV-1a hash (`class_key`; the mounter's
+(with its selection color, `--nsh-selection`, which its `::selection` takes under the class `nsh-sel`) into CSS, and names each distinct text `nsh-` and 8 hex digits of its 32-bit FNV-1a hash (`class_key`; the mounter's
 fixed classes are words, `nsh-root`, `nsh-hidden`, so the two never meet). The first item that uses a class the page
 does not have comes after `["css", name, text]`; `nsh.js` inserts `.name.name{text}` into `<style id="nsh-classes">`,
 shared by the document's players (the doubled class wins over the runtime's rules of a class and a pseudo-class,
@@ -881,7 +881,9 @@ browsers' touches into what phones report:
   one keeps its own.
   A touch responder that blocks native scrolling (`setResponder`: a `TouchClaim` with `block_native`, JS's
   `onResponderGrant` returning true) keeps its touches: a non-passive `touchmove` on the root prevents the browser's
-  scroll while it holds them (`responderBlocks`), unless the browser already scrolls (`cancelable` false).
+  scroll while it holds them (`responderBlocks`), unless the browser already scrolls (`cancelable` false). The pans of
+  its ancestors stop for the pointers down (`blockPans`): one that started first ends cancelled and does not start again
+  until its pointer lifts; another pointer's pan elsewhere goes on.
 - **Wheels and touchpads** (`wheel`) go to the innermost scroll view along their axis that can move that way (a
   vertical wheel scrolls a horizontal view when no vertical one can) and stay on it while events come within 200 ms;
   the browser scrolls that view itself when it would pick it too (the innermost scroll view along the axis, not

@@ -728,6 +728,7 @@ impl Host {
                     (EventKind::CompositionChange, EventPayload::Map(fields)) => {
                         composition_change(&cx, fields)
                     }
+                    (_, EventPayload::Drag(drag)) => drag_object(&cx, event, drag),
                     _ => payload_object(&cx, payload),
                 };
                 let result = payload.and_then(|payload| {
@@ -1542,6 +1543,32 @@ fn text_selection<'js>(
 }
 
 /// The JS object handed to event handlers.
+/// A drop destination's drag event (`onDragEnter` to `onDrop`):
+/// `{ value }`, with where the pointer is in it for `onDragOver` and
+/// `onDrop` (`x`, `y`, `width`, `height`). The value is a new JS value
+/// equal to the one the app dragged; `undefined` for a Rust one.
+fn drag_object<'js>(
+    cx: &Ctx<'js>,
+    kind: EventKind,
+    drag: &nsh_core::DragEvent,
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    match drag.value.json() {
+        Some(json) => obj.set("value", json_value(cx, json)?)?,
+        None => obj.set("value", Value::new_undefined(cx.clone()))?,
+    }
+    match kind {
+        EventKind::DragOver | EventKind::Drop => {
+            obj.set("x", drag.position.x.0)?;
+            obj.set("y", drag.position.y.0)?;
+            obj.set("width", drag.size.width.0)?;
+            obj.set("height", drag.size.height.0)?;
+        }
+        _ => {}
+    }
+    Ok(obj.into_value())
+}
+
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
     // Payloads that are not an object of their own fields return before
     // one is made, rather than allocating one to drop.
@@ -1552,6 +1579,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         // Handled natively (`crate::window`).
         EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Json(value) => return json_value(cx, value),
+        EventPayload::Drag(drag) => return drag_object(cx, EventKind::Drop, drag),
         _ => rquickjs::Object::new(cx.clone())?,
     };
     match payload {
@@ -1560,7 +1588,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         | EventPayload::Value(_)
         | EventPayload::Map(_)
         | EventPayload::Window(_)
-        | EventPayload::Json(_) => {}
+        | EventPayload::Json(_)
+        | EventPayload::Drag(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,

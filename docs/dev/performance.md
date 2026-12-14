@@ -1634,6 +1634,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   the process ~118 → ~112%, 121 fps both; scrolled to the bottom (the intraday chart's pulsing ring out of sight) the
   UI thread ~24.2 → ~17.5%, RenderThread ~48.8 → ~46.3%, the process ~117 → ~107%, ~121 → ~111 fps. What still
   draws there every frame is in sight: the trade flow's springing bars and the price flashes.
+- Android, a frame's damage and corner pieces (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64;
+  fresh processes; `Box.recheck`, `Box.childDrawsIn` per piece, `docs/dev/pitfalls.md`). Progress idle (only its
+  indeterminate bar moves; 10 s of `top -H`, builds alternated, four rounds each): damage the scroll view → the bar
+  (~310 × 16 px, `atrace` "Drawing"), RenderThread 55–60 → 34–35%, hwuiTask0/1 5–7 → ~1%, the process 80–90 →
+  54–58%, the UI thread 8–10 → 12–14% (the new checks ~1.1% of it, timed; the rest is the UI thread landing on the
+  little cores more often, 42 → 59% of its running time). Styles, dragged up and down over its Liquid Glass and
+  progressive-blur cards (ten drags in ~11 s, three rounds): 21 → 558 frames, p50 3400 → 29 ms, p99 3450 → 48–81 ms;
+  the RenderThread's `prepareTree` 1669 → 0.96 ms a frame, its `Drawing` 24 → 13 ms. Stocks and the rest of a
+  13-page `gallery_sweep` are unchanged within run-to-run noise.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
@@ -2763,6 +2772,23 @@ medians of seven alternating runs:
 | 1,000 | 0.093 → 0.078 ms | 4,020 → 4,020 |
 | 10,000 | 0.911 → 0.337 ms | 40,020 → 9,813 |
 | 100,000 | 9.808 → 1.975 ms | 400,020 → 10,860 |
+
+## Drag and drop per frame
+
+A drag inside the app (`core/drag.rs`) resolves the destination under the pointer on every move and, about once a
+frame (16 ms), steps the scroll view or list near whose edge the pointer is and resolves again. Nothing runs while
+no drag is in progress. `cargo test -p nsh-core --release --lib per_frame_cost -- --ignored --nocapture`
+(`core/drag_tests.rs`) holds a drag 4 points above the bottom edge of a scroll view of 2,000 destinations, each with a
+horizontal scroll view of its own (10,004 nodes, 2,001 scroll views), for 300 frames while it scrolls. Linux x86_64,
+release:
+
+| | Median | p95 | Max |
+| --- | --- | --- | --- |
+| Move (resolve) | 94 µs | 102 µs | 117 µs |
+| Tick (auto-scroll step + resolve) | 168 µs | 188 µs | 304 µs |
+
+Within the 8.3 ms frame of a 120 Hz display. A tick looks at the scroll views (listed once per drag and again only
+when nodes come or go) and the destinations (their page origins from the core's cached measure), not at the tree.
 
 ## Canvas drawings from the painter to the platform
 

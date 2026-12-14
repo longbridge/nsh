@@ -70070,6 +70070,9 @@ mod each_placeholder;
 #[path = "canvas_draw_tests.rs"]
 mod canvas_draw;
 
+#[path = "drag_tests.rs"]
+mod drag;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;
@@ -83812,4 +83815,190 @@ fn an_input_far_off_screen_through_a_resize_is_not_mounted_as_text() {
     if let Some(batch) = c.commit() {
         assert_eq!(texts(&batch), 0, "after the burst");
     }
+}
+
+/// List `id`'s `ScrollOwnership`.
+fn ownership_of(c: &Core<FakeEngine>, id: NodeId) -> list::ScrollOwnership {
+    c.nodes[c.key(id).unwrap() as usize]
+        .list
+        .as_ref()
+        .unwrap()
+        .ownership()
+}
+
+#[test]
+fn end_following_lists_mount_the_scroll_lifecycle_for_themselves() {
+    use EventKind::{MomentumStart, ScrollDragEnd, ScrollDragStart, ScrollEnd};
+    let all = [ScrollDragStart, ScrollDragEnd, MomentumStart, ScrollEnd];
+    let events = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Events { id: 2, events } => Some(*events),
+            _ => None,
+        })
+    };
+    // A plain list mounts no event mask at all.
+    let mut c = core();
+    estimated_list(&mut c);
+    let batch = c.commit().unwrap();
+    assert_eq!(events(&batch), None);
+    // `maintainVisibleContentPosition` turns the internal watch on; the
+    // JS listeners' mask is unchanged, these bits are the list's own.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::FollowEnd(Some(px(80.0)), false),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let mask = events(&batch).expect("the watch mounts its events");
+    assert!(all.iter().all(|e| mask.contains(*e)), "{mask:?}");
+    // Off again: the mask drops them.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::FollowEnd(None, false),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let mask = events(&batch).expect("a mask without the watch");
+    assert!(all.iter().all(|e| !mask.contains(*e)), "{mask:?}");
+    // `alignment="bottom"` watches too; `inverted` turns it back off.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let mask = events(&batch).expect("bottom alignment mounts its events");
+    assert!(all.iter().all(|e| mask.contains(*e)), "{mask:?}");
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Inverted(true),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let mask = events(&batch).expect("a mask without the watch");
+    assert!(all.iter().all(|e| !mask.contains(*e)), "{mask:?}");
+    // A list created already following its end mounts them at once.
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::FollowEnd(Some(px(80.0)), false),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let mask = events(&batch).expect("the first batch mounts its events");
+    assert!(all.iter().all(|e| mask.contains(*e)), "{mask:?}");
+}
+
+#[test]
+fn the_lists_own_lifecycle_events_never_reach_js_unless_it_listens() {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::FollowEnd(Some(px(80.0)), false),
+        }],
+    );
+    c.commit();
+    let scroll = EventPayload::Scroll(point(px(0.0), px(4600.0)));
+    // JS did not subscribe: the core consumed them (`component_event`'s
+    // true short-circuits the engine's JS dispatch), and they drove the
+    // ownership machine — drag, release, glide, rest.
+    for kind in list::SCROLL_OWNERSHIP_EVENTS {
+        assert!(
+            c.component_event(2, kind, &scroll),
+            "{kind:?} is the list's own"
+        );
+    }
+    assert_eq!(ownership_of(&c, 2), list::ScrollOwnership::Idle);
+    // With a JS listener the same events go on to JS as usual.
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 2,
+            event: EventKind::ScrollDragStart,
+            enabled: true,
+        }],
+    );
+    c.commit();
+    assert!(!c.component_event(2, EventKind::ScrollDragStart, &scroll));
+    assert_eq!(ownership_of(&c, 2), list::ScrollOwnership::Dragging);
+}
+
+#[test]
+fn list_scroll_commands_take_the_scroll_back_from_the_gesture() {
+    use list::ScrollOwnership::{Dragging, Idle};
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::FollowEnd(Some(px(80.0)), false),
+        }],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let scroll = EventPayload::Scroll(point(px(0.0), px(0.0)));
+    // scrollTo under a held finger: the drag keeps its hold.
+    assert!(c.component_event(2, EventKind::ScrollDragStart, &scroll));
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(200.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(ownership_of(&c, 2), Dragging);
+    // The finger let go: settling — scrollTo takes the scroll back.
+    assert!(c.component_event(2, EventKind::ScrollDragEnd, &scroll));
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(400.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(ownership_of(&c, 2), Idle);
+    // scrollToIndex mirrors scrollTo; scrollToEnd breaks a live drag.
+    assert!(c.component_event(2, EventKind::ScrollDragStart, &scroll));
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToIndex {
+            index: 10,
+            animated: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(ownership_of(&c, 2), Dragging);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(ownership_of(&c, 2), Idle);
 }

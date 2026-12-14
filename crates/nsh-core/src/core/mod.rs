@@ -2,6 +2,7 @@ mod canvas_render;
 mod classes;
 mod components;
 mod cull;
+mod drag;
 mod edge_pin;
 mod focus_ring;
 mod follow;
@@ -891,6 +892,8 @@ struct Node {
     slot: Option<CellSlot>,
     /// Keeps pan listeners and values while their native gesture is disabled.
     pan_enabled: bool,
+    /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
+    drag_source: bool,
     /// The native view exists.
     created: bool,
     /// Held back in a scroll view's content, out of its window: no native
@@ -1233,8 +1236,12 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        if self.overlay_watched != 0 {
+        if self.overlay_watched != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
+        }
+        // The core raises a drag's events itself (`drag.rs`).
+        for e in drag::DRAG_EVENTS {
+            events.set(e, false);
         }
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
@@ -1248,6 +1255,18 @@ impl Node {
         if self.overlay_watched & overlay::watch::HINT != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+        }
+        // A list that follows its end listens to the scroll lifecycle
+        // itself (`ListState::scroll_lifecycle`), whether JS subscribed
+        // to these events or not.
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|l| l.watches_scroll_ownership())
+        {
+            for event in list::SCROLL_OWNERSHIP_EVENTS {
+                events.set(event, true);
+            }
         }
         events
     }
@@ -1416,6 +1435,7 @@ impl Node {
             root: kind.is_root().then(Box::default),
             slot: None,
             pan_enabled: true,
+            drag_source: false,
             created: false,
             culled: false,
             placeholder: false,
@@ -2420,6 +2440,8 @@ pub struct Core<M: TextEngine> {
     overlays: Vec<Key>,
     /// What the shown overlays listen to.
     overlay_state: overlay::Overlays,
+    /// Drag sources, drop destinations and the drag going on (`drag.rs`).
+    drag: drag::DragState,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
@@ -2655,6 +2677,7 @@ impl<M: TextEngine> Core<M> {
             system_dark: false,
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
+            drag: drag::DragState::default(),
         }
     }
 
@@ -4083,6 +4106,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
+                }
+                if event == EventKind::Drop && enabled != before.contains(event) {
+                    self.drop_listened(id, enabled);
                 }
                 if event == EventKind::ContentSizeChange {
                     let node = &mut self.nodes[key as usize];
@@ -8340,7 +8366,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Inverted(inverted) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_inverted(inverted);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8348,7 +8378,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::FollowEnd(threshold, animated) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_follow_end(threshold.map(|t| t.0), animated);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8356,7 +8390,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::ListAlignment(alignment) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_alignment(alignment);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8419,6 +8457,8 @@ impl<M: TextEngine> Core<M> {
                 {
                     list.rendered(key, index);
                 }
+                // A drag's destinations in it show another row now.
+                self.drag_cell_rebound(key);
             }
             Prop::PanValues(x, y) => {
                 // A gesture drives them: no bound on where they take a view.
@@ -8713,6 +8753,7 @@ impl<M: TextEngine> Core<M> {
                 return Ok(());
             }
             Prop::ProjectedData(data) => {
+                let data = self.with_drag_flags(key, data);
                 self.set_projected_data(key, data);
                 return Ok(());
             }
@@ -9022,6 +9063,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::DragPreview(mark)) => {
+                self.set_drag_preview_mark(key, mark);
+                return Ok(());
+            }
             Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
                 if let Some(state) = self.overlay_mut(key)
                     && state.escape_only != escape_only
@@ -9058,7 +9103,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Trigger(_)
                     | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
-                    | OverlayProp::EscapeOnly(_) => {
+                    | OverlayProp::EscapeOnly(_)
+                    | OverlayProp::DragPreview(_) => {
                         unreachable!()
                     }
                 });
@@ -9074,6 +9120,19 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Tooltip(content) => {
                 self.set_tooltip(key, content);
+                return Ok(());
+            }
+            Prop::DragValue(value) => {
+                self.set_drag_value(key, value);
+                return Ok(());
+            }
+            Prop::DragPreview(content) => {
+                self.set_drag_preview(key, content);
+                return Ok(());
+            }
+            Prop::CanDrop(can_drop) => {
+                let id = node.id;
+                self.set_can_drop(id, can_drop);
                 return Ok(());
             }
             Prop::HeaderSlot(slot) => {
@@ -10471,6 +10530,10 @@ impl<M: TextEngine> Core<M> {
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
         }
+        // So does its drag preview; a drag of it ends.
+        if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
+            self.drag_released(id);
+        }
         // So does its built-in bar.
         if self.nodes[key as usize].bar().is_some() {
             self.release_scrollbar(key);
@@ -11840,7 +11903,7 @@ impl<M: TextEngine> Core<M> {
         {
             flags |= dirty::VIEW;
         }
-        if !node.events.is_empty() {
+        if !node.mounted_events().is_empty() {
             flags |= dirty::EVENTS;
         }
         if kind == Kind::Text {
@@ -15687,6 +15750,9 @@ impl<M: TextEngine> Core<M> {
                 Command::ScrollTo { animated, .. } => (None, animated),
                 _ => continue,
             };
+            // `scrollToEnd` takes the scroll back even mid-drag;
+            // `scrollTo` / `scrollToIndex` only end a settling release.
+            list.command_scrolled(pin == Some(PinTarget::End));
             let offset = match (pin, &*command) {
                 (Some(pin), _) => list.target_offset(pin),
                 (None, &Command::ScrollTo { x, y, .. }) => {

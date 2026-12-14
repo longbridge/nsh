@@ -4,7 +4,8 @@
 //! `DatePickerState`).
 //!
 //! - **The popup** is `Select`'s (`popup::dropdown`): at the trigger on
-//!   the desktops, a sheet at the bottom on touch screens; a press outside,
+//!   the desktops, a sheet at the bottom on touch screens, or the one
+//!   `presentation` picks on any device; a press outside,
 //!   the backdrop, Escape and back close it, the trigger and Return open
 //!   and close it. It holds the app's `header`, the presets (`presets`, a
 //!   column of buttons, each its label and an optional description under
@@ -17,9 +18,9 @@
 //!   `Calendar`'s (a start the app does not set as `value` goes when the
 //!   popup closes); with `timePrecision` the popup stays open for the time
 //!   on the desktops, every change is reported, and a press on the
-//!   selected day again closes it, while on touch screens (the sheet) a
-//!   tap on a day picks it at its time and closes the sheet, as without a
-//!   time. A preset is the value and closes it. Each close is asked
+//!   selected day again closes it, while in a sheet (touch screens by
+//!   default) a tap on a day picks it at its time and closes the sheet, as
+//!   without a time. A preset is the value and closes it. Each close is asked
 //!   through `onOpenChange` with its reason (`select` for a pick), so an
 //!   app that controls `open` keeps the popup open on a pick and closes it
 //!   from its `footer`'s Apply. With `cleanable`, the clear button and
@@ -42,6 +43,7 @@ use nsh_core::{
 };
 
 use crate::{
+    MenuPresentation,
     calendar::{
         self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso,
         parse_date, written,
@@ -376,9 +378,9 @@ pub struct DatePickerProps {
     pub date_format: Prop<Option<SharedString>>,
     /// Edit the time of day too, down to this (`gpui-component`'s
     /// `time_precision`): a time field under the calendar of a single
-    /// date. Picking a day then keeps the popup open on the desktops (the
-    /// selected day again closes it); on touch screens a tap on a day
-    /// still closes the sheet, which opens again for the time.
+    /// date. Picking a day then keeps the popup open (the selected day
+    /// again closes it); in a sheet (touch screens by default) a tap on a
+    /// day still closes the sheet, which opens again for the time.
     pub time_precision: Prop<Option<TimePrecision>>,
     /// How the time field counts the hours (default `"h23"`).
     #[prop(default)]
@@ -407,43 +409,51 @@ pub struct DatePickerProps {
     pub disabled_matcher: Prop<Option<Matcher>>,
     /// The years the calendar's year view pages through, `[start, end)`.
     pub year_range: Prop<Option<YearRange>>,
-    /// Desktops: the side of the trigger the popup goes on (default
+    /// How the calendar presents itself: `"auto"` (default, a popup at the
+    /// trigger on the desktops, a sheet at the bottom on phones and
+    /// tablets), `"popover"` (always a popup at the trigger) or `"sheet"`
+    /// (always a sheet at the bottom over a backdrop), as `Menu`'s
+    /// `presentation`. A change while it is open or on its way out applies
+    /// at its next opening.
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
+    /// As a popup: the side of the trigger the popup goes on (default
     /// `"bottom"`).
     #[prop(default)]
     pub placement: Prop<Placement>,
-    /// Desktops: how it lines up with the trigger (default `"start"`).
+    /// As a popup: how it lines up with the trigger (default `"start"`).
     #[prop(default = Align::Start)]
     pub align: Prop<Align>,
-    /// Desktops: the gap between the trigger and the popup.
+    /// As a popup: the gap between the trigger and the popup.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// Desktops: the distance it keeps from the edges of the safe area.
+    /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
-    /// The classes of the popup (desktops) or sheet (touch screens).
+    /// The classes of the popup or sheet.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
-    /// Desktops: classes the popup has in its first frame, which its
+    /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
     /// `popupClass` and `popupStyle`, as a state's styles do. A sheet
     /// comes in with its own motion.
     pub popup_starting_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup in its first frame, over
+    /// As a popup: the inline style of the popup in its first frame, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_starting_style: Prop<Style>,
-    /// Desktops: classes the popup has while it goes: it stays, taking no
+    /// As a popup: classes the popup has while it goes: it stays, taking no
     /// presses, until the transitions it has then ran (`onClose` after),
     /// so they run its exit.
     pub popup_ending_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup while it goes, over
+    /// As a popup: the inline style of the popup while it goes, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_ending_style: Prop<Style>,
-    /// Touch screens: the classes of the backdrop behind the sheet.
+    /// As a sheet: the classes of the backdrop behind the sheet.
     pub backdrop_class: Prop<Option<SharedString>>,
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
@@ -603,7 +613,8 @@ fn display_format(precision: Option<TimePrecision>, cycle: HourCycle) -> String 
 
 /// A date, a range of dates or a date and time picked from a calendar in a
 /// popup at the app's `trigger` (`gpui-component`'s `DatePicker`): on the
-/// desktops at the trigger, on phones and tablets a sheet at the bottom.
+/// desktops at the trigger, on phones and tablets a sheet at the bottom
+/// (`presentation` picks one on any device).
 /// Picking a complete date sets the value and closes it; with
 /// `timePrecision` a time field under the calendar edits the time, and on
 /// the desktops the popup stays open after a day is picked (the selected
@@ -788,6 +799,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         }),
     };
     let frame = DropdownFrame {
+        presentation: props.presentation,
         placement: props.placement,
         align: props.align,
         offset: props.offset,

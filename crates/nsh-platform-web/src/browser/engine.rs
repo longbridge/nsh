@@ -101,6 +101,9 @@ impl Host for Runtime {
                         {
                             events::video_load(fields)?
                         }
+                        (_, EventPayload::Drag(drag)) => {
+                            events::drag_event(&self.bindings, event, drag)?
+                        }
                         _ => events::payload(&self.bindings, payload)?,
                     },
                 ])

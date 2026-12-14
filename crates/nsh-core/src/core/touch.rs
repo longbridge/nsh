@@ -27,6 +27,8 @@ use crate::{
 pub(super) enum Side {
     Js = 0,
     Rust = 1,
+    /// A drag and drop in progress (`drag.rs`).
+    Drag = 2,
 }
 
 /// The touches the components hear and their responder.
@@ -43,7 +45,7 @@ pub(crate) struct TouchState {
     /// Since the first finger went down, then since the grant.
     gesture: PanGesture,
     /// The responders whose scroll views are blocked, by [`Side`].
-    blocks: [Option<NodeId>; 2],
+    blocks: [Option<NodeId>; 3],
     /// The side that blocked last: it wins while both do.
     newest: usize,
     /// The view whose press (its own or one inside it) was cancelled
@@ -55,7 +57,7 @@ pub(crate) struct TouchState {
 impl TouchState {
     /// The responder whose scroll views are blocked.
     fn blocking(&self) -> Option<NodeId> {
-        self.blocks[self.newest].or(self.blocks[1 - self.newest])
+        self.blocks[self.newest].or_else(|| self.blocks.iter().rev().flatten().next().copied())
     }
 }
 
@@ -355,6 +357,16 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(listener) = pick(&el) {
             self.run_listener(host, listener, &event);
+        }
+    }
+
+    /// A drag and drop takes the gesture (`drag.rs`): the components'
+    /// responder, if any, hears it end as when another element takes it.
+    pub(super) fn yield_responder(&mut self, about: &TouchPoint, touch: &TouchEvent) {
+        if let Some(responder) = self.live_responder() {
+            let event = self.responder_event_now(about, touch);
+            self.responder_event(responder, |el| el.terminate.as_ref(), event);
+            self.release_responder();
         }
     }
 

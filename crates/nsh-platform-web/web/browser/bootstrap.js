@@ -3527,6 +3527,7 @@
 		"desktop",
 		"web"
 	]);
+	const FOLLOWED = /* @__PURE__ */ new Set(["tooltip", "dragPreview"]);
 	function createDom(invoke, values, reactive, live, wake) {
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
 		let touches, measure, hot, platform, base;
@@ -3662,7 +3663,7 @@
 				ref(value, node);
 				return;
 			}
-			if (name === "tooltip" && typeof value === "function") {
+			if (FOLLOWED.has(name) && typeof value === "function") {
 				bindProp(node, name, value);
 				return;
 			}
@@ -3705,7 +3706,7 @@
 			const old = previous !== null && typeof previous === "object" ? previous : {};
 			const set = (key, value) => {
 				const full = name === "windows" ? `windows.${key}` : key;
-				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
 				prop(node, full, value);
 				if (value === void 0) keys.delete(full);
 				else keys.set(full, false);

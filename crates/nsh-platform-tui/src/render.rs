@@ -720,6 +720,7 @@ impl Painter<'_> {
             .scroll
             .as_ref()
             .map_or_else(Point::default, |scroll| scroll.origin());
+        view.geometry_index = self.geometry.len();
         self.geometry.push(Geometry {
             id,
             bounds,

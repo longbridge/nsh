@@ -46,6 +46,8 @@ mod selectable_view;
 mod shader;
 mod svg;
 mod text;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 use std::ffi::c_void;
 

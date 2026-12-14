@@ -140,7 +140,13 @@
   `userSelect: "text"` (or `select-text`): range selection, drawing only (`AttributedText::selectable` /
   `selection_color`, not part of layout). Where a platform draws the highlight itself, its color is
   `nsh_core::selection::highlight_color`: a translucent `selectionColor` as written (`selection:bg-primary/20`), an
-  opaque one (or the platform's accent) at the system highlight's opacity, so one color looks the same everywhere. iOS (`text_selection.rs`): the CoreText `TextView` adopts `UITextInput`
+  opaque one (or the platform's accent) at the system highlight's opacity, so one color looks the same everywhere.
+  Inputs follow it too: the web sets it as a field's `::selection` (`--nsh-selection` with the class `nsh-sel`, the
+  browser's highlight without a color); Windows' RichEdit fills a selection with an opaque color (the system's acetate
+  blend without a color), so a field with a color turns acetate off and hands RichEdit the highlight blended over the
+  nearest opaque background behind it, else the window's (`text_input::backdrop`); a transparent color keeps acetate.
+  iOS inputs and single selectable texts show UIKit's highlight, which UIKit draws from the tint (`selectionColor`)
+  itself, at an opacity of its own. iOS (`text_selection.rs`): the CoreText `TextView` adopts `UITextInput`
   (non-editable: no keyboard, `inputView` is empty) and a `UITextInteraction` (`NonEditable`) attached only while the text
   is selectable gives UIKit's long press, loupe, handles, highlight (the view's tint, which `selectionColor` sets) and edit
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
@@ -150,7 +156,11 @@
   selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
   `Layout.getSelectionPath` in `selectionColor` (an opaque one at 33% alpha, `TextBox.highlightColor`; the theme's `textColorHighlight` by default) and a floating
-  action mode offers Copy, Select all and Share. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
+  action mode offers Copy, Select all and Share. The phones' handles are `nsh_core::selection::handle_color` (Java:
+  `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
+  fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
+  opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
+  start text's color, as Android's. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
   detaching ends it; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
   others' placeholders out on both. Text that is
   not selectable has no interaction, listener or extra drawing. `selectable` is `Option<bool>` (unset, or `false` from

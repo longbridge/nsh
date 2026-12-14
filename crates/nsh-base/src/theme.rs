@@ -23,7 +23,8 @@
 //! classes name (`bg-primary`, `bg-up/30`, `rounded-(--radius)`) and TS
 //! reads (`token()` of `nsh`); it reads `nsh.json`'s theme with
 //! [`tokens_of`], which `nsh/base`'s registry brings. What draws with them
-//! is the app's: no component of `nsh/base` reads them, but for the
+//! is the app's: no component of `nsh/base` reads them, but for the code colors of the
+//! `syntax` group ([`crate::syntax`]) and the
 //! default reading typography of `TextView`.
 
 use std::sync::{Arc, LazyLock};
@@ -1055,6 +1056,64 @@ fn apply_onto(
     Ok(ignored)
 }
 
+/// The keys of a theme's `syntax` group: GPUI Kit's `SyntaxColors` names
+/// that NSH's highlighter colors ([`crate::syntax`]).
+pub(crate) const SYNTAX_KEYS: [&str; 8] = [
+    "comment",
+    "keyword",
+    "string",
+    "number",
+    "title",
+    "attribute",
+    "type",
+    "operator",
+];
+
+/// Reads a section's `syntax` group, GPUI Kit's highlight theme
+/// (`{ "keyword": { "color": "#d73a49", "font_style": "italic",
+/// "font_weight": 600 } }`, each field optional), as the section's
+/// values of tokens `syntax-keyword`, `syntax-keyword-italic` (1 or 0)
+/// and `syntax-keyword-font-weight`, which the highlighter reads.
+/// The style fields are numbers, one value for both appearances (`dark`'s
+/// when both write one), as every number token is; colors are per
+/// appearance.
+fn syntax_vars(
+    at: &str,
+    group: &serde_json::Map<String, JsonValue>,
+    out: &mut FxHashMap<String, String>,
+    ignored: &mut Vec<String>,
+) {
+    use crate::syntax::{ITALIC, SYNTAX, WEIGHT};
+    for (key, style) in group {
+        if !SYNTAX_KEYS.contains(&key.as_str()) {
+            ignored.push(format!("{at}.{key}: no such syntax key"));
+            continue;
+        }
+        let JsonValue::Object(fields) = style else {
+            if !style.is_null() {
+                ignored.push(format!("{at}.{key}: expected an object"));
+            }
+            continue;
+        };
+        for (field, value) in fields {
+            let token = |suffix: &str| format!("{SYNTAX}{key}{suffix}");
+            match (field.as_str(), value) {
+                (_, JsonValue::Null) => {}
+                ("color", JsonValue::String(c)) => {
+                    out.insert(token(""), c.clone());
+                }
+                ("font_style", JsonValue::String(v)) if v == "italic" || v == "normal" => {
+                    out.insert(token(ITALIC), if v == "italic" { "1" } else { "0" }.into());
+                }
+                ("font_weight", JsonValue::Number(n)) => {
+                    out.insert(token(WEIGHT), n.to_string());
+                }
+                (field, v) => ignored.push(format!("{at}.{key}.{field}: cannot read {v}")),
+            }
+        }
+    }
+}
+
 /// Applies shadcn's `cssVars`: `theme`'s values in both appearances,
 /// `light`'s in the light one (and the dark one when `dark` leaves them
 /// out), `dark`'s in the dark one. Colors and numbers may name other tokens
@@ -1091,6 +1150,9 @@ fn apply_css_vars(
                 }
                 JsonValue::Number(n) => {
                     out.insert(key.clone(), n.to_string());
+                }
+                JsonValue::Object(group) if key == "syntax" => {
+                    syntax_vars(&format!("cssVars.{name}.syntax"), group, &mut out, ignored);
                 }
                 v => ignored.push(format!(
                     "cssVars.{name}.{key}: expected a CSS value, got {v}"

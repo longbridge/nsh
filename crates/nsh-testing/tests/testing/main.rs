@@ -981,6 +981,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 }
 
 mod drag;
+mod scroll_ownership;
 mod scrollbar;
 
 /// #5306: a child JS moves into a new view inside a `Button` leaves the

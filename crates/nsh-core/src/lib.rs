@@ -23,6 +23,7 @@ mod core;
 mod css;
 mod css_named;
 pub mod desktop;
+pub mod drag;
 mod effects;
 pub mod element;
 pub mod fake;
@@ -114,11 +115,12 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+#[doc(hidden)]
+pub use drag::{CanDrop, DragEvent, DragValue};
 /// The image header reader's slot (`imagesize`), which a web runtime fills
 /// from a gate of its own.
 #[doc(hidden)]
 pub use image::header as image_header;
-#[doc(hidden)]
 pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.

@@ -1285,7 +1285,7 @@ final class Mounter {
         }
     }
 
-    private void delete(int id) {
+    void delete(int id) {
         View v = views.get(id);
         // Still in the tree: a subtree released at once comes as deletes
         // without a remove, and each detaches its view here.
@@ -1325,6 +1325,11 @@ final class Mounter {
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
+        // Ids are never reused, so nothing overwrites these entries later (#6028).
+        effects.remove(id);
+        stickyHosts.remove(id);
+        forgetStickyOffset(id);
+        if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
         detach(v);
         releaseImages(v);
         if (v instanceof WebBox) ((WebBox) v).destroy();
@@ -1540,7 +1545,7 @@ final class Mounter {
     }
 
     /** The effects last applied to each view. */
-    private final SparseArray<Effects> effects = new SparseArray<>();
+    final SparseArray<Effects> effects = new SparseArray<>();
     private final SparseArray<ValueAnimator> transitions = new SparseArray<>();
     private final SparseArray<ValueAnimator> keyframeAnimators = new SparseArray<>();
     private final SparseArray<Effects.Motion> motions = new SparseArray<>();
@@ -2183,7 +2188,7 @@ final class Mounter {
     private static final int COMPONENT_NUMBER = 70000, COMPONENT_COLOR = 140000;
 
     /** How much further each sticky cell sticks (px; an animated `StickyCell::offset`). */
-    private final java.util.HashMap<Integer, Float> stickyOffsets = new java.util.HashMap<>();
+    final java.util.HashMap<Integer, Float> stickyOffsets = new java.util.HashMap<>();
     /** The scroll view that pins each sticky cell. */
     final java.util.HashMap<Integer, ScrollBox> stickyHosts = new java.util.HashMap<>();
 
@@ -2740,6 +2745,22 @@ final class Mounter {
             }
         }
         return null;
+    }
+
+    /**
+     * What shows under `modal`'s dialog window, bottom to top: the app's view,
+     * then the windows of the dialogs shown before it. A dialog going away is
+     * no longer among the shown ones: everything shown is under it.
+     */
+    java.util.List<View> under(ModalHost modal) {
+        java.util.ArrayList<View> views = new java.util.ArrayList<>();
+        views.add(host);
+        for (ModalHost m : shownModals) {
+            if (m == modal) break;
+            View window = m.window();
+            if (window != null) views.add(window);
+        }
+        return views;
     }
 
     /** The window of the topmost dialog shown, or null. */
@@ -3407,10 +3428,14 @@ final class Mounter {
                 boolean block = b.getInt() != 0;
                 clearJsResponder();
                 if (block && v != null) {
-                    // Scroll views around the responder stop taking its touches, and the presses around it
-                    // end: a handle held past the long press delay is no long press of the text around it.
+                    // Scroll views and pans around the responder stop taking its touches, and the presses around
+                    // it end: a handle held past the long press delay is no long press of the text around it, and
+                    // a drag on a list's index does not drag the sheet it is in.
                     for (ViewParent p = v.getParent(); p != null; p = p.getParent()) {
-                        if (p instanceof Box) ((Box) p).cancelPress();
+                        if (p instanceof Box) {
+                            ((Box) p).cancelPress();
+                            ((Box) p).blockPan();
+                        }
                         else if (p instanceof TextBox && ((TextBox) p).press != null) ((TextBox) p).press.cancel();
                         if (p instanceof ScrollBox) {
                             ((ScrollBox) p).jsBlocked = true;

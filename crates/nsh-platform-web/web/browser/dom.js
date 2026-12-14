@@ -1,6 +1,9 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
+// The element props a function may give (a development bundle's component
+// is its hot proxy's memo): followed as bound props.
+const FOLLOWED = new Set(["tooltip", "dragPreview"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
@@ -64,10 +67,10 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
-    // A `tooltip` given by a function (in a development bundle an app's
-    // component is its hot proxy's memo) follows what it gives, as QuickJS'
-    // renderer does (`followed` in nsh-js' `dom.rs`).
-    if (name === "tooltip" && typeof value === "function") { bindProp(node, name, value); return; }
+    // A `tooltip` or `dragPreview` given by a function (in a development
+    // bundle an app's component is its hot proxy's memo) follows what it
+    // gives, as QuickJS' renderer does (`followed` in nsh-js' `dom.rs`).
+    if (FOLLOWED.has(name) && typeof value === "function") { bindProp(node, name, value); return; }
     if (/^on[A-Z]/.test(name)) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());
@@ -91,7 +94,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   // had and this one has not unset; the other platforms' are ignored, as
   // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`). An
   // unchanged key is set again only when it is a followed `tooltip`
-  // function or a base prop of the same name wrote over it.
+  // function (or `dragPreview`) or a base prop of the same name wrote over it.
   const platformProps = (node, name, value) => {
     const previous = heldProps.get(node)?.get(name);
     hold(node, name, value);
@@ -102,7 +105,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     const set = (key, value) => {
       const full = name === "windows" ? `windows.${key}` : key;
       const same = Object.hasOwn(old, key) && old[key] === value;
-      if (same && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+      if (same && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
       prop(node, full, value);
       if (value === undefined) keys.delete(full); else keys.set(full, false);
     };

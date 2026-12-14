@@ -287,6 +287,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             Frame f = frame(child);
             child.layout(f.left, f.top, f.right, f.bottom);
         }
+        // A layout under it may have put drawing in a piece a child was left out of, reporting nothing on the way
+        // (an empty box, or views not in a window yet, invalidate nothing): its pieces record anew.
+        if (skippedAny) invalidate();
     }
 
     @Override
@@ -480,6 +483,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** A fill shader's and a GPU view's textures clip to the box's shape, as a read-back frame does. */
     @Override
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        if (piece >= 0 && child != shaderTexture && child != gpuTexture) {
+            float[] r = pieces[piece];
+            if (!childDrawsIn(this, child, r[0], r[1], r[2], r[3])) {
+                Object tag = child.getTag(R_SKIPPED);
+                child.setTag(R_SKIPPED, (tag == null ? 0 : (Integer) tag) | 1 << piece);
+                skippedAny = true;
+                return false;
+            }
+        }
         if (child != shaderTexture && child != gpuTexture) return super.drawChild(canvas, child, drawingTime);
         Rect bounds = shaderBounds();
         bounds.set(0, 0, getWidth(), getHeight());
@@ -574,12 +586,128 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         stale = true;
     }
 
+    // --- Children clipped to their bounds ------------------------------------------------
+    //
+    // Boxes draw their children unclipped (`setClipChildren(false)`), as CSS's `overflow: visible` does, and HWUI
+    // then counts any change of a child as damage without bounds (`RenderNode::damageSelf`: a node that does not
+    // clip to its bounds dirties everything up to the nearest one that does), so one small animation (a progress
+    // bar, a spinner) redraws the whole scroll view or window on every frame. A box whose children all draw only
+    // inside their bounds, which lie inside the box, clips them: that clips nothing, and their damage stays theirs.
+    // `ViewGroup.setClipChildren` sets every child's `clipToBounds`, so it is all children or none.
+    //
+    // Only leaves count (a box without children, a canvas, an image): whether they stay inside depends on them alone.
+    // A box with children would depend on its descendants, and a change deep down does not always reach the boxes
+    // above: `View.invalidate` reports nothing from a view that is not attached, or that is empty (a 0 × 0 box
+    // holding cells placed outside it, as a DataTable's are), so a box clipping such a child would hide them all.
+    // A box counts its children again whenever it records (which a layout, a new child or a style change brings),
+    // and between recordings from what its children report: their moves, transforms and styles
+    // ({@link #onDescendantInvalidated}); a box gaining or losing its first child tells its parent itself.
+
+    /** Tag of a child of a box whose drawing may reach past its bounds or the box's ({@link #spilling}). */
+    private static final int R_SPILLS = 0x7f0e7f03;
+    /** How many children may draw past their bounds or this box's ({@link #inside}): it clips them when none does. */
+    private int spilling;
+    private static final android.graphics.RectF BOUNDS = new android.graphics.RectF();
+
+    @Override
+    public void onViewAdded(View child) {
+        super.onViewAdded(child);
+        recheck(child);
+        // No longer a leaf ({@link #drawsInside}): an invalidation of this box may not reach the parent.
+        if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
+    }
+
+    @Override
+    public void onViewRemoved(View child) {
+        super.onViewRemoved(child);
+        if (child.getTag(R_SPILLS) != null) {
+            child.setTag(R_SPILLS, null);
+            spilling--;
+        }
+        clipChildren();
+        if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
+    }
+
+    /** Counts every child again ({@link #recheck}): what they report can miss changes made out of a window. */
+    private void recheckAll() {
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            boolean spills = !inside(child);
+            if (spills == (child.getTag(R_SPILLS) != null)) continue;
+            child.setTag(R_SPILLS, spills ? Boolean.TRUE : null);
+            spilling += spills ? 1 : -1;
+        }
+        clipChildren();
+    }
+
+    /**
+     * Counts {@code child} in {@link #spilling} as it is now. Its moves, transforms, styles and its own clipping
+     * all invalidate it or report a property change, which reaches here first ({@link #onDescendantInvalidated}).
+     */
+    private void recheck(View child) {
+        boolean spills = !inside(child);
+        if (spills == (child.getTag(R_SPILLS) != null)) {
+            clipChildren();
+            return;
+        }
+        child.setTag(R_SPILLS, spills ? Boolean.TRUE : null);
+        spilling += spills ? 1 : -1;
+        clipChildren();
+    }
+
+    private void clipChildren() {
+        // Toggling invalidates this box, which reports it to its parent in turn.
+        setClipChildren(spilling == 0);
+    }
+
+    /**
+     * Whether {@code child} draws only inside its bounds, and they (transformed) lie inside this box, or this box
+     * clips its children to its shape (`overflow: hidden`, which keeps what shows, and what
+     * {@code getChildVisibleRect} reports, inside its bounds either way: a bar sliding through its track).
+     */
+    private boolean inside(View child) {
+        if (child.getVisibility() != VISIBLE) return true;
+        if (!drawsInside(child)) return false;
+        if (clip && content == null) return true;
+        float w = getWidth(), h = getHeight();
+        android.graphics.Matrix m = child.getMatrix();
+        if (m.isIdentity()) {
+            return child.getLeft() >= 0 && child.getTop() >= 0 && child.getRight() <= w && child.getBottom() <= h;
+        }
+        android.graphics.RectF r = BOUNDS;
+        r.set(0, 0, child.getWidth(), child.getHeight());
+        m.mapRect(r);
+        r.offset(child.getLeft(), child.getTop());
+        // Transforms land on fractions of a pixel.
+        final float e = 0.01f;
+        return r.left >= -e && r.top >= -e && r.right <= w + e && r.bottom <= h + e;
+    }
+
+    /**
+     * Whether {@code v} is a leaf that draws only inside its bounds: a box without children, a canvas or an image,
+     * without an outer shadow or outline, a filter or layer of its own, a shader (which may reach past the box) or
+     * Material elevation. Text is not: its glyphs may reach past their line boxes (`TextBox.cut`), as in CSS. Views
+     * NSH does not draw itself (components, widgets, web views) are not known to.
+     */
+    static boolean drawsInside(View v) {
+        if (Effects.layered(v) || v.getElevation() != 0) return false;
+        if (v instanceof ImageBox) return ((ImageBox) v).decor.drawsInside();
+        if (!(v instanceof Box) || v instanceof ComponentBox || v instanceof WidgetBox) return false;
+        Box b = (Box) v;
+        return b.getChildCount() == 0 && b.decor.drawsInside() && !b.hasShader() && !b.screen();
+    }
+
     @Override
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
+        // A child's own change (a move, a transform, a style, its children's clipping), not a deeper one's.
+        if (child == target && child.getParent() == this) recheck(child);
+        if (skippedAny && child.getParent() == this) recheckPieces(child, target);
         stale = true;
-        // The children it draws stay inside its shape, which clips them.
-        if (culledCorners) invalidateInside();
+        // The children it draws stay inside its shape, which clips them: once one may draw in a corner it left
+        // unclipped, it records anew (only then: recording it on every change would damage all of it, and up to
+        // the nearest box clipping its children, on every frame of an animation inside).
+        if (culledCorners && child.getParent() == this && drawsInCulledCorner(child, target)) invalidateInside();
         // Each invalidation reaches the outermost box once: the backdrops it may show in record anew.
         if (BACKDROPS && !(getParent() instanceof Box)) Backdrop.changed(this, target);
     }
@@ -902,6 +1030,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /** Draws the children as they are. */
     private void drawChildren(Canvas canvas) {
+        clearSkipped();
+        recheckAll();
         // The outline clips at the border's outer edge, so children would cover
         // the border at the corners: like CSS, a uniform border clips inside it.
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
@@ -969,6 +1099,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (right > r && t > top && hasDrawingInRect(this, r, top, right, t)) corners |= 2;
         if (right > r && bottom > b && hasDrawingInRect(this, r, b, right, bottom)) corners |= 4;
         if (l > left && bottom > b && hasDrawingInRect(this, left, b, l, bottom)) corners |= 8;
+        cornersDrawn = corners;
         if (corners == 0) {
             culledCorners = true;
             canvas.save();
@@ -983,9 +1114,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             return;
         }
         culledCorners = corners != 0x0f;
-        drawCornerBand(canvas, left, t, right, b);
-        drawCornerBand(canvas, l, top, r, t);
-        drawCornerBand(canvas, l, b, r, bottom);
+        drawCornerBand(canvas, 0, left, t, right, b);
+        drawCornerBand(canvas, 1, l, top, r, t);
+        drawCornerBand(canvas, 2, l, b, r, bottom);
         if ((corners & 1) != 0) drawCornerSquare(canvas, 0, left, top, l, t);
         if ((corners & 2) != 0) drawCornerSquare(canvas, 1, r, top, right, t);
         if ((corners & 4) != 0) drawCornerSquare(canvas, 2, r, b, right, bottom);
@@ -1000,20 +1131,127 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         canvas.restoreToCount(layer);
     }
 
-    private void drawCornerBand(Canvas canvas, float x0, float y0, float x1, float y1) {
+    private void drawCornerBand(Canvas canvas, int band, float x0, float y0, float x1, float y1) {
         if (x1 <= x0 || y1 <= y0) return;
         canvas.save();
         canvas.clipRect(x0, y0, x1, y1);
-        super.dispatchDraw(canvas);
+        dispatchPiece(canvas, band, x0, y0, x1, y1);
         canvas.restore();
     }
 
     private void drawCornerSquare(Canvas canvas, int q, float x0, float y0, float x1, float y1) {
         int layer = canvas.saveLayer(x0, y0, x1, y1, null);
         canvas.clipRect(x0, y0, x1, y1);
-        super.dispatchDraw(canvas);
+        dispatchPiece(canvas, 3 + q, x0, y0, x1, y1);
         canvas.drawPath(outside[q], eraser);
         canvas.restoreToCount(layer);
+    }
+
+    // --- Pieces drawing only their children --------------------------------------------
+    //
+    // `drawInCorners` draws the children once per piece. A render node a frame reaches more than once, once it
+    // changed, damages everything up to the nearest node that clips to its bounds (`RenderNode::prepareTreeImpl`:
+    // "We hit the same node a second time"): a progress bar sweeping in a card with continuous corners redrew the
+    // whole scroll view on every frame. Each piece draws only the children that may draw in it
+    // ({@link #childDrawsIn}), so a child in the middle band is reached once. A skipped child that comes to draw in
+    // a piece (a move, a transform, new text) records this box again ({@link #recheckPieces}).
+
+    /** Tag of a child: the pieces ({@link #pieces}) it was left out of, as bits. */
+    private static final int R_SKIPPED = 0x7f0e7f04;
+    /** The pieces as last recorded (local px): the three bands, then the four corner squares. */
+    private final float[][] pieces = new float[7][4];
+    /** The piece being recorded, or -1. */
+    private int piece = -1;
+    /** Whether a child was left out of a piece since the children were last recorded. */
+    private boolean skippedAny;
+
+    private void dispatchPiece(Canvas canvas, int index, float x0, float y0, float x1, float y1) {
+        float[] r = pieces[index];
+        r[0] = x0;
+        r[1] = y0;
+        r[2] = x1;
+        r[3] = y1;
+        piece = index;
+        try {
+            super.dispatchDraw(canvas);
+        } finally {
+            piece = -1;
+        }
+    }
+
+    /** The corners {@link #drawInCorners} last drew as squares (bits 1, 2, 4, 8 from the top left, clockwise). */
+    private int cornersDrawn;
+
+    /**
+     * Whether {@code child} may now draw in a corner {@link #drawInCorners} left unclipped ({@link #culledCorners}),
+     * once {@code target} under it changed.
+     */
+    private boolean drawsInCulledCorner(View child, View target) {
+        if (edges == null) return true;
+        boolean leaf = leafBounds(child, target);
+        float left = edges[0], top = edges[1], right = edges[2], bottom = edges[3];
+        float l = edges[4], t = edges[5], r = edges[6], b = edges[7];
+        if (l >= r || t >= b) return drawsIn(leaf, child, left, top, right, bottom);
+        return (cornersDrawn & 1) == 0 && l > left && t > top && drawsIn(leaf, child, left, top, l, t)
+                || (cornersDrawn & 2) == 0 && right > r && t > top && drawsIn(leaf, child, r, top, right, t)
+                || (cornersDrawn & 4) == 0 && right > r && bottom > b && drawsIn(leaf, child, r, b, right, bottom)
+                || (cornersDrawn & 8) == 0 && l > left && bottom > b && drawsIn(leaf, child, left, b, l, bottom);
+    }
+
+    /** Where a changed leaf draws ({@link #leafBounds}), in this box's coordinates. */
+    private static final android.graphics.RectF LEAF = new android.graphics.RectF();
+
+    /**
+     * Whether only {@code target} changed under {@code child} and it is a leaf drawing inside its bounds
+     * ({@link #drawsInside}): then its bounds, mapped into this box ({@link #LEAF}), are all that may draw anew, and
+     * a test of them stands for a walk of the child's subtree on every frame of its animation.
+     */
+    private boolean leafBounds(View child, View target) {
+        if (target == child || !drawsInside(target) || target.getVisibility() != VISIBLE) return false;
+        android.graphics.RectF r = LEAF;
+        r.set(0, 0, target.getWidth(), target.getHeight());
+        for (View v = target; v != this; ) {
+            android.graphics.Matrix m = v.getMatrix();
+            if (!m.isIdentity()) m.mapRect(r);
+            if (!(v.getParent() instanceof View)) return false;
+            View parent = (View) v.getParent();
+            r.offset(v.getLeft() - parent.getScrollX(), v.getTop() - parent.getScrollY());
+            v = parent;
+        }
+        return true;
+    }
+
+    /** {@link #childDrawsIn} for {@code child}, or the changed leaf's bounds ({@link #leafBounds}) when known. */
+    private boolean drawsIn(boolean leaf, View child, float x0, float y0, float x1, float y1) {
+        if (!leaf) return childDrawsIn(this, child, x0, y0, x1, y1);
+        android.graphics.RectF r = LEAF;
+        return r.right > x0 && r.left < x1 && r.bottom > y0 && r.top < y1;
+    }
+
+    /** Forgets which pieces children were left out of: the children are recorded anew. */
+    private void clearSkipped() {
+        if (!skippedAny) return;
+        skippedAny = false;
+        for (int i = 0; i < getChildCount(); i++) getChildAt(i).setTag(R_SKIPPED, null);
+    }
+
+    /**
+     * Whether {@code child}, left out of some pieces, may now draw in one of them once {@code target} under it
+     * changed: the box records anew.
+     */
+    private void recheckPieces(View child, View target) {
+        Object tag = child.getTag(R_SKIPPED);
+        if (tag == null) return;
+        int skipped = (Integer) tag;
+        boolean leaf = leafBounds(child, target);
+        for (int i = 0; i < pieces.length; i++) {
+            if ((skipped & (1 << i)) == 0) continue;
+            float[] r = pieces[i];
+            if (drawsIn(leaf, child, r[0], r[1], r[2], r[3])) {
+                invalidate();
+                return;
+            }
+        }
     }
 
     private static boolean hasUnboundedDrawable(android.graphics.drawable.Drawable d) {
@@ -1036,63 +1274,71 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * treated conservatively.
      */
     private static boolean hasDrawingInRect(ViewGroup group, float rx0, float ry0, float rx1, float ry1) {
-        int sx = group.getScrollX(), sy = group.getScrollY();
         for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) continue;
-            if (!child.getMatrix().isIdentity()
-                    || Effects.layered(child)
-                    || child.getElevation() > 0f
-                    || child.getTranslationZ() > 0f
-                    || hasUnboundedDrawable(child.getForeground())
-                    || hasUnboundedDrawable(child.getBackground())) {
-                return true;
-            }
-            Decor d = Decor.of(child);
-            if (d != null && (d.hasOuterShadows() || d.outlineWidth > 0)) return true;
-            float cl = child.getLeft() - sx, ct = child.getTop() - sy;
-            float cr = child.getRight() - sx, cb = child.getBottom() - sy;
-            boolean intersects = cr > rx0 && cl < rx1 && cb > ry0 && ct < ry1;
-            if (child.getClass() == Box.class) {
-                Box box = (Box) child;
-                if (box.hasShader() && box.shaderOverflow > 0) return true;
-                if (intersects) {
-                    if (box.hasShader()
-                            || box.decor.hasAnyDecoration()
-                            || box.getForeground() != null
-                            || (box.getBackground() != null && box.getBackground() != box.decor)) {
-                        return true;
-                    }
-                    if (hasDrawingInRect(box, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) return true;
-                } else if (!box.clip && hasDrawingInRect(box, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
+            if (childDrawsIn(group, group.getChildAt(i), rx0, ry0, rx1, ry1)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code child} of {@code group}, or a descendant, may draw in {@code [rx0, ry0, rx1, ry1]} in
+     * {@code group}'s local coordinates ({@link #hasDrawingInRect}, one child).
+     */
+    private static boolean childDrawsIn(ViewGroup group, View child, float rx0, float ry0, float rx1, float ry1) {
+        int sx = group.getScrollX(), sy = group.getScrollY();
+        if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) return false;
+        if (!child.getMatrix().isIdentity()
+                || Effects.layered(child)
+                || child.getElevation() > 0f
+                || child.getTranslationZ() > 0f
+                || hasUnboundedDrawable(child.getForeground())
+                || hasUnboundedDrawable(child.getBackground())) {
+            return true;
+        }
+        Decor d = Decor.of(child);
+        if (d != null && (d.hasOuterShadows() || d.outlineWidth > 0)) return true;
+        float cl = child.getLeft() - sx, ct = child.getTop() - sy;
+        float cr = child.getRight() - sx, cb = child.getBottom() - sy;
+        boolean intersects = cr > rx0 && cl < rx1 && cb > ry0 && ct < ry1;
+        if (child.getClass() == Box.class) {
+            Box box = (Box) child;
+            if (box.hasShader() && box.shaderOverflow > 0) return true;
+            if (intersects) {
+                if (box.hasShader()
+                        || box.decor.hasAnyDecoration()
+                        || box.getForeground() != null
+                        || (box.getBackground() != null && box.getBackground() != box.decor)) {
                     return true;
                 }
-            } else if (child instanceof ViewGroup) {
-                ViewGroup childGroup = (ViewGroup) child;
-                if (intersects) {
-                    if (!child.willNotDraw() || (child instanceof Box)) return true;
-                    if (child.getForeground() != null) return true;
-                    if (d != null) {
-                        if (d.hasAnyDecoration() || (child.getBackground() != null && child.getBackground() != d)) {
-                            return true;
-                        }
-                    } else if (child.getBackground() != null) {
-                        return true;
-                    }
-                    if (hasDrawingInRect(childGroup, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) return true;
-                } else {
-                    if (child instanceof TextBox
-                            && ((TextBox) child).textIntersects(rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
-                        return true;
-                    }
-                    if (!childGroup.getClipChildren()
-                            && hasDrawingInRect(childGroup, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
-                        return true;
-                    }
-                }
-            } else if (intersects) {
+                if (hasDrawingInRect(box, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) return true;
+            } else if (!box.clip && hasDrawingInRect(box, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
                 return true;
             }
+        } else if (child instanceof ViewGroup) {
+            ViewGroup childGroup = (ViewGroup) child;
+            if (intersects) {
+                if (!child.willNotDraw() || (child instanceof Box)) return true;
+                if (child.getForeground() != null) return true;
+                if (d != null) {
+                    if (d.hasAnyDecoration() || (child.getBackground() != null && child.getBackground() != d)) {
+                        return true;
+                    }
+                } else if (child.getBackground() != null) {
+                    return true;
+                }
+                if (hasDrawingInRect(childGroup, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) return true;
+            } else {
+                if (child instanceof TextBox
+                        && ((TextBox) child).textIntersects(rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
+                    return true;
+                }
+                if (!childGroup.getClipChildren()
+                        && hasDrawingInRect(childGroup, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
+                    return true;
+                }
+            }
+        } else if (intersects) {
+            return true;
         }
         return false;
     }
@@ -1607,6 +1853,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** The touch, for the press events' payload. */
     private final Mounter.PressAt at = new Mounter.PressAt();
     private boolean panning, tracking, pressedIn, longPressed;
+    /**
+     * A JS responder inside kept this touch (`onResponderGrant` returned true): this view's pan does not start until
+     * the next touch, even if the responder lets go first (it would start with the whole drag so far, jumping).
+     */
+    private boolean jsBlocked;
+    /** The translation of the pan in progress, in px, for ending it when a responder inside takes the touches. */
+    private float panDx, panDy;
     private VelocityTracker velocity;
     /** The pressable box around this pan gate its touch is handed to ({@link #forwardTap}). */
     private Box tapTarget;
@@ -1675,6 +1928,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!tracking) return;
         tracking = false;
         pressOut();
+    }
+
+    /**
+     * A blocking responder inside took the touch (`SetJsResponder`): this view's pan does not start, and one that
+     * started before the grant came back from JS is cancelled, as iOS disables the pans around a responder.
+     */
+    void blockPan() {
+        jsBlocked = true;
+        if (!panning) return;
+        panning = false;
+        float density = mounter.density;
+        mounter.pan(id, 3, panDx / density, panDy / density, 0, 0, this, downRawX, downRawY);
     }
 
     /** Whether a scroll view may still take this touch for a scroll. */
@@ -1750,6 +2015,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private void panDown(float rawX, float rawY) {
         downRawX = rawX;
         downRawY = rawY;
+        jsBlocked = false;
         float[] a = mounter.panActivation(id);
         panRefused = a != null && !TouchTracker.startsAt(a, this, rawX, rawY, mounter.density);
     }
@@ -1788,10 +2054,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             return true;
         }
         // Take over a drag that starts on a child (e.g. the card's label).
-        if (pannable() && action == MotionEvent.ACTION_MOVE && !panning) {
+        if (pannable() && action == MotionEvent.ACTION_MOVE && !panning && !jsBlocked) {
             float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
             float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
             if (panStarts(dx, dy, slop) && !scrollTakes(this, e.getDownTime(), dx, dy)) {
+                panDx = dx;
+                panDy = dy;
                 // The DOWN went to the child: the pan starts with this move
                 // (which onTouchEvent never sees), so a quick flick still
                 // pans and ends.
@@ -1859,13 +2127,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
                 float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
-                if (!panning && pannable && panStarts(dx, dy, slop)) {
+                if (!panning && pannable && !jsBlocked && panStarts(dx, dy, slop)) {
                     panning = true;
                     tracking = false;
                     pressOut();
                     getParent().requestDisallowInterceptTouchEvent(true);
+                    panDx = dx;
+                    panDy = dy;
                     mounter.pan(id, 0, dx / density, dy / density, 0, 0, this, downRawX, downRawY);
                 } else if (panning) {
+                    panDx = dx;
+                    panDy = dy;
                     mounter.pan(id, 1, dx / density, dy / density, 0, 0, this, downRawX, downRawY);
                 } else if (tracking && !inside(e)) {
                     tracking = false;

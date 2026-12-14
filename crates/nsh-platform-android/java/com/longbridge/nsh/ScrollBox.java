@@ -310,6 +310,23 @@ final class ScrollBox extends FrameLayout implements Node {
         pinSticky();
     }
 
+    /**
+     * This scroll view is deleted: its sticky cells stop pointing at it, so the mounter's maps no
+     * longer keep it (and its scroller, content and spinner) alive (#6028). A cell another scroll
+     * view took over keeps its entries.
+     */
+    void forgetSticky() {
+        for (int c : stickyCells) {
+            if (mounter.stickyHosts.get(c) != this) continue;
+            mounter.stickyHosts.remove(c);
+            mounter.forgetStickyOffset(c);
+        }
+        stickyCells = new int[0];
+        stickyStart = new float[0];
+        stickyEnd = new float[0];
+        stickyPinned = new boolean[0];
+    }
+
     /** Keeps sticky cells above the others (also after new cells arrive). */
     void frontSticky() {
         stickyDirty = false;

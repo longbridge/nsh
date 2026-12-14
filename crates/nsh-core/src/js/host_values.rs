@@ -897,6 +897,42 @@ pub(crate) fn tooltip<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::Tooltip(content))
 }
 
+/// `dragValue`: any value but `null` and `undefined`, kept as its JSON
+/// value.
+pub(crate) fn drag_value<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::DragValue(None));
+    }
+    match input.json() {
+        Some(json) => Some(Prop::DragValue(Some(crate::drag::DragValue::new(json)))),
+        None => {
+            cx.warn("`dragValue` takes a value JSON can hold".to_owned());
+            Some(Prop::DragValue(None))
+        }
+    }
+}
+
+/// `dragPreview`: an element (a node JS made), or nothing.
+pub(crate) fn drag_preview<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    Some(Prop::DragPreview(input.node()))
+}
+
+/// `canDrop`: a function of the value, or nothing (it takes every value).
+pub(crate) fn can_drop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::CanDrop(None));
+    }
+    match input.callback() {
+        Some(handle) => Some(Prop::CanDrop(Some(crate::drag::CanDrop::js(
+            crate::element::Callback::from_handle(handle),
+        )))),
+        None => {
+            cx.warn("`canDrop` takes a function".to_owned());
+            Some(Prop::CanDrop(None))
+        }
+    }
+}
+
 /// `rotation`: `{ angle }`.
 pub(crate) fn rotation<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::RotationValue(
