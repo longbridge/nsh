@@ -280,6 +280,8 @@ pub struct Graph<H: Host> {
     /// Roots disposed with an owner other than the one they were made
     /// under, by that owner, each with its generation ([`dispose_with`]).
     companions: rustc_hash::FxHashMap<u32, Vec<(u32, u32)>>,
+    /// T-J0703 prototype B: writes queued until the handler's flush.
+    deferred: Option<Vec<(u32, H::Value)>>,
     /// The host's own state.
     pub data: H::Data,
 }
@@ -295,6 +297,7 @@ impl<H: Host> Graph<H> {
             running: NONE,
             updates: None,
             effects: None,
+            deferred: None,
             spare: Vec::new(),
             exec: 0,
             runs: 0,
@@ -1337,6 +1340,15 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 
 /// Solid's `writeSignal`: takes `next` (owned).
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
+    if let Some(queue) = g(h).deferred.as_mut() {
+        if let Some(slot) = queue.iter_mut().find(|(i, _)| *i == id) {
+            let old = std::mem::replace(&mut slot.1, next);
+            h.free(old);
+        } else {
+            queue.push((id, next));
+        }
+        return;
+    }
     if !changed(h, id, &next) {
         h.free(next);
         return;
@@ -1566,6 +1578,39 @@ pub(crate) fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
 #[inline(never)]
 pub(crate) fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
     g(h).leave_listener(saved)
+}
+
+/// T-J0703 scheduling experiment: 0 = current, 1 = batch each handler
+/// (A), 2 = Solid 2.0-style deferred writes (B). From `NSH_SCHED`.
+pub fn sched_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("NSH_SCHED").as_deref() {
+        Ok("A") => 1,
+        Ok("B") => 2,
+        _ => 0,
+    })
+}
+
+/// Runs an event handler under the experiment's scheduling mode.
+pub fn handler_scope<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    match sched_mode() {
+        1 => batch(h, f),
+        2 => {
+            if g(h).deferred.is_some() {
+                return f();
+            }
+            g(h).deferred = Some(Vec::new());
+            let r = f();
+            let queue = g(h).deferred.take().unwrap_or_default();
+            batch(h, || {
+                for (id, v) in queue {
+                    write(h, id, v);
+                }
+            });
+            r
+        }
+        _ => f(),
+    }
 }
 
 /// Runs `f` as one batch: its writes apply together at the end.

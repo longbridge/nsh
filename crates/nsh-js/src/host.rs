@@ -733,7 +733,9 @@ impl Host {
                 };
                 let result = payload.and_then(|payload| {
                     grant_user_files(raw, event, payload_in);
-                    f.call::<_, ()>((payload,))
+                    nsh_core::reactive::handler_scope(crate::reactive::Js(raw), || {
+                        f.call::<_, ()>((payload,))
+                    })
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {

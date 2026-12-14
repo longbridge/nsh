@@ -423,3 +423,94 @@ fn profile_components() {
         }
     }
 }
+
+/// T-J0703: one press writes four signals that feed shared memos, three
+/// effects and two text bindings, then reads a memo back.
+const FANOUT: &str = r#"import { computed, effect, mount, signal, Text, View } from "nsh";
+const g = globalThis as any;
+g.effects = 0; g.memos = 0; g.seen = 0; g.presses = 0;
+function App() {
+  const a = signal(0), b = signal(0), c = signal(0), d = signal(0);
+  const s1 = computed(() => { g.memos++; return a() + b(); });
+  const s2 = computed(() => { g.memos++; return c() + d(); });
+  const total = computed(() => { g.memos++; return s1() + s2() + a(); });
+  effect(() => { g.effects++; total(); });
+  effect(() => { g.effects++; s1(); s2(); });
+  effect(() => { g.effects++; a(); b(); c(); d(); });
+  return (
+    <View onPress={() => {
+      g.presses++;
+      const n = g.presses;
+      a.set(n); b.set(n); c.set(n); d.set(n);
+      g.seen = total();
+    }} style={{ padding: 12 }}>
+      <Text>{`${total()}`}</Text>
+      <Text>{`${s1()} - ${s2()}`}</Text>
+    </View>
+  );
+}
+mount(() => <App />);
+"#;
+
+fn fanout_bytecode() -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("nsh-fanout-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Fanout.tsx"), FANOUT).unwrap();
+    let ui_sets = [crate::test_ui::registry()];
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: dir.join("Fanout.tsx"),
+        minify: false,
+        split: false,
+        ui_sets: ui_sets.iter().map(Into::into).collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    nsh_js::compile_bytecode_with(&bundle.code, true, &ui_sets.iter().map(Into::into).collect::<Vec<_>>())
+        .unwrap()
+}
+
+#[test]
+#[ignore]
+fn bench_sched_fanout() {
+    let mode = std::env::var("NSH_SCHED").unwrap_or_else(|_| "base".into());
+    let code = fanout_bytecode();
+    let mut app = App::new();
+    let items = app.turn(|h| h.eval_bytecode(&code).unwrap());
+    let target = items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let count = |app: &App, e: &str| -> f64 {
+        app.host.eval_script("c", &format!("{e} * 1000")).map(|_: bool| 0.0).ok();
+        0.0
+    };
+    let _ = count;
+    let read = |app: &App, e: &str| -> u64 {
+        (0..20_000u64)
+            .find(|n| app.host.eval_script("c", &format!("{e} === {n}")).unwrap())
+            .unwrap_or(u64::MAX)
+    };
+    let (e0, m0) = (read(&app, "effects"), read(&app, "memos"));
+    const WARM: u32 = 10;
+    for _ in 0..WARM {
+        app.turn(|h| h.dispatch_event(target, EventKind::Press, &EventPayload::None));
+    }
+    let (e1, m1) = (read(&app, "effects"), read(&app, "memos"));
+    let seen_ok: bool = app.host.eval_script("s", "seen === presses * 5").unwrap();
+    println!(
+        "fanout[{mode}] per press: effect runs {:.1}, memo runs {:.1}, read-after-write sees new value: {seen_ok} (first frame {e0} effects / {m0} memos)",
+        f64::from((e1 - e0) as u32) / f64::from(WARM),
+        f64::from((m1 - m0) as u32) / f64::from(WARM),
+    );
+    let mut js = Vec::new();
+    let mut native = Vec::new();
+    for _ in 0..3000 {
+        app.turn(|h| h.dispatch_event(target, EventKind::Press, &EventPayload::None));
+        js.push(app.js);
+        native.push(app.native);
+    }
+    println!("  fanout press: js {}, core {} ({} ops)", stats(js), stats(native), app.ops_applied);
+}

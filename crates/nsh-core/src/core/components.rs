@@ -7490,7 +7490,9 @@ impl<M: TextEngine> Core<M> {
             .then(|| self.geometries.remove(&id))
             .flatten()
             .map(crate::text::GeometryScope::enter);
-        let handled = self.dispatch_event(id, kind, payload);
+        let handled = crate::reactive::handler_scope(crate::element::reactive::Rust, || {
+            self.dispatch_event(id, kind, payload)
+        });
         self.flush_component_emits();
         handled
     }
