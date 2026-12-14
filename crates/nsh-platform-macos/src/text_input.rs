@@ -1746,8 +1746,9 @@ fn sink_parameterized(
     attribute: &NSString,
     parameter: Option<&AnyObject>,
 ) -> Option<Retained<AnyObject>> {
-    // The value has no lines of its own (its blocks run together): one
-    // line, one style run, a character per index.
+    // The editor gives no layout of the value's lines (its blocks are
+    // lines of it, its wrapped lines are not): one line, one style run,
+    // a character per index.
     let len = text.len();
     match &*attribute.to_string() {
         "AXLineForIndex" => {

@@ -402,6 +402,13 @@ regardless of reactive flush order between `doc_blocks` and `controls` / `active
 unmounted tables), and `Rv::selected_cells` memoizes the active `CellSelection`'s block ids so keystrokes outside a
 cell selection wake zero cells.
 
+Screen readers get the editor as its sink's text box (`render.rs` `DocText`, nsh#5292): the sink's accessibility value
+is the document as it shows, each leaf read as it is drawn (a one-character `leaf_text` such as a line break's, else
+the type's `render_text`, a mention's `@name`) and each textblock, or block leaf with text, a line of its own
+(`Fragment::text_between_with` with a `"\n"` separator), with the selection as UTF-16 offsets of it
+(`DocText::offset`). The text is kept per top-level block and read again only for the blocks a change replaced; the
+break before a block depends on a block before it taking a line, so a block leaf without text (a rule) takes none.
+
 ## The JS API (`rich_editor/js/`)
 
 ```tsx

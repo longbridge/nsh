@@ -838,3 +838,10 @@ The commands, each a helper of `nsh/base`:
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
 written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+
+## Accessibility
+
+Screen readers read the editor as a multi-line text box named by its `accessibilityLabel`, with the document as it
+shows: an inline node reads as the text it is drawn as (its `renderText`, so a mention reads `@Alice`), a line break
+starts a new line, and each block of text, a paragraph, a heading or a list item, is a line of its own. The caret and
+the selection are reported as places in that text.
