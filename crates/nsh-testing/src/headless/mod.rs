@@ -3809,6 +3809,113 @@ mod tests {
         assert!(screen.span_style("text:after").unwrap().italic);
     }
 
+    #[component]
+    fn TextBeforeSpanId() -> impl IntoElement {
+        view()
+            .child(text("price"))
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+    }
+
+    #[component]
+    fn SpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+            .child(text("price"))
+    }
+
+    #[test]
+    fn span_style_prefers_test_id_across_text_views_over_text() {
+        for make_app in [
+            || Headless::start(EngineConfig::new(crate::windowed_root::<TextBeforeSpanId>())),
+            || Headless::start(EngineConfig::new(crate::windowed_root::<SpanIdBeforeText>())),
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.span_style("price").unwrap().italic);
+            assert!(screen.span_style("id:price").unwrap().italic);
+            assert!(!screen.span_style("text:price").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn TextBeforeEmptySpanId() -> impl IntoElement {
+        view()
+            .child(text("empty").italic())
+            .child(text("Other ").child(text("").test_id("empty")))
+    }
+
+    #[component]
+    fn EmptySpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Other ").child(text("").test_id("empty")))
+            .child(text("empty").italic())
+    }
+
+    #[test]
+    fn span_style_prefers_empty_test_id_span_across_text_views_over_text() {
+        for make_app in [
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    TextBeforeEmptySpanId,
+                >()))
+            },
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    EmptySpanIdBeforeText,
+                >()))
+            },
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            let err = screen.span_style("empty").unwrap_err();
+            assert!(
+                err.contains("has no characters"),
+                "expected empty-span error, got: {err}"
+            );
+            assert!(screen.span_style("text:empty").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn SpanStyleAmbiguityAndScope() -> impl IntoElement {
+        view()
+            .child(text("A ").child(text("$1").test_id("dup").italic()))
+            .child(text("B ").child(text("$2").test_id("dup")))
+            .child(text("plain"))
+            .child(text("plain"))
+            .child(view().test_id("card").child(text("dup").underline()))
+    }
+
+    #[test]
+    fn span_style_preserves_ambiguity_and_scope_fallback() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<
+            SpanStyleAmbiguityAndScope,
+        >()))
+        .unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let dup_err = screen.span_style("dup").unwrap_err();
+        assert!(
+            dup_err.contains("matches 2 spans"),
+            "expected 2 testID matches (excluding text view), got: {dup_err}"
+        );
+        let plain_err = screen.span_style("plain").unwrap_err();
+        assert!(
+            plain_err.contains("matches 2 spans"),
+            "expected 2 text matches, got: {plain_err}"
+        );
+        // Inside `id:card`, no span has `testID="dup"`, so fallback matches the text `"dup"`.
+        assert!(
+            screen
+                .span_style("id:card >> dup")
+                .unwrap()
+                .decoration
+                .underline
+        );
+    }
+
     /// A count and a button that adds one.
     #[component]
     fn Tally() -> impl IntoElement {
