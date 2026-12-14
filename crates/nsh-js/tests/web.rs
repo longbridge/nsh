@@ -389,6 +389,177 @@ fn abort_signals_abort_once_and_propagate() {
 }
 
 #[test]
+fn event_redispatch_preserves_is_trusted() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        const ac = new AbortController();
+        const other = new EventTarget();
+        let saved;
+        ac.signal.addEventListener("abort", (e) => {
+            saved = e;
+            log.push(`before:${e.isTrusted}`);
+            try {
+                ac.signal.dispatchEvent(e);
+            } catch (err) {
+                log.push(`same:${err instanceof DOMException}:${err.name}:${e.isTrusted}`);
+            }
+            try {
+                other.dispatchEvent(e);
+            } catch (err) {
+                log.push(`other:${err instanceof DOMException}:${err.name}:${e.isTrusted}`);
+            }
+            try {
+                EventTarget.prototype.dispatchEvent.call({}, e);
+            } catch (err) {
+                log.push(`brand-during:${err instanceof TypeError}:${e.isTrusted}`);
+            }
+        });
+        ac.signal.addEventListener("abort", (e) => {
+            log.push(`next:${e.isTrusted}`);
+        });
+        ac.abort();
+        log.push(`after:${saved.isTrusted}`);
+        // Invalid receiver after dispatch must neither clear isTrusted nor
+        // leave the event stuck dispatching.
+        try {
+            EventTarget.prototype.dispatchEvent.call({}, saved);
+        } catch (err) {
+            log.push(`brand-after:${err instanceof TypeError}:${saved.isTrusted}`);
+        }
+        // Re-dispatching once the original dispatch completes clears isTrusted.
+        other.addEventListener("abort", (e) => log.push(`redispatched:${e.isTrusted}`));
+        other.dispatchEvent(saved);
+        log.push(`final:${saved.isTrusted}`);
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["before:true","same:true:InvalidStateError:true","other:true:InvalidStateError:true","#,
+            r#""brand-during:true:true","next:true","after:true","brand-after:true:true","#,
+            r#""redispatched:false","final:false"]"#
+        )
+    );
+}
+
+#[test]
+fn event_dispatch_honors_propagation_stop() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // Pre-dispatch stopPropagation() skips all listeners without consuming
+        // `{ once: true }` listeners, clears propagation flags during cleanup,
+        // and still sets `target` and returns `!defaultPrevented`.
+        {
+            const t = new EventTarget();
+            t.addEventListener("a", () => log.push("a:cap"), { capture: true, once: true });
+            t.addEventListener("a", () => log.push("a:bub"), { once: true });
+            const ev = new Event("a", { cancelable: true });
+            ev.stopPropagation();
+            const r1 = t.dispatchEvent(ev);
+            log.push(`a1:${r1}:${ev.target === t}:${ev.currentTarget === null}:${ev.eventPhase}:${ev.cancelBubble}`);
+            const r2 = t.dispatchEvent(ev);
+            log.push(`a2:${r2}`);
+            t.dispatchEvent(ev);
+        }
+
+        // Pre-dispatch stopImmediatePropagation() with preventDefault():
+        // skips listeners without consuming `{ once: true }`, returns false,
+        // clears flags so a subsequent dispatch runs normally.
+        {
+            const t = new EventTarget();
+            t.addEventListener("b", () => log.push("b:cap"), { capture: true, once: true });
+            t.addEventListener("b", () => log.push("b:bub"), { once: true });
+            const ev = new Event("b", { cancelable: true });
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            const r1 = t.dispatchEvent(ev);
+            log.push(`b1:${r1}:${ev.defaultPrevented}:${ev.cancelBubble}`);
+            const r2 = t.dispatchEvent(ev);
+            log.push(`b2:${r2}`);
+        }
+
+        // Pre-dispatch cancelBubble = true behaves like stopPropagation().
+        {
+            const t = new EventTarget();
+            t.addEventListener("c", () => log.push("c:bub"), { once: true });
+            const ev = new Event("c");
+            ev.cancelBubble = true;
+            t.dispatchEvent(ev);
+            log.push(`c1:${ev.cancelBubble}`);
+            t.dispatchEvent(ev);
+        }
+
+        // In-dispatch stopPropagation() inside a bubbling listener still allows
+        // subsequent bubbling listeners on the same target to run.
+        {
+            const t = new EventTarget();
+            t.addEventListener("d", (e) => {
+                log.push("d:1");
+                e.stopPropagation();
+            });
+            t.addEventListener("d", () => log.push("d:2"));
+            t.dispatchEvent(new Event("d"));
+        }
+
+        // In-dispatch stopPropagation() inside a capture listener still allows
+        // subsequent capture listeners on the same target, but skips the target's
+        // bubbling phase without consuming `{ once: true }` bubble listeners
+        // (WHATWG DOM `invoke` step 6).
+        {
+            const t = new EventTarget();
+            let stop = true;
+            t.addEventListener("e", (e) => {
+                log.push("e:cap1");
+                if (stop) e.stopPropagation();
+            }, { capture: true });
+            t.addEventListener("e", () => log.push("e:cap2"), { capture: true });
+            t.addEventListener("e", () => log.push("e:bub"), { once: true });
+            t.dispatchEvent(new Event("e"));
+            stop = false;
+            t.dispatchEvent(new Event("e"));
+        }
+
+        // In-dispatch stopImmediatePropagation() stops subsequent listeners on
+        // the same target without consuming their `{ once: true }` flags.
+        {
+            const t = new EventTarget();
+            let stop = true;
+            t.addEventListener("f", (e) => {
+                log.push("f:1");
+                if (stop) e.stopImmediatePropagation();
+            });
+            t.addEventListener("f", () => log.push("f:2"), { once: true });
+            t.dispatchEvent(new Event("f"));
+            stop = false;
+            t.dispatchEvent(new Event("f"));
+            t.dispatchEvent(new Event("f"));
+        }
+
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["a1:true:true:true:0:false","a:cap","a:bub","a2:true","#,
+            r#""b1:false:true:false","b:cap","b:bub","b2:false","#,
+            r#""c1:false","c:bub","#,
+            r#""d:1","d:2","#,
+            r#""e:cap1","e:cap2","e:cap1","e:cap2","e:bub","#,
+            r#""f:1","f:1","f:2","f:1"]"#
+        )
+    );
+}
+
+#[test]
 fn urls_and_their_params_stay_in_sync() {
     let host = Host::new().unwrap();
     let out = run(
