@@ -56,6 +56,12 @@ import android.view.ViewTreeObserver;
  * references; while it keeps changing, every {@link #RETRY}th frame tries a
  * picture again, its cost having maybe been a first frame's (classes loaded,
  * code compiled) or what is behind having become cheaper to draw.
+ *
+ * A modal's content is in a dialog window of its own, whose tree holds
+ * nothing of the app under it: a backdrop that reaches that window's root
+ * draws first what shows under the window ({@link #under}: the app's view and
+ * the windows of the dialogs shown under it), always through a picture, and
+ * an invalidation in one of those windows makes it record again.
  */
 @TargetApi(31)
 final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
@@ -80,6 +86,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private final android.graphics.Rect visible = new android.graphics.Rect();
     private java.util.Set<WebBox> webViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private java.util.Set<WebBox> sampledWebViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /**
+     * What the last recording drew under the view's window, bottom to top:
+     * in a modal's dialog window, when nothing in it hides them, the app's
+     * view and the windows of the dialogs under it ({@link ModalHost#under}).
+     * Empty elsewhere.
+     */
+    private java.util.List<View> under = java.util.Collections.emptyList();
     /**
      * Whether something that may show in the backdrop changed since it was
      * recorded. Only a recording that starts inside a box ({@link #observed})
@@ -137,6 +150,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         view.getViewTreeObserver().removeOnPreDrawListener(this);
         node.discardDisplayList();
         releaseWebViews();
+        under = java.util.Collections.emptyList();
     }
 
     @Override
@@ -154,6 +168,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         window = null;
         node.discardDisplayList();
         releaseWebViews();
+        under = java.util.Collections.emptyList();
     }
 
     /**
@@ -163,7 +178,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * what a box draws inside its bounds ({@link Box#invalidateInside}) marks
      * only the backdrops over those bounds; any other (a move, a new child, a
      * background, a scroll) may show anywhere and marks every backdrop but
-     * those it lies in, whose recordings never hold what is in them.
+     * those it lies in, whose recordings never hold what is in them. A
+     * backdrop in a dialog whose recording holds this window ({@link #under})
+     * records again too, its view invalidated: nothing else draws the dialog
+     * again for a change in another window.
      */
     static void changed(View outer, View target) {
         if (attached.isEmpty()) return;
@@ -172,9 +190,25 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         View window = outer.getRootView();
         for (int i = 0; i < attached.size(); i++) {
             Backdrop backdrop = attached.get(i);
-            if (backdrop.stale || backdrop.window != window || target != backdrop.view && within(target, backdrop.view, outer)) continue;
+            if (backdrop.stale) continue;
+            if (backdrop.window != window) {
+                if (backdrop.drawsUnder(window)) {
+                    backdrop.stale = true;
+                    backdrop.view.invalidate();
+                }
+                continue;
+            }
+            if (target != backdrop.view && within(target, backdrop.view, outer)) continue;
             if (!bounded || android.graphics.Rect.intersects(changedRect, backdrop.recorded)) backdrop.stale = true;
         }
+    }
+
+    /** Whether the last recording drew `window` (a root view) under the view's window. */
+    private boolean drawsUnder(View window) {
+        for (int i = 0; i < under.size(); i++) {
+            if (under.get(i).getRootView() == window) return true;
+        }
+        return false;
     }
 
     /** Whether `view` is a descendant of `group`, both under `outer`. */
@@ -214,6 +248,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         view.getLocationInWindow(at);
         root.getLocationInWindow(rootAt);
         int from = coveredFrom(chain);
+        under = from == 0 ? ModalHost.under(chain) : java.util.Collections.emptyList();
         // Nothing that shows in the backdrop changed since it was recorded, which only boxes can tell.
         View start = chain.get(from);
         boolean observed = from > 0 && start instanceof Box && chain.get(from - 1) instanceof Box;
@@ -285,10 +320,32 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         canvas.translate(rootAt[0] - at[0], rootAt[1] - at[1]);
         recording = true;
         try {
+            drawUnder(canvas, chain.get(0));
             behind(canvas, chain, 0, capture, from);
         } finally {
             recording = false;
         }
+    }
+
+    /**
+     * Draws {@link #under} into `canvas` from the top-left of `root`, the
+     * view's window. Into a picture even when the backdrop is recorded into
+     * the node: the node would otherwise refer to render nodes of another
+     * window, which that window's renderer and this one's would both prepare
+     * on every frame. A WebView, a video or a filter under the dialog is left
+     * out of its blur, as a picture leaves them out.
+     */
+    private void drawUnder(Canvas canvas, View root) {
+        if (under.isEmpty()) return;
+        View[] views = under.toArray(new View[0]);
+        if (!canvas.isHardwareAccelerated()) {
+            Pictures.drawViews(canvas, root, views);
+            return;
+        }
+        android.graphics.Picture picture = new android.graphics.Picture();
+        Pictures.drawViews(picture.beginRecording(root.getWidth(), root.getHeight()), root, views);
+        picture.endRecording();
+        canvas.drawPicture(picture);
     }
 
     /**
