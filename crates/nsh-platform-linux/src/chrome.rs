@@ -589,6 +589,65 @@ pub(crate) fn accelerator(shortcut: &Shortcut) -> Option<String> {
     Some(out)
 }
 
+/// A menu item's shortcut as NSH writes it on Linux: `Ctrl+Alt+Shift+Super+K`,
+/// [`Shortcut::label`]'s order and names with the Super key's Linux name
+/// (as `nsh/keymap`'s `label` writes it here).
+fn shortcut_label(shortcut: &Shortcut) -> String {
+    let mut text = Shortcut {
+        meta: false,
+        ..*shortcut
+    }
+    .label();
+    if shortcut.meta {
+        let at = text.len() - shortcut.key.label().len();
+        text.insert_str(at, "Super+");
+    }
+    text
+}
+
+/// Writes the shortcuts of `menu`'s items (and of its submenus) as NSH
+/// does: GTK labels an item's `accel` with `gtk_accelerator_get_label`,
+/// which puts Shift first (`Shift+Ctrl+D`). `labels` maps each accelerator
+/// to its label ([`shortcut_label`]). A model button labels its accelerator
+/// as it is given one and as it is rooted, so this runs once the menu is in
+/// its window.
+fn relabel_shortcuts(menu: &gtk::Widget, labels: &[(String, String)]) {
+    if labels.is_empty() {
+        return;
+    }
+    let mut next = Some(menu.clone());
+    let mut stack = Vec::new();
+    while let Some(widget) = next {
+        if widget.find_property("accel").is_some()
+            && let Some(accel) = widget.property::<Option<String>>("accel")
+            && let Some((_, label)) = labels.iter().find(|(a, _)| *a == accel)
+            && let Some(text) = accelerator_label(&widget)
+        {
+            text.set_label(label);
+        }
+        if let Some(sibling) = widget.next_sibling().filter(|_| widget != *menu) {
+            stack.push(sibling);
+        }
+        next = widget.first_child().or_else(|| stack.pop());
+    }
+}
+
+/// The label a model button shows its accelerator in (in a box of its
+/// own).
+fn accelerator_label(button: &gtk::Widget) -> Option<gtk::Label> {
+    let mut child = button.first_child();
+    while let Some(c) = child {
+        if c.css_name() == "accelerator" {
+            return c.downcast().ok();
+        }
+        if let Some(label) = accelerator_label(&c) {
+            return Some(label);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 /// The X keysym name of a character key (`n`, `1`, `comma`), as GTK
 /// accelerators write it.
 fn keysym_name(c: char) -> Option<String> {
@@ -624,6 +683,8 @@ struct Builder<'a> {
     next: u32,
     /// The items' shortcuts: (accelerator, detailed action).
     shortcuts: Vec<(String, String)>,
+    /// The items' shortcut labels: (accelerator, NSH's label of it).
+    labels: Vec<(String, String)>,
 }
 
 impl Builder<'_> {
@@ -703,6 +764,9 @@ impl Builder<'_> {
                     self.set_icon(&item, a.icon.as_ref());
                     if let Some(accel) = a.shortcut.as_ref().and_then(accelerator) {
                         item.set_attribute_value("accel", Some(&accel.to_variant()));
+                        if let Some(shortcut) = &a.shortcut {
+                            self.labels.push((accel.clone(), shortcut_label(shortcut)));
+                        }
                         // The editing roles' keys stay the text field's.
                         if !a.role.is_some_and(MenuRole::edits_text) {
                             self.shortcuts.push((accel, detailed));
@@ -742,6 +806,7 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
         prefix: "nsh",
         next: 0,
         shortcuts: Vec::new(),
+        labels: Vec::new(),
     };
     let model = builder.menu(&items);
     window.insert_action_group("nsh", Some(&group));
@@ -890,6 +955,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
         prefix: "nshpopup",
         next: 0,
         shortcuts: Vec::new(),
+        labels: Vec::new(),
     };
     let model = builder.menu(items);
     window.insert_action_group("nshpopup", Some(&group));
@@ -903,6 +969,9 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
         *surface.chrome.open_popup.borrow_mut() = Some((items.into(), menu.clone()));
     }
     menu.set_parent(&root);
+    // Once in the window: a model button labels its accelerator as it is
+    // rooted.
+    relabel_shortcuts(menu.upcast_ref(), &builder.labels);
     menu.set_has_arrow(false);
     menu.set_halign(gtk::Align::Start);
     menu.set_position(gtk::PositionType::Bottom);
@@ -1015,5 +1084,89 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
             EventKind::Menu,
             EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        desktop::{MenuAction, Shortcut},
+        keymap::When,
+    };
+
+    use super::*;
+    use crate::gtk_test::{self, show, wait_until};
+
+    fn item(id: u32, shortcut: &str) -> MenuItem {
+        MenuItem::Action(MenuAction {
+            id,
+            label: format!("Item {id}"),
+            shortcut: Some(Shortcut::parse(shortcut, false).expect("a shortcut")),
+            enabled: true,
+            checked: None,
+            role: None,
+            when: When::Auto,
+            icon: None,
+            symbol: None,
+            destructive: false,
+            subtitle: None,
+        })
+    }
+
+    /// The text of every accelerator label under `widget`.
+    fn accelerators(widget: &gtk::Widget, out: &mut Vec<String>) {
+        if widget.css_name() == "accelerator"
+            && let Some(label) = widget.downcast_ref::<gtk::Label>()
+        {
+            out.push(label.label().into());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            accelerators(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    #[test]
+    fn a_context_menu_writes_shortcuts_as_nsh_does() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = show(&surface);
+            assert!(wait_until(|| surface.root.is_mapped()));
+            let items: Arc<[MenuItem]> = vec![
+                item(1, "mod+shift+d"),
+                item(2, "mod+alt+shift+k"),
+                item(3, "mod+meta+f"),
+                MenuItem::Submenu {
+                    label: "More".into(),
+                    enabled: true,
+                    items: vec![item(4, "shift+f5")],
+                    icon: None,
+                    symbol: None,
+                    inline: false,
+                },
+            ]
+            .into();
+            command(&surface, &DesktopCommand::PopupMenu { items, at: None });
+            let menu = surface
+                .chrome
+                .shown_popup
+                .borrow()
+                .clone()
+                .expect("the menu");
+            let mut labels = Vec::new();
+            accelerators(menu.upcast_ref(), &mut labels);
+            menu.popdown();
+            window.destroy();
+            assert_eq!(
+                labels,
+                [
+                    "Ctrl+Shift+D",
+                    "Ctrl+Alt+Shift+K",
+                    "Ctrl+Super+F",
+                    "Shift+F5"
+                ]
+            );
+        });
     }
 }
