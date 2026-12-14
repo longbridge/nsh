@@ -1337,3 +1337,147 @@ fn a_controlled_open_combobox_hides_and_blocks_interaction_while_disabled() {
     app.gone("role:listbox");
     app.see("Value: swift");
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct AffixDisabledProps {
+    disabled: bool,
+}
+
+#[component]
+fn AffixDisabledHarness(props: AffixDisabledProps) -> impl IntoElement {
+    let disabled = signal(props.disabled);
+    let value = signal(Vec::<SharedString>::new());
+    let prefix_presses = signal(0u32);
+    let suffix_presses = signal(0u32);
+    on_key("f10", move |_| disabled.update(|d| *d = !*d));
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            combobox()
+                .test_id("combo")
+                .items(tags())
+                .disabled(disabled)
+                .value(move || Some(value.get()))
+                .on_change(move |next: &Vec<SharedString>| value.set(next.clone()))
+                .app_class("disabled:opacity-50")
+                .prefix(
+                    view()
+                        .test_id("prefix-btn")
+                        .size(px(20.0))
+                        .app_class("disabled:opacity-50")
+                        .on_press(move || prefix_presses.update(|n| *n += 1))
+                        .child(text("Chip")),
+                )
+                .suffix(
+                    view()
+                        .test_id("suffix-btn")
+                        .size(px(20.0))
+                        .app_class("disabled:opacity-50")
+                        .on_press(move || suffix_presses.update(|n| *n += 1))
+                        .child(text("Info")),
+                )
+                .trigger_button(text("Pick"))
+                .w(px(240.0)),
+        )
+        .child(text(move || {
+            format!(
+                "Value: {}",
+                if value.get().is_empty() {
+                    "none".to_owned()
+                } else {
+                    value.get().join(",")
+                }
+            )
+        }))
+        .child(text(move || {
+            format!("Affixes: {},{}", prefix_presses.get(), suffix_presses.get())
+        }))
+}
+
+fn start_affix_disabled(disabled: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<AffixDisabledHarness>(
+            move || AffixDisabledProps { disabled },
+        ))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("id:combo").unwrap();
+    app
+}
+
+fn assert_opacity(app: &Headless, selector: &str, expected: f32) {
+    let opacity = app
+        .screen()
+        .view_style(selector)
+        .unwrap()
+        .expect("view style")
+        .opacity;
+    assert!(
+        (opacity - expected).abs() < 0.01,
+        "{selector}: opacity {opacity} != {expected}"
+    );
+}
+
+#[test]
+fn a_disabled_combobox_disables_its_root_and_affixes() {
+    let mut app = start_affix_disabled(true);
+    for selector in ["id:combo", "id:prefix-btn", "id:suffix-btn"] {
+        assert_opacity(&app, selector, 0.5);
+        assert!(!app.screen().enabled(selector).unwrap(), "{selector}");
+    }
+    assert!(app.press("id:prefix-btn").is_err());
+    assert!(app.press("id:suffix-btn").is_err());
+    assert!(app.press("role:combobox").is_err());
+    assert!(app.press("text:Pick").is_err());
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:Affixes: 0,0").unwrap();
+    app.wait_for("text:Value: none").unwrap();
+}
+
+#[test]
+fn toggling_disabled_updates_root_and_affixes_and_restores_selection() {
+    let mut app = start_affix_disabled(false);
+    for selector in ["id:combo", "id:prefix-btn", "id:suffix-btn"] {
+        assert_opacity(&app, selector, 1.0);
+        assert!(app.screen().enabled(selector).unwrap(), "{selector}");
+    }
+    app.press("id:prefix-btn").unwrap();
+    app.press("id:suffix-btn").unwrap();
+    app.wait_for("text:Affixes: 1,1").unwrap();
+
+    // Disable: root and affixes adopt disabled styles and block presses.
+    app.press_key("f10").unwrap();
+    app.settle();
+    for selector in ["id:combo", "id:prefix-btn", "id:suffix-btn"] {
+        assert_opacity(&app, selector, 0.5);
+        assert!(!app.screen().enabled(selector).unwrap(), "{selector}");
+    }
+    assert!(app.press("id:prefix-btn").is_err());
+    assert!(app.press("id:suffix-btn").is_err());
+    assert!(app.press("text:Pick").is_err());
+    app.wait_for("text:Affixes: 1,1").unwrap();
+
+    // Re-enable: root and affixes clear disabled state, affixes press again,
+    // and the combobox opens and selects normally.
+    app.press_key("f10").unwrap();
+    app.settle();
+    for selector in ["id:combo", "id:prefix-btn", "id:suffix-btn"] {
+        assert_opacity(&app, selector, 1.0);
+        assert!(app.screen().enabled(selector).unwrap(), "{selector}");
+    }
+    app.press("id:prefix-btn").unwrap();
+    app.press("id:suffix-btn").unwrap();
+    app.wait_for("text:Affixes: 2,2").unwrap();
+
+    app.press("text:Pick").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press("role:option[Ruby]").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:Value: ruby").unwrap();
+}
