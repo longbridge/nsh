@@ -535,11 +535,14 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4), idle text-raster surfaces and
-/// cached canvas shadows.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces,
+/// cached canvas shadows and the bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    for surface in surfaces() {
+        crate::shader::trim(&surface.shaders);
+    }
     // Last, so the memory it hands back (`Budget::clear`) includes what the
     // trims above freed (as on iOS, #5117).
     nsh_core::image::budget().clear();

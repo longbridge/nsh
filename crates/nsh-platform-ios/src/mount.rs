@@ -6565,6 +6565,12 @@ impl Mounter {
         self.gpu.ready(&self.control);
     }
 
+    /// The app went to the background: the shaders let go of their
+    /// picture canvases ([`crate::shader::Shaders::trim`]).
+    pub(crate) fn trim_shaders(&mut self) {
+        self.shaders.trim();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -8534,5 +8540,77 @@ mod tests {
         assert_eq!(held, 1 + ROW as usize);
         assert!(pages <= 3, "{pages} pages hold {held} views");
         assert!(found, "a view shown or the root is missing");
+    }
+
+    /// The background trim reaches the shaders of a mounter registered as
+    /// its app starts, which let go of their canvases; a mounter borrowed
+    /// then (mounting while UIKit posts) keeps them, without a panic.
+    #[test]
+    fn the_background_trim_reaches_the_registered_mounters_shaders() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and views are made, used and dropped on
+        // this test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        crate::system::observe_shaders(&shared);
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let host = UIView::new(mtm);
+        mounter.shaders.hold_canvases_for_tests(10, &host);
+        *shared.get(mtm).borrow_mut() = Some(mounter);
+        let held = || {
+            shared
+                .get(mtm)
+                .borrow()
+                .as_ref()
+                .map(|m| m.shaders.canvases_for_tests())
+        };
+
+        let before = held();
+        let borrowed = shared.get(mtm).borrow_mut();
+        crate::system::trim_shaders(mtm);
+        drop(borrowed);
+        let mounting = held();
+        crate::system::trim_shaders(mtm);
+        let after = held();
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(shared.get(mtm).borrow_mut().take());
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(before, Some(3), "the shared canvas and the view's two");
+        assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
+        assert_eq!(after, Some(0));
     }
 }
