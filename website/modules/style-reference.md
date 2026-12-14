@@ -491,7 +491,7 @@ selectable texts take it too.
 |---|---|---|---|
 | `placeholderColor` | `ColorValue` | `.placeholder_color(c)` of an input | The color of an `<Input>`'s placeholder (`placeholder:text-*`). |
 | `textAlignVertical` | `"auto" \| "top" \| "center" \| "bottom"` | | Where text shorter than its box sits (a `<Text>` with a height). |
-| `selectionColor` | `ColorValue` | `.selection_color(c)` of an input or a text | An `<Input>`'s or a selectable `<Text>`'s selection highlight and handles (`selection:bg-*`); the platform's accent by default. An opaque color is a tint, which the highlight draws at the opacity of the system's own; a color with an alpha of its own is the highlight as written (`selection:bg-primary/20`). On iOS also an input's caret, unless `caretColor` is set (UIKit tints both with one color). |
+| `selectionColor` | `ColorValue` | `.selection_color(c)` of an input or a text | An `<Input>`'s or a selectable `<Text>`'s selection highlight and handles (`selection:bg-*`); the platform's accent by default. An opaque color is a tint, which the highlight draws at the opacity of the system's own; a color with an alpha of its own is the highlight as written (`selection:bg-primary/20`). The handles take the color made opaque; a transparent color hides them with the highlight. On iOS an input's and a single selectable text's highlight is UIKit's, drawn from the opaque color as the view's tint. On iOS also an input's caret, unless `caretColor` is set (UIKit tints both with one color). |
 | `caretColor` | `ColorValue` | `.caret_color(c)` of an input | An `<Input>`'s caret (`caret-*`); the platform's default when unset. |
 
 ### Text shadow

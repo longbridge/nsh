@@ -1245,6 +1245,24 @@ pub fn highlight_color(color: Color, tint: Percentage) -> Color {
     }
 }
 
+/// The color a selection's handles (on the phones) are drawn in, from
+/// `selectionColor` (or the platform's accent): the color made opaque.
+/// A translucent color is the highlight as written ([`highlight_color`]),
+/// but a handle is a control the finger has to find, as solid as the
+/// system's own, so `selection:bg-primary/20` gives primary handles. A
+/// transparent color stays transparent: apps set one to show no selection
+/// of the platform's (a code field that draws its own), and the handles
+/// go with the highlight. Every platform that colors the handles follows
+/// this; apps do not call it.
+#[doc(hidden)]
+pub fn handle_color(color: Color) -> Color {
+    if color.0 & 0xff == 0 {
+        color
+    } else {
+        Color(color.0 | 0xff)
+    }
+}
+
 /// How far a selection drag scrolls a scroll view per 16 ms tick (points,
 /// negative toward its start) with the pointer `at` along the view's axis
 /// (its coordinates; `extent` long), 0 away from the edges. It starts
@@ -2329,6 +2347,17 @@ mod tests {
             highlight_color(Color(0x2563_ebff), crate::geometry::percentage(0.2)),
             Color(0x2563_eb33)
         );
+    }
+
+    /// The handles are as solid as the system's, whatever alpha the
+    /// highlight has, but stay hidden with a transparent one.
+    #[test]
+    fn a_selections_handles_are_its_color_made_opaque() {
+        assert_eq!(handle_color(Color(0x2563_eb33)), Color(0x2563_ebff));
+        assert_eq!(handle_color(Color(0x2563_eb01)), Color(0x2563_ebff));
+        assert_eq!(handle_color(Color(0x2563_ebff)), Color(0x2563_ebff));
+        // `selection:bg-transparent` (a code field drawing its own) hides them.
+        assert_eq!(handle_color(Color(0x2563_eb00)), Color(0x2563_eb00));
     }
 
     /// [`word_step`] as it was, finding each character from its text's

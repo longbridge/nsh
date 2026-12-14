@@ -489,7 +489,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 |---|---|---|---|
 | `placeholderColor` | `ColorValue` | 输入框的 `.placeholder_color(c)` | `<Input>` 占位文字的颜色（`placeholder:text-*`）。 |
 | `textAlignVertical` | `"auto" \| "top" \| "center" \| "bottom"` | | 文字比盒子矮时的位置（设置了高度的 `<Text>`）。 |
-| `selectionColor` | `ColorValue` | 输入框或文本的 `.selection_color(c)` | `<Input>` 或可选 `<Text>` 的选区高亮和选择柄（`selection:bg-*`）；默认为平台的强调色。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮（`selection:bg-primary/20`）。在 iOS 上也是输入框光标的颜色，除非设置了 `caretColor`（UIKit 用同一种颜色绘制两者）。 |
+| `selectionColor` | `ColorValue` | 输入框或文本的 `.selection_color(c)` | `<Input>` 或可选 `<Text>` 的选区高亮和选择柄（`selection:bg-*`）；默认为平台的强调色。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮（`selection:bg-primary/20`）。选择柄用去掉透明度后的不透明色；全透明的颜色连同高亮一起隐藏选择柄。iOS 上输入框和单段可选文本的高亮由 UIKit 从这个不透明色（视图的 tint）推导。在 iOS 上也是输入框光标的颜色，除非设置了 `caretColor`（UIKit 用同一种颜色绘制两者）。 |
 | `caretColor` | `ColorValue` | 输入框的 `.caret_color(c)` | `<Input>` 的光标（`caret-*`）；不设置时用平台默认。 |
 
 ### 文字阴影

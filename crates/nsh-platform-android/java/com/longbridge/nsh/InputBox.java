@@ -643,7 +643,7 @@ final class InputBox extends FrameLayout implements Node {
             // the others still take the color.
             if (d == null) continue;
             d = d.mutate();
-            if (color != null) d.setTint(color);
+            if (color != null) d.setTint(SelectionColors.handle(color));
             if (i == 0) edit.setTextSelectHandleLeft(d);
             else if (i == 1) edit.setTextSelectHandleRight(d);
             else edit.setTextSelectHandle(d);

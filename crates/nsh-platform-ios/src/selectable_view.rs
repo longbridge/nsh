@@ -41,7 +41,7 @@ use nsh_core::{
     geometry::{Percentage, bounds, point, px, size},
     selection::{
         Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step,
-        highlight_color, marker_of, reading_order, reorder,
+        handle_color, highlight_color, marker_of, reading_order, reorder,
     },
 };
 use nsh_engine::EngineControl;
@@ -1424,8 +1424,22 @@ impl AreaResponder {
             return;
         };
         self.make_handles(&area);
-        let tint = self.superview().and_then(|a| a.tintColor());
         let texts = self.ivars().texts.borrow();
+        // Both in the start's text's color made opaque, as Android's; else
+        // the area's tint as UIKit gives it, which follows the appearance.
+        let tint = match texts
+            .entries
+            .get(start.text)
+            .and_then(|e| e.text.selection_color)
+        {
+            Some(color) => {
+                let (r, g, b, a) = handle_color(color).to_f64();
+                Some(objc2_ui_kit::UIColor::colorWithRed_green_blue_alpha(
+                    r, g, b, a,
+                ))
+            }
+            None => self.superview().and_then(|a| a.tintColor()),
+        };
         for (view, role) in self.ivars().handles.borrow().iter() {
             let (at, trailing) = match role.get() {
                 Handle::Start => (start, false),
