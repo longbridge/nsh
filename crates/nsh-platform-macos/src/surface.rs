@@ -1159,6 +1159,10 @@ impl Surface {
                 .zip(kinds.iter())
                 .map(|(n, (c, ms))| format!("{n} {c}/{ms:.2}"))
                 .collect();
+            {
+                let vs: Vec<_> = self.mounter.borrow().views.values().cloned().collect();
+                log::info!(target: "nsh::bench", "proto diag {}", crate::view::NshView::proto_diag(&vs));
+            }
             log::info!(
                 target: "nsh::bench",
                 "mount apply {apply_ms:.2} end_batch {end_ms:.2} flush {flush_ms:.2} views {} collapsed {} | {}",

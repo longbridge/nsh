@@ -4297,6 +4297,37 @@ impl NshView {
         Some(kid)
     }
 
+    /// Local diagnostic (#2066): one-child wrappers left in the hierarchy
+    /// after a batch, by the first collapse condition they fail.
+    pub(crate) fn proto_diag(views: &[NshView]) -> String {
+        let mut c = [0u32; 8];
+        for v in views {
+            if v.kind() != ViewKind::View || unsafe { v.ns().superview() }.is_none() {
+                continue;
+            }
+            let subs = v.container().subviews();
+            if subs.count() != 1 {
+                continue;
+            }
+            c[0] += 1;
+            let Some(p) = v.parent_view() else { c[7] += 1; continue };
+            let i = if p.kind() != ViewKind::View { 1 }
+                else if p.state().scroll.is_some() { 2 }
+                else if p.is_leaf_layer() { 3 }
+                else if v.has_leaves() { 4 }
+                else if !v.box_style_ok(false) { 5 }
+                else if !crate::decor::bare(&v.state()) {
+                    let st = v.state();
+                    if st.clips() && st.background().is_transparent() && !st.borders().is_visible() { c[7] += 1; }
+                    6
+                }
+                else { continue };
+            c[i] += 1;
+        }
+        format!("one-child {} | parent-not-view {} parent-scroll {} parent-leaf {} has-leaves {} style {} not-bare {} (clip-only {})",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
+    }
+
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
         if let Some(kid) = self.proto_collapsible(parent) {
             *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
