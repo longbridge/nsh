@@ -3840,3 +3840,122 @@ fn a_list_marker_sits_in_the_indent_on_the_leading_side_of_a_local_rtl_layout() 
         }
     }
 }
+
+#[test]
+fn a_table_at_its_column_floor_sum_does_not_overflow_its_inner_scroll_view() {
+    use std::collections::HashMap;
+
+    use nsh_base::text_view::MarkdownOptions;
+    use nsh_core::NodeId;
+
+    // 9 columns whose estimated floors are [6.2, 7.2, 5.0 * 6, 4.0] = 47.4 rem.
+    const FLOOR_REMS: f32 = 47.4;
+    const TABLE_MD: &str = "\
+| 代码 | 名称 | 最新价 | 涨跌幅 | 买一价 | 买一量 | 卖一价 | 卖一量 | 点差 |
+|---|---|---|---|---|---|---|---|---|
+| 700.HK | 腾讯控股 | 512.4 | +1.2% | 512.2 | 1,200 | 512.4 | 900 | 0.2 |
+| 9988.HK | 阿里巴巴-W | 88.6 | -0.4% | 88.5 | 8,000 | 88.6 | 6,500 | 0.1 |";
+
+    #[derive(Clone, PartialEq, Props)]
+    struct TableHostProps {
+        width: f32,
+        streaming: bool,
+    }
+
+    #[component]
+    fn TableHost(props: TableHostProps) -> impl IntoElement {
+        view()
+            .w(px(props.width))
+            .child(text_view().markdown(TABLE_MD).options(MarkdownOptions {
+                streaming: props.streaming,
+                ..Default::default()
+            }))
+    }
+
+    // Check both settled and streaming tables at exact floor-sum width (with
+    // both integer and fractional DPRs, where 1 pt left borders snap to device
+    // pixels) and narrower than the floor sum (where the inner scroll view must
+    // still overflow to scroll horizontally).
+    for (streaming, dpr) in [(false, 1.0_f32), (false, 2.625), (true, 2.625)] {
+        let mut config =
+            EngineConfig::new(nsh_testing::windowed_root_with::<TableHost>(move || {
+                TableHostProps {
+                    width: FLOOR_REMS * 16.0,
+                    streaming,
+                }
+            }));
+        config.environment.pixel_ratio = dpr;
+        let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+        let contents = Arc::new(Mutex::new(HashMap::<NodeId, Size<Points>>::new()));
+        let mut app = Headless::start(config).unwrap();
+        let (frames_in, contents_in) = (frames.clone(), contents.clone());
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                match item {
+                    MountItem::Frame { id, frame } => {
+                        frames_in.lock().unwrap().insert(*id, *frame);
+                    }
+                    MountItem::ScrollContent { id, size } => {
+                        contents_in.lock().unwrap().insert(*id, *size);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("text:700.HK").unwrap();
+        let frames = frames.lock().unwrap();
+        let contents = contents.lock().unwrap();
+        let (&scroll_id, &content) = contents
+            .iter()
+            .find(|(_, size)| size.width.0 > 500.0)
+            .expect("table scroll view mounts a content size");
+        let frame = frames[&scroll_id];
+        assert!(
+            content.width.0 <= frame.size.width.0 + 0.01,
+            "streaming={streaming} dpr={dpr}: inner table scroll overflowed its floor-sum viewport: content={} frame={}",
+            content.width.0,
+            frame.size.width.0
+        );
+    }
+
+    // Narrower than the floor sum: the table still overflows to scroll horizontally.
+    let config = EngineConfig::new(nsh_testing::windowed_root_with::<TableHost>(|| {
+        TableHostProps {
+            width: 380.0,
+            streaming: false,
+        }
+    }));
+    let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+    let contents = Arc::new(Mutex::new(HashMap::<NodeId, Size<Points>>::new()));
+    let mut app = Headless::start(config).unwrap();
+    let (frames_in, contents_in) = (frames.clone(), contents.clone());
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::Frame { id, frame } => {
+                    frames_in.lock().unwrap().insert(*id, *frame);
+                }
+                MountItem::ScrollContent { id, size } => {
+                    contents_in.lock().unwrap().insert(*id, *size);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("text:700.HK").unwrap();
+    let frames = frames.lock().unwrap();
+    let contents = contents.lock().unwrap();
+    let (&scroll_id, &content) = contents
+        .iter()
+        .find(|(_, size)| size.width.0 > 500.0)
+        .expect("narrow table scroll view mounts a content size");
+    let frame = frames[&scroll_id];
+    assert!(
+        content.width.0 >= FLOOR_REMS * 16.0 - 1.0 && content.width.0 > frame.size.width.0 + 100.0,
+        "narrow table must still overflow to scroll: content={} frame={}",
+        content.width.0,
+        frame.size.width.0
+    );
+}
