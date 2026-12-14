@@ -292,6 +292,14 @@ token 的名称就是主题文件中 CSS 变量去掉 `--` 后的名称：`muted
 - **应用自己的令牌。** 主题文件中的每个名称都是 token，就像 CSS `@theme` 中的每个变量：`"up": "#16a34a"` 生成 `bg-up`、`text-up` 和 `bg-up/30`；`"radius-card": "14px"` 生成 `rounded-(--radius-card)`；`"font-display": "Pacifico"` 生成 `font-(family-name:--font-display)`。长度的单位是点；`(number:--name)` 传入不带单位的数值。
 - **圆角和字号档位。** `rounded-*` 和 `text-*` 的命名档位取主题中同名的数值，就像 Tailwind 4 把 `rounded-md` 定义为 `var(--radius-md)`、把 `text-sm` 定义为 `var(--text-sm)`：主题里有 `"radius-md": "calc(var(--radius) - 2px)"` 时，`rounded-md`、`rounded-t-md` 等各个角都随 `radius` 变化；`rounded` 和不带值的各边是 `sm`。`text-sm` 用 `text-sm` 作为字号、`text-sm--line-height` 作为行高，`text-sm/6` 和 `leading-*` 可以替换这个行高。带长度单位的行高就是这个长度（`"text-sm--line-height": "20px"`、`"1.25rem"`）；不带单位的是字号的倍数，与 CSS 相同（`"1.4286"`、`"calc(1.25 / 0.875)"`，即 Tailwind 自己的写法），长度除以长度的 `calc()` 也是倍数；`var()` 与它引用的 token 相同。JSON 里写数字也是不带单位：`"text-sm--line-height": 20` 是字号的 20 倍，而不是 20pt；要固定行高请写 `"20px"`。没有 `text-sm--line-height` 时，行高是该档位的行高（字号的倍数）。主题没有设置的档位使用 `"tailwind"` 中的值或 Tailwind 的默认值，可用的档位就是这两套刻度里的档位（圆角 `xs` 到 `4xl`，字号 `xs` 到 `9xl`，以及应用自己添加的）。类型化方法（`.rounded_md()`、`.text_sm()`）保持 Tailwind 的默认刻度。
 - **字体。** `font-sans` 是应用的字体：没有设置自己字体族的文字都用它绘制，就像网页使用 Tailwind 的 `--font-sans`。`font-mono` 是 `font-mono` 类和 `TextView` 中代码的字体。未设置时两者都是系统字体。
+- **代码配色。** 在某个分区（`theme`、`light` 或 `dark`）里写 `syntax` 分组，可以设置 `TextView` 代码块、`Editor` 和 `DiffView` 中代码的颜色，键名和值的格式与 GPUI Kit 的语法高亮主题相同：`comment`、`keyword`、`string`、`number`、`title`（函数名和类名）、`attribute`（属性、参数、字段、键）、`type`（类型和其他内置名称、标签）和 `operator`（单词形式的运算符，如 `as`、`typeof`，未设置时跟随 `keyword`；`=` 等符号保持原色），每个值是 `{ "color": "#d73a49", "font_style": "italic" | "normal", "font_weight": 600 }`，各字段都可省略。`color` 像其他主题颜色一样每种外观各有一个值；`font_style` 和 `font_weight` 两种外观共用一个值，两个分区都写时取 `dark` 的，与所有数值令牌相同。主题没写的键或字段保留内置的颜色和样式，所以不设置的应用外观不变；diff 中删除的行仍是红色。这些值也是令牌：`syntax-keyword` 是颜色（`text-syntax-keyword`、`token("syntax-keyword")`），`syntax-keyword-italic`（1 或 0）和 `syntax-keyword-font-weight` 是样式。
+
+  ```json
+  { "cssVars": {
+    "light": { "syntax": { "comment": { "color": "#6a737d", "font_style": "italic" }, "keyword": { "color": "#d73a49" } } },
+    "dark": { "syntax": { "comment": { "color": "#8b949e" }, "keyword": { "color": "#ff7b72" } } }
+  } }
+  ```
 - **两种外观。** token 带有主题的浅色值和深色值：`bg-primary`、`theme().primary` 和 `token("primary")` 都会随外观自动切换，不需要 `dark:` 类。只在一种外观里设置的颜色在两种外观下都使用该值。
 - **你的 Tailwind 颜色优先。** `"tailwind"` 的 `colors` 或 Tailwind 调色板里的名称就是那个颜色，所以 Tailwind 主题里没有 `primary` 这个颜色时，`bg-primary` 是主题 token。
 - **主题可以在运行时改变。** 嵌入原生应用的 NSH 应用拿到宿主的主题时，以及主题每次变化时，引用 token 的类、读取 `theme()` 的 Rust 绑定和读取 `token()` 的 TSX 代码都会更新，其中类和绑定在原生侧更新。宿主主题里没有的 token 使用应用自己 `"theme"` 中的值（再没有则用默认主题的值）。只想加上自己品牌的宿主给出主题覆盖，即用同样的文件格式写出其品牌要改的 token（[iOS](./ios.md#主题覆盖)、[Android](./android.md#主题覆盖)，桌面端为 `AppView::set_theme_overrides`）。覆盖按 CSS 变量的层叠方式加在应用写下的主题之上：应用由其他颜色派生的颜色（`"ring": "var(--primary)"`）随宿主的值变化，覆盖中的 `var()` 也可以引用应用自己的 token。
