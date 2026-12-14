@@ -3313,6 +3313,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // and the link that launched the app, which its first `url()` reads
         // (the core keeps it for the first `open` listener too).
         let mut early = Vec::new();
+        let mut early_events_handled = 0u64;
         let mut displays: Arc<[nsh_core::desktop::Display]> = Arc::from(Vec::new());
         while let Ok(message) = rx.try_recv() {
             match message {
@@ -3328,6 +3329,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
+                    early_events_handled += 1;
                 }
                 message => early.push(message),
             }
@@ -3365,7 +3367,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 shown: config.environment.window_state,
                 ..WindowStateReport::default()
             },
-            events_handled: 0,
+            events_handled: early_events_handled,
             events_reported: 0,
             pinned: config.pinned,
             environment: config.environment,
@@ -5441,6 +5443,12 @@ fn apply_environment<M: TextEngine>(
     // The app's language and text size (`set_locale`, `set_font_scale`)
     // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
+    // The language the app picked lays it out in its direction, as the
+    // user's own would. An embedding app's language does not: the direction
+    // stays the system's there.
+    if let Some(locale) = state.app_environment.locale {
+        env.rtl = locale.right_to_left();
+    }
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));

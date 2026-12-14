@@ -79,6 +79,16 @@ impl ViewKeys {
         id
     }
 
+    /// Updates `pass_through` on binding `id` in place without changing its id.
+    pub(crate) fn set_pass_through(&mut self, id: u32, pass_through: bool) {
+        if let Some(key) = self.list.iter_mut().find(|k| k.binding.id == id)
+            && key.binding.pass_through != pass_through
+        {
+            key.binding.pass_through = pass_through;
+            self.changed = true;
+        }
+    }
+
     /// Removes binding `id`; returns it so it is dropped outside the borrow
     /// (its handler may own what removes others).
     pub(crate) fn remove(&mut self, id: u32) -> Option<ViewKey> {
@@ -138,5 +148,57 @@ impl ViewKeys {
             .iter()
             .find(|k| k.binding.id == id)
             .map(|k| (k.text.clone(), k.handler.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::{Keystroke, When};
+
+    #[test]
+    fn set_pass_through_updates_in_place_without_changing_id() {
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = crate::element::create_root(|| ());
+        let key = Keystroke::parse_with("ctrl+c", false).unwrap();
+        let mut keys = ViewKeys::default();
+        let id = keys.add(
+            |id| KeyBinding::new(id, key, When::Always, false).passing_through(true),
+            Rc::from("ctrl+c"),
+            Rc::new(|_| {}),
+            None,
+            false,
+            owner,
+            false,
+        );
+        keys.changed = false;
+
+        // Setting the same pass_through value leaves changed untouched.
+        keys.set_pass_through(id, true);
+        assert!(!keys.changed);
+
+        // Flipping pass_through marks changed while preserving id and handler.
+        keys.set_pass_through(id, false);
+        assert!(keys.changed);
+        assert!(keys.handler(id).is_some());
+        let (published, _) = keys.bindings(|_| crate::ROOT_ID);
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].id, id);
+        assert!(!published[0].pass_through);
+
+        // Removing and re-adding allocates a fresh id.
+        assert!(keys.remove(id).is_some());
+        let id2 = keys.add(
+            |id| KeyBinding::new(id, key, When::Always, false),
+            Rc::from("ctrl+c"),
+            Rc::new(|_| {}),
+            None,
+            false,
+            owner,
+            false,
+        );
+        assert_ne!(id2, id);
+        owner.dispose();
     }
 }
