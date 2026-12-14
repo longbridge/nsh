@@ -46,6 +46,8 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+mod text;
+
 // --- VARIANTs --------------------------------------------------------------
 
 /// A VARIANT this module made; cleared when dropped (event values), or
@@ -129,6 +131,18 @@ impl Var {
             }
         }
         Ok(var)
+    }
+
+    /// A COM object (`VT_UNKNOWN`, AddRef'd).
+    fn unknown(v: &IUnknown) -> Var {
+        let mut var = Var::empty();
+        // SAFETY: a fresh VARIANT takes its own reference.
+        unsafe {
+            let inner = &mut *var.0.Anonymous.Anonymous;
+            inner.vt = VT_UNKNOWN;
+            inner.Anonymous.punkVal = ManuallyDrop::new(Some(v.clone()));
+        }
+        var
     }
 
     /// Hands the value over (UIA frees it).
@@ -581,6 +595,28 @@ pub(super) fn notify(surface: &Rc<Surface>, view: Option<&NshView>, text: &str, 
     };
 }
 
+/// An input's text changed: its value and its Text pattern.
+pub(super) fn field_text_changed(surface: &Rc<Surface>, view: &NshView, value: &str) {
+    let p = simple(surface.key(), Some(view));
+    property_changed(&p, UIA_ValueValuePropertyId, Var::empty(), Var::str(value));
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Text_TextChangedEventId) };
+}
+
+/// An input's caret or selection moved.
+pub(super) fn field_selection_changed(surface: &Rc<Surface>, view: &NshView) {
+    let p = simple(surface.key(), Some(view));
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Text_TextSelectionChangedEventId) };
+}
+
+/// A live region's content changed.
+pub(super) fn live_region_changed(surface: &Rc<Surface>, view: &NshView) {
+    let p = simple(surface.key(), Some(view));
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_LiveRegionChangedEventId) };
+}
+
 /// The focus moved to `view`.
 pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     let p = simple(surface.key(), Some(view));
@@ -766,7 +802,14 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             crate::popup::exposed(&surface, self.window).map_or(self.window, |p| p.host_root);
         let focused =
             crate::keyboard::focused_in(&surface, keys).or_else(|| super::focused(&surface));
-        match focused.filter(|v| tree_of(&surface, v) == self.window) {
+        // A popup (a menu) has no native focus of its own: the keys stay
+        // with the window it opened over, whose focus is in the popup.
+        let mine = |v: &NshView| {
+            let tree = tree_of(&surface, v);
+            tree == self.window
+                || crate::popup::exposed(&surface, tree).is_some_and(|p| p.host_root == self.window)
+        };
+        match focused.filter(mine) {
             Some(v) => Ok(element(self.key, &v)),
             None => none(),
         }
@@ -916,6 +959,17 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let t = self.target()?;
+        if pattern == UIA_TextPatternId {
+            return if t.view.state().kind == ViewKind::Input {
+                Ok(text::Text {
+                    key: self.key,
+                    id: self.id,
+                }
+                .into())
+            } else {
+                none()
+            };
+        }
         let supported = supports_pattern(&t.view.state(), pattern);
         if supported {
             Ok(self.to_object().to_interface())
@@ -973,7 +1027,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_ItemStatusPropertyId if view.state().props.accessibility.state.busy => {
                 Var::str("busy")
             }
-            UIA_LiveSettingPropertyId => match view.state().props.accessibility.live_region {
+            // An element in a live region is live too (the region may be a
+            // plain view, which exposes no element).
+            UIA_LiveSettingPropertyId => match super::live_region(view) {
                 nsh_core::LiveRegion::None => Var::empty(),
                 nsh_core::LiveRegion::Polite => Var::i32(Polite.0),
                 nsh_core::LiveRegion::Assertive => Var::i32(Assertive.0),
