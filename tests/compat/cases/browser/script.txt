@@ -455,3 +455,18 @@ event id:row onContextMenu position.x=5 position.y=5 pointerType=mouse
 expect Row: menu
 absent KeptItem
 covers [props] Menu.closeOnPressOutside
+# base-context-menu-press-outside-desktop
+tap id:case-base-context-menu-press-outside-desktop
+event id:row-A onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect ItemA
+# A press outside a context menu that says not to close is only reported.
+touch start text:RowB 5 5
+touch end
+expect Cancel: A
+expect ItemA
+# A secondary click on the other row opens its menu and closes this one,
+# in one click.
+event id:row-B onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect ItemB
+absent ItemA
+covers [props] ContextMenu.closeOnPressOutside
