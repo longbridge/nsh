@@ -2237,26 +2237,8 @@ impl Rv {
                 .map(|p| (p, Affinity::Downstream, None)),
             Unit::LineEdge => {
                 let head = if sel.as_text().is_none() {
-                    let (edge, bias) = if m.extend {
-                        (head, -m.dir)
-                    } else if sel.is_all() {
-                        if m.dir < 0 {
-                            (sel.from(), 1)
-                        } else {
-                            (sel.to(), -1)
-                        }
-                    } else if m.dir < 0 {
-                        (sel.from(), -1)
-                    } else {
-                        (sel.to(), 1)
-                    };
-                    let Ok(pos) = doc.resolve(edge) else {
-                        return;
-                    };
-                    match Selection::find_from(&pos, bias, true)
-                        .or_else(|| Selection::find_from(&pos, -bias, true))
-                    {
-                        Some(text_sel) => text_sel.head(),
+                    match non_text_head(&doc, &sel, m) {
+                        Some(head) => head,
                         None => return,
                     }
                 } else {
@@ -2275,7 +2257,30 @@ impl Rv {
                 };
                 Some((s.head(), Affinity::Downstream, Some(s)))
             }
-            Unit::Line | Unit::Page => self.vertical(head, affinity, m),
+            Unit::Line | Unit::Page => {
+                let collapse = !m.extend && !sel.empty();
+                let head = if collapse {
+                    self.goal_x.set(None);
+                    if sel.as_text().is_none() {
+                        match non_text_head(&doc, &sel, m) {
+                            Some(head) => head,
+                            None => return,
+                        }
+                    } else if m.dir < 0 {
+                        sel.from()
+                    } else {
+                        sel.to()
+                    }
+                } else {
+                    head
+                };
+                let affinity = if head == sel.head() {
+                    affinity
+                } else {
+                    Affinity::Downstream
+                };
+                self.vertical(head, affinity, m, collapse)
+            }
         };
         let Some((pos, side, whole)) = target else {
             return;
@@ -2438,16 +2443,21 @@ impl Rv {
         }
     }
 
-    /// The position a line (or a page) up or down, at the goal x.
+    /// The position a line (or a page) up or down, at the goal x. When
+    /// `collapse` is set, staying on the current line collapses to `head`
+    /// instead of moving to the document's edge.
     #[allow(clippy::cast_precision_loss)]
     fn vertical(
         &self,
         head: usize,
         affinity: Affinity,
         m: Move,
+        collapse: bool,
     ) -> Option<(usize, Affinity, Option<Selection>)> {
         let geo = self.geo.borrow();
-        let caret = geo.caret_rect(head, affinity)?;
+        let Some(caret) = geo.caret_rect(head, affinity) else {
+            return collapse.then_some((head, affinity, None));
+        };
         let x = self.goal_x.get().unwrap_or(caret.origin.x);
         self.goal_x.set(Some(x));
         let distance = match m.unit {
@@ -2488,11 +2498,11 @@ impl Rv {
                 break;
             }
         }
-        let (pos, side) = match hit? {
+        let (pos, side) = match hit {
             // Nothing past the caret: the first or last line.
-            Hit::Text(..) if !moved => (head, affinity),
-            Hit::Text(pos, side) => (pos, side),
-            Hit::Node(pos) => {
+            Some(Hit::Text(..)) if !moved => (head, affinity),
+            Some(Hit::Text(pos, side)) => (pos, side),
+            Some(Hit::Node(pos)) => {
                 drop(geo);
                 let doc = self.session.state().doc().clone();
                 return Some((
@@ -2501,8 +2511,14 @@ impl Rv {
                     Some(NodeSelection::create(&doc, pos)),
                 ));
             }
+            None if collapse => return Some((head, affinity, None)),
+            None => return None,
         };
         if pos == head {
+            if collapse {
+                // Already on the first or last line: collapse to the edge.
+                return Some((head, affinity, None));
+            }
             // Past the first or last line: to the document's edge.
             let doc = self.session.state().doc().clone();
             let s = if m.dir < 0 {
@@ -4286,6 +4302,31 @@ impl Rv {
         self.scroll
             .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
     }
+}
+
+/// The text position a non-text selection moves from toward `m.dir`.
+///
+/// A whole-document selection's edges lie outside the text, so it searches
+/// inward; other selections search outward from their travel edge. When
+/// extending, the starting point stays the head.
+fn non_text_head(doc: &Node, sel: &Selection, m: Move) -> Option<usize> {
+    let (edge, bias) = if m.extend {
+        (sel.head(), -m.dir)
+    } else if sel.is_all() {
+        if m.dir < 0 {
+            (sel.from(), 1)
+        } else {
+            (sel.to(), -1)
+        }
+    } else if m.dir < 0 {
+        (sel.from(), -1)
+    } else {
+        (sel.to(), 1)
+    };
+    let pos = doc.resolve(edge).ok()?;
+    Selection::find_from(&pos, bias, true)
+        .or_else(|| Selection::find_from(&pos, -bias, true))
+        .map(|text_sel| text_sel.head())
 }
 
 /// Where to scroll a view `height` tall, now at `top`, to show the span at
