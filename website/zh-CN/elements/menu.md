@@ -195,8 +195,6 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 由你控制 `open` 并自己把它设为 `true` 时（比如你自己的快捷键，或者获得焦点的列表要打开其中某一行的菜单），菜单也这样打开：出现在触发元素下方，键盘焦点落在第一个可用的条目上，关闭后焦点回到触发元素。在 macOS 和 iOS 上，由指针打开的菜单则把焦点还回打开之前的位置：那里的按压不会把焦点交给触发元素，应用的快捷键仍能收到按键。
 
-<a id="context-menus-one-click"></a>
-
 上下文菜单打开时，在它外面右键（不论是在触发元素上还是别处）只会把它收起，和在各平台自己的菜单外面单击一样。每一行都有上下文菜单的列表（文件列表、侧边栏）可以改用桌面平台的另一种习惯：给各行的菜单设置 `closeOnPressOutside={false}`，在另一行上右键就会关闭当前打开的菜单，并在指针处打开那一行的菜单，一次单击完成。在同一行的其他位置右键，会在指针处重新打开它的菜单。打开一个菜单时会关闭另一个，所以同一时间只有一个上下文菜单；被关闭的菜单在 `onOpenChange` 里报告，原因是 `"pressOutside"`。
 
 ```tsx
@@ -575,7 +573,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 什么都打不开它：辅助按键、按住的手指、键盘和读屏软件都不起作用。 |
 | `offset` | `.offset(..)` | `number` | `0` | 以弹出层呈现时：指针与弹出层之间的间距。 |
 | `margin` | `.margin(..)` | `number` | `0` | 以弹出层呈现时：它与安全区边缘保持的距离。 |
-| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | 以弹出层呈现时：在外部按压会关闭它。为 `false` 时它保持打开，`onCancel` 收到这次按压；在另一个 `ContextMenu` 的触发元素上右键会关闭它并打开那一个，在它自己触发元素的其他位置右键会在指针处重新打开它（[上下文菜单](#context-menus-one-click)）。`items` 的系统菜单不使用它。 |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | 以弹出层呈现时：在外部按压会关闭它。为 `false` 时它保持打开，`onCancel` 收到这次按压；在另一个 `ContextMenu` 的触发元素上右键会关闭它并打开那一个，在它自己触发元素的其他位置右键会在指针处重新打开它（[上下文菜单](#context-menus)）。`items` 的系统菜单不使用它。 |
 | `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | iOS 和 Android：系统的上下文菜单，代替 children。其他平台不使用它，绘制 children。 |
 | `title` | `.title(..)` | `string` | 无 | iOS 和 Android：系统菜单的标题，在条目上方。其他平台不使用它。 |
 | `preview` | `.preview(..)` | `JSX.Element` | 无 | 仅 iOS，传入 `items` 时：系统在菜单旁代替触发器抬起的内容。手指按下时创建，菜单关闭后移除。 |
