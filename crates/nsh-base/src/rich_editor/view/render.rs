@@ -3209,14 +3209,16 @@ mod tests {
         let mut cache = DocText::default();
         let blocks: Vec<Node> = (0..50).map(|i| p(&format!("block {i} "))).collect();
         let first = doc(blocks.clone());
-        assert_eq!(&*cache.of(&first), first.text_content());
+        // Its top-level blocks on lines of their own.
+        let lines = |d: &Node| d.text_between(0, d.content().size(), Some("\n"), None);
+        assert_eq!(&*cache.of(&first), lines(&first));
         let mut edited = blocks.clone();
         edited[10] = p("typed");
         edited.splice(20..22, [p("one"), p("two"), p("three")]);
         edited.remove(0);
         edited.push(p("last"));
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
-            assert_eq!(&*cache.of(&d), d.text_content());
+            assert_eq!(&*cache.of(&d), lines(&d));
         }
     }
 
@@ -3227,12 +3229,12 @@ mod tests {
         // "ab" at 1..3, "cdé😀" at 5..10 (the emoji two units, one
         // position each per UTF-16 unit).
         let d = doc(vec![p("ab"), p("cdé😀")]);
-        assert_eq!(&*cache.of(&d), "abcdé😀");
+        assert_eq!(&*cache.of(&d), "ab\ncdé😀");
         let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 99]
             .into_iter()
             .map(|pos| cache.offset(pos))
             .collect();
-        assert_eq!(offsets, [0, 0, 1, 2, 2, 2, 3, 5, 7, 7, 7]);
+        assert_eq!(offsets, [0, 0, 1, 2, 3, 3, 4, 6, 8, 8, 8]);
     }
 
     #[test]
@@ -4111,11 +4113,14 @@ impl DocText {
         let mut blocks: Vec<(Node, String)> = old.by_ref().take(head).collect();
         for i in head..new_len - tail {
             let child = content.child(i);
-            blocks.push((child.clone(), child.text_content()));
+            blocks.push((child.clone(), block_text(child)));
         }
         blocks.extend(old.skip(old_len - tail - head));
-        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len()).sum());
-        for (_, t) in &blocks {
+        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len() + 1).sum());
+        for (i, (_, t)) in blocks.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
             text.push_str(t);
         }
         let text: Arc<str> = text.into();
@@ -4137,12 +4142,24 @@ impl DocText {
             if pos < end {
                 // Inside the block: past its opening token.
                 let inner = pos.saturating_sub(start + 1).min(block.content().size());
-                let before = block.text_between(0, inner, Some(""), None);
+                let before = block.text_between(0, inner, Some("\n"), None);
                 return (offset + utf16_len(&before)) as u32;
             }
-            offset += utf16_len(text);
+            // The block and the line break after it.
+            offset += utf16_len(text) + 1;
             start = end;
         }
-        offset as u32
+        offset.saturating_sub(1) as u32
+    }
+}
+
+/// A top-level block's text in [`DocText`]: its own blocks (a list's
+/// items, a quote's paragraphs) on lines of their own, as screen readers
+/// read lines.
+fn block_text(block: &Node) -> String {
+    if block.is_leaf() || block.text().is_some() {
+        block.text_content()
+    } else {
+        block.text_between(0, block.content().size(), Some("\n"), None)
     }
 }
