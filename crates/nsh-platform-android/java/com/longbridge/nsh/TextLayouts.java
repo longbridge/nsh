@@ -532,6 +532,9 @@ final class TextLayouts {
             // so the builder reuses its glyph measurements. LineBreaker's
             // constants are the setters' type (Android Lint) and equal
             // Layout's; javac inlines them, so API 26-28 never load the class.
+            // `SameLines` answers positions with these lines but `Layout`'s
+            // own arithmetic: it relies on no line spacing, hyphenation or
+            // indents here (`StaticLayout` keeps those in hidden fields).
             StaticLayout.Builder b = StaticLayout.Builder.obtain(source, 0, source.length(), paint, widthPx)
                     .setAlignment(alignment)
                     .setTextDirection(direction)
