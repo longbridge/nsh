@@ -777,7 +777,7 @@ No element has an inline style but its geometry (frames, a field's content box, 
 markers) and animated values (`["a", …]`, layout and page transitions): the same text in every
 element and every batch would be parsed again each time. Every visual style is a class. `src/encode.rs` turns a view's
 style, its border overlay's, each text run style (with its line height), a text's selection color and a field's text
-into CSS, and names each distinct text `nsh-` and 8 hex digits of its 32-bit FNV-1a hash (`class_key`; the mounter's
+(with its selection color, `--nsh-selection`, which its `::selection` takes under the class `nsh-sel`) into CSS, and names each distinct text `nsh-` and 8 hex digits of its 32-bit FNV-1a hash (`class_key`; the mounter's
 fixed classes are words, `nsh-root`, `nsh-hidden`, so the two never meet). The first item that uses a class the page
 does not have comes after `["css", name, text]`; `nsh.js` inserts `.name.name{text}` into `<style id="nsh-classes">`,
 shared by the document's players (the doubled class wins over the runtime's rules of a class and a pseudo-class,

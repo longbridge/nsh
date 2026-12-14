@@ -140,7 +140,13 @@
   `userSelect: "text"` (or `select-text`): range selection, drawing only (`AttributedText::selectable` /
   `selection_color`, not part of layout). Where a platform draws the highlight itself, its color is
   `nsh_core::selection::highlight_color`: a translucent `selectionColor` as written (`selection:bg-primary/20`), an
-  opaque one (or the platform's accent) at the system highlight's opacity, so one color looks the same everywhere. iOS (`text_selection.rs`): the CoreText `TextView` adopts `UITextInput`
+  opaque one (or the platform's accent) at the system highlight's opacity, so one color looks the same everywhere.
+  Inputs follow it too: the web sets it as a field's `::selection` (`--nsh-selection` with the class `nsh-sel`, the
+  browser's highlight without a color); Windows' RichEdit fills a selection with an opaque color (the system's acetate
+  blend without a color), so a field with a color turns acetate off and hands RichEdit the highlight blended over the
+  nearest opaque background behind it, else the window's (`text_input::backdrop`); a transparent color keeps acetate.
+  iOS inputs and single selectable texts show UIKit's highlight, which UIKit draws from the tint (`selectionColor`)
+  itself, at an opacity of its own. iOS (`text_selection.rs`): the CoreText `TextView` adopts `UITextInput`
   (non-editable: no keyboard, `inputView` is empty) and a `UITextInteraction` (`NonEditable`) attached only while the text
   is selectable gives UIKit's long press, loupe, handles, highlight (the view's tint, which `selectionColor` sets) and edit
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.

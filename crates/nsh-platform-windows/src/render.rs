@@ -6565,6 +6565,54 @@ mod tests {
         clear_motion_caches();
     }
 
+    /// A field's `selectionColor` fills its selection as the other
+    /// platforms draw it: `#2563eb33` is 20% of that blue over the white
+    /// behind the field (`#d3e0fb`), not the blue made opaque.
+    #[test]
+    fn an_input_selection_is_its_color_over_the_backdrop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240, 60);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let field = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(10.0, 10.0, 200.0, 30.0),
+        );
+        crate::text_input::create(&surface, &field);
+        let mut cfg = nsh_core::InputConfig::default();
+        cfg.style.color = Color::rgba(20, 20, 20, 255);
+        cfg.selection_color = Some(Color(0x2563_eb33));
+        cfg.editable = true;
+        crate::text_input::config(&surface, &field, &cfg);
+        crate::text_input::value(&field, "WWWWWWWW", 1);
+        crate::text_input::focus(&field);
+        crate::text_input::window_focus(&surface, true);
+        crate::text_input::set_selection(&field, 0, 8);
+        let back = opaque_target(&gfx, size);
+        // The first pass lays the text out.
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let pixels = read_opaque(&gfx, &back, size);
+        let count = |[r, g, b]: [u8; 3]| {
+            pixels
+                .chunks(4)
+                .filter(|p| p[2].abs_diff(r) <= 2 && p[1].abs_diff(g) <= 2 && p[0].abs_diff(b) <= 2)
+                .count()
+        };
+        let highlight = count([0xd3, 0xe0, 0xfb]);
+        assert!(
+            highlight > 100,
+            "the selection's 20% blue: {highlight} pixels"
+        );
+        assert_eq!(count([0x25, 0x63, 0xeb]), 0, "the blue made opaque");
+        crate::text_input::removed(&surface, &field);
+    }
+
     #[test]
     fn mid_slide_child_spinner_keyframes_invalidates_and_trips_thrash_guard() {
         let Ok(gfx) = gfx::get() else {

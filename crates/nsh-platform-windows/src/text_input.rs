@@ -286,6 +286,10 @@ pub(crate) struct InputState {
     programmatic: Cell<bool>,
     /// The animated text color, if a native animation sets one.
     anim_color: Cell<Option<Color>>,
+    /// The window's background as the last full frame drew it, which a
+    /// translucent selection color is blended over where no view behind
+    /// the field has an opaque background ([`backdrop`]).
+    window_background: Cell<Option<Color>>,
     /// It has the surface's focus.
     focused: Cell<bool>,
     /// The surface's window is active (the caret shows).
@@ -428,6 +432,7 @@ impl InputState {
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
                 anim_color: Cell::new(None),
+                window_background: Cell::new(None),
                 focused: Cell::new(false),
                 active: Cell::new(true),
                 caret_on: Cell::new(true),
@@ -1122,6 +1127,7 @@ impl InputState {
         } else {
             target_lcid
         };
+        let highlight = self.highlight(color);
         self.invalidate_native_line();
         e.update(
             |p| {
@@ -1189,9 +1195,7 @@ impl InputState {
                 p.bits = bits;
                 p.max_length = limit;
                 p.scroll = scroll_flags(&config);
-                p.highlight = config
-                    .selection_color
-                    .map(|c| (colorref(c), colorref(color)));
+                p.highlight = highlight;
             },
             TXTBIT_CHARFORMATCHANGE
                 | TXTBIT_PARAFORMATCHANGE
@@ -1237,6 +1241,32 @@ impl InputState {
             e.send(EM_SETLANGOPTIONS, 0, want as isize);
         }
         self.update_client_on(e);
+    }
+
+    /// The selection's background and text RichEdit draws with
+    /// (`TxGetSysColor`) for `selectionColor`, with the text in `text`:
+    /// `None` for RichEdit's own acetate selection (no color, or a
+    /// transparent one). RichEdit fills the selection with an opaque color,
+    /// so the highlight every platform draws
+    /// (`nsh_core::selection::highlight_color`: a translucent color as
+    /// written, an opaque one at 30%) is blended over what is behind the
+    /// field first ([`backdrop`]), and the text keeps its color, as an
+    /// acetate selection keeps it.
+    fn highlight(&self, text: Color) -> Option<(COLORREF, COLORREF)> {
+        let selection = self
+            .config
+            .borrow()
+            .selection_color
+            .filter(|c| alpha(*c) > 0.0)?;
+        let window = self.window_background.get().unwrap_or_else(|| {
+            Surface::by_key(self.surface)
+                .map_or(Color::TRANSPARENT, |s| crate::system::window_background(&s))
+        });
+        let under = match self.view.upgrade() {
+            Some(view) => backdrop(&view, window),
+            None => over(window, system_window()),
+        };
+        Some((colorref(selection_back(selection, under)), colorref(text)))
     }
 
     fn limit_of(&self, e: &Editor) -> u32 {
@@ -1484,6 +1514,20 @@ impl Hosted for InputState {
             self.apply_formats_to(e, &resolved, generation);
         }
         self.update_client_on(e);
+        // The highlight is blended over what is behind the field, which
+        // changes without a new config (a background set or animated
+        // behind it, the window's appearance).
+        if cx.window_background.is_some() {
+            self.window_background.set(cx.window_background);
+        }
+        let text = self
+            .anim_color
+            .get()
+            .unwrap_or(self.config.borrow().style.color);
+        let highlight = self.highlight(text);
+        if e.highlight() != highlight {
+            e.update(|p| p.highlight = highlight, TXTBIT_CHARFORMATCHANGE);
+        }
         let bounds = self.client();
         let secure = self.config.borrow().secure;
         let key = DrawnKey {
@@ -1677,6 +1721,64 @@ fn base_bits(config: &InputConfig) -> u32 {
         bits |= TXTBIT_USEPASSWORD;
     }
     bits
+}
+
+/// The opaque color a selection in `selection` (`selectionColor`) fills
+/// with over `under`: the highlight every platform draws
+/// (`nsh_core::selection::highlight_color`, a translucent color as written,
+/// an opaque one at 30%, the desktops' tint), blended over it.
+fn selection_back(selection: Color, under: Color) -> Color {
+    over(
+        nsh_core::selection::highlight_color(selection, nsh_core::geometry::percentage(0.3)),
+        under,
+    )
+}
+
+/// What shows behind `view`'s content: its background and those of the
+/// views around it, from the nearest opaque one (or the window's
+/// `window` background, over the system's window color) up. Gradients,
+/// images and opacities are left out: a selection is blended over the
+/// colors a field's views are set on.
+fn backdrop(view: &NshView, window: Color) -> Color {
+    let mut layers = Vec::new();
+    let mut at = Some(view.clone());
+    let mut base = None;
+    while let Some(v) = at {
+        let background = v.state().background();
+        if alpha(background) >= 1.0 {
+            base = Some(background);
+            break;
+        }
+        if alpha(background) > 0.0 {
+            layers.push(background);
+        }
+        at = v.parent_view();
+    }
+    let base = base.unwrap_or_else(|| over(window, system_window()));
+    layers
+        .into_iter()
+        .rev()
+        .fold(base, |under, top| over(top, under))
+}
+
+/// The system's window color, which RichEdit's acetate selection blends
+/// over too.
+fn system_window() -> Color {
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor};
+    // SAFETY: a plain query.
+    let c = unsafe { GetSysColor(COLOR_WINDOW) };
+    Color::rgba(c as u8, (c >> 8) as u8, (c >> 16) as u8, 255)
+}
+
+/// `top` drawn over the opaque `under` (source over), opaque.
+fn over(top: Color, under: Color) -> Color {
+    let a = alpha(top);
+    let channel = |shift: u32| {
+        let t = ((top.0 >> shift) & 0xff) as f32;
+        let u = ((under.0 >> shift) & 0xff) as f32;
+        (t * a + u * (1.0 - a)).round() as u8
+    };
+    Color::rgba(channel(24), channel(16), channel(8), 255)
 }
 
 /// The alpha of a color, 0 to 1: what [`colorref`] leaves out.
@@ -3695,6 +3797,47 @@ mod blink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A translucent `selectionColor` fills the selection as written, an
+    /// opaque one at the desktops' 30%, both over what is behind the field
+    /// (RichEdit fills with opaque colors), as the other platforms draw them.
+    #[test]
+    fn a_selection_color_is_the_highlight_over_the_backdrop() {
+        let white = Color(0xffff_ffff);
+        // `#2563eb33` (20%) over white.
+        assert_eq!(
+            selection_back(Color(0x2563_eb33), white),
+            Color(0xd3e0_fbff)
+        );
+        // `#2563eb` at 30% over white.
+        assert_eq!(
+            selection_back(Color(0x2563_ebff), white),
+            Color(0xbdd0_f9ff)
+        );
+        // Over a dark field.
+        let dark = Color(0x1010_10ff);
+        assert_eq!(selection_back(Color(0x2563_eb33), dark), Color(0x1421_3cff));
+    }
+
+    /// The backdrop is the nearest opaque background around the field with
+    /// the translucent ones above it blended in, or the window's.
+    #[test]
+    fn the_backdrop_is_the_backgrounds_behind_the_field() {
+        let card = NshView::new(2, nsh_core::ViewKind::View);
+        let tint = NshView::new(4, nsh_core::ViewKind::View);
+        let field = NshView::new(6, nsh_core::ViewKind::Input);
+        tint.insert_before(&card, None);
+        field.insert_before(&tint, None);
+        let window = Color(0xffff_ffff);
+        // Nothing set: the window's.
+        assert_eq!(backdrop(&field, window), window);
+        card.state_mut().style.background_color = Color(0x0000_00ff);
+        tint.state_mut().style.background_color = Color(0xffff_ff80);
+        // Black under half white.
+        assert_eq!(backdrop(&field, window), Color(0x8080_80ff));
+        field.state_mut().style.background_color = Color(0x1020_30ff);
+        assert_eq!(backdrop(&field, window), Color(0x1020_30ff));
+    }
 
     #[test]
     fn indicator_thumb_follows_the_text_scroll() {
