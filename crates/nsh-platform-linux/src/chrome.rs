@@ -55,7 +55,7 @@ use nsh_core::{
 
 use crate::surface::Surface;
 
-type MenuShortcuts = Rc<[(gtk::ShortcutTrigger, gtk::NamedAction)]>;
+type MenuShortcuts = Rc<[(gtk::ShortcutTrigger, gio::SimpleAction)]>;
 
 /// The hidden title bar's height at least, in points (Adwaita's header
 /// bar).
@@ -681,8 +681,8 @@ struct Builder<'a> {
     group: &'a gio::SimpleActionGroup,
     prefix: &'a str,
     next: u32,
-    /// The items' shortcuts: (accelerator, detailed action).
-    shortcuts: Vec<(String, String)>,
+    /// The items' shortcuts: (accelerator, action).
+    shortcuts: Vec<(String, gio::SimpleAction)>,
     /// The items' shortcut labels: (accelerator, NSH's label of it).
     labels: Vec<(String, String)>,
 }
@@ -769,7 +769,7 @@ impl Builder<'_> {
                         }
                         // The editing roles' keys stay the text field's.
                         if !a.role.is_some_and(MenuRole::edits_text) {
-                            self.shortcuts.push((accel, detailed));
+                            self.shortcuts.push((accel, action.clone()));
                         }
                     }
                     section.append_item(&item);
@@ -815,7 +815,7 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
         .into_iter()
         .filter_map(|(accel, action)| {
             let trigger = gtk::ShortcutTrigger::parse_string(&accel)?;
-            Some((trigger, gtk::NamedAction::new(&action)))
+            Some((trigger, action))
         })
         .collect();
     *c.menu_shortcuts.borrow_mut() = if shortcuts.is_empty() {
@@ -839,7 +839,13 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
 /// (`keymap::claims`) and the focused view's raw keys and capture, and
 /// before the defaults: a capture takes a menu key, and the menu still
 /// works where no view hears raw keys (a native field, no focus).
-pub(crate) fn menu_shortcut(surface: &Surface, widget: &gtk::Widget, event: &gdk::Event) -> bool {
+///
+/// The actions run from the menu's own group, not by name from the key's
+/// widget: the group is on the surface's window (a standalone app's host
+/// window, which never shows), while the keys come from the window they
+/// go to, one of the app's own ([`crate::window`]), where `nsh.item-N`
+/// names nothing.
+pub(crate) fn menu_shortcut(surface: &Surface, event: &gdk::Event) -> bool {
     let shortcuts = surface.chrome.menu_shortcuts.borrow().clone();
     let Some(shortcuts) = shortcuts else {
         return false;
@@ -849,7 +855,7 @@ pub(crate) fn menu_shortcut(surface: &Surface, widget: &gtk::Widget, event: &gdk
     for (trigger, action) in shortcuts.iter() {
         if trigger.trigger(event, false) == gdk::KeyMatch::Exact {
             exact = true;
-            if action.activate(gtk::ShortcutActionFlags::empty(), widget, None) {
+            if activate(action) {
                 return true;
             }
         }
@@ -858,9 +864,17 @@ pub(crate) fn menu_shortcut(surface: &Surface, widget: &gtk::Widget, event: &gdk
         return false;
     }
     shortcuts.iter().any(|(trigger, action)| {
-        trigger.trigger(event, false) == gdk::KeyMatch::Partial
-            && action.activate(gtk::ShortcutActionFlags::empty(), widget, None)
+        trigger.trigger(event, false) == gdk::KeyMatch::Partial && activate(action)
     })
+}
+
+/// Runs `action` as GTK's `NamedAction` does: only while it is enabled.
+fn activate(action: &gio::SimpleAction) -> bool {
+    if !action.is_enabled() {
+        return false;
+    }
+    action.activate(None);
+    true
 }
 
 /// Shows `model` as the menu bar above the app (none: removes it).

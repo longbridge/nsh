@@ -450,10 +450,7 @@ pub(crate) fn press(
         .as_ref()
         .is_some_and(|window| crate::keyboard::held(surface, window, keycode));
     // The application menu's shortcut, where a view leaves the key to it.
-    let menu_shortcut = || match (event, widget) {
-        (Some(event), Some(widget)) => crate::chrome::menu_shortcut(surface, widget, event),
-        _ => false,
-    };
+    let menu_shortcut = || event.is_some_and(|event| crate::chrome::menu_shortcut(surface, event));
     // No focus at all: the window's root hears the raw keys (a browser's
     // `document.body`), with no default of a focused stop. A native field
     // keeps its keys.
@@ -2054,6 +2051,36 @@ mod tests {
                     wait_until(|| !window.is_visible()),
                     "a menu shortcut still works where no view hears keys"
                 );
+            });
+        }
+
+        #[test]
+        fn the_application_menu_runs_from_an_app_window() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                views(&surface);
+                let host = show(&surface);
+                let first = view(&surface, 2);
+                assert!(wait_until(|| first.is_mapped()));
+                set_menu(&surface, MenuRole::Close);
+                // One of the app's windows (`window::open`): the keys come
+                // from it, not from the window the menu was installed on.
+                let app_window = gtk::Window::new();
+                watch(&surface, &app_window);
+                app_window.present();
+                assert!(wait_until(|| app_window.is_mapped()));
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&app_window);
+                    assert!(wait_until(|| app_window.is_active()));
+                    assert!(x.stroke(&[crate::xtest::CONTROL_L], crate::xtest::char_keysym('n')));
+                })
+                .expect("real XTest is required");
+                let ran = wait_until(|| !host.is_visible());
+                app_window.destroy();
+                assert!(ran, "a menu shortcut works in the app's own windows");
             });
         }
 

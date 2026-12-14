@@ -2126,8 +2126,11 @@ impl TextEngine for WebTextEngine {
                 y: Points(y),
                 width: Points(width + hanging),
                 height: Points(line.height),
-                ascender: Points(first.ascent),
-                descender: Points(first.descent),
+                // From the line's top, as the other backends report it:
+                // `y + ascender` is the baseline the runs are drawn on, with
+                // the half-leading above the glyphs.
+                ascender: Points(line.above),
+                descender: Points((line.height - line.above).max(0.0)),
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
             });
