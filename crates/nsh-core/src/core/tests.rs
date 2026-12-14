@@ -2608,6 +2608,330 @@ fn colors_drawn_from_the_text_keep_its_typesetting() {
     assert!(c.text_engine.prepares.get() > before.0);
 }
 
+/// A text block `id` showing `text` (its raw text is `id + 1`), in the root.
+fn text_block(id: u32, text: &str) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::Text },
+        Op::CreateText {
+            id: id + 1,
+            text: text.into(),
+        },
+        Op::Insert {
+            parent: id,
+            child: id + 1,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// The layout mounted for text block `id` in `batch`.
+fn layout_of(batch: &MountBatch, id: u32) -> Option<TextLayout> {
+    batch.items.iter().find_map(|i| match i {
+        MountItem::Text { id: at, layout, .. } if *at == id => Some(layout.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn texts_with_the_same_content_share_one_layout_where_colors_are_drawn_from_the_text() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let ops: Vec<Op> = [10, 12, 14]
+        .into_iter()
+        .flat_map(|id| text_block(id, "same"))
+        .collect();
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(c.text_engine.layouts.get(), 1, "typeset once");
+    let first = layout_of(&batch, 10).expect("mounted");
+    for id in [12, 14] {
+        let layout = layout_of(&batch, id).expect("mounted");
+        assert!(
+            Arc::ptr_eq(&layout.0, &first.0),
+            "text {id} shows the layout"
+        );
+    }
+}
+
+/// A list of fixed-box texts whose strings move to another row each tick
+/// (a sorted table), beside a ticker that shows other strings every tick: a
+/// string that showed before is neither prepared nor typeset again, wherever
+/// it goes, though the ticker's layouts push the rows' out of the cache.
+#[test]
+fn strings_moving_to_another_row_are_not_prepared_again() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    const ROWS: u32 = 20;
+    const TICKER: u32 = 130;
+    let string = |n: u32| format!("row-{n:02}");
+    let boxed = |id: u32, text: &str| {
+        let mut ops = text_block(id, text);
+        ops.push(style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(120.0)),
+                ("height", StyleValue::Number(16.0)),
+            ],
+        ));
+        ops.push(class_op(id, "whitespace-nowrap"));
+        ops
+    };
+    let mut ops = Vec::new();
+    for row in 0..ROWS {
+        ops.extend(boxed(10 + row * 2, &string(row)));
+    }
+    for slot in 0..TICKER {
+        ops.extend(boxed(1000 + slot * 2, "tick"));
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    // Four ticks of the ticker: 520 layouts no row shows, more than the
+    // layout cache keeps in both its generations.
+    for tick in 0..4 {
+        apply(
+            &mut c,
+            (0..TICKER)
+                .map(|slot| Op::SetText {
+                    id: 1001 + slot * 2,
+                    text: format!("tick-{tick}-{slot}"),
+                })
+                .collect(),
+        );
+        c.commit().unwrap();
+    }
+    let before = c.work_counts();
+    apply(
+        &mut c,
+        (0..ROWS)
+            .map(|row| Op::SetText {
+                id: 11 + row * 2,
+                text: string((row + 1) % ROWS),
+            })
+            .collect(),
+    );
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(work.text_prepares, 0, "no string is prepared again");
+    assert_eq!(
+        work.text_layout_shared, ROWS as u64,
+        "each layout is shared"
+    );
+    // A string no row showed before is prepared once.
+    let before = c.work_counts();
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 11,
+            text: "brand new".into(),
+        }],
+    );
+    c.commit().unwrap();
+    assert_eq!(c.work_counts().since(before).text_prepares, 1);
+}
+
+#[test]
+fn a_text_that_shows_an_earlier_content_again_is_not_typeset_again() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(&mut c, text_block(10, "on"));
+    let first = layout_of(&c.commit().unwrap(), 10).expect("mounted");
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 11,
+            text: "off".into(),
+        }],
+    );
+    c.commit().unwrap();
+    assert_eq!(c.text_engine.layouts.get(), 2);
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 11,
+            text: "on".into(),
+        }],
+    );
+    let back = layout_of(&c.commit().unwrap(), 10).expect("mounted");
+    assert_eq!(c.text_engine.layouts.get(), 2, "\"on\" is laid out still");
+    assert!(Arc::ptr_eq(&back.0, &first.0));
+}
+
+#[test]
+fn texts_drawn_with_their_own_colors_are_typeset_on_their_own() {
+    let mut c = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
+    apply(&mut c, text_block(10, "same"));
+    apply(&mut c, text_block(12, "same"));
+    apply(
+        &mut c,
+        vec![style_op(12, &[("color", StyleValue::Str("red"))])],
+    );
+    c.commit().unwrap();
+    assert_eq!(c.text_engine.layouts.get(), 2);
+}
+
+#[test]
+fn texts_with_attachments_are_typeset_on_their_own() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    for id in [10u32, 20] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag: Tag::Text },
+                Op::CreateText {
+                    id: id + 1,
+                    text: "icon".into(),
+                },
+                Op::Create {
+                    id: id + 2,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: id,
+                    child: id + 1,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: id,
+                    child: id + 2,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    let batch = c.commit().unwrap();
+    let (a, b) = (layout_of(&batch, 10), layout_of(&batch, 20));
+    let (a, b) = (a.expect("mounted"), b.expect("mounted"));
+    assert!(
+        !Arc::ptr_eq(&a.0, &b.0),
+        "each attachment text is its own layout"
+    );
+}
+
+#[test]
+fn a_shared_layout_reports_its_lines_to_a_text_that_listens() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(&mut c, text_block(10, "same"));
+    c.commit().unwrap();
+    let mut ops = text_block(12, "same");
+    ops.push(Op::Listen {
+        id: 12,
+        event: EventKind::TextLayout,
+        enabled: true,
+    });
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    assert_eq!(
+        c.text_engine.layouts.get(),
+        1,
+        "the second text shares the layout"
+    );
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 12 && *kind == EventKind::TextLayout),
+        "the listening text gets its lines"
+    );
+}
+
+#[test]
+fn a_new_pixel_ratio_lays_out_shared_texts_again() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(&mut c, text_block(10, "same"));
+    let first = layout_of(&c.commit().unwrap(), 10).expect("mounted");
+    at_ratio(&mut c, 2.0);
+    apply(&mut c, text_block(20, "same"));
+    let fresh = layout_of(&c.commit().unwrap(), 20).expect("mounted");
+    assert!(
+        !Arc::ptr_eq(&fresh.0, &first.0),
+        "laid out at the new ratio"
+    );
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_ticking_labels() {
+    // Labels whose values tick over 16 values: most ticks show a content
+    // some label showed before, so its final layout is kept.
+    const LABELS: u32 = 300;
+    const TICKS: u32 = 60;
+    let value =
+        |label: u32, tick: u32| format!("{:.1}%", ((label * 7 + tick * 3) % 16) as f32 * 0.5);
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        Size::new(Points(320.0), Points(16.0 * LABELS as f32)),
+    );
+    let mount: Vec<Op> = (0..LABELS)
+        .flat_map(|i| text_block(10 + i * 2, &value(i, 0)))
+        .collect();
+    apply(&mut c, mount);
+    c.commit().expect("mount commit");
+    let (prepares0, layouts0) = (c.text_engine.prepares.get(), c.text_engine.layouts.get());
+    let t0 = std::time::Instant::now();
+    for tick in 1..=TICKS {
+        let ops: Vec<Op> = (0..LABELS)
+            .map(|i| Op::SetText {
+                id: 11 + i * 2,
+                text: value(i, tick),
+            })
+            .collect();
+        apply(&mut c, ops);
+        c.commit().expect("tick commit");
+    }
+    let us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(TICKS);
+    eprintln!(
+        "bench_ticking_labels ({LABELS} labels, {TICKS} ticks): {us:.0}us per commit, prepares={}, layouts={}",
+        c.text_engine.prepares.get() - prepares0,
+        c.text_engine.layouts.get() - layouts0,
+    );
+}
+
 #[test]
 fn hidden_words_drawn_from_the_text_keep_its_typesetting() {
     let visibility = |id, v| style_op(id, &[("visibility", StyleValue::Str(v))]);
@@ -62741,6 +63065,7 @@ fn only_the_same_lines_at_the_left_keep_their_layout() {
             content: rect(0.0, 0.0, 100.0, 32.0),
             layout: TextLayout(Arc::new(())),
             text: cx.text.clone(),
+            shared: None,
         };
         keeps_lines(&cx, &laid, size_pt(to, height))
     };

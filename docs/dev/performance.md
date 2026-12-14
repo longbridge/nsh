@@ -2219,6 +2219,22 @@ objects (2000 conversations of 100 messages) and setting a text every second 0.8
 the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
 costs grows with what the app holds.
 
+## Final text layouts shared by content (core)
+
+A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its final
+layout by content: a box that a text with the same layout hash and the same size laid out before shows the same
+layout, so the text is neither prepared nor laid out again (`MeasureCache::laid_out`, two generations of 256). Texts
+with attachments, spacers or `text-pretty` are laid out per text, and no layout is kept during a live resize.
+
+`bench_ticking_labels` (core, ignored): 300 labels whose values tick over 16 values, 60 commits after the mount. It
+prints the time per commit and the prepares and layouts the ticks made. Expected, not yet measured: about 18 000
+layouts before (every label changes on every tick), and about 16 after the first ticks, since each tick shows values
+that earlier ticks showed. The numbers from a run go here before and after.
+
+```sh
+cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
+```
+
 ## The engine's turn under a stream of messages
 
 The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
