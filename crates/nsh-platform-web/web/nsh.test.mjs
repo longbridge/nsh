@@ -8684,6 +8684,21 @@ test("animated values skip a view that left the page until it is back, and reach
   assert.equal(inline.get("opacity"), "0.6");
 });
 
+test("a canvas slot write to a shader view with no layer draws nothing and does not throw", () => {
+  const { player } = fakePlayer();
+  // A shader view whose layer encoded as `null` (a runtime without the
+  // shader gate): no `_shader`, and no `_slots` either (only a canvas
+  // view creates them). Its animated slot writes must not throw out of
+  // the batch, which left the engine borrowed and panicked on the next pump.
+  const el = { isConnected: true, _kind: "shader" };
+  player.views = new Map([[2, el]]);
+  player.inFrame = true;
+  player.op_a(["a", 2, "canvas:0", "0.5"]);
+  assert.deepEqual(el._slots, [0.5]);
+  player.op_a(["a", 2, "canvas:0", "0.5"]);
+  assert.deepEqual(el._slots, [0.5]);
+});
+
 test("op_s applies style transform inline and coordinates with op_a animations", () => {
   const { player } = fakePlayer();
   const inline = new Map();
