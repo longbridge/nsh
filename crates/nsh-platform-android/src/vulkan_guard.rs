@@ -2,9 +2,10 @@
 //!
 //! Reads `Build.VERSION.SDK_INT` and `Build.FINGERPRINT` once per process in
 //! `Native.create`, opens the per-device state file under `files/nsh`, and—only
-//! when a previous launch left an unverified Vulkan trial on Android 11+—reads
-//! `ActivityManager.getHistoricalProcessExitReasons` on a short-lived
-//! background thread so UI startup never waits on `ActivityManager` IPC.
+//! when a previous launch died before completing its first Vulkan frames on
+//! Android 11+—reads `ActivityManager.getHistoricalProcessExitReasons` on a
+//! short-lived background thread so normal launches do no `ActivityManager` IPC
+//! and never wait on startup.
 
 use std::{
     path::Path,

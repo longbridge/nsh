@@ -3,28 +3,31 @@
 //! Some Android GPUs open a Vulkan device cleanly and then crash inside the
 //! driver (for example a null dereference in `vkQueueSubmit`), killing the
 //! process before wgpu can fall back to OpenGL ES. Rather than maintaining an
-//! exhaustive list of every broken device by hand, this guard records when a
-//! process is about to use Vulkan, inspects the previous process's exit record
-//! on the next launch, and adds a GPU + driver + OS build combination that
-//! crashed inside Vulkan to a per-device blocklist stored in the app's
-//! internal `files/nsh` directory.
+//! exhaustive list of every broken device by hand, this guard records a
+//! short-lived trial marker when a process is about to use Vulkan, clears it
+//! once the first [`SETTLE_FRAMES`] frames render cleanly, and—only if a
+//! previous process died before completing those frames—inspects its exit
+//! record on the next launch and adds a crashing GPU + driver + OS build
+//! combination to a per-device blocklist in `files/nsh`.
 //!
-//! How a previous launch is judged:
+//! Normal launches that complete [`SETTLE_FRAMES`] frames remove the trial
+//! marker, so subsequent launches do no `ActivityManager` IPC, start no helper
+//! thread, and never delay opening a renderer.
+//!
+//! How an unsettled previous launch is judged:
 //!
 //! - **Android 12+ (API 31+):** `ApplicationExitInfo` supplies a protobuf
 //!   tombstone for `REASON_CRASH_NATIVE`. The driver is blocked when the
 //!   crashing thread's backtrace contains a Vulkan library (`libvulkan.so`,
-//!   `vulkan.*.so`, or `libvulkan_*.so`), regardless of how long the app had
-//!   been running. Non-Vulkan native crashes, Java crashes, ANRs, LMK kills
-//!   and user swipes never block Vulkan. If the system omitted or truncated
-//!   the tombstone before the crashing thread, the guard falls back to the
-//!   unsettled-startup rule below.
+//!   `vulkan.*.so`, or `libvulkan_*.so`), or when the system omitted or
+//!   truncated the tombstone before the crashing thread. Confirmed non-Vulkan
+//!   native crashes, Java crashes, ANRs, LMK kills and user swipes never block
+//!   Vulkan.
 //! - **Android 11 (API 30):** `ApplicationExitInfo` reports the exit reason
 //!   without a native tombstone. The driver is blocked only when the previous
-//!   process died with `REASON_CRASH_NATIVE` before completing its first
-//!   [`SETTLE_FRAMES`] frames.
+//!   process died with `REASON_CRASH_NATIVE`.
 //! - **Android 10 and below (API 29 and below):** `ApplicationExitInfo` is
-//!   unavailable. The driver is blocked only when the previous process died
+//!   unavailable. The driver is blocked whenever the previous process died
 //!   before completing its first [`SETTLE_FRAMES`] frames.
 //!
 //! Entries include the Android build fingerprint (`Build.FINGERPRINT`), because
@@ -45,11 +48,14 @@ use std::{
 use serde_json::{Map, Value};
 
 /// File name inside the platform's support directory (`files/nsh`).
+///
+/// Multi-process Android apps share this file (last write wins for `pending`);
+/// secondary processes share the same device GPU/driver and rarely mount
+/// shaders concurrently with the main process.
 const STATE_FILE: &str = "vulkan-guard.json";
 /// Current on-disk schema version.
 const SCHEMA_VERSION: u64 = 1;
-/// Number of completed Vulkan frames before a launch is considered settled for
-/// the pre-API-31 / missing-tombstone heuristic.
+/// Number of completed Vulkan frames before a launch's trial marker is cleared.
 const SETTLE_FRAMES: u32 = 3;
 /// Clock jitter allowance (ms) when comparing `ApplicationExitInfo.getTimestamp`
 /// against the time the trial marker was written.
@@ -70,7 +76,7 @@ pub enum ExitReason {
 }
 
 /// Information the Android platform layer reads from `ApplicationExitInfo` for
-/// the previous launch's pending Vulkan trial.
+/// the previous launch's unsettled Vulkan trial.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviousExit {
@@ -85,11 +91,11 @@ pub struct PreviousExit {
 }
 
 /// Request returned by [`VulkanGuard::open`] when the platform should query
-/// `ApplicationExitInfo` for a previous process before Vulkan is tried.
+/// `ApplicationExitInfo` for a previous process that died before settling.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingLookup {
-    /// PID of the previous process that opened Vulkan.
+    /// PID of the previous process that opened Vulkan and died before settling.
     pub pid: u32,
     /// Whether `getTraceInputStream()` should be read when `REASON_CRASH_NATIVE`
     /// is found (Android 12+ / API 31+).
@@ -151,7 +157,6 @@ struct PendingTrial {
     pid: u32,
     sdk_int: i32,
     recorded_ms: i64,
-    settled: bool,
     key: DriverKey,
 }
 
@@ -161,7 +166,6 @@ impl PendingTrial {
         obj.insert("pid".into(), Value::from(self.pid));
         obj.insert("sdk_int".into(), Value::from(self.sdk_int));
         obj.insert("recorded_ms".into(), Value::from(self.recorded_ms));
-        obj.insert("settled".into(), Value::from(self.settled));
         obj.insert("key".into(), self.key.to_json());
         Value::Object(obj)
     }
@@ -172,7 +176,6 @@ impl PendingTrial {
             pid: u32::try_from(obj.get("pid")?.as_u64()?).ok()?,
             sdk_int: i32::try_from(obj.get("sdk_int")?.as_i64()?).ok()?,
             recorded_ms: obj.get("recorded_ms")?.as_i64()?,
-            settled: obj.get("settled")?.as_bool()?,
             key: DriverKey::from_json(obj.get("key")?)?,
         })
     }
@@ -215,13 +218,18 @@ impl DiskState {
 }
 
 struct Inner {
-    /// Whether the startup check of any previous launch's pending trial has
+    /// Whether the startup check of any previous launch's unsettled trial has
     /// completed. Readers block on `ready` until this is `true`.
     evaluated: bool,
-    /// Previous launch's pending trial while waiting for `finish_evaluation`.
+    /// Previous launch's unsettled trial while waiting for `finish_evaluation`.
     previous_pending: Option<PendingTrial>,
-    /// Current launch's active trial (written before `request_device`).
+    /// Current launch's active unsettled trial (written before `request_device`,
+    /// cleared once [`SETTLE_FRAMES`] frames succeed).
     current_pending: Option<PendingTrial>,
+    /// Driver that already completed [`SETTLE_FRAMES`] frames in this process,
+    /// so a second device (for example `GpuViews` after `Renderer`) does not
+    /// re-create an on-disk trial marker.
+    settled_key: Option<DriverKey>,
     /// Number of Vulkan devices currently being opened or open in this process.
     active_opens: u32,
     /// Drivers blocked for the current OS build fingerprint.
@@ -240,7 +248,7 @@ pub struct VulkanGuard {
     current_pid: u32,
     sdk_int: i32,
     /// Fast-path gate so `note_frame_succeeded` avoids taking the mutex once
-    /// the first [`SETTLE_FRAMES`] frames have completed.
+    /// the first [`SETTLE_FRAMES`] frames have completed and cleared `pending`.
     settled_fast: AtomicBool,
     frames_succeeded: AtomicU32,
     inner: Mutex<Inner>,
@@ -251,9 +259,11 @@ impl VulkanGuard {
     /// Loads existing guard state from `dir` (`files/nsh`).
     ///
     /// Returns the guard and an optional [`PendingLookup`]. When `Some`, the
-    /// caller should query Android's `ApplicationExitInfo` (typically on a
-    /// background thread so startup does not wait) and pass the result to
-    /// [`Self::finish_evaluation`]. When `None`, the guard is already ready.
+    /// previous process died before completing [`SETTLE_FRAMES`] Vulkan frames,
+    /// and the caller should query Android's `ApplicationExitInfo` (typically
+    /// on a background thread) and pass the result to
+    /// [`Self::finish_evaluation`]. When `None` (the common case after any
+    /// normal launch), the guard is ready at once with no IPC.
     pub fn open(
         dir: PathBuf,
         build_fingerprint: String,
@@ -287,18 +297,17 @@ impl VulkanGuard {
         let (evaluated, previous_pending, lookup) = match previous {
             None => (true, None, None),
             Some(prev) if sdk_int < 30 || prev.sdk_int < 30 => {
-                // Android 10 and below: no ApplicationExitInfo; rely on whether
-                // the previous launch completed its first frames.
-                if !prev.settled {
-                    log::warn!(
-                        "shaders: previous process (pid {}) exited before completing {} Vulkan frames on {} ({}); using OpenGL ES",
-                        prev.pid,
-                        SETTLE_FRAMES,
-                        prev.key.name,
-                        prev.key.driver_info,
-                    );
-                    push_blocked(&mut disk.blocked, prev.key);
-                }
+                // Android 10 and below: no ApplicationExitInfo; an unsettled
+                // marker means the previous launch died before completing its
+                // first frames.
+                log::warn!(
+                    "shaders: previous process (pid {}) exited before completing {} Vulkan frames on {} ({}); using OpenGL ES",
+                    prev.pid,
+                    SETTLE_FRAMES,
+                    prev.key.name,
+                    prev.key.driver_info,
+                );
+                push_blocked(&mut disk.blocked, prev.key);
                 dirty = true;
                 (true, None, None)
             }
@@ -330,6 +339,7 @@ impl VulkanGuard {
                 evaluated,
                 previous_pending,
                 current_pending: None,
+                settled_key: None,
                 active_opens: 0,
                 blocked: disk.blocked,
             }),
@@ -389,10 +399,11 @@ impl VulkanGuard {
         let mut inner = self.wait_ready();
         let key = DriverKey::from_adapter(adapter, &self.build_fingerprint);
         inner.active_opens = inner.active_opens.saturating_add(1);
-        if inner
-            .current_pending
-            .as_ref()
-            .is_some_and(|pending| pending.key == key)
+        if inner.settled_key.as_ref() == Some(&key)
+            || inner
+                .current_pending
+                .as_ref()
+                .is_some_and(|pending| pending.key == key)
         {
             return;
         }
@@ -400,7 +411,6 @@ impl VulkanGuard {
             pid: self.current_pid,
             sdk_int: self.sdk_int,
             recorded_ms: now_unix_ms(),
-            settled: false,
             key,
         };
         inner.current_pending = Some(pending.clone());
@@ -421,8 +431,7 @@ impl VulkanGuard {
         if inner.active_opens > 0 {
             return;
         }
-        if inner.current_pending.as_ref().is_some_and(|p| !p.settled) {
-            inner.current_pending = None;
+        if inner.current_pending.take().is_some() {
             let disk = DiskState {
                 pending: None,
                 blocked: inner.blocked.clone(),
@@ -433,10 +442,9 @@ impl VulkanGuard {
 
     /// Notes that a Vulkan frame completed cleanly.
     ///
-    /// After [`SETTLE_FRAMES`] frames, marks the on-disk trial as settled (for
-    /// API <= 30 and missing-tombstone fallbacks) while keeping the trial record
-    /// on disk so Android 12+ can still identify the driver if a Vulkan crash
-    /// happens later in the session.
+    /// After [`SETTLE_FRAMES`] frames, removes the on-disk trial marker (and
+    /// the file itself when no drivers are blocked) so subsequent normal
+    /// launches do no `ActivityManager` IPC and wait on nothing.
     pub(crate) fn note_frame_succeeded(&self) {
         if self.settled_fast.load(Ordering::Acquire) {
             return;
@@ -446,12 +454,10 @@ impl VulkanGuard {
             return;
         }
         let mut inner = self.wait_ready();
-        if let Some(pending) = &mut inner.current_pending
-            && !pending.settled
-        {
-            pending.settled = true;
+        if let Some(pending) = inner.current_pending.take() {
+            inner.settled_key = Some(pending.key);
             let disk = DiskState {
-                pending: Some(pending.clone()),
+                pending: None,
                 blocked: inner.blocked.clone(),
             };
             write_state(&self.path, &disk, self.current_pid);
@@ -468,8 +474,9 @@ impl VulkanGuard {
     }
 }
 
-/// Decides whether `prev` + `exit` confirms a Vulkan driver crash, returning a
-/// short diagnostic reason for the log when it should be blocked.
+/// Decides whether an unsettled `prev` trial plus `exit` confirms a Vulkan
+/// driver crash, returning a short diagnostic reason for the log when it should
+/// be blocked.
 fn should_block(
     prev: &PendingTrial,
     exit: Option<&PreviousExit>,
@@ -491,12 +498,10 @@ fn should_block(
         return match tombstone_has_vulkan_frame(trace) {
             Some(true) => Some("native crash in Vulkan library"),
             Some(false) => None,
-            None => {
-                (!prev.settled).then_some("native crash before first frames (unreadable trace)")
-            }
+            None => Some("native crash before first frames (unreadable trace)"),
         };
     }
-    (!prev.settled).then_some("native crash before first frames")
+    Some("native crash before first frames")
 }
 
 fn push_blocked(blocked: &mut Vec<DriverKey>, key: DriverKey) {
@@ -534,6 +539,14 @@ fn read_state(path: &Path) -> Option<DiskState> {
 }
 
 fn write_state(path: &Path, state: &DiskState, pid: u32) {
+    if state.pending.is_none() && state.blocked.is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => log::warn!("shaders: cannot remove {}: {err}", path.display()),
+        }
+        return;
+    }
     let Ok(bytes) = serde_json::to_vec(&state.to_json()) else {
         return;
     };
@@ -849,7 +862,39 @@ mod tests {
     }
 
     #[test]
-    fn android_12_plus_blocks_after_vulkan_tombstone_even_after_settling() {
+    fn settled_launch_removes_marker_and_skips_exit_lookup_on_next_launch() {
+        let dir = temp_dir("api35-settled");
+        let fp = "google/sdk_gphone64/emu64a:15/AP3A/1:userdebug/dev-keys";
+        let vk = adapter(wgpu::Backend::Vulkan, "Adreno 730", "512.744");
+
+        // Launch 1: Vulkan opens, renders SETTLE_FRAMES cleanly; marker is removed.
+        let (g1, lookup) = VulkanGuard::open(dir.clone(), fp.into(), 1100, 35);
+        assert!(lookup.is_none());
+        g1.begin_vulkan(&vk);
+        assert!(dir.join(STATE_FILE).exists());
+        for _ in 0..SETTLE_FRAMES {
+            g1.note_frame_succeeded();
+        }
+        assert!(
+            !dir.join(STATE_FILE).exists(),
+            "settled launch with empty blocklist removes state file"
+        );
+        // Opening a second device (e.g. GpuViews) for the same settled driver
+        // must not recreate the marker.
+        g1.begin_vulkan(&vk);
+        assert!(!dir.join(STATE_FILE).exists());
+        drop(g1);
+
+        // Launch 2: no marker on disk -> no ActivityManager lookup at all.
+        let (g2, lookup) = VulkanGuard::open(dir.clone(), fp.into(), 1101, 35);
+        assert!(lookup.is_none());
+        assert!(!g2.is_blocked(&vk));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_12_plus_blocks_after_vulkan_tombstone_before_settling() {
         let dir = temp_dir("api35-vulkan");
         let fp = "HONOR/BRC-NX1/HNBRC-M:15/AP3A.240905.015/1:user/release-keys";
         let vk = adapter(wgpu::Backend::Vulkan, "PowerVR B-Series BXM-8-256", "?");
@@ -859,20 +904,16 @@ mod tests {
             "OpenGL ES 3.2",
         );
 
-        // Launch 1: Vulkan opens, renders several frames (settled), then later
-        // crashes inside `vulkan.mtk.so` / `libvulkan.so`.
+        // Launch 1: Vulkan opens and crashes inside `vkQueueSubmit` on frame 1.
         let (g1, lookup) = VulkanGuard::open(dir.clone(), fp.into(), 28334, 35);
         assert!(lookup.is_none());
         assert!(!g1.is_blocked(&vk));
         g1.begin_vulkan(&vk);
-        for _ in 0..SETTLE_FRAMES {
-            g1.note_frame_succeeded();
-        }
         drop(g1);
 
         // Launch 2: reads ApplicationExitInfo with the real MT6855 tombstone.
         let (g2, lookup) = VulkanGuard::open(dir.clone(), fp.into(), 31227, 35);
-        let lookup = lookup.expect("pending trial from pid 28334");
+        let lookup = lookup.expect("unsettled trial from pid 28334");
         assert_eq!(lookup.pid, 28334);
         assert!(lookup.needs_trace);
         g2.finish_evaluation(Some(PreviousExit {
@@ -970,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn android_11_uses_native_crash_before_first_frames() {
+    fn android_11_blocks_only_unsettled_native_crash() {
         let dir = temp_dir("api30");
         let fp = "test/fp:11/1";
         let vk = adapter(wgpu::Backend::Vulkan, "PowerVR Unknown", "?");
@@ -981,7 +1022,7 @@ mod tests {
         drop(g1);
 
         let (g2, lookup) = VulkanGuard::open(dir.clone(), fp.into(), 3002, 30);
-        let lookup = lookup.expect("api 30 checks exit reason");
+        let lookup = lookup.expect("api 30 checks exit reason for unsettled trial");
         assert!(!lookup.needs_trace);
         g2.finish_evaluation(Some(PreviousExit {
             pid: 3001,
@@ -991,7 +1032,7 @@ mod tests {
         }));
         assert!(g2.is_blocked(&vk));
 
-        // Settled + NativeCrash on API 30 (no tombstone) -> NOT blocked.
+        // Settled launch on API 30 -> marker removed, next launch skips lookup.
         let dir2 = temp_dir("api30-settled");
         let (g3, _) = VulkanGuard::open(dir2.clone(), fp.into(), 3010, 30);
         g3.begin_vulkan(&vk);
@@ -1000,13 +1041,8 @@ mod tests {
         }
         drop(g3);
 
-        let (g4, _) = VulkanGuard::open(dir2.clone(), fp.into(), 3011, 30);
-        g4.finish_evaluation(Some(PreviousExit {
-            pid: 3010,
-            timestamp_ms: now_unix_ms() + 1_000,
-            reason: ExitReason::NativeCrash,
-            trace: None,
-        }));
+        let (g4, lookup) = VulkanGuard::open(dir2.clone(), fp.into(), 3011, 30);
+        assert!(lookup.is_none());
         assert!(!g4.is_blocked(&vk));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1082,6 +1118,7 @@ mod tests {
         let (g1, _) = VulkanGuard::open(dir.clone(), fp.into(), 6001, 29);
         g1.begin_vulkan(&vk);
         g1.cancel_vulkan();
+        assert!(!dir.join(STATE_FILE).exists());
         drop(g1);
 
         let (g2, _) = VulkanGuard::open(dir.clone(), fp.into(), 6002, 29);
