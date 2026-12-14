@@ -84,7 +84,8 @@ pub struct ComboboxProps {
     #[prop(default)]
     pub cleanable: Prop<bool>,
     /// It does not open: no presses, no keyboard focus, `disabled:` styles
-    /// apply to the trigger and screen readers say it is dimmed.
+    /// apply to the combobox and its parts, and screen readers say it is
+    /// dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
@@ -889,13 +890,14 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     view()
         .element_ref(&anchor)
         .flex_row()
+        .disabled(props.disabled)
         .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
         // A terminal keeps a column between the field and the app's
         // prefix and suffix (a `⌘K` after the ` ▾`).
         .child(
             props
                 .prefix
-                .place(move |p| if terminal { p.mr(px(8.0)) } else { p }),
+                .place(move |p| p.disabled(props.disabled).when(terminal, |p| p.mr(px(8.0)))),
         )
         .child(text_field)
         .child(clear)
@@ -903,7 +905,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .child(
             props
                 .suffix
-                .place(move |s| if terminal { s.ml(px(8.0)) } else { s }),
+                .place(move |s| s.disabled(props.disabled).when(terminal, |s| s.ml(px(8.0)))),
         )
         .child(listbox::present(lb, anchor, width, parts, hooks))
 }
