@@ -2120,14 +2120,18 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // (`link_macos_runner`): set before `trimmed_runner` writes it. So does
     // an app with crates, whose workspace is written already: its Rust
     // code makes `nsh/base`'s components by type (`by_name` too, off the
-    // web), which links them where used, not by the set.
+    // web), which links them where used, not by the set. What that code
+    // calls by name counts as well (`prompt_for_update`'s window).
     if !crate::rust_app::is_root(&entry)
         && let Some(uses) = built.native_use.as_ref()
     {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
-            Default::default(),
+            crate::rust_app::current()
+                .map(|app| crate::rust_app::rust_code_use(&app))
+                .unwrap_or_default(),
+            options.target,
         ));
         if let Some(app) = crate::rust_app::current() {
             app.write_release_runners()?;
@@ -2299,7 +2303,6 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         &app,
         &info,
         options.target == PackageTarget::IosSimulator,
-        None,
     )?;
     let localized = config.ios.localized_info(ApplePlatform::Ios, &info)?;
     crate::apple::write_localized_info(&app, &localized)?;
@@ -2628,8 +2631,12 @@ fn package_linux(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates =
-            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        let gates = crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+            PackageTarget::Linux,
+        );
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -3373,8 +3380,12 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let mut gates =
-        crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    let mut gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        PackageTarget::Macos,
+    );
     // The official nshm the app has, when the runner has them as parts
     // (`runtime_nshm`); none otherwise.
     gates.extend(crate::runtime_nshm::runner_gates());
@@ -3905,7 +3916,7 @@ fn info_plist(
 
 /// The oldest iOS an app's `Info.plist` (`info`) declares: the app's own
 /// `MinimumOSVersion`, or the runtime's.
-fn minimum_os(info: &plist::Dictionary) -> &str {
+pub(crate) fn minimum_os(info: &plist::Dictionary) -> &str {
     info.get("MinimumOSVersion")
         .and_then(plist::Value::as_string)
         .unwrap_or(IOS_MINIMUM)
@@ -4003,7 +4014,7 @@ fn launch_screen_sets(screen: &crate::apple::LaunchScreen) -> Vec<CatalogSet> {
 /// `icon` and its `launch_screen`'s color and image, for `minimum`, the
 /// oldest iOS the app declares (as Xcode compiles it for the deployment
 /// target), returning the Info.plist keys it produces.
-fn compile_assets(
+pub(crate) fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
     app: &Path,
