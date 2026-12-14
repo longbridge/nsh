@@ -594,6 +594,67 @@ impl JsValue for super::ImageSrc {
     }
 }
 
+/// An element's state for screen readers, as a view's `accessibilityState`
+/// takes it: a component taking it as its own prop (`Button`) decodes it as
+/// the view does, so the two take the same values.
+impl JsValue for crate::AccessibilityState {
+    fn ts_type(types: &mut TsTypes) -> String {
+        <Self as crate::js::host::HostValue>::ts_type(types)
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        use crate::js::host::{HostCx, HostValue};
+        let json = value.to_json()?;
+        let input = super::animated::JsonInput(Some(&json));
+        Self::decode(&input, &mut HostCx::default())
+            .ok_or_else(|| value.expected("an accessibility state"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        use crate::Checked;
+        let tristate = |c: Checked| match c {
+            Checked::True => true.to_js(host),
+            Checked::False => false.to_js(host),
+            Checked::Mixed => Ok(JsOwned::new(host, host.new_string("mixed")?)),
+        };
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        for (key, on) in [
+            ("disabled", self.disabled),
+            ("selected", self.selected),
+            ("busy", self.busy),
+            ("hasPopup", self.has_popup),
+            ("invalid", self.invalid),
+        ] {
+            if on {
+                host.set_field(object, key, true.to_js(host)?.into_raw())?;
+            }
+        }
+        if let Some(c) = self.checked {
+            host.set_field(object, "checked", tristate(c)?.into_raw())?;
+        }
+        if let Some(c) = self.pressed {
+            host.set_field(object, "pressed", tristate(c)?.into_raw())?;
+        }
+        if let Some(e) = self.expanded {
+            host.set_field(object, "expanded", e.to_js(host)?.into_raw())?;
+        }
+        if let Some(current) = self.current {
+            use crate::AccessibilityCurrent as C;
+            let value = match current {
+                C::True => true.to_js(host)?,
+                C::Page => JsOwned::new(host, host.new_string("page")?),
+                C::Step => JsOwned::new(host, host.new_string("step")?),
+                C::Location => JsOwned::new(host, host.new_string("location")?),
+                C::Date => JsOwned::new(host, host.new_string("date")?),
+                C::Time => JsOwned::new(host, host.new_string("time")?),
+            };
+            host.set_field(object, "current", value.into_raw())?;
+        }
+        Ok(owned)
+    }
+}
+
 /// A rectangle in points: TS's `Bounds` (`{ origin, size }`), as events
 /// carry it.
 impl JsValue for crate::geometry::Bounds<crate::geometry::Points> {
