@@ -5325,6 +5325,31 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_flow_validation() {
+        let mut s = Style::default();
+        s.set("gridAutoFlow", StyleValue::Str("dense column"))
+            .unwrap();
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::ColumnDense);
+        for bad in [
+            "",
+            "   ",
+            "row column",
+            "row row",
+            "dense dense",
+            "row dense column",
+        ] {
+            assert_eq!(
+                s.set("gridAutoFlow", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::ColumnDense);
+        s.set("gridAutoFlow", StyleValue::Null).unwrap();
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::Row);
+    }
+
+    #[test]
     fn transform_origins() {
         let p = |s| TransformOrigin::parse(s).unwrap();
         assert_eq!(p("top left").x, relative(0.0));
