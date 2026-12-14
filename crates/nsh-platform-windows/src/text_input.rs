@@ -1801,17 +1801,31 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
 
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
 /// without triggering keyboard-layout auto-switching (`SCF_NOKBUPDATE`) or
-/// polluting the user's undo stack.
+/// polluting the user's undo stack. Keeps `ANSI_CHARSET` on `SCF_DEFAULT` so
+/// RichEdit does not rewrite a CJK-capable UI face's default charset (e.g.
+/// `Microsoft YaHei UI` -> `GB2312_CHARSET`) and substitute `Calibri` for
+/// typed ASCII runs under `IMF_DUALFONT`, while leaving existing runs' bound
+/// charsets intact on `SCF_ALL`.
 fn apply_lcid_to(e: &Editor, lcid: u32) {
     const SCF_NOKBUPDATE: usize = 0x0020;
-    let mut cf = CHARFORMAT2W::default();
-    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
-    cf.Base.dwMask = CFM_LCID;
-    cf.lcid = lcid;
-    let ptr = &cf as *const CHARFORMAT2W as isize;
+    let mut def = CHARFORMAT2W::default();
+    def.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+    def.Base.dwMask = CFM_LCID | CFM_CHARSET;
+    def.Base.bCharSet = ANSI_CHARSET;
+    def.lcid = lcid;
+    let mut all = CHARFORMAT2W::default();
+    all.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+    all.Base.dwMask = CFM_LCID;
+    all.lcid = lcid;
+    let def_ptr = &def as *const CHARFORMAT2W as isize;
+    let all_ptr = &all as *const CHARFORMAT2W as isize;
     e.without_undo(|| {
-        e.send(EM_SETCHARFORMAT, SCF_DEFAULT as usize | SCF_NOKBUPDATE, ptr);
-        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, ptr);
+        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, all_ptr);
+        e.send(
+            EM_SETCHARFORMAT,
+            SCF_DEFAULT as usize | SCF_NOKBUPDATE,
+            def_ptr,
+        );
     });
 }
 
@@ -6575,5 +6589,162 @@ mod tests {
             )]
         );
         stopped(&surface);
+    }
+
+    /// Applying a CJK locale (`CFM_LCID`, #4135) must preserve `ANSI_CHARSET`
+    /// (#3974) on CJK-capable UI faces like `Microsoft YaHei UI`; otherwise
+    /// RichEdit resets `SCF_DEFAULT`'s charset to `GB2312_CHARSET` /
+    /// `SHIFTJIS_CHARSET` and `IMF_DUALFONT` silently switches typed ASCII
+    /// characters to `Calibri`.
+    #[test]
+    fn typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_DEFAULT, SCF_SELECTION,
+        };
+        let format_of = |input: &InputState, flags: u32| -> (String, u8, u32) {
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(EM_GETCHARFORMAT, flags as usize, &mut cf as *mut _ as isize);
+            let face = &cf.Base.szFaceName;
+            let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
+            (
+                String::from_utf16_lossy(&face[..len]),
+                cf.Base.bCharSet.0,
+                cf.lcid,
+            )
+        };
+        let char_formats = |input: &InputState| -> Vec<(String, u8, u32)> {
+            let len = input.with_editor(|e| e.text_units().len()).unwrap_or(0);
+            (0..len)
+                .map(|i| {
+                    input.send(EM_SETSEL, i, i as isize + 1);
+                    format_of(input, SCF_SELECTION)
+                })
+                .collect()
+        };
+
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) =
+            make_input_with_family(&surface, 6071, "Microsoft YaHei UI", "");
+        view.insert_before(&surface.root, None);
+        cfg.multiline = false;
+        cfg.style.font_size = Points(14.0);
+        let zh_cn = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+        cfg.locale = Some(zh_cn);
+        config(&surface, &view, &cfg);
+        focus(&view);
+
+        let (def_face, def_cs, def_lcid) = format_of(&input, SCF_DEFAULT);
+        assert_eq!(def_face, "Microsoft YaHei UI");
+        assert_eq!(
+            def_cs, ANSI_CHARSET.0,
+            "applying zh-CN LCID must keep ANSI_CHARSET on SCF_DEFAULT"
+        );
+        assert_eq!(def_lcid, 0x0804);
+
+        // Typing into an empty field, then typing a second character after
+        // `process()` runs `set_range_lcid()` on the first character.
+        char_input(&surface, "a");
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "ab");
+        for (i, (face, _, lcid)) in char_formats(&input).into_iter().enumerate() {
+            assert_eq!(
+                face, "Microsoft YaHei UI",
+                "typed ASCII char {i} switched away from Microsoft YaHei UI"
+            );
+            assert_eq!(lcid, 0x0804, "typed ASCII char {i} lost zh-CN LCID");
+        }
+
+        // Programmatic `value` followed by typing at the end.
+        value(&view, "Deep Dive", input.count.get());
+        char_input(&surface, "!");
+        assert_eq!(input.text(), "Deep Dive!");
+        for (i, (face, _, lcid)) in char_formats(&input).into_iter().enumerate() {
+            assert_eq!(
+                face, "Microsoft YaHei UI",
+                "char {i} after programmatic value switched face"
+            );
+            assert_eq!(lcid, 0x0804);
+        }
+
+        // Clearing back to empty and retyping ASCII.
+        value(&view, "", input.count.get());
+        char_input(&surface, "Gateway");
+        assert_eq!(input.text(), "Gateway");
+        for (i, (face, _, lcid)) in char_formats(&input).into_iter().enumerate() {
+            assert_eq!(
+                face, "Microsoft YaHei UI",
+                "char {i} after clear + retype switched face"
+            );
+            assert_eq!(lcid, 0x0804);
+        }
+
+        // Switching to another CJK locale (`ja`, 0x0411) updates existing runs
+        // and still preserves the face for subsequent ASCII typing.
+        cfg.locale = Some(ja);
+        config(&surface, &view, &cfg);
+        let (_, def_cs_ja, def_lcid_ja) = format_of(&input, SCF_DEFAULT);
+        assert_eq!(def_cs_ja, ANSI_CHARSET.0);
+        assert_eq!(def_lcid_ja, 0x0411);
+        input.send(EM_SETSEL, usize::MAX >> 1, -1);
+        char_input(&surface, "x");
+        assert_eq!(input.text(), "Gatewayx");
+        for (i, (face, _, lcid)) in char_formats(&input).into_iter().enumerate() {
+            assert_eq!(
+                face, "Microsoft YaHei UI",
+                "char {i} under ja locale switched face"
+            );
+            assert_eq!(lcid, 0x0411);
+        }
+
+        // Typed Chinese still receives the target LCID, and ASCII typed right
+        // after it stays in the field's face (not Calibri).
+        input.send(EM_SETSEL, usize::MAX >> 1, -1);
+        char_input(&surface, "你好");
+        assert_eq!(input.text(), "Gatewayx你好");
+        let formats = char_formats(&input);
+        assert_eq!(formats[8].2, 0x0411);
+        assert_eq!(formats[9].2, 0x0411);
+
+        input.send(EM_SETSEL, usize::MAX >> 1, -1);
+        char_input(&surface, "abc");
+        assert_eq!(input.text(), "Gatewayx你好abc");
+        for (i, (face, _, lcid)) in char_formats(&input)[10..].iter().enumerate() {
+            assert_eq!(
+                face, "Microsoft YaHei UI",
+                "ASCII char {i} typed after Chinese switched face"
+            );
+            assert_eq!(*lcid, 0x0411);
+        }
+
+        // Pixel-level check: ASCII typed into an empty zh-CN field renders
+        // identically to the same text set programmatically in the same face.
+        let (prog_view, prog_input, mut prog_cfg) =
+            make_input_with_family(&surface, 6072, "Microsoft YaHei UI", "Target");
+        prog_view.insert_before(&surface.root, None);
+        prog_cfg.multiline = false;
+        prog_cfg.style.font_size = Points(14.0);
+        prog_cfg.locale = Some(zh_cn);
+        config(&surface, &prog_view, &prog_cfg);
+
+        let (typed_view, typed_input, mut typed_cfg) =
+            make_input_with_family(&surface, 6073, "Microsoft YaHei UI", "");
+        typed_view.insert_before(&surface.root, None);
+        typed_cfg.multiline = false;
+        typed_cfg.style.font_size = Points(14.0);
+        typed_cfg.locale = Some(zh_cn);
+        config(&surface, &typed_view, &typed_cfg);
+        focus(&typed_view);
+        char_input(&surface, "Target");
+        assert_eq!(typed_input.text(), "Target");
+        blur(&typed_view);
+        assert_eq!(
+            render_input(&typed_input).0,
+            render_input(&prog_input).0,
+            "typed ASCII under zh-CN must render identically to programmatic text in Microsoft YaHei UI"
+        );
+
+        blur(&view);
     }
 }
