@@ -104,6 +104,24 @@ final class ModalHost {
         return v instanceof Container;
     }
 
+    /**
+     * What shows under the dialog window that `chain` (views from a window's
+     * root down) starts at, bottom to top: the app's view, then the windows
+     * of the dialogs shown under it ({@link Mounter#under}). Empty when the
+     * chain is in no modal's window. A dialog's window holds none of them,
+     * so a backdrop in it draws them itself ({@link Backdrop}).
+     */
+    static java.util.List<View> under(java.util.List<View> chain) {
+        for (int i = 0; i < chain.size(); i++) {
+            View v = chain.get(i);
+            if (v instanceof Container) {
+                ModalHost modal = ((Container) v).modal();
+                return modal.mounter.under(modal);
+            }
+        }
+        return java.util.Collections.emptyList();
+    }
+
     void show() {
         if (dialog != null && !closing) return;
         // A dismissal through the shader still running ends first: its
@@ -472,6 +490,10 @@ final class ModalHost {
         private int[] reported = {0, 0, 0, 0, 0, 0};
 
         private final TouchTracker touches;
+
+        ModalHost modal() {
+            return ModalHost.this;
+        }
 
         Container(Context context) {
             super(context);
