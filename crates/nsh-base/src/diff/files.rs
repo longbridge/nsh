@@ -363,6 +363,26 @@ impl Files {
             .map(|at| self.sections[at].file.index as usize)
     }
 
+    /// Each file's path and its lines in `side`'s joined text of `total`
+    /// lines, in order.
+    pub(crate) fn lines(
+        &self,
+        side: DiffSide,
+        total: usize,
+    ) -> impl Iterator<Item = (&str, Range<usize>)> {
+        let at = move |section: &FileSection| match side {
+            DiffSide::Old => section.old_at,
+            DiffSide::New => section.new_at,
+        };
+        self.sections.iter().enumerate().map(move |(i, section)| {
+            let end = self.sections.get(i + 1).map_or(total, at);
+            (
+                section.file.path.as_str(),
+                at(section)..end.max(at(section)),
+            )
+        })
+    }
+
     /// How many files there are.
     pub(crate) fn count(&self) -> usize {
         self.sections.len()
