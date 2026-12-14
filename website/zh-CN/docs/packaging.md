@@ -866,7 +866,7 @@ nsh package --target windows
 .nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
 ```
 
-安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，都不会动应用的数据。详情见[打包：Windows](./packaging.md#windows)。
+安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，应用的数据都会保留，只有 `nsh.json` `windows.removeOnUninstall` 列出的路径会被卸载程序删掉。详情见[打包：Windows](./packaging.md#windows)。
 
 #### 签名
 

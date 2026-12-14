@@ -267,7 +267,7 @@ pub(crate) fn package(
         ui::path(dir),
         ui::path(archive)
     ));
-    installer(options.out, name, id, version, &paths)?;
+    installer(options.out, config, name, id, version, &paths)?;
     if options.format == crate::android::Format::Msix {
         let msix = &paths.msix;
         let step = ui::Step::start(format!("packaging {}", ui::path(msix)));
@@ -315,9 +315,12 @@ pub(crate) fn package(
 /// The uninstaller removes the app's login item (`Application.setLoginItem`:
 /// the value of the user's `Run` key named by the app's id) when it starts
 /// this installation's executable, and the app's notification registration
-/// (its AppUserModelID and toast activator keys).
+/// (its AppUserModelID and toast activator keys), and what `nsh.json`
+/// `windows.removeOnUninstall` names of the app's data directory
+/// ([`uninstall_removes`]).
 fn installer(
     out: &Path,
+    config: &AppConfig,
     name: &str,
     id: &str,
     version: &str,
@@ -341,6 +344,7 @@ fn installer(
         icon: icon
             .is_file()
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
+        removes: uninstall_removes(config, id),
     });
     fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
     let Some(iscc) = find_iscc() else {
@@ -396,6 +400,59 @@ fn find_iscc() -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The paths `nsh.json` `windows.removeOnUninstall` names in the app's data
+/// directory, as the uninstaller finds them: in `{userappdata}\<id>` (the
+/// runner's `%APPDATA%\<id>`), or in `"dataDir"` (`${homeDir}` is
+/// `{%USERPROFILE}`, as the runner reads it). Each is a relative path of
+/// names; one that could reach outside the data directory, or that Inno
+/// Setup would read as a wildcard, is left out with a warning, as a value
+/// of `nsh.json` that cannot be read is (docs/dev/compatibility.md).
+fn uninstall_removes(config: &AppConfig, id: &str) -> Vec<String> {
+    let entries = &config.windows.remove_on_uninstall;
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // `read_config` has dropped a `"dataDir"` the runner would refuse, so
+    // the runner then keeps its data where this default puts it too.
+    let base = match &config.data_dir {
+        None => format!(
+            "{{userappdata}}\\{}",
+            esc(nsh_engine::app_dir_name(Some(id)))
+        ),
+        Some(dir) => match dir.strip_prefix("${homeDir}") {
+            Some(rest) => format!(
+                "{{%USERPROFILE}}{}",
+                esc(&rest.replace('/', "\\")).trim_end_matches('\\')
+            ),
+            None => esc(&dir.replace('/', "\\"))
+                .trim_end_matches('\\')
+                .to_owned(),
+        },
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let names: Vec<&str> = entry.split(['/', '\\']).collect();
+            let inside = names.iter().all(|n| {
+                !n.is_empty() && *n != "." && *n != ".." && !n.contains([':', '*', '?', '\0'])
+            });
+            if !inside {
+                ui::warn(format!(
+                    "nsh.json windows.removeOnUninstall: left out `{entry}`, which is not a path of names inside the app's data directory (no `..`, `.`, empty names, drives, `*` or `?`)"
+                ));
+                return None;
+            }
+            Some(format!("{base}\\{}", esc(&names.join("\\"))))
+        })
+        .collect()
+}
+
+/// `value` in an Inno Setup directive value or section parameter, where
+/// `{` starts a constant and `"` ends a quoted string.
+fn esc(value: &str) -> String {
+    value.replace('{', "{{").replace('"', "\"\"")
+}
+
 /// What the installer script is made of.
 struct InnoApp<'a> {
     name: &'a str,
@@ -409,15 +466,13 @@ struct InnoApp<'a> {
     setup: &'a str,
     /// The app's `.ico`, the installer's icon too.
     icon: Option<String>,
+    /// What the uninstaller deletes besides the installation, as Inno
+    /// Setup names it ([`uninstall_removes`]): written as is.
+    removes: Vec<String>,
 }
 
 /// The Inno Setup script of `app`.
 fn inno_script(app: &InnoApp<'_>) -> String {
-    // In directive values and section parameters, `{` starts a constant and
-    // `"` ends a quoted string.
-    fn esc(value: &str) -> String {
-        value.replace('{', "{{").replace('"', "\"\"")
-    }
     let name = esc(app.name);
     let dir_name = esc(&crate::package::output_stem(app.name));
     let id = esc(app.id);
@@ -463,6 +518,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!(
         "Name: \"{{autodesktop}}\\{dir_name}\"; Filename: \"{{app}}\\{exe}\"; AppUserModelID: \"{id}\"; Tasks: desktopicon\n"
     ));
+    if !app.removes.is_empty() {
+        s.push_str("\n[UninstallDelete]\n");
+        for path in &app.removes {
+            s.push_str(&format!("Type: filesandordirs; Name: \"{path}\"\n"));
+        }
+    }
     s.push_str("\n[Run]\n");
     s.push_str(&format!(
         "Filename: \"{{app}}\\{exe}\"; Description: \"{{cm:LaunchProgram,{}}}\"; Flags: nowait postinstall skipifsilent\n",
@@ -1097,6 +1158,7 @@ mod tests {
             exe: "Hopper {Lab}.exe",
             setup: "Hopper {Lab}-setup",
             icon: None,
+            removes: Vec::new(),
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
@@ -1119,6 +1181,7 @@ mod tests {
             exe: "MyApp.exe",
             setup: "MyApp-setup",
             icon: None,
+            removes: Vec::new(),
         });
         assert!(script.contains("AppName=My?App\n"));
         assert!(script.contains("UninstallDisplayName=My?App\n"));
@@ -1126,6 +1189,67 @@ mod tests {
         assert!(script.contains(r"DefaultDirName={autopf}\MyApp"));
         assert!(script.contains(r#"Source: "MyApp\*""#));
         assert!(script.contains("OutputBaseFilename=MyApp-setup\n"));
+    }
+
+    fn removes(config: serde_json::Value) -> Vec<String> {
+        let config: AppConfig = serde_json::from_value(config).unwrap();
+        uninstall_removes(&config, "com.example.{hopper}")
+    }
+
+    #[test]
+    fn uninstalling_removes_what_the_app_names_in_its_data_directory() {
+        assert!(removes(serde_json::json!({})).is_empty());
+        assert_eq!(
+            removes(
+                serde_json::json!({ "windows": { "removeOnUninstall": ["engine", "cache/pages"] } })
+            ),
+            [
+                r"{userappdata}\com.example.{{hopper}\engine",
+                r"{userappdata}\com.example.{{hopper}\cache\pages",
+            ]
+        );
+        assert_eq!(
+            removes(
+                serde_json::json!({ "dataDir": "${homeDir}/.hopper/", "windows": { "removeOnUninstall": ["engine"] } })
+            ),
+            [r"{%USERPROFILE}\.hopper\engine"]
+        );
+        assert_eq!(
+            removes(
+                serde_json::json!({ "dataDir": "D:/Hopper data", "windows": { "removeOnUninstall": ["engine"] } })
+            ),
+            [r"D:\Hopper data\engine"]
+        );
+        for entry in [
+            "",
+            "..",
+            "a/../b",
+            "./a",
+            "a//b",
+            "/a",
+            "C:a",
+            "*",
+            "a?",
+            "\\server\\share",
+        ] {
+            assert!(
+                removes(
+                    serde_json::json!({ "windows": { "removeOnUninstall": [entry, "cache"] } })
+                ) == [r"{userappdata}\com.example.{{hopper}\cache"],
+                "{entry}"
+            );
+        }
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: None,
+            removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
+        });
+        assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
     }
 
     #[test]
@@ -1138,6 +1262,7 @@ mod tests {
             exe: "Hopper.exe",
             setup: "Hopper-setup",
             icon: None,
+            removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
@@ -1164,6 +1289,7 @@ mod tests {
             exe: "O'Hare {Lab}.exe",
             setup: "O'Hare {Lab}-setup",
             icon: None,
+            removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let run = r"Software\Microsoft\Windows\CurrentVersion\Run";

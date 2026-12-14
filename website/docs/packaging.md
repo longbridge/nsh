@@ -1047,7 +1047,8 @@ nsh package --target windows
 
 The installer needs no administrator rights: it installs for the current user in `%LOCALAPPDATA%\Programs\<Name>`,
 adds a Start menu shortcut and an Installed apps entry that uninstalls it, and upgrades an installed copy in place,
-closing the app first. The app's data is never touched, by upgrades or by the uninstaller.
+closing the app first. The app's data stays, through upgrades and uninstalling, except the paths in it that
+`nsh.json` `windows.removeOnUninstall` names, which the uninstaller deletes.
 [Packaging: Windows](./packaging.md#windows) has the details.
 
 #### Sign
