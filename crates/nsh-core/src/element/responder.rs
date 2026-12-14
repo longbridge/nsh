@@ -241,8 +241,8 @@ impl TouchClaim {
         self
     }
 
-    /// Whether native scroll views around the element stop taking the
-    /// touches while it has them (default true; TS: `onResponderGrant`
+    /// Whether native scroll views and pans around the element (a sheet's
+    /// swipe to close) stop taking the touches while it has them (default true; TS: `onResponderGrant`
     /// returning true, `PanResponder`'s `onShouldBlockNativeResponder`). A
     /// scroll view that started dragging first still takes them over.
     pub fn block_native(mut self, block: bool) -> Self {

@@ -1607,6 +1607,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** The touch, for the press events' payload. */
     private final Mounter.PressAt at = new Mounter.PressAt();
     private boolean panning, tracking, pressedIn, longPressed;
+    /** A JS responder inside keeps the touches (`onResponderGrant` returned true): this view's pan does not start. */
+    private boolean jsBlocked;
+    /** The translation of the pan in progress, in px, for ending it when a responder inside takes the touches. */
+    private float panDx, panDy;
     private VelocityTracker velocity;
     /** The pressable box around this pan gate its touch is handed to ({@link #forwardTap}). */
     private Box tapTarget;
@@ -1675,6 +1679,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!tracking) return;
         tracking = false;
         pressOut();
+    }
+
+    /**
+     * A blocking responder inside took the touch (`SetJsResponder`): this view's pan does not start, and one that
+     * started before the grant came back from JS is cancelled, as iOS disables the pans around a responder.
+     */
+    void blockPan(boolean blocked) {
+        jsBlocked = blocked;
+        if (!blocked || !panning) return;
+        panning = false;
+        float density = mounter.density;
+        mounter.pan(id, 3, panDx / density, panDy / density, 0, 0, this, downRawX, downRawY);
     }
 
     /** Whether a scroll view may still take this touch for a scroll. */
@@ -1788,10 +1804,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             return true;
         }
         // Take over a drag that starts on a child (e.g. the card's label).
-        if (pannable() && action == MotionEvent.ACTION_MOVE && !panning) {
+        if (pannable() && action == MotionEvent.ACTION_MOVE && !panning && !jsBlocked) {
             float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
             float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
             if (panStarts(dx, dy, slop) && !scrollTakes(this, e.getDownTime(), dx, dy)) {
+                panDx = dx;
+                panDy = dy;
                 // The DOWN went to the child: the pan starts with this move
                 // (which onTouchEvent never sees), so a quick flick still
                 // pans and ends.
@@ -1859,13 +1877,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
                 float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
-                if (!panning && pannable && panStarts(dx, dy, slop)) {
+                if (!panning && pannable && !jsBlocked && panStarts(dx, dy, slop)) {
                     panning = true;
                     tracking = false;
                     pressOut();
                     getParent().requestDisallowInterceptTouchEvent(true);
+                    panDx = dx;
+                    panDy = dy;
                     mounter.pan(id, 0, dx / density, dy / density, 0, 0, this, downRawX, downRawY);
                 } else if (panning) {
+                    panDx = dx;
+                    panDy = dy;
                     mounter.pan(id, 1, dx / density, dy / density, 0, 0, this, downRawX, downRawY);
                 } else if (tracking && !inside(e)) {
                     tracking = false;

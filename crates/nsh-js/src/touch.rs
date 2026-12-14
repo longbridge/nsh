@@ -103,7 +103,7 @@ pub(crate) const TOUCH_PROPS: [(&str, &str, &str); 20] = [
         "onResponderGrant",
         decl!("(e: GestureResponderEvent) => boolean | void"),
         decl!(
-            "This view is the responder now. Return true to keep native scroll views from taking the touches."
+            "This view is the responder now. Return true to keep native scroll views and pans around it (a sheet's swipe to close) from taking the touches."
         ),
     ),
     (
@@ -1233,7 +1233,7 @@ export interface PanResponderCallbacks {
   onPanResponderRelease?: PanHandler;
   onPanResponderTerminate?: PanHandler;
   onPanResponderTerminationRequest?: PanHandler<boolean>;
-  /** Keep native scroll views from taking the touches (default true). */
+  /** Keep native scroll views and pans around it from taking the touches (default true). */
   onShouldBlockNativeResponder?: PanHandler<boolean>;
 }
 

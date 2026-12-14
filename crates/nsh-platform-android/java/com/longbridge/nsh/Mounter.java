@@ -330,6 +330,8 @@ final class Mounter {
     }
     /** Scroll views a JS responder keeps from scrolling. */
     private final java.util.ArrayList<ScrollBox> blockedScrolls = new java.util.ArrayList<>();
+    /** The boxes whose pans a blocking JS responder inside holds back (`SetJsResponder`). */
+    private final java.util.ArrayList<Box> blockedPans = new java.util.ArrayList<>();
     /** `hitSlop` of views that have one (px: top, right, bottom, left). */
     private final SparseArray<float[]> slops = new SparseArray<>();
     private final SparseArray<A11y> a11y = new SparseArray<>();
@@ -3407,10 +3409,15 @@ final class Mounter {
                 boolean block = b.getInt() != 0;
                 clearJsResponder();
                 if (block && v != null) {
-                    // Scroll views around the responder stop taking its touches, and the presses around it
-                    // end: a handle held past the long press delay is no long press of the text around it.
+                    // Scroll views and pans around the responder stop taking its touches, and the presses around
+                    // it end: a handle held past the long press delay is no long press of the text around it, and
+                    // a drag on a list's index does not drag the sheet it is in.
                     for (ViewParent p = v.getParent(); p != null; p = p.getParent()) {
-                        if (p instanceof Box) ((Box) p).cancelPress();
+                        if (p instanceof Box) {
+                            ((Box) p).cancelPress();
+                            ((Box) p).blockPan(true);
+                            blockedPans.add((Box) p);
+                        }
                         else if (p instanceof TextBox && ((TextBox) p).press != null) ((TextBox) p).press.cancel();
                         if (p instanceof ScrollBox) {
                             ((ScrollBox) p).jsBlocked = true;
@@ -4482,6 +4489,8 @@ final class Mounter {
     private void clearJsResponder() {
         for (ScrollBox s : blockedScrolls) s.jsBlocked = false;
         blockedScrolls.clear();
+        for (Box b : blockedPans) b.blockPan(false);
+        blockedPans.clear();
     }
 
     /** A native scroll view took the touches over. */
