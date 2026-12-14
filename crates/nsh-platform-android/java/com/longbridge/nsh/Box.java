@@ -1013,11 +1013,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     public void draw(Canvas canvas) {
         insideOnly = false;
-        // `clipPath` clips everything, its shadows and children included.
-        decor.drawClipped(canvas, this, () -> {
-            if (decor.masks.length == 0) super.draw(canvas);
-            else decor.drawMasked(canvas, this, () -> super.draw(canvas));
-        });
+        decor.drawClipped(canvas, this, () -> super.draw(canvas));
     }
 
     @Override
