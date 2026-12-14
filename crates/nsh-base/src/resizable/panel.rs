@@ -212,17 +212,35 @@ pub fn ResizablePanelGroup(
                 })
                 .when(desktop_keys, |band| {
                     let focused = signal(false);
+                    let handle_ref = element_ref();
                     let keys = match axis {
                         Axis::Horizontal => HORIZONTAL_KEYS,
                         Axis::Vertical => VERTICAL_KEYS,
                     };
+                    effect(move || {
+                        if props.disabled.get() {
+                            untracked(|| {
+                                if focused.get_untracked() {
+                                    focused.set(false);
+                                    handle_ref.blur();
+                                }
+                            });
+                        }
+                    });
                     crate::keys::bind_while(
                         move || focused.get() && !props.disabled.get() && !state.get().is_active(),
                         keys,
                         step.clone(),
                     );
-                    band.focusable(move || !props.disabled.get())
-                        .on_focus(move || focused.set(true))
+                    band.element_ref(&handle_ref)
+                        .focusable(move || !props.disabled.get())
+                        .on_focus(move || {
+                            if props.disabled.get_untracked() {
+                                handle_ref.blur();
+                                return;
+                            }
+                            focused.set(true);
+                        })
                         .on_blur(move || focused.set(false))
                 })
                 .optional_label(props.handle_accessibility_label)
