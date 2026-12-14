@@ -11631,19 +11631,23 @@ class Player {
       if (el._events?.has("onContextMenu")) {
         if (link && !el._props?.contextMenuTrigger) return true;
         e.preventDefault();
-        const r = el.getBoundingClientRect();
         // Chromium can name a mouse for keyboard context menus, but no
         // button (-1). Older MouseEvents without pointerType are mouse input.
         const pointerType = keyboard || e.button === -1 ? null : e.pointerType === undefined ? "mouse" : e.pointerType || null;
         let at = e;
-        if (pointerType === null) {
-          const rtl = getComputedStyle(el).direction === "rtl";
-          at = { clientX: rtl ? r.right : r.left, clientY: r.bottom, target: e.target };
+        let position = pointerType === null ? null : this.mousePoint(el, e);
+        if (!position) {
+          const r = el.getBoundingClientRect();
+          if (pointerType === null) {
+            const rtl = getComputedStyle(el).direction === "rtl";
+            at = { clientX: rtl ? r.right : r.left, clientY: r.bottom, target: e.target };
+          }
+          const z = this.cssZoom(el);
+          position = [(at.clientX - r.left) / z, (at.clientY - r.top) / z];
         }
         const [pageX, pageY] = this.point(at);
-        const z = this.cssZoom(el);
         this.event(el._id, "onContextMenu", {
-          position: { x: (at.clientX - r.left) / z, y: (at.clientY - r.top) / z },
+          position: { x: position[0], y: position[1] },
           pagePosition: { x: pageX, y: pageY },
           modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
           pointerType: ["mouse", "pen", "touch"].includes(pointerType) ? pointerType : pointerType && "mouse",

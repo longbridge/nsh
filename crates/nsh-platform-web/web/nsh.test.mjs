@@ -118,7 +118,7 @@ test("keyboard context menus have no pointer even when Chromium names a mouse", 
   let payload;
   player.event = (_, name, value) => { assert.equal(name, "onContextMenu"); payload = value; };
   const saved = globalThis.getComputedStyle;
-  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  globalThis.getComputedStyle = () => ({ direction: "ltr", transform: "none", width: "80px", height: "40px" });
   try {
     for (const [pointerType, button, keyboard] of [
       ["mouse", -1, true],
@@ -240,6 +240,7 @@ test("a right click keeps the browser menu unless an app view takes it", () => {
     player.root = root;
     player.event = (id, name) => opened.push([id, name]);
     player.point = (at) => [at.clientX, at.clientY];
+    player.mousePoint = () => [10, 10];
     player.installInput();
 
     const rightClick = () => {
@@ -9431,6 +9432,7 @@ test("a link of text has the browser's menu unless its text shows one", () => {
   const handled = [];
   player.event = (id, name) => handled.push([id, name]);
   player.point = () => [0, 0];
+  player.mousePoint = () => [5, 5];
   const text = {
     _id: 8,
     _events: new Set(),
@@ -9473,7 +9475,7 @@ test("a ContextMenu's trigger takes the menu of a link inside it; a plain view's
   });
   const listening = (el) => (el._events.add("onContextMenu"), el);
   player.point = () => [0, 0];
-  player.cssZoom = () => 1;
+  player.mousePoint = () => [5, 5];
   const handled = [];
   player.event = (id) => handled.push(id);
   const menu = (target, ancestors) => {
@@ -9674,7 +9676,7 @@ test("window blur lets go of a Space press on a focused control", () => {
 test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancestor CSS zoom", () => {
   const savedStyle = globalThis.getComputedStyle;
   const styles = new Map();
-  globalThis.getComputedStyle = (node) => styles.get(node) ?? { zoom: "1", direction: "ltr" };
+  globalThis.getComputedStyle = (node) => ({ transform: "none", zoom: "1", ...styles.get(node) });
   try {
     const { player, sent } = fakePlayer();
     const host = { parentElement: null };
@@ -9700,6 +9702,7 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
       getBoundingClientRect: () => ({ left: 60, top: 45, right: 360, bottom: 195 }),
       matches: () => false,
     };
+    styles.set(view, { width: "200px", height: "100px" });
     root.currentCSSZoom = 1.5;
     assert.deepEqual(player.corner(view, null), [20, 20]);
     assert.deepEqual(player.point({ clientX: 210, clientY: 120, target: view }, null), [120, 70]);
@@ -9725,7 +9728,7 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     assert.deepEqual(sent.at(-1)[1].pagePosition, { x: 120, y: 70 });
 
     // Context menu local position and pagePosition both report logical points.
-    player.contextMenu({
+    const menuEvent = {
       target: view,
       clientX: 210,
       clientY: 120,
@@ -9736,7 +9739,8 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
       shiftKey: false,
       metaKey: false,
       preventDefault() {},
-    });
+    };
+    player.contextMenu(menuEvent);
     assert.deepEqual(sent.at(-1)[1].position, { x: 100, y: 50 });
     assert.deepEqual(sent.at(-1)[1].pagePosition, { x: 120, y: 70 });
 
@@ -9760,11 +9764,8 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     assert.deepEqual(sent.at(-1)[1].pagePosition, { x: 120, y: 70 });
 
     // mousePoint and mouseEvent fallback both undo ancestor CSS zoom.
-    styles.set(view, { transform: "none", scale: "none", zoom: "1", width: "200px", height: "100px" });
-    styles.set(host, { transform: "none", scale: "none", zoom: "1.5" });
-    styles.set(root, { transform: "none", scale: "none", zoom: "1" });
     assert.deepEqual(player.mousePoint(view, { clientX: 210, clientY: 120 }), [100, 50]);
-    styles.set(view, { transform: "none", scale: "0", zoom: "1", width: "200px", height: "100px" });
+    styles.set(view, { scale: "0", width: "200px", height: "100px" });
     const mousePayload = player.mouseEvent(
       view,
       { clientX: 210, clientY: 120, buttons: 0, pointerType: "mouse" },
@@ -9772,6 +9773,9 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     );
     assert.deepEqual(mousePayload.position, { x: 100, y: 50 });
     assert.deepEqual(mousePayload.pagePosition, { x: 120, y: 70 });
+    player.contextMenu(menuEvent);
+    assert.deepEqual(sent.at(-1)[1].position, mousePayload.position);
+    assert.deepEqual(sent.at(-1)[1].pagePosition, mousePayload.pagePosition);
 
     // Scrollbar hit-testing and drag divide viewport coordinates by CSS zoom.
     const scroll = {
