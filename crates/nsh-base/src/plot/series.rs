@@ -100,8 +100,8 @@ impl PointIndex {
             Self::Ascending(pts) => {
                 let split = pts.partition_point(|p| p.x.0 < x);
                 let left = split.checked_sub(1).map(|prev| {
-                    let lx = pts[prev].x.0;
-                    pts[..split].partition_point(|p| p.x.0 < lx)
+                    let best_d = (pts[prev].x.0 - x).abs();
+                    pts[..split].partition_point(|p| (p.x.0 - x).abs().total_cmp(&best_d).is_gt())
                 });
                 let right = (split < pts.len()).then_some(split);
                 match (left, right) {
@@ -121,8 +121,8 @@ impl PointIndex {
             Self::Descending(pts) => {
                 let split = pts.partition_point(|p| p.x.0 > x);
                 let left = split.checked_sub(1).map(|prev| {
-                    let lx = pts[prev].x.0;
-                    pts[..split].partition_point(|p| p.x.0 > lx)
+                    let best_d = (pts[prev].x.0 - x).abs();
+                    pts[..split].partition_point(|p| (p.x.0 - x).abs().total_cmp(&best_d).is_gt())
                 });
                 let right = (split < pts.len()).then_some(split);
                 match (left, right) {
@@ -471,6 +471,24 @@ mod tests {
                 assert_eq!(index.near(q), scan_near(&pts, q), "case={case:?}, q={q}");
             }
         }
+        // Distinct x-groups whose `(x - at).abs()` rounds to the same f32 still
+        // return the lowest index, matching `scan_near` exactly.
+        let asc: Arc<[Point<Points>]> = [(0.0, 1.0), (0.25, 2.0), (0.5, 3.0)]
+            .iter()
+            .map(|&(x, y)| point(px(x), px(y)))
+            .collect();
+        assert_eq!(
+            PointIndex::from_points(asc.clone()).near(1e7),
+            scan_near(&asc, 1e7)
+        );
+        let desc: Arc<[Point<Points>]> = [(0.5, 1.0), (0.25, 2.0), (0.0, 3.0)]
+            .iter()
+            .map(|&(x, y)| point(px(x), px(y)))
+            .collect();
+        assert_eq!(
+            PointIndex::from_points(desc.clone()).near(-1e7),
+            scan_near(&desc, -1e7)
+        );
     }
 
     /// Run with `cargo test --release -p nsh-base --lib plot::series::tests::bench_mark_near -- --ignored --nocapture`.
