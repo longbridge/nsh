@@ -1539,6 +1539,174 @@ fn a_secondary_click_or_a_press_outside_an_open_context_menu_closes_it() {
 }
 
 #[derive(Clone, PartialEq, Props)]
+struct RowMenusProps {
+    /// The app owns the menus' `open`, following `onOpenChange`.
+    controlled: bool,
+}
+
+/// Two rows whose context menus a press outside leaves open
+/// (`closeOnPressOutside` false), as a file list's: row A at (40, 100) and
+/// row B at (40, 440), 200 by 40, and below them a view at (40, 480) with a
+/// secondary click of its own. The texts say how often the app heard each
+/// menu open and close (`a`, `b`), try to close (`cancels`), where A's
+/// popup was placed, and the other view's menus.
+#[component]
+fn RowMenus(props: RowMenusProps) -> impl IntoElement {
+    let cancels = signal(0);
+    let at = signal(String::from("none"));
+    let menus = signal(0);
+    let row = move |id: &'static str, top: f32| {
+        let open = signal(false);
+        let changes = signal(String::new());
+        let menu = context_menu().close_on_press_outside(false);
+        let menu = if props.controlled {
+            menu.open(move || Some(open.get()))
+        } else {
+            menu
+        };
+        let label = if id == "a" { "A menu" } else { "B menu" };
+        view()
+            .mt(px(top))
+            .child(
+                menu.on_open_change(move |e: &ContextMenuEvents| {
+                    if let ContextMenuEvents::OpenChange(next, _) = e {
+                        open.set(*next);
+                        changes.update(|c| c.push(if *next { 'o' } else { 'c' }));
+                    }
+                })
+                .on_cancel(move || cancels.update(|c| *c += 1))
+                .on_position(move |e: &ContextMenuEvents| {
+                    if id == "a"
+                        && let ContextMenuEvents::Position(_, bounds, _) = e
+                    {
+                        at.set(format!("{} {}", bounds.origin.x.0, bounds.origin.y.0));
+                    }
+                })
+                .trigger(view().test_id(id).w(px(200.0)).h(px(40.0)).child(text(id)))
+                .child(menu_item().accessibility_label(label).child(text(label))),
+            )
+            .child(text(move || format!("{id}:{}", changes.get())))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(row("a", 0.0))
+        .child(row("b", 300.0))
+        .child(
+            view()
+                .test_id("other")
+                .w(px(200.0))
+                .h(px(40.0))
+                .on_press(|| {})
+                .on_context_menu(move |_: &ContextMenuEvent| menus.update(|m| *m += 1))
+                .child(text("Other")),
+        )
+        .child(text(move || format!("cancels:{}", cancels.get())))
+        .child(text(move || format!("at:{}", at.get())))
+        .child(text(move || format!("menus:{}", menus.get())))
+}
+
+/// Where [`RowMenus`]' rows are.
+fn row_a() -> Point<Points> {
+    point(px(40.0), px(100.0))
+}
+
+fn row_b() -> Point<Points> {
+    point(px(40.0), px(440.0))
+}
+
+fn row_other() -> Point<Points> {
+    point(px(40.0), px(480.0))
+}
+
+/// Waits for [`RowMenus`]' texts to say the app heard menu A's open
+/// changes `a` and menu B's `b`.
+fn wait_for_changes(app: &mut App, a: &str, b: &str, case: &str) {
+    for text in [format!("text:a:{a}"), format!("text:b:{b}")] {
+        app.app
+            .wait_for(&text)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
+}
+
+#[test]
+fn a_secondary_click_on_another_context_menus_trigger_moves_the_menu_there_in_one_click() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        for controlled in [false, true] {
+            let case = format!("{os:?}, controlled {controlled}");
+            let mut app = start_on(
+                nsh_testing::windowed_root_with::<RowMenus>(move || RowMenusProps { controlled }),
+                os,
+            );
+            right_click_at(&mut app, "a", row_a(), point(px(50.0), px(110.0)));
+            app.app.wait_for("A menu").unwrap();
+            // One click on B: A's menu hears the press outside, closes as
+            // B's opens at the pointer.
+            right_click_at(&mut app, "b", row_b(), point(px(60.0), px(450.0)));
+            app.app
+                .wait_for("B menu")
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            app.app
+                .wait_for_gone("A menu", std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            wait_for_changes(&mut app, "oc", "o", &case);
+            app.app
+                .wait_for("text:cancels:1")
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            // And back to A.
+            right_click_at(&mut app, "a", row_a(), point(px(70.0), px(120.0)));
+            app.app.wait_for("A menu").unwrap();
+            app.app
+                .wait_for_gone("B menu", std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            wait_for_changes(&mut app, "oco", "oc", &case);
+        }
+    }
+}
+
+#[test]
+fn a_secondary_click_elsewhere_on_its_trigger_opens_a_context_menu_left_open_there() {
+    for controlled in [false, true] {
+        let mut app = start_on(
+            nsh_testing::windowed_root_with::<RowMenus>(move || RowMenusProps { controlled }),
+            Os::MacOs,
+        );
+        right_click_at(&mut app, "a", row_a(), point(px(50.0), px(110.0)));
+        app.app.wait_for("text:at:50 110").unwrap();
+        right_click_at(&mut app, "a", row_a(), point(px(200.0), px(130.0)));
+        app.app
+            .wait_for("text:at:200 130")
+            .unwrap_or_else(|e| panic!("controlled {controlled}: {e}"));
+        assert_eq!(
+            app.app.screen().count("A menu").unwrap(),
+            1,
+            "controlled {controlled}: one menu"
+        );
+        wait_for_changes(&mut app, "o", "", &format!("controlled {controlled}"));
+    }
+}
+
+#[test]
+fn a_context_menu_left_open_stays_open_for_another_views_menu_and_a_primary_press() {
+    let mut app = start_on(
+        nsh_testing::windowed_root_with::<RowMenus>(|| RowMenusProps { controlled: false }),
+        Os::MacOs,
+    );
+    right_click_at(&mut app, "a", row_a(), point(px(50.0), px(110.0)));
+    app.app.wait_for("A menu").unwrap();
+    // A view's own secondary click is heard; the menu is the app's to
+    // close (`onCancel`).
+    right_click_at(&mut app, "other", row_other(), point(px(60.0), px(490.0)));
+    app.app.wait_for("text:menus:1").unwrap();
+    app.app.wait_for("text:cancels:1").unwrap();
+    assert!(app.app.shows("A menu"), "still open");
+    app.app.press("id:other").unwrap();
+    app.app.wait_for("text:cancels:2").unwrap();
+    assert!(app.app.shows("A menu"), "still open");
+    wait_for_changes(&mut app, "o", "", "uncontrolled");
+}
+
+#[derive(Clone, PartialEq, Props)]
 struct FilterMenuProps {
     /// The menu's `closeOnPressOutside`.
     closes: bool,

@@ -237,6 +237,31 @@ while one of its rows is the one asked about, the menu opens the same way: below
 focus on its first enabled item, and closing it gives the focus back to the trigger. On macOS and iOS, a menu a pointer opened
 gives it back where it was before it opened: a press there gives the trigger no focus, so your app's shortcuts keep their keys.
 
+<a id="context-menus-one-click"></a>
+
+While a context menu is open, a secondary click outside it only closes it, on its trigger or elsewhere, as a click
+outside the platforms' own menus does. A list where every row has a context menu (a file list, a sidebar) can ask for the
+desktops' other habit instead: give the rows' menus `closeOnPressOutside={false}`, and a right click on another row
+closes the open menu and opens that row's at the pointer, in one click. A right click elsewhere on the same row opens
+its menu again where the pointer is. The menu that closes reports it in `onOpenChange` with the reason
+`"pressOutside"`, so one context menu is up at a time.
+
+```tsx
+<Each of={files()}>
+  {(file) => (
+    <ContextMenu closeOnPressOutside={false} trigger={<FileRow file={file()} />}>
+      <MenuItem onSelect={() => rename(file())}><Text>Rename</Text></MenuItem>
+      <MenuItem onSelect={() => remove(file())}><Text>Delete</Text></MenuItem>
+    </ContextMenu>
+  )}
+</Each>
+```
+
+Such a menu otherwise stays open on a press outside as a `Menu` with `closeOnPressOutside={false}` does
+([Open state](#open-state)): `onCancel` hears the press, and a secondary click on a view with its own `onContextMenu`, or
+one the platform answers with its own menu, opens that menu beside it, for your app to close the context menu in
+`onCancel` if it wants to. On touch screens a finger held on another row's trigger closes it as that row's menu opens.
+
 ## Checkable items
 
 `checked` makes an item checkable: a setting the menu shows ("Show sidebar") or, with `role="menuitemradio"`, one
@@ -676,6 +701,7 @@ iOS only.
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Nothing opens it: not the secondary button, held fingers, the keyboard or a screen reader. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the pointer and the popup. |
 | `margin` | `.margin(..)` | `number` | `0` | As a popup: the distance it keeps from the edges of the safe area. |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | As a popup: a press outside closes it. With `false` it stays open and `onCancel` hears the press, a secondary click on another `ContextMenu`'s trigger closes it and opens that one, and one elsewhere on its own trigger opens it again at the pointer ([Context menus](#context-menus-one-click)). Not used by the system menus of `items`. |
 | `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | iOS and Android: the system's context menu, in place of the children. Not used on the other platforms, which draw the children. |
 | `title` | `.title(..)` | `string` | none | iOS and Android: the system's menu's title, above its items. Not used on the other platforms. |
 | `preview` | `.preview(..)` | `JSX.Element` | none | iOS only, with `items`: what the system lifts beside its menu in place of the trigger. Made when a finger goes down, gone once the menu closed. |
