@@ -3494,10 +3494,23 @@ fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
 /// column and re-place every cell of every row. These tracks change only
 /// when the estimates do.
 fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
+    if floors.is_empty() {
+        return SharedString::from("");
+    }
+    // `Part::TableGrid` draws a 1 pt left border (`border_l_1`), so its
+    // content box is 1 pt narrower than its `min_w` (`rems(floors.sum())`).
+    // Reserve that 1 pt out of the track floors (and floor to 0.01 pt
+    // instead of rounding up) so the tracks never push the grid 1 pt past
+    // its own `min_w` and spuriously overflow `Part::TableScroll`.
+    let share = 1.0 / floors.len() as f32;
     floors
         .iter()
         .zip(widths)
-        .map(|(f, w)| format!("minmax({f:.2}rem, {:.2}fr)", w.max(*f).max(1.0)))
+        .map(|(f, w)| {
+            let floor =
+                (((*f * nsh_core::geometry::REM_SIZE.0 - share).max(0.0)) * 100.0).floor() / 100.0;
+            format!("minmax({floor:.2}px, {:.2}fr)", w.max(*f).max(1.0))
+        })
         .collect::<Vec<_>>()
         .join(" ")
         .into()
@@ -4063,10 +4076,11 @@ mod tests {
 
     #[test]
     fn table_tracks_share_the_spare_width_by_estimated_content() {
-        // Flexible shares, so measuring a cell again cannot move a column.
+        // Flexible shares, so measuring a cell again cannot move a column;
+        // 1 pt is reserved across the floors for `TableGrid`'s left border.
         assert_eq!(
             grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
-            "minmax(10.00rem, 24.00fr) minmax(4.00rem, 4.00fr)"
+            "minmax(159.50px, 24.00fr) minmax(63.50px, 4.00fr)"
         );
     }
 
