@@ -507,12 +507,15 @@ pub(crate) struct RunStyle {
 
 impl RunStyle {
     /// The height of a line of this style alone, and where the glyphs'
-    /// top sits in it (CSS half-leading).
+    /// top sits in it (CSS half-leading). The browser floors the half
+    /// above the glyphs, so an odd leading puts its extra point below
+    /// them: laid out at the exact half, the DOM run (`placeRun`) would be
+    /// offset half a point and drawn a pixel lower (#5974).
     fn line(&self) -> (f32, f32) {
         let natural = self.ascent + self.descent;
         if self.style.line_height.0 > 0.0 {
             let h = self.style.line_height.0;
-            (h, (h - natural) / 2.0)
+            (h, ((h - natural) / 2.0).floor())
         } else {
             (natural, 0.0)
         }
