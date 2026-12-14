@@ -1222,7 +1222,14 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         let t = self.target()?;
-        let Some(((x, y, w, h), _)) = placement(&t.view) else {
+        // An editor's keyboard sink is a 1-point field at the caret: it
+        // stands for the editor, whose box is its parent's.
+        let framed = if super::is_editor_sink(&t.view.state()) {
+            t.view.parent_view().unwrap_or_else(|| t.view.clone())
+        } else {
+            t.view.clone()
+        };
+        let Some(((x, y, w, h), _)) = placement(&framed) else {
             return Ok(UiaRect::default());
         };
         let id = window_of(&t.surface, &t.view);

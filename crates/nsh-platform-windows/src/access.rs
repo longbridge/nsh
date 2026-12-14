@@ -70,6 +70,30 @@ pub(crate) struct Applied {
     spec: Option<Box<Spec>>,
     /// The text a text view's name was taken from.
     text: Option<Arc<AttributedText>>,
+    /// The document and selection an editor's keyboard sink stood for.
+    editor: Option<(Arc<str>, (u32, u32))>,
+}
+
+/// Whether `s` is an editor's keyboard sink ([`editor_text`]), without
+/// reading its text.
+pub(crate) fn is_editor_sink(s: &ViewState) -> bool {
+    s.props
+        .accessibility
+        .value
+        .as_ref()
+        .is_some_and(|v| v.text_selection.is_some())
+}
+
+/// The document text and selection (UTF-16 offsets) an editor's keyboard
+/// sink stands for (`AccessibilityValue::text_selection`, nsh#5292): the
+/// sink's own text is the keyboard's context, so UI Automation reads the
+/// document instead, through the sink's Text and Value patterns.
+pub(crate) fn editor_text(s: &ViewState) -> Option<(Arc<str>, (u32, u32))> {
+    let v = s.props.accessibility.value.as_ref()?;
+    let (a, b) = v.text_selection?;
+    let text = v.text.clone().unwrap_or_else(|| Arc::from(""));
+    let len = text.encode_utf16().count() as u32;
+    Some((text, (a.min(len), b.min(len))))
 }
 
 /// The text, the access and the kind of password of an input, for the
@@ -530,6 +554,8 @@ pub(crate) fn help_of(a: &Accessibility, control: Option<Control>) -> Option<Str
     let value_text = a
         .value
         .as_ref()
+        // An editor's document is its text, not help.
+        .filter(|v| v.text_selection.is_none())
         .and_then(|v| v.text.as_deref())
         .filter(|_| !ranged);
     match (value_text, a.hint.as_deref()) {
@@ -697,9 +723,17 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
 /// Compares what `view` exposes with what it exposed last and raises the
 /// changes; true when the tree's structure changed.
 fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
-    let (spec, old, text_changed, text) = {
+    let (editor, rest) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        let doc = editor_text(s);
+        let editor = match (&s.access.editor, &doc) {
+            (Some(was), Some(now)) if was != now => {
+                Some((now.clone(), was.0 != now.0, was.1 != now.1))
+            }
+            _ => None,
+        };
+        s.access.editor = doc;
         let spec = spec_of(s);
         let mut text_changed = false;
         let mut text = None;
@@ -714,10 +748,24 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
             }
         }
         if s.access.spec.as_deref() == Some(&spec) && !text_changed {
-            return false;
+            (editor, None)
+        } else {
+            let old = s.access.spec.replace(Box::new(spec.clone()));
+            (editor, Some((spec, old, text_changed, text)))
         }
-        let old = s.access.spec.replace(Box::new(spec.clone()));
-        (spec, old, text_changed, text)
+    };
+    // An editor's document or selection moved: the sink's Text pattern
+    // reads them, so it reports the change (the sink's own edits do not).
+    if let Some(((doc, _), text, selection)) = editor {
+        if text {
+            uia::field_text_changed(surface, view, &doc);
+        }
+        if selection || text {
+            uia::field_selection_changed(surface, view);
+        }
+    }
+    let Some((spec, old, text_changed, text)) = rest else {
+        return false;
     };
     let Some(old) = old else {
         return false;
@@ -1331,6 +1379,33 @@ mod tests {
         assert_eq!(name_of(&find(&all, 4)).as_deref(), Some("Heading"));
         // Plain containers have no name.
         assert_eq!(name_of(&find(&all, 2)), None);
+    }
+
+    #[test]
+    fn editor_sink_reads_its_document() {
+        let sink = Accessibility {
+            role: Role::Textbox,
+            hint: Some("Notes".into()),
+            value: Some(AccessibilityValue {
+                text: Some("héllo world".into()),
+                text_selection: Some((6, 99)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The document is the text, not help.
+        assert_eq!(
+            help_of(&sink, Some(Control::Edit)).as_deref(),
+            Some("Notes")
+        );
+        let view = view(1, ViewKind::Input, Accessibility::default());
+        assert_eq!(editor_text(&view.state()), None);
+        view.state_mut().props.accessibility = sink;
+        // The selection is clamped to the text (UTF-16 offsets).
+        assert_eq!(
+            editor_text(&view.state()),
+            Some((Arc::from("héllo world"), (6, 11)))
+        );
     }
 
     #[test]

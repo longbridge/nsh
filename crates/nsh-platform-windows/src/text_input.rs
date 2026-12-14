@@ -1862,6 +1862,15 @@ fn input_of(view: &NshView) -> Option<Rc<InputState>> {
 pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldValue> {
     let input = input_of(view)?;
     let config = input.config.borrow();
+    // An editor's keyboard sink reads as the document it stands for.
+    if let Some((text, selection)) = crate::access::editor_text(&view.state()) {
+        return Some(crate::access::FieldValue {
+            text: text.to_string(),
+            read_only: !config.editable,
+            password: false,
+            selection,
+        });
+    }
     Some(crate::access::FieldValue {
         text: if config.secure {
             String::new()
@@ -1882,7 +1891,9 @@ pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: 
     let Some(input) = input_of(view) else {
         return false;
     };
-    if !input.config.borrow().editable {
+    // An editor's sink holds the keyboard's context, not the document:
+    // replacing it would not set the document.
+    if !input.config.borrow().editable || crate::access::is_editor_sink(&view.state()) {
         return false;
     }
     let text = pasted(text, input.multiline());
@@ -2590,7 +2601,11 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         input.invalidate_native_line();
         input.with_editor(|e| input.update_client_on(e));
     }
+    // An editor's sink reports its document's changes instead (from its
+    // accessibility value, `crate::access`): its own text is the keyboard's.
+    let sink = crate::access::is_editor_sink(&view.state());
     if (notes.changed || notes.composition_end)
+        && !sink
         && !input.is_composing()
         && let Some(surface) = surface_of(view)
     {
@@ -2604,7 +2619,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     if notes.changed || notes.selection {
         input.wake_caret();
         report_selection(surface, view, input);
-        if let Some(surface) = surface_of(view) {
+        if !sink && let Some(surface) = surface_of(view) {
             crate::access::field_selection_changed(&surface, view);
         }
     } else {
@@ -2934,6 +2949,10 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     let Some(input) = input_of(view) else {
         return;
     };
+    // An editor's sink: the offsets are the document's, not the sink's.
+    if crate::access::is_editor_sink(&view.state()) {
+        return;
+    }
     let mut range = windows::Win32::UI::Controls::RichEdit::CHARRANGE {
         cpMin: start.min(i32::MAX as u32) as i32,
         cpMax: end.min(i32::MAX as u32) as i32,
