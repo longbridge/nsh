@@ -987,6 +987,67 @@ fn blob_text_strips_leading_utf8_bom() {
 }
 
 #[test]
+fn revoke_object_url_strips_fragment() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const status = async (url) => {
+            try {
+                return `ok:${await (await fetch(url)).text()}`;
+            } catch (e) {
+                return `err:${e instanceof TypeError}`;
+            }
+        };
+
+        const log = [];
+        const u1 = URL.createObjectURL(new Blob(["frag"], { type: "text/plain" }));
+        const u2 = URL.createObjectURL(new Blob(["empty-frag"], { type: "text/plain" }));
+        const keep = URL.createObjectURL(new Blob(["keep"], { type: "text/plain" }));
+
+        // Before revoke: fragment lookups match the blob, query lookups do not.
+        log.push(await status(`${u1}#frag`), await status(`${u1}#`), await status(`${u1}?other`));
+
+        // Query strings are not fragments and must not revoke the base blob URL.
+        URL.revokeObjectURL(`${u1}?other`);
+        URL.revokeObjectURL(`${u1}?other#frag`);
+        log.push(await status(u1));
+
+        // Revoking with a `#fragment` revokes the underlying blob URL.
+        URL.revokeObjectURL(`${u1}#frag`);
+        log.push(await status(u1), await status(`${u1}#frag`), await status(`${u1}#`));
+
+        // Revoking with an empty `#` fragment also revokes the underlying blob URL.
+        log.push(await status(`${u2}#`));
+        URL.revokeObjectURL(`${u2}#`);
+        log.push(await status(u2), await status(`${u2}#`), await status(`${u2}#other`));
+
+        // Re-revoking and revoking unknown/non-blob URLs are safe no-ops; unrelated blobs stay live.
+        URL.revokeObjectURL(`${u1}#frag`);
+        URL.revokeObjectURL(u1);
+        URL.revokeObjectURL("blob:nsh://app/unknown#frag");
+        URL.revokeObjectURL("not-a-url#frag");
+        log.push(await status(keep));
+        URL.revokeObjectURL(keep);
+        log.push(await status(keep));
+
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["ok:frag","ok:frag","err:true","#,
+            r#""ok:frag","#,
+            r#""err:true","err:true","err:true","#,
+            r#""ok:empty-frag","#,
+            r#""err:true","err:true","err:true","#,
+            r#""ok:keep","err:true"]"#
+        )
+    );
+}
+
+#[test]
 fn queuing_strategies_size_chunks() {
     let host = Host::new().unwrap();
     let out = run(
