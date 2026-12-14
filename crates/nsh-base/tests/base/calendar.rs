@@ -1579,3 +1579,41 @@ fn shrinking_number_of_months_keeps_focus_on_a_kept_month() {
     see(&mut app, "M11/2026");
     see(&mut app, "11-1^");
 }
+
+#[test]
+fn degenerate_year_ranges_fall_back_to_the_default_year_view() {
+    for years in [
+        YearRange::default(),
+        YearRange::new(2025, 2025),
+        YearRange::new(2030, 2020),
+        YearRange::new(i32::MIN, i32::MIN),
+    ] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 10, 30).into(),
+            years: Some(years),
+            ..props()
+        });
+        app.press("text:Y2026").unwrap();
+        // Falls back to the default 100-year span around today (1976..2076),
+        // showing the 20-year page 2016..=2035 containing 2026.
+        see(&mut app, "y2026*");
+        see(&mut app, "y2016");
+        see(&mut app, "y2035");
+        // Previous, the toggles, Next, then the years on the shown one.
+        for _ in 0..5 {
+            app.press_key("tab").unwrap();
+        }
+        see(&mut app, "y2026*^");
+        app.press_key("end").unwrap();
+        see(&mut app, "y2030^");
+        app.press_key("home").unwrap();
+        see(&mut app, "y2026*^");
+        app.press_key("pagedown").unwrap();
+        see(&mut app, "y2046^");
+        app.press_key("end").unwrap();
+        see(&mut app, "y2050^");
+        app.press_key("enter").unwrap();
+        see(&mut app, "M10/2050");
+        see(&mut app, "10-1^");
+    }
+}
