@@ -1257,7 +1257,9 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
   requirement on this CLI's version) and `"platform"` (Rust only). The crate's `nsh-core` requirement, inline or as
   `[dependencies.nsh-core]` (the form crates.io publishes), refuses the nshm only when it needs a later NSH: one
   written for an earlier NSH is retargeted to this one when it builds, so nshm keep working across NSH releases
-  without releases of their own. Likewise an app's requirement on an nshm that comes with nsh (`nsh-extra` `"^0.7"`
+  without releases of their own. A retargeted crate's generated folder holds `nsh-source-dir`, the crate's own
+  folder, which its build script and `assets!` read instead of `CARGO_MANIFEST_DIR` (a documented contract:
+  `website/docs/nshm.md`, "Build scripts"). Likewise an app's requirement on an nshm that comes with nsh (`nsh-extra` `"^0.7"`
   with nsh 0.8) takes the one of the nsh it builds with; only one for a later nsh stops with "update nsh". An
   `nsh.json` counts as a manifest only with `"exports"` or `"platform"`, or without a `Cargo.toml`. A version or an
   `nsh-core` requirement inherited from the workspace (`version.workspace = true`, `nsh-core.workspace = true`) is read
