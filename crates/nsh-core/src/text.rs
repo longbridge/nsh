@@ -2720,7 +2720,7 @@ impl<P> MeasureCache<P> {
     /// another style is estimated as before.
     const LINES: usize = 32;
     /// The most final layouts per generation ([`MeasureCache::laid_out`]):
-    /// a layout holds its lines, so fewer than sizes are kept.
+    /// both generations hold as many as the sizes' ones.
     const LAYOUTS: usize = 512;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
@@ -2862,7 +2862,8 @@ impl<P> MeasureCache<P> {
     }
 
     fn insert_key(&mut self, key: (u64, u32), size: Size<Points>) {
-        if self.current.len() >= Self::GENERATION {
+        // Taking the place of an entry of this generation fills nothing.
+        if self.current.len() >= Self::GENERATION && !self.current.contains_key(&key) {
             self.previous = std::mem::take(&mut self.current);
             self.current.reserve(Self::GENERATION);
         }
@@ -2902,14 +2903,6 @@ impl<P> MeasureCache<P> {
         Some(layout)
     }
 
-    /// Whether a final layout is kept for a text with `layout_hash` in a
-    /// box of any size: a text new to the tree may not need to be prepared.
-    pub(crate) fn has_laid(&self, layout_hash: u64) -> bool {
-        let range = (layout_hash, 0, 0)..=(layout_hash, u32::MAX, u32::MAX);
-        self.laid.range(range.clone()).next().is_some()
-            || self.laid_previous.range(range).next().is_some()
-    }
-
     /// Keeps `layout`, the final layout of `text` with `options` (its
     /// hash `layout_hash`) in a box of `size` ([`MeasureCache::laid_out`]).
     pub(crate) fn insert_laid(
@@ -2940,6 +2933,14 @@ impl<P> MeasureCache<P> {
             self.laid_previous = std::mem::take(&mut self.laid);
         }
         self.laid.insert(key, entry);
+    }
+
+    /// Whether a final layout is kept for `layout_hash` in a box of any size.
+    #[cfg(test)]
+    pub(crate) fn has_laid(&self, layout_hash: u64) -> bool {
+        let range = (layout_hash, 0, 0)..=(layout_hash, u32::MAX, u32::MAX);
+        self.laid.range(range.clone()).next().is_some()
+            || self.laid_previous.range(range).next().is_some()
     }
 
     #[cfg(test)]
@@ -3006,6 +3007,24 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
+        let mut cache = MeasureCache::<()>::default();
+        let size = Size::new(Points(1.0), Points(1.0));
+        // 0..512 fill a generation; 1000..1512 push them to the older one.
+        for hash in (0..512).chain(1000..1512) {
+            cache.insert(hash, None, size);
+        }
+        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        // Overwriting a size of the full current generation takes no new place.
+        cache.insert(1000, None, Size::new(Points(2.0), Points(2.0)));
+        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        assert!(cache.get(0, None).is_some(), "the older generation stands");
+        // A new key does push it out.
+        cache.insert(2000, None, size);
+        assert!(cache.get(1, None).is_none());
+    }
 
     #[test]
     fn shared_prepared_states_match_their_text_and_stay_bounded() {

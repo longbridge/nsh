@@ -2767,7 +2767,7 @@ fn decoration(line: &'static str) -> (&'static str, StyleValue<'static>) {
 }
 
 #[test]
-fn a_changed_decoration_does_not_take_the_layout_kept_before_it() {
+fn a_changed_decoration_is_laid_out_again_not_taken_from_the_layout_kept_before_it() {
     let mut c = Core::new(
         FakeEngine {
             colors_at_draw: true,
@@ -2787,7 +2787,8 @@ fn a_changed_decoration_does_not_take_the_layout_kept_before_it() {
     let underlined = layout_of(&c.commit().unwrap(), 10).expect("mounted");
     assert_eq!(c.text_engine.layouts.get(), 2, "laid out with the line");
     assert!(!Arc::ptr_eq(&underlined.0, &first.0));
-    // And back: the layout of the plain text is not the underlined one.
+    // And back: the plain text does not take the underlined layout (both
+    // variants share a key, so the plain one is laid out again).
     apply(&mut c, vec![with("none")]);
     let back = layout_of(&c.commit().unwrap(), 10).expect("mounted");
     assert!(!Arc::ptr_eq(&back.0, &underlined.0));
@@ -2820,7 +2821,7 @@ fn texts_equal_but_for_their_decoration_do_not_share_a_layout() {
 }
 
 #[test]
-fn texts_new_to_the_tree_with_a_kept_layout_are_not_prepared_in_a_batch() {
+fn texts_new_to_the_tree_are_prepared_in_a_batch_whatever_layouts_are_kept() {
     let mut c = Core::new(
         FakeEngine {
             colors_at_draw: true,
@@ -2829,27 +2830,47 @@ fn texts_new_to_the_tree_with_a_kept_layout_are_not_prepared_in_a_batch() {
         },
         size_pt(320.0, 480.0),
     );
-    const LABELS: u32 = 8;
+    const LABELS: u32 = 40;
     let label = |n: u32| format!("label-{n}");
-    let mount = |base: u32| -> Vec<Op> {
+    let mount = |base: u32, width: f32| -> Vec<Op> {
         (0..LABELS)
-            .flat_map(|n| boxed_text(base + n * 2, &label(n)))
+            .flat_map(|n| {
+                let id = base + n * 2;
+                let mut ops = text_block(id, &label(n));
+                ops.push(style_op(
+                    id,
+                    &[
+                        ("width", StyleValue::Number(width)),
+                        ("height", StyleValue::Number(16.0)),
+                    ],
+                ));
+                ops
+            })
             .collect()
     };
-    apply(&mut c, mount(10));
+    apply(&mut c, mount(10, 120.0));
     c.commit().unwrap();
     assert_eq!(*c.text_engine.batched.borrow(), [LABELS as usize]);
+    // The same strings in another box: no layout fits, all go in one batch.
     let before = c.work_counts();
-    apply(&mut c, mount(100));
+    apply(&mut c, mount(1000, 200.0));
     c.commit().unwrap();
     let work = c.work_counts().since(before);
-    assert_eq!(work.text_prepares, 0, "nothing prepared again");
-    assert_eq!(work.text_layout_shared, LABELS as u64);
     assert_eq!(
         *c.text_engine.batched.borrow(),
-        [LABELS as usize],
-        "no batch"
+        [LABELS as usize, LABELS as usize],
+        "one batch"
     );
+    assert_eq!(work.text_layout_shared, 0, "no layout fits another box");
+    // The same strings in the first box: prepared as a batch, and each
+    // takes the final layout kept for its box.
+    let layouts = c.text_engine.layouts.get();
+    let before = c.work_counts();
+    apply(&mut c, mount(2000, 120.0));
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(work.text_layout_shared, LABELS as u64);
+    assert_eq!(c.text_engine.layouts.get(), layouts, "nothing laid out");
 }
 
 #[test]

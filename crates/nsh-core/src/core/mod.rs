@@ -14366,10 +14366,6 @@ impl<M: TextEngine> Core<M> {
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
-                    // Its final layout is kept (in the box it will have, if
-                    // it measures from its style): nothing to typeset.
-                    && !(shares_layout(&self.text_engine, &self.measure_cache, t)
-                        && self.measure_cache.has_laid(t.layout_hash))
                 {
                     found.push(node);
                 }
