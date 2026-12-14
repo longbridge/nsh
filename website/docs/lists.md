@@ -531,6 +531,8 @@ A list in reading order (oldest first) can follow its end too: with `.follow_end
 
 With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, and the step a width or height change of the list itself makes (its rows reflow, as when a sidebar next to it opens), still follow at once. Dragging the list away stops the following as without it.
 
+While the user's gesture owns the scroll — a finger or scrollbar thumb held on the list, or the glide after a fling — following pauses instead of pulling the list back under it. Content that grows during the hold still counts toward the threshold (and `alignment="bottom"` without an explicit threshold uses its 2-point slack), so if the stream ran far past it, the list stays where the user left it; released still near the end, the next growth follows again. `scrollToEnd()` always takes the scroll back, even mid-drag.
+
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>
   {(m) => <Bubble message={m()} />}

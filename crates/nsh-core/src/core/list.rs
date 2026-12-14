@@ -83,7 +83,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     geometry::{Points, Size},
     list_diff::ListDiff,
-    ops::{CellSlot, ListAlignment, ListContentStyle, Viewability},
+    ops::{CellSlot, EventKind, ListAlignment, ListContentStyle, Viewability},
 };
 
 /// Maximum entries per [`DeltaBlock`] before splitting.
@@ -693,6 +693,43 @@ pub(super) enum Follow {
 /// from and the one reported after it, a pixel each).
 const PIN_SLACK: f32 = 2.0;
 
+/// Who holds the scroll of a list that follows its end
+/// ([`ListState::watches_scroll_ownership`]), driven by the scroll
+/// lifecycle events the platforms already send (`onScrollDragStart` and
+/// its kin): while the user owns it, `anchor_end` keeps the list's place
+/// against the growing end.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollOwnership {
+    /// Nobody holds it: `anchor_end` may follow the end.
+    #[default]
+    Idle,
+    /// An active drag (`onScrollDragStart` to `onScrollDragEnd`): never
+    /// times out — a finger can rest without moving.
+    Dragging,
+    /// Released or gliding (`onScrollDragEnd`, `onMomentumStart`), not yet
+    /// at rest (`onScrollEnd`): a release that went straight to `Idle`
+    /// would reopen the follow during the platform's own momentum and
+    /// bounce, yanking the list on the very next growth. Heals to `Idle`
+    /// after [`SETTLE_QUIET`] without an offset change or a lifecycle
+    /// event, so a `ScrollEnd` a platform never sends (or one lost under
+    /// a settled view) cannot hold the list forever.
+    Settling(crate::time::Instant),
+}
+
+/// How long `Settling` waits without motion before the list takes the
+/// scroll back.
+const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The scroll lifecycle events a list following its end listens to
+/// internally (`Node::mounted_events` adds them to its mask;
+/// `MomentumEnd` needs no state of its own — `ScrollEnd` marks rest).
+pub(super) const SCROLL_OWNERSHIP_EVENTS: [EventKind; 4] = [
+    EventKind::ScrollDragStart,
+    EventKind::ScrollDragEnd,
+    EventKind::MomentumStart,
+    EventKind::ScrollEnd,
+];
+
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
 /// from `start` it moves with the scroll offset, as far as `end`. From where
 /// the cell is laid out it moves `offset - start`, clamped between 0 and
@@ -808,6 +845,9 @@ pub(super) struct ListState {
     /// `content_len - viewport` when the offset was last anchored
     /// (inverted lists and `follow_end`; NaN before the first layout).
     anchored_end: f32,
+    /// Who holds the scroll while the list follows its end: a held drag
+    /// or a settling glide keeps its place against the growing end.
+    ownership: ScrollOwnership,
     /// What this layout's measurements asked to scroll so far (the `kept`
     /// that `anchor_end` gets), not yet in `offset`.
     measured_scroll: f32,
@@ -916,6 +956,7 @@ impl ListState {
             loads_at_start: false,
             moved_by_scroll: false,
             anchored_end: f32::NAN,
+            ownership: ScrollOwnership::Idle,
             measured_scroll: 0.0,
             issued: 0,
             pending: Vec::new(),
@@ -954,6 +995,7 @@ impl ListState {
         self.pin = None;
         self.dirty = true;
         self.anchored_end = f32::NAN;
+        self.ownership = ScrollOwnership::Idle;
         if parent {
             let set_aside = SetAside {
                 inverted: std::mem::take(&mut self.inverted),
@@ -1544,6 +1586,10 @@ impl ListState {
             at
         };
         if at != self.offset {
+            // Still moving: a settling glide holds its place to rest.
+            if let ScrollOwnership::Settling(since) = &mut self.ownership {
+                *since = crate::time::now();
+            }
             let step = at - self.offset;
             let step = if self.inverted { -step } else { step };
             self.lead = next_lead(self.lead, step, self.viewport);
@@ -1616,6 +1662,84 @@ impl ListState {
     /// The user scrolled away from the target the list followed.
     pub(super) fn unpin(&mut self) {
         self.pin = None;
+    }
+
+    /// Who owns the scroll (`ScrollOwnership`).
+    #[cfg(test)]
+    pub(super) fn ownership(&self) -> ScrollOwnership {
+        self.ownership
+    }
+
+    /// Whether the list listens to the scroll lifecycle for itself
+    /// (`SCROLL_OWNERSHIP_EVENTS`): it follows its end in a scroll view
+    /// of its own. A `viewport="parent"` list sets `follow_end` and
+    /// `alignment` aside ([`ListState::set_parent`]), so it never
+    /// `anchor_end`s — the view around it owns the drag; an inverted
+    /// list has no end to chase.
+    pub(super) fn watches_scroll_ownership(&self) -> bool {
+        !self.parent
+            && !self.inverted
+            && (self.follow_end.is_some() || self.alignment == ListAlignment::Bottom)
+    }
+
+    /// A scroll lifecycle event mounted for the list itself
+    /// (`SCROLL_OWNERSHIP_EVENTS`): a drag start gives the scroll to the
+    /// user and rest gives it back; a `ScrollEnd` arriving under a new
+    /// drag (a late `didEndDecelerating`, a programmatic scroll ending
+    /// with a finger down) is not the new drag's end.
+    pub(super) fn scroll_lifecycle(&mut self, kind: EventKind) {
+        match kind {
+            EventKind::ScrollDragStart => {
+                self.ownership = ScrollOwnership::Dragging;
+                self.unpin();
+            }
+            EventKind::ScrollDragEnd => {
+                // To `Settling`, never `Idle`: momentum or a bounce back
+                // may still come, and the follow must not reopen between.
+                if matches!(self.ownership, ScrollOwnership::Dragging) {
+                    self.ownership = ScrollOwnership::Settling(crate::time::now());
+                }
+            }
+            EventKind::MomentumStart => {
+                if !matches!(self.ownership, ScrollOwnership::Dragging) {
+                    self.ownership = ScrollOwnership::Settling(crate::time::now());
+                }
+                self.unpin();
+            }
+            EventKind::ScrollEnd if !matches!(self.ownership, ScrollOwnership::Dragging) => {
+                self.ownership = ScrollOwnership::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    /// A scroll command takes the scroll back: `scrollToEnd` even from a
+    /// finger still down (the app's jump to the bottom), `scrollTo` and
+    /// `scrollToIndex` only from a settling release — a drag in progress
+    /// keeps its place.
+    pub(super) fn command_scrolled(&mut self, to_end: bool) {
+        if to_end || matches!(self.ownership, ScrollOwnership::Settling(_)) {
+            self.ownership = ScrollOwnership::Idle;
+        }
+    }
+
+    /// Whether the user's gesture owns the scroll, keeping `anchor_end`
+    /// from following the end. `Settling` quiet for [`SETTLE_QUIET`]
+    /// heals to `Idle`: a release that never glides (or a `ScrollEnd` a
+    /// platform never sent) still recovers.
+    fn user_owns_scroll(&mut self) -> bool {
+        match self.ownership {
+            ScrollOwnership::Idle => false,
+            ScrollOwnership::Dragging => true,
+            ScrollOwnership::Settling(since) => {
+                if crate::time::now().saturating_duration_since(since) >= SETTLE_QUIET {
+                    self.ownership = ScrollOwnership::Idle;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
     }
 
     /// The content offset for `target` with the sizes known now.
@@ -2182,6 +2306,7 @@ impl ListState {
             self.anchored_end = f32::NAN;
             self.dirty = true;
         }
+        self.unwatch_scroll_ownership();
     }
 
     pub(super) fn set_follow_end(&mut self, threshold: Option<f32>, animated: bool) {
@@ -2199,6 +2324,7 @@ impl ListState {
             self.anchored_end = f32::NAN;
             self.dirty = true;
         }
+        self.unwatch_scroll_ownership();
     }
 
     pub(super) fn set_alignment(&mut self, alignment: ListAlignment) {
@@ -2214,6 +2340,17 @@ impl ListState {
             self.alignment = alignment;
             self.anchored_end = f32::NAN;
             self.dirty = true;
+        }
+        self.unwatch_scroll_ownership();
+    }
+
+    /// A list that stopped watching the scroll lifecycle
+    /// (`watches_scroll_ownership` went false, and its `DragEnd` /
+    /// `ScrollEnd` are no longer mounted) lets the held state go: a
+    /// watch turning back on later must not find a stale `Dragging`.
+    fn unwatch_scroll_ownership(&mut self) {
+        if !self.watches_scroll_ownership() {
+            self.ownership = ScrollOwnership::Idle;
         }
     }
 
@@ -2398,6 +2535,7 @@ impl ListState {
         let revealing = std::mem::take(&mut self.revealing);
         let resized = std::mem::take(&mut self.resized);
         if self.viewport <= 0.0 {
+            self.ownership = ScrollOwnership::Idle;
             return 0.0;
         }
         if !self.inverted {
@@ -2418,6 +2556,13 @@ impl ListState {
             // A bottom-aligned list opens at its end, without a scroll
             // command to pin and follow while its rows are measured.
             let opening = bottom && was.is_nan();
+            // A gesture that owns the scroll keeps the list where the
+            // user put it; the end it could not follow still counts, so
+            // growth past the threshold during the hold stays unfollowed
+            // on release too.
+            if !opening && self.user_owns_scroll() {
+                return 0.0;
+            }
             let distance = was - (self.offset - kept);
             // Rows above the viewport shrinking while visible ones grow can
             // leave the end where it was and the offset short of it.
@@ -4019,6 +4164,220 @@ mod tests {
         m.offset = 5000.0 - 400.0;
         m.measured(99, 80.0);
         assert_eq!(m.anchor_end(0.0), 0.0);
+    }
+
+    /// A `follow_end` list of 100 rows of 50 pt in a 400 pt viewport,
+    /// scrolled to its end (threshold 80).
+    fn followed_list() -> ListState {
+        let mut l = list(100, 50.0, 400.0);
+        l.set_follow_end(Some(80.0), false);
+        l.anchor_end(0.0);
+        l.offset = l.own_end();
+        l
+    }
+
+    /// The last row grows by `by`: `end` moves away by that much.
+    fn last_row_grows(l: &mut ListState, by: f32) {
+        let size = l.sizes.items.get(&99).copied().unwrap_or(50.0) + by;
+        l.measured(99, size);
+    }
+
+    #[test]
+    fn a_held_drag_owns_the_scroll_until_the_gesture_rests() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        // Rows stream in under the held finger: the list stays put, and
+        // the unfollowed growth still counts.
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, 4600.0);
+        // Let go: settling is not idle — a release must not reopen the
+        // follow before momentum and bounce settle.
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // Rest within the threshold: the next growth is followed again.
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 90.0);
+        assert_eq!(l.offset, 4690.0);
+    }
+
+    #[test]
+    fn growth_past_the_threshold_during_a_hold_stays_unfollowed() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        // 120 pt of growth under the held finger: past the 80 pt
+        // threshold, so rest does not resume the follow.
+        last_row_grows(&mut l, 120.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.scroll_lifecycle(EventKind::MomentumStart);
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, 4600.0);
+    }
+
+    #[test]
+    fn a_late_scroll_end_does_not_release_a_new_drag() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.scroll_lifecycle(EventKind::MomentumStart);
+        // A new drag catches the glide; the old one's rest is not its end.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        assert_eq!(l.ownership, ScrollOwnership::Dragging);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+    }
+
+    #[test]
+    fn a_quiet_settling_heals_while_motion_and_a_held_drag_keep_the_hold() {
+        use std::time::Duration;
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut l = followed_list();
+        // A held finger never times out.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        clock.advance_to(crate::time::now() + Duration::from_secs(10));
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // Released: each offset the glide reports refreshes the quiet
+        // window, so a long fling stays owned until it rests.
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        clock.advance_to(crate::time::now() + Duration::from_millis(400));
+        l.moved_to(l.offset - 10.0, true);
+        clock.advance_to(crate::time::now() + Duration::from_millis(400));
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0, "400 ms after the last move");
+        clock.advance_to(crate::time::now() + Duration::from_millis(200));
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(
+            l.anchor_end(0.0),
+            100.0,
+            "600 ms quiet: healed, and within the threshold"
+        );
+    }
+
+    #[test]
+    fn a_drag_never_pulls_native_overscroll_back() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        // The gesture rubber-bands 20 pt past the end.
+        l.offset = l.own_end() + 20.0;
+        // Content that shrinks or grows a little: no competing scroll.
+        l.measured(99, 40.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        l.measured(99, 60.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // Released, still gliding on the platform's bounce: no yank
+        // either, even from growth past the whole overscroll.
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.measured(99, 160.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, 4620.0);
+        // The platform's bounce settled the overscroll and reported
+        // rest: following resumes.
+        l.moved_to(l.own_end(), true);
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        l.measured(99, 190.0);
+        assert_eq!(l.anchor_end(0.0), 30.0);
+    }
+
+    #[test]
+    fn an_idle_list_follows_growth_a_shrink_left_unreported() {
+        let mut l = followed_list();
+        // The last row shrinks by 20 pt and the platform's clamp of the
+        // offset past the new end has not reported yet.
+        l.measured(99, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // A new row arrives at its estimate: the offset sits past `was`,
+        // and the list still follows the end back (not lagging a row).
+        l.set_count(101);
+        l.measured(100, 50.0);
+        assert_eq!(l.anchor_end(0.0), 30.0);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn an_idle_bottom_aligned_list_still_follows_a_shrinking_end() {
+        let mut l = list(100, 50.0, 400.0);
+        l.set_alignment(ListAlignment::Bottom);
+        for i in 0..100 {
+            l.measured(i, 50.0);
+        }
+        l.anchor_end(0.0);
+        assert_eq!(l.offset, 4600.0);
+        // The last rows go away or shrink: the list stays at the end.
+        l.set_count(98);
+        l.measured(97, 30.0);
+        assert_eq!(l.anchor_end(0.0), -120.0);
+        assert_eq!(l.offset, 4480.0);
+    }
+
+    #[test]
+    fn scroll_commands_take_the_scroll_back_from_the_gesture() {
+        let mut l = followed_list();
+        // scrollToEnd breaks even a drag: the app's jump to the bottom.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.command_scrolled(true);
+        assert_eq!(l.ownership, ScrollOwnership::Idle);
+        // scrollTo / scrollToIndex end a settling release, not a drag.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.command_scrolled(false);
+        assert_eq!(l.ownership, ScrollOwnership::Dragging);
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.command_scrolled(false);
+        assert_eq!(l.ownership, ScrollOwnership::Idle);
+    }
+
+    #[test]
+    fn lists_that_watch_the_scroll_lifecycle() {
+        // Only a list that follows its end in a scroll view of its own.
+        let mut l = list(100, 50.0, 400.0);
+        assert!(!l.watches_scroll_ownership());
+        l.set_follow_end(Some(80.0), false);
+        assert!(l.watches_scroll_ownership());
+        l.set_follow_end(None, false);
+        assert!(!l.watches_scroll_ownership());
+        l.set_alignment(ListAlignment::Bottom);
+        assert!(l.watches_scroll_ownership());
+        l.set_inverted(true);
+        assert!(!l.watches_scroll_ownership());
+        let mut p = list(100, 50.0, 400.0);
+        p.set_follow_end(Some(80.0), false);
+        p.set_parent(true);
+        assert!(!p.watches_scroll_ownership());
+        assert_eq!(p.ownership, ScrollOwnership::Idle);
+    }
+
+    #[test]
+    fn a_watch_turned_off_mid_drag_forgets_the_gesture() {
+        // `follow_end` going Some → None under a finger drops the list's
+        // DragEnd / ScrollEnd: turning back on must not find a stale
+        // `Dragging`.
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        assert_eq!(l.ownership, ScrollOwnership::Dragging);
+        l.set_follow_end(None, false);
+        assert_eq!(l.ownership, ScrollOwnership::Idle);
+        l.set_follow_end(Some(80.0), false);
+        l.measured(99, 90.0);
+        l.anchor_end(0.0); // records the end it reopened on
+        l.measured(99, 130.0);
+        assert_eq!(l.anchor_end(0.0), 80.0, "follows again at once");
+        // Same for `alignment` Bottom → Top and `inverted` turning on.
+        let mut b = list(100, 50.0, 400.0);
+        b.set_alignment(ListAlignment::Bottom);
+        b.scroll_lifecycle(EventKind::ScrollDragStart);
+        b.set_alignment(ListAlignment::Top);
+        assert_eq!(b.ownership, ScrollOwnership::Idle);
+        let mut i = followed_list();
+        i.scroll_lifecycle(EventKind::ScrollDragStart);
+        i.set_inverted(true);
+        assert_eq!(i.ownership, ScrollOwnership::Idle);
     }
 
     #[test]

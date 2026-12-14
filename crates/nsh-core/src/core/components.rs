@@ -7802,6 +7802,11 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // A list that follows its end tracks the scroll lifecycle for
+        // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
+        // hears the event when it subscribed to it, but it is never the
+        // event's only audience.
+        let scroll_owned = self.list_scroll_lifecycle(id, kind);
         if self.platform_event(id, kind, payload) {
             return true;
         }
@@ -7820,7 +7825,7 @@ impl<M: TextEngine> Core<M> {
             }
             let given = self.handle_given(base, kind, payload);
             // JS listening on the host hears it too.
-            return (own || given) && !self.js_listens(base, kind);
+            return (own || given || scroll_owned) && !self.js_listens(base, kind);
         }
         // A component's own list reports its viewable rows as they settle.
         if kind == EventKind::ViewableItemsChange && self.components.virtual_lists.contains_key(&id)
@@ -7848,8 +7853,36 @@ impl<M: TextEngine> Core<M> {
             self.handle(host, id, kind, payload);
         }
         // The core's nodes (odd ids) are the components': JS does not know
-        // them.
-        (slot_of.is_some() || owner.is_some()) && id % 2 == 1
+        // them. A lifecycle event a list watched internally goes on to JS
+        // only when JS subscribed to it.
+        let swallowed = scroll_owned
+            && self
+                .key(id)
+                .ok()
+                .is_some_and(|key| !self.nodes[key as usize].events.contains(kind));
+        (slot_of.is_some() || owner.is_some()) && id % 2 == 1 || swallowed
+    }
+
+    /// A scroll lifecycle event on a list that follows its end updates
+    /// who owns its scroll (`ListState::scroll_lifecycle`); returns
+    /// whether a watching list took it, so the caller keeps it from JS
+    /// when JS did not subscribe — the mask mounts these events for the
+    /// core, not for the app.
+    fn list_scroll_lifecycle(&mut self, id: NodeId, kind: EventKind) -> bool {
+        if !super::list::SCROLL_OWNERSHIP_EVENTS.contains(&kind) {
+            return false;
+        }
+        let Ok(key) = self.key(id) else {
+            return false;
+        };
+        let Some(list) = self.nodes[key as usize].list.as_mut() else {
+            return false;
+        };
+        if !list.watches_scroll_ownership() {
+            return false;
+        }
+        list.scroll_lifecycle(kind);
+        true
     }
 
     /// The JS name of the component whose view has node `id` (`Button`),
