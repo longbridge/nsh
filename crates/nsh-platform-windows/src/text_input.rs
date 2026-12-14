@@ -1870,6 +1870,7 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
         },
         read_only: !config.editable,
         password: config.secure,
+        selection: input.selection(),
     })
 }
 
@@ -2589,9 +2590,23 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         input.invalidate_native_line();
         input.with_editor(|e| input.update_client_on(e));
     }
+    if (notes.changed || notes.composition_end)
+        && !input.is_composing()
+        && let Some(surface) = surface_of(view)
+    {
+        let value = if input.config.borrow().secure {
+            String::new()
+        } else {
+            input.text()
+        };
+        crate::access::field_text_changed(&surface, view, &value);
+    }
     if notes.changed || notes.selection {
         input.wake_caret();
         report_selection(surface, view, input);
+        if let Some(surface) = surface_of(view) {
+            crate::access::field_selection_changed(&surface, view);
+        }
     } else {
         report_caret(surface, view, input);
     }
