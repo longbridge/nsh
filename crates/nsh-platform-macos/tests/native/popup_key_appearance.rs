@@ -24,7 +24,10 @@ use nsh_core::prelude::*;
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained},
-    objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask},
+    objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindow,
+        NSWindowStyleMask,
+    },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
 };
 
@@ -127,6 +130,9 @@ fn has_key_appearance(window: &NSWindow) -> bool {
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
+    // A bare test binary is no regular app until told so, and never
+    // becomes the active app.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
     // SAFETY: The window is created on the process main thread.
     let window = unsafe {
