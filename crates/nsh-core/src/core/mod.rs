@@ -15745,7 +15745,7 @@ impl<M: TextEngine> Core<M> {
         ready.extend(
             list.slots
                 .iter()
-                .filter_map(|s| s.ready().map(|i| (i, s.cell))),
+                .filter_map(|s| list.item_to_measure(s).map(|i| (i, s.cell))),
         );
         let extras = list.extras;
         // An inverted list that loads at its start keeps its rows in
