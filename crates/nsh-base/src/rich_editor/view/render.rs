@@ -224,7 +224,15 @@ fn content(rv: Rv) -> impl IntoElement {
             // The presses below are the pointer's: a press focuses the
             // sink, which takes the keys and is the editor's one stop of
             // Tab, not this box.
-            .focusable(false),
+            .focusable(false)
+            // Nor is the box an element for screen readers, which have the
+            // sink as the editor's text box: the platforms make a view that
+            // takes presses a button, named by the text drawn in it, which
+            // the text box reads too. What else it holds is reached on its
+            // own: the controls the editor draws (a task's checkbox, a
+            // `details` marker, a block image's description), the app's
+            // block node views and its `content_layer`.
+            .accessible(false),
         &rv,
         Part::Content,
     )
@@ -1416,6 +1424,8 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
         Some(
             marker
                 .pointer_events(PointerEvents::None)
+                // Drawn for the eye, as the items' text is (`text_block`).
+                .accessibility_elements_hidden(true)
                 .inline_style(move || {
                     props
                         .styles
@@ -1923,6 +1933,11 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let (frame_rv, lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone(), rv);
     // The text's box: its selection boxes, then the text over them.
     let text = text("")
+        // The document's text as drawn: the sink's value is that text for
+        // screen readers (`DocText`), so it is not read a second time here.
+        // The inline node views and mark views drawn in it go with it; the
+        // value reads their text (a leaf's by `read_leaf`).
+        .accessibility_elements_hidden(true)
         // The engine's layout: its lines without the placeholders of
         // spans' padding, so their offsets are the text's, and its own hit
         // testing, caret edges and range boxes.
@@ -2963,7 +2978,17 @@ fn sink(rv: Rv) -> impl IntoElement {
                 ..Default::default()
             })
         })
-        .label(move || props.accessibility_label.get().unwrap_or_default())
+        // Without a label of the app's, the placeholder names the editor, as
+        // a text box's names it on the web: it is drawn in a textblock, and
+        // the blocks are hidden from screen readers (`text_block`).
+        .label(move || {
+            props
+                .accessibility_label
+                .get()
+                .filter(|label| !label.is_empty())
+                .or_else(|| props.placeholder.get())
+                .unwrap_or_default()
+        })
         // The keyboard is the sink's, so the editor's accessory is too;
         // unset, the empty id (as the label's).
         .input_accessory(move || {

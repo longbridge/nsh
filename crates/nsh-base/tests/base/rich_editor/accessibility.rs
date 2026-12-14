@@ -86,6 +86,61 @@ fn the_text_box_carries_the_label() {
     assert_eq!(node.name, "Message");
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct PlaceheldProps {
+    session: Option<EditorSession>,
+    label: Option<String>,
+}
+
+/// An editor with a placeholder, and the label it is given.
+#[component]
+fn Placeheld(props: PlaceheldProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let mut editor = rich_editor()
+        .editor(session)
+        .size_full()
+        .placeholder("Write a message");
+    if let Some(label) = props.label.clone() {
+        editor = editor.accessibility_label(label);
+    }
+    view()
+        .child(view().w(px(600.0)).h(px(400.0)).child(editor))
+        .child(text("Ready"))
+}
+
+/// The name of the text box of an empty editor with a placeholder.
+fn placeheld_name(label: Option<&str>) -> String {
+    let session = session(json!({"type": "doc", "content": [{"type": "paragraph"}]}));
+    let label = label.map(str::to_owned);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Placeheld>(move || {
+            PlaceheldProps {
+                session: Some(session.clone()),
+                label: label.clone(),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.screen()
+        .accessibility(Some("role:textbox"))
+        .unwrap()
+        .expect("the editor's text box")
+        .name
+}
+
+#[test]
+fn the_placeholder_names_an_unlabelled_text_box() {
+    // Drawn in the empty paragraph, which screen readers do not reach: the
+    // text box carries it, as an empty label leaves it.
+    assert_eq!(placeheld_name(None), "Write a message");
+    assert_eq!(placeheld_name(Some("")), "Write a message");
+    // The app's label names it over the placeholder.
+    assert_eq!(placeheld_name(Some("Message")), "Message");
+}
+
 #[test]
 fn the_value_follows_an_edit() {
     let mut app = start_labelled(paragraphs(&["hello world"]), "Message");
