@@ -3650,6 +3650,38 @@ mod tests {
     }
 
     #[test]
+    fn a_page_measures_its_step_from_the_collapsed_selection_edge() {
+        use crate::editor::commands::Command;
+
+        let mut st = state("aaaa\nbbbb\ncccc\ndddd\neeee\nffff");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        let page = st.page_rows(px(80.0));
+        assert_eq!(page, 3);
+
+        st.selections = Selections::single(Selection::new(6, 22));
+        st.editing(page, |e| e.run(Command::PageUp { select: false }));
+        assert_eq!(
+            st.selections.primary(),
+            Selection {
+                anchor: 1,
+                head: 1,
+                goal: Some(px(8.0)),
+            }
+        );
+
+        st.selections = Selections::single(Selection::new(22, 6));
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(
+            st.selections.primary(),
+            Selection {
+                anchor: 29,
+                head: 29,
+                goal: Some(px(16.0)),
+            }
+        );
+    }
+
+    #[test]
     fn the_blocks_in_view_are_the_apps_with_their_places() {
         let mut st = state("ab\ncd\nef");
         let mut above = block("above", 2, 30.0);
