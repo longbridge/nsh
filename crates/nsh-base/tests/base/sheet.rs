@@ -89,8 +89,9 @@ fn a_bottom_sheet_can_be_swiped_closed() {
 /// claims the touches that go down on it (blocking native gestures, as
 /// `onResponderGrant` returning true does). This holds the headless runner
 /// to the contract; the platforms' pans are checked by
-/// `nsh-platform-ios/tests/sheet/Swipe.test.tsx` and
-/// `nsh-platform-android/tests/sheet-index.test.tsx`.
+/// `nsh-platform-ios/tests/sheet/Swipe.test.tsx`,
+/// `nsh-platform-android/tests/sheet-index.test.tsx` and
+/// `nsh-platform-web/tests/sheet-index`.
 #[component]
 fn IndexScreen() -> impl IntoElement {
     let open = signal(true);

@@ -246,7 +246,6 @@ impl TouchClaim {
     /// true; TS: `onResponderGrant` returning true, `PanResponder`'s
     /// `onShouldBlockNativeResponder`). A scroll view that started dragging
     /// first still takes them over; a pan that started first is cancelled.
-    /// On the web only the scroll views stop for now.
     pub fn block_native(mut self, block: bool) -> Self {
         self.block_native = block;
         self
