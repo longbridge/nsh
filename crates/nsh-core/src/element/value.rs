@@ -1212,4 +1212,202 @@ mod tests {
         assert_eq!(percent("%"), None);
         assert_eq!(percent("NaN%"), None);
     }
+
+    /// A change applied to a row.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "kind", exact)]
+    enum RowChange {
+        /// Updates fields on a row.
+        #[prop(alias = "edit")]
+        UpdateRow {
+            id: u64,
+            #[prop(skip_none)]
+            note: Option<String>,
+            #[prop(default = 1)]
+            version: u32,
+            #[prop(rename = "nested_obj")]
+            nested: Option<ObjectFields>,
+        },
+        Delete {
+            id: u64,
+        },
+        Reset,
+    }
+
+    /// A typed cell value using named-field variants.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "type", exact)]
+    enum CellValue {
+        Int { value: i64 },
+        Text { value: String },
+        Null,
+    }
+
+    /// A recursive tree node.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "type")]
+    enum TreeNode {
+        Leaf { label: String },
+        Branch { children: Vec<TreeNode> },
+    }
+
+    #[test]
+    fn tagged_enum_round_trips_and_declares_union() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        let mut types = TsTypes::default();
+        assert_eq!(RowChange::ts_type(&mut types), "RowChange");
+        let decls = types.declarations().collect::<Vec<_>>().join("\n");
+        assert!(
+            decls.contains("export interface ObjectFields {"),
+            "nested JsObject should be registered: {decls}"
+        );
+        assert!(
+            decls.contains(
+                concat!(
+                    "/** A change applied to a row. */\n",
+                    "export type RowChange =\n",
+                    "  /** Updates fields on a row. */\n",
+                    "  | { kind: \"updateRow\" | \"edit\"; id: number; note?: string | null; version?: number; nested_obj?: ObjectFields | null }\n",
+                    "  | { kind: \"delete\"; id: number }\n",
+                    "  | { kind: \"reset\" };",
+                )
+            ),
+            "{decls}"
+        );
+
+        let update = RowChange::UpdateRow {
+            id: 7,
+            note: None,
+            version: 2,
+            nested: None,
+        };
+        let json = to_json(&update).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "kind": "updateRow", "id": 7, "version": 2, "nested_obj": null })
+        );
+        assert_eq!(from_json::<RowChange>(&json).unwrap(), update);
+
+        // Alias + defaulted field + skip_none present.
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "edit", "id": 9, "note": "ok" }))
+                .unwrap(),
+            RowChange::UpdateRow {
+                id: 9,
+                note: Some("ok".into()),
+                version: 1,
+                nested: None,
+            }
+        );
+
+        // Unit variant.
+        let reset = to_json(&RowChange::Reset).unwrap();
+        assert_eq!(reset, serde_json::json!({ "kind": "reset" }));
+        assert_eq!(from_json::<RowChange>(&reset).unwrap(), RowChange::Reset);
+
+        // CellValue-style named payload variants.
+        let mut cell_types = TsTypes::default();
+        assert_eq!(CellValue::ts_type(&mut cell_types), "CellValue");
+        let cell_decl = cell_types.declarations().collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            cell_decl,
+            concat!(
+                "/** A typed cell value using named-field variants. */\n",
+                "export type CellValue =\n",
+                "  | { type: \"int\"; value: number }\n",
+                "  | { type: \"text\"; value: string }\n",
+                "  | { type: \"null\" };",
+            )
+        );
+        let int_json = to_json(&CellValue::Int { value: -42 }).unwrap();
+        assert_eq!(int_json, serde_json::json!({ "type": "int", "value": -42 }));
+        assert_eq!(
+            from_json::<CellValue>(&int_json).unwrap(),
+            CellValue::Int { value: -42 }
+        );
+        assert_eq!(
+            from_json::<CellValue>(&serde_json::json!({ "type": "null" })).unwrap(),
+            CellValue::Null
+        );
+
+        // Error paths.
+        assert!(
+            from_json::<RowChange>(&serde_json::json!("reset"))
+                .unwrap_err()
+                .0
+                .contains("an object")
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "id": 1 }))
+                .unwrap_err()
+                .0,
+            "`kind` is missing"
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": null }))
+                .unwrap_err()
+                .0,
+            "`kind` is missing"
+        );
+        let non_str = from_json::<RowChange>(&serde_json::json!({ "kind": 42 }))
+            .unwrap_err()
+            .0;
+        assert!(non_str.starts_with("`kind`: "), "{non_str}");
+        let unknown = from_json::<RowChange>(&serde_json::json!({ "kind": "nope" }))
+            .unwrap_err()
+            .0;
+        assert!(
+            unknown.starts_with("`kind`: ") && unknown.contains("\"updateRow\""),
+            "{unknown}"
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete" }))
+                .unwrap_err()
+                .0,
+            "`id` is missing"
+        );
+        assert!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete", "id": "bad" }))
+                .unwrap_err()
+                .0
+                .starts_with("`id`: ")
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "reset", "extra": 1 }))
+                .unwrap_err()
+                .0,
+            "unknown field `extra`"
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete", "id": 1, "extra": 1 }))
+                .unwrap_err()
+                .0,
+            "unknown field `extra`"
+        );
+    }
+
+    #[test]
+    fn recursive_tagged_enum_round_trips_and_declares_once() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        let mut types = TsTypes::default();
+        assert_eq!(TreeNode::ts_type(&mut types), "TreeNode");
+        let decl = types.declarations().collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            decl,
+            concat!(
+                "/** A recursive tree node. */\n",
+                "export type TreeNode =\n",
+                "  | { type: \"leaf\"; label: string }\n",
+                "  | { type: \"branch\"; children: (TreeNode)[] };",
+            )
+        );
+
+        let tree = TreeNode::Branch {
+            children: vec![TreeNode::Leaf { label: "a".into() }],
+        };
+        let json = to_json(&tree).unwrap();
+        assert_eq!(from_json::<TreeNode>(&json).unwrap(), tree);
+    }
 }

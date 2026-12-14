@@ -2126,6 +2126,24 @@ pub(crate) mod tests {
         static LISTENER: std::cell::RefCell<Option<Callback<String>>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// A tagged union crossing the QuickJS boundary.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "kind", exact)]
+    pub(crate) enum TaggedChange {
+        #[prop(alias = "edit")]
+        Update {
+            id: u32,
+            #[prop(skip_none)]
+            note: Option<String>,
+            #[prop(default = 1)]
+            version: u32,
+        },
+        Bytes {
+            data: Vec<u8>,
+        },
+        Reset,
+    }
+
     /// Functions JS calls.
     #[module]
     pub(crate) struct Tools;
@@ -2180,6 +2198,11 @@ pub(crate) mod tests {
         /// Posts a value whose conversion panics to `f`.
         pub(crate) fn post_brittle(f: Callback<Brittle>) {
             f.post(Brittle);
+        }
+
+        /// Echoes a tagged enum across the JS boundary.
+        pub(crate) fn echo_change(change: TaggedChange) -> TaggedChange {
+            change
         }
     }
 
@@ -2529,8 +2552,8 @@ pub(crate) mod tests {
 
     #[test]
     fn construct_call_get_and_set() {
-        let host = host();
-        let shown = run(
+        let host = super::tests::host();
+        let shown = super::tests::run(
             &host,
             r#"
             const t = new Tally(3);
@@ -3616,5 +3639,39 @@ mod rows_tests {
                 assert!(rows.contains(r#"columns: [("t", [0.0, 1.0, 3.0]), ("u", [5.0, 2.0, NaN])], texts: [("w", ["", "", "x"])]"#), "{rows}");
             },
         );
+    }
+
+    /// Tagged `#[derive(JsObject)]` enums round-trip across QuickJS (including
+    /// `Uint8Array` payloads, aliases, defaults, `skip_none`, and `exact` / tag errors).
+    #[test]
+    fn tagged_enums_cross_quickjs_boundary() {
+        let host = super::tests::host();
+        let shown = super::tests::run(
+            &host,
+            r#"
+            const u = Tools.echoChange({ kind: "edit", id: 7 });
+            show(`${u.kind}:${u.id}:${"note" in u}:${u.version}`);
+
+            const b = Tools.echoChange({ kind: "bytes", data: new Uint8Array([1, 2, 3]) });
+            show(`${b.kind}:${b.data instanceof Uint8Array}:${Array.from(b.data).join(",")}`);
+
+            const r = Tools.echoChange({ kind: "reset" });
+            show(`${r.kind}:${Object.keys(r).join(",")}`);
+
+            const catchMsg = (fn) => { try { fn(); return "ok"; } catch (e) { return String(e); } };
+            show(catchMsg(() => Tools.echoChange({ id: 1 })));
+            show(catchMsg(() => Tools.echoChange({ kind: "bogus" })));
+            show(catchMsg(() => Tools.echoChange({ kind: "update", id: undefined })));
+            show(catchMsg(() => Tools.echoChange({ kind: "reset", extra: 1 })));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(shown[0], "update:7:false:1");
+        assert_eq!(shown[1], "bytes:true:1,2,3");
+        assert_eq!(shown[2], "reset:kind");
+        assert!(shown[3].contains("`kind` is missing"), "{}", shown[3]);
+        assert!(shown[4].contains("`kind`:"), "{}", shown[4]);
+        assert!(shown[5].contains("`id` is missing"), "{}", shown[5]);
+        assert!(shown[6].contains("unknown field `extra`"), "{}", shown[6]);
     }
 }
