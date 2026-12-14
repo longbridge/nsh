@@ -9977,7 +9977,7 @@ class Player {
       case "zoomTo": if (el) this.zoomCommand(el, ...args); break;
       case "setResponder":
         this.responderBlocks = !!args[0];
-        if (this.responderBlocks) this.blockPans();
+        if (this.responderBlocks) this.blockPans(el);
         break;
       case "clearResponder": this.responderBlocks = false; break;
       case "dialog":
@@ -13864,13 +13864,15 @@ class Player {
   }
 
   /**
-   * A blocking JS responder took the touches: the pans around it do not
-   * start for the pointers down now, and one that started before the grant
-   * came back is cancelled (a drag on a list's index in a sheet does not
-   * drag the sheet), as the native backends do.
+   * A blocking JS responder (`el`) took the touches: the pans around it do
+   * not start for the pointers down now, and one that started before the
+   * grant came back is cancelled (a drag on a list's index in a sheet does
+   * not drag the sheet), as the native backends do. Only the pans of its
+   * ancestors stop: another finger's drag on a pan elsewhere goes on.
    */
-  blockPans() {
+  blockPans(el) {
     for (const p of this.pointers.values()) {
+      if (!p.pan || !el || p.pan === el || !p.pan.contains(el)) continue;
       if (p.mode === "pan") {
         this.call((w) => w.nsh_pan(p.pan._id, 3, p.x - p.startX, p.y - p.startY, 0, 0, p.startX, p.startY));
         p.mode = "blocked";

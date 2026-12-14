@@ -21,3 +21,12 @@ test("a drag on the sheet's body still swipes it closed", async () => {
   await app.drag("id:body", { x: 0, y: 300 });
   await app.waitFor("text:closes:1");
 });
+
+test("a blocking responder under one finger leaves another finger's pan elsewhere going", async () => {
+  const app = await open("./Fingers.tsx", { width: 400, height: 800 });
+  await app.press("Down");
+  await app.waitFor("text:grants:1");
+  await app.wait(200);
+  await app.press("Up");
+  await app.waitFor("text:end:ended:80");
+});
