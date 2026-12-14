@@ -59,6 +59,8 @@ frame id:faded 0 299 40 40
 frame id:box 0 356 50 20
 tap id:grow
 frame id:box 0 356 150 20
+wait 300
+expect Layout ends: 1
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
