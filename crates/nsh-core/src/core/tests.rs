@@ -78504,11 +78504,12 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
         kept >= 1_000,
         "the re-wrapped texts keep `prepared`: {kept}"
     );
-    // The next width re-breaks them from it.
+    // The next width re-breaks them from it. Only the Input's field sample,
+    // whose state is not a text's, is typeset again.
     let prepares_before_next = engine.total_prepares.get();
     c.set_viewport(Size::new(Points(100.0), Points(300.0)));
     c.commit().expect("second resize commit");
-    assert_eq!(engine.total_prepares.get(), prepares_before_next);
+    assert_eq!(engine.total_prepares.get(), prepares_before_next + 1);
     assert!(c.take_text_reflowed());
     c.set_resizing(false);
     assert_eq!(
@@ -78561,7 +78562,11 @@ fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
         0,
         "set_resizing(false) must release all retained prepared handles"
     );
+    // Catching up lays the held texts out at the new width, which keeps
+    // their state one more burst, ended as the engine ends it.
     c.commit();
+    assert!(c.take_text_reflowed());
+    c.set_resizing(false);
     assert_eq!(engine.live.get(), 0);
 }
 
