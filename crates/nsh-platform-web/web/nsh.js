@@ -2859,6 +2859,7 @@ class Player {
     this.frame = 0;
     clearTimeout(this.keeper?.timer);
     this.keeper = null;
+    this.layoutEnds = this.layoutRuns = null;
     this.browserHost?.stop();
     this.storagePrefixes?.clear();
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
@@ -4853,7 +4854,14 @@ class Player {
   // Linux backend does (`transition.rs`). Not for navigation's views, nor
   // with reduced motion.
 
+  // configureNext calls in the same commit share the batch. A batch may
+  // switch phases several times, e.g. to crossfade a shared container.
+  afterLayout(done) {
+    (this.layoutEnds ??= []).push(done);
+  }
+
   op_la([, create, update, del]) {
+    if (this.layoutEnds) this.layoutRuns ??= [];
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
@@ -4872,12 +4880,15 @@ class Player {
   /** Runs `keyframes` on `el` with layout transition `t`. */
   animateLayout(el, keyframes, t, fill = "backwards") {
     const options = { duration: t.duration, delay: t.delay, easing: t.easing, fill };
+    let animation;
     try {
-      return el.animate(keyframes, options);
+      animation = el.animate(keyframes, options);
     } catch {
       // A browser without `linear()` easings (a spring).
-      return el.animate(keyframes, { ...options, easing: "ease-out" });
+      animation = el.animate(keyframes, { ...options, easing: "ease-out" });
     }
+    this.layoutRuns?.push(animation.finished);
+    return animation;
   }
 
   /** The batch is applied: views it created appear, those it removed
@@ -4909,6 +4920,16 @@ class Player {
         continue;
       }
       this.disappear(el, transition);
+    }
+    if (this.layoutRuns) {
+      const ends = this.layoutEnds;
+      const runs = this.layoutRuns;
+      this.layoutEnds = this.layoutRuns = null;
+      // Cancellation rejects finished. It ends that phase too. With
+      // reduced motion or no changed views the batch finishes at once.
+      Promise.allSettled(runs).then(() => {
+        for (const done of ends) queueMicrotask(done);
+      });
     }
   }
 

@@ -4780,7 +4780,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/animation.js
-	function createAnimation(invoke, live, wake, environment) {
+	function createAnimation(invoke, live, wake, environment, afterLayout) {
 		const nodes = /* @__PURE__ */ new WeakMap(), composites = /* @__PURE__ */ new WeakMap(), derived = /* @__PURE__ */ new Map(), pending = /* @__PURE__ */ new Map();
 		let nextNode = 2, nextAnimation = 2, nextComposite = 2;
 		const allocate = (kind) => {
@@ -5166,7 +5166,6 @@
 			if (options.enter !== void 0) motion.play(options.enter, options);
 			return motion;
 		}
-		const timers = /* @__PURE__ */ new Set();
 		const LayoutAnimation = {
 			Types: Object.fromEntries(tables.types.map((name) => [name, name])),
 			Properties: Object.fromEntries(tables.properties.map((name) => [name, name])),
@@ -5187,13 +5186,9 @@
 			},
 			configureNext(config, onEnd) {
 				call(505, [config]);
-				if (typeof onEnd === "function") {
-					const timer = setTimeout(() => {
-						timers.delete(timer);
-						if (live()) onEnd();
-					}, config?.duration);
-					timers.add(timer);
-				}
+				if (typeof onEnd === "function") afterLayout(() => {
+					if (live()) onEnd();
+				});
 			}
 		};
 		for (const name of [
@@ -5231,8 +5226,6 @@
 				if (failure) throw failure;
 			},
 			dispose() {
-				for (const timer of timers) clearTimeout(timer);
-				timers.clear();
 				for (const end of pending.values()) end.resolve(end.read ? 0 : { finished: false });
 				pending.clear();
 				derived.clear();

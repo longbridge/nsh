@@ -2118,8 +2118,19 @@ unsafe extern "C" fn configure_next(
     // SAFETY: a context reference for the decoder, which takes a dup.
     let js_cx = unsafe { Ctx::from_raw(ptr::NonNull::new_unchecked(cx)) };
     let value = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, config)) };
+    let mut timeout = None;
     match crate::protocol::decode_command("layoutAnimation", value) {
         Ok(Some(command)) => {
+            // Native hosts have no layout completion event. Time the last
+            // configured phase, including its delay and physical spring.
+            if let nsh_core::Command::LayoutAnimation(layout) = &command {
+                timeout = [layout.create, layout.update, layout.delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|phase| phase.delay_ms + phase.run_ms().max(0.0))
+                    .filter(|ms| ms.is_finite())
+                    .reduce(f32::max);
+            }
             if let Err(e) = dom::push_op(cx, nsh_core::Op::Command { id: 1, command }) {
                 return e;
             }
@@ -2133,7 +2144,11 @@ unsafe extern "C" fn configure_next(
         if qjs::JS_IsFunction(cx, on_end) {
             let global = qjs::JS_GetGlobalObject(cx);
             let set_timeout = qjs::JS_GetPropertyStr(cx, global, c"setTimeout".as_ptr());
-            let mut args = [on_end, get(cx, config, c"duration")];
+            let delay = timeout.map_or_else(
+                || get(cx, config, c"duration"),
+                |ms| qjs::JS_NewFloat64(f64::from(ms.ceil())),
+            );
+            let mut args = [on_end, delay];
             let r = qjs::JS_Call(cx, set_timeout, UNDEFINED, 2, args.as_mut_ptr());
             for v in [r, args[1], set_timeout, global] {
                 qjs::JS_FreeValue(cx, v);
@@ -2623,6 +2638,29 @@ mod tests {
     use nsh_core::Op;
 
     use crate::Host;
+
+    #[test]
+    fn layout_callback_waits_for_the_last_configured_phase() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { LayoutAnimation } from "nsh";
+            const delays = [];
+            const original = globalThis.setTimeout;
+            globalThis.setTimeout = (_, ms) => delays.push(ms);
+            const done = () => {};
+            LayoutAnimation.configureNext({
+                duration: 100, create: { delay: 300 },
+                update: { delay: 400, duration: 500 }, delete: { duration: 800 }
+            }, done);
+            LayoutAnimation.configureNext({ duration: 300, update: { duration: 50 } }, done);
+            LayoutAnimation.configureNext({ duration: 200, delete: { delay: 10 } }, done);
+            globalThis.setTimeout = original;
+            if (delays.join() !== "900,50,210") throw new Error("layout deadlines: " + delays);
+            "#,
+        )
+        .unwrap();
+    }
 
     #[test]
     fn animations_settle_their_promises_and_callbacks() {
