@@ -3551,7 +3551,11 @@ fn write_retargeted(ws: &Path, dir: &Path, nsh: &Nsh) -> anyhow::Result<PathBuf>
         text.push_str(&format!("\n[{table}]\n{lines}"));
     }
     write(&out.join("Cargo.toml"), &text)?;
-    // Where `assets!` finds the crate's files (`nsh-macros` `assets.rs`).
+    // Where the crate's own folder is, for what the generated folder
+    // stands in for: `assets!` (`nsh-macros` `assets.rs`) and the crate's
+    // build script, which Cargo gives this folder as `CARGO_MANIFEST_DIR`.
+    // A documented contract (`website/docs/nshm.md`, "Build scripts"):
+    // its name and content, an absolute path in UTF-8, stay.
     write(&out.join("nsh-source-dir"), &dir.to_string_lossy())?;
     Ok(out)
 }
@@ -10169,6 +10173,61 @@ mod tests {
         );
         assert!(text.contains("features = [\"rc\"]"), "{text}");
         assert!(!text.contains("example.com"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A retargeted crate's build script finds its own folder through the
+    /// `nsh-source-dir` file next to the generated manifest (the documented
+    /// route: `website/docs/nshm.md`, "Build scripts"): Cargo gives it the
+    /// generated folder as `CARGO_MANIFEST_DIR`, where the crate's files
+    /// are not.
+    #[test]
+    fn a_retargeted_build_script_finds_its_crate_folder() {
+        let dir = std::env::temp_dir().join(format!("nsh-retarget-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        write_crate(
+            &app,
+            "app-native",
+            "pub const DATA: &str = env!(\"APP_DATA\");\n",
+            "",
+        );
+        std::fs::write(app.join("data.txt"), "next to Cargo.toml").unwrap();
+        std::fs::write(
+            app.join("build.rs"),
+            r#"fn main() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let dir = std::fs::read_to_string(format!("{manifest}/nsh-source-dir"))
+        .map(|d| d.trim().to_owned())
+        .unwrap_or(manifest);
+    println!("cargo:rerun-if-changed=nsh-source-dir");
+    let data = std::fs::read_to_string(format!("{dir}/data.txt")).expect("data.txt");
+    println!("cargo:rustc-env=APP_DATA={data}");
+}
+"#,
+        )
+        .unwrap();
+        let out = super::write_retargeted(&dir.join("ws"), &app, &Nsh::Registry).unwrap();
+        assert!(
+            !out.join("data.txt").exists(),
+            "the generated folder holds no files of the crate"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("nsh-source-dir")).unwrap(),
+            app.to_string_lossy()
+        );
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let built = std::process::Command::new(cargo)
+            .args(["build", "--offline", "--quiet", "--manifest-path"])
+            .arg(out.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

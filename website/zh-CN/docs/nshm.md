@@ -831,6 +831,32 @@ Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports
 
 nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写法与应用相同：来自 crates.io 或 Git，版本要求尽量宽到它能工作的范围，这样应用和它用到的其他 nshm 才能协调出同一个版本。已发布的 nshm 不能依赖本地目录，也不能写 `"targets"`：链接到哪些 target 由应用决定（[使用 nshm](#使用-nshm)）。某个包从哪里来由应用自己的条目决定：应用可以从 fork 或本地目录取它的 nshm 所依赖的 nshm，而这些 nshm 的版本要求依然有效。
 
+### 构建脚本
+
+当应用的 crate 或它使用的 nshm 要求的 NSH 版本与正在构建它的 `nsh` 不同时，nsh 会以*重定向*（retarget）方式构建它：在构建自己的工作区中生成一份清单副本，源代码、构建脚本和 features 都不变，只把 NSH 依赖换成当前版本。此时 Cargo 交给构建脚本的 `CARGO_MANIFEST_DIR` 是这个生成的文件夹，而不是 crate 自己的文件夹，Cargo 也没有任何设置可以改变这一点。按 crate 相对路径读取文件的构建脚本（`Cargo.toml` 旁的文件、用于读取版本的工作区根清单）可以从生成的清单旁的 `nsh-source-dir` 文件中找到自己的文件夹：其中是 UTF-8 编码的绝对路径。只有重定向构建才有这个文件，因此脚本应回退到 `CARGO_MANIFEST_DIR`：
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rerun-if-changed=nsh-source-dir");
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => PathBuf::from(dir.trim()),
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let version = std::fs::read_to_string(crate_dir().join("../../Cargo.toml")).unwrap();
+    // …
+}
+```
+
+以 crate 为基准的相对路径传给 `cargo:rerun-if-changed` 时同样会按 `CARGO_MANIFEST_DIR` 解析：请用 `crate_dir()` 得到的绝对路径指明脚本读取的文件。crate 源代码中的 `include_str!` 和 `include_bytes!` 相对于源文件，无需处理。
+
 ## 平台 nshm
 
 nshm 可以提供自己的 target，例如 NSH 不构建的平台：在 `nsh.json` 中写 `"platform"`，并在 crate 中提供名为 `nsh-platform-<name>` 的二进制。crate 只提供 target 时不需要 `#[native_module]`；没有它时，应用不会链接这个 crate，也不会因此变成 Rust 应用：
