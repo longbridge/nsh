@@ -208,12 +208,13 @@ impl Runtime {
     }
 
     fn request_frame(&'static self) {
-        if self.frame_requested.replace(true) {
+        if self.frame_requested.get() {
             return;
         }
         let Some(window) = web_sys::window() else {
             return;
         };
+        self.frame_requested.set(true);
         let mut on_frame = self.on_frame.borrow_mut();
         let callback = on_frame
             .get_or_insert_with(|| Closure::<dyn FnMut(f64)>::new(move |_now: f64| self.frame()));
@@ -222,6 +223,35 @@ impl Runtime {
             .is_err()
         {
             self.frame_requested.set(false);
+        }
+    }
+
+    /// Renders view `id` at once, when it can be: its canvas was just
+    /// resized, which clears it, and the next animation frame would come
+    /// after the browser painted it blank.
+    fn render_now(&'static self, id: NodeId) {
+        let Some(gpu) = self.ready() else { return };
+        let mut out = Vec::new();
+        {
+            let mut views = self.views.borrow_mut();
+            let Some(view) = views.get_mut(&id) else {
+                return;
+            };
+            if view.hidden || !view.configured || !view.prepared {
+                return;
+            }
+            if render(&gpu, view, &mut out) {
+                view.dirty = false;
+            } else {
+                view.configured = false;
+            }
+        }
+        if !out.is_empty()
+            && let Some(sink) = &*self.sink.borrow()
+        {
+            for event in out {
+                sink(id, event.name, event.data);
+            }
         }
     }
 
@@ -457,6 +487,7 @@ impl WebGpuViews for Runtime {
             return;
         }
         this.attach(id);
+        this.render_now(id);
         this.request_frame();
     }
 

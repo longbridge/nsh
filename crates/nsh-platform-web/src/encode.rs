@@ -1385,6 +1385,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
             out.forget_view(*id);
+            crate::gpu::forget(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {

@@ -8271,6 +8271,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-gpu-view-fixture"
+version = "0.9.0"
+dependencies = [
+ "nsh-core",
+ "nsh-gpu",
+ "serde_json",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"

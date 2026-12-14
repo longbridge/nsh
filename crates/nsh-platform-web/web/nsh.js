@@ -5422,9 +5422,9 @@ class Player {
       const zoom = Math.min(4, this.zoomOf(el));
       const pw = Math.max(1, Math.round(width * zoom));
       const ph = Math.max(1, Math.round(height * zoom));
-      canvas.width = pw;
-      canvas.height = ph;
-      this.wasm.nsh_gpu_size(id, pw, ph, (devicePixelRatio || 1) * zoom);
+      // Setting a canvas's size clears it, even to the same size: the runtime
+      // configures it (wgpu) and draws a frame at once (nsh_gpu_size).
+      this.call((w) => { w.nsh_gpu_size(id, pw, ph, (devicePixelRatio || 1) * zoom); });
     };
     if (typeof ResizeObserver !== "undefined") {
       el._gpuResize = new ResizeObserver((entries) => {
@@ -5448,7 +5448,7 @@ class Player {
     }
     if (typeof IntersectionObserver !== "undefined") {
       el._gpuObserver = new IntersectionObserver((entries) => {
-        if (el._gpuCanvas === canvas) this.wasm.nsh_gpu_visible(id, entries[entries.length - 1].isIntersecting ? 1 : 0);
+        if (el._gpuCanvas === canvas) this.call((w) => { w.nsh_gpu_visible(id, entries[entries.length - 1].isIntersecting ? 1 : 0); });
       });
       el._gpuObserver.observe(el);
     }
