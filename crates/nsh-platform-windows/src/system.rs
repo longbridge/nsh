@@ -2540,9 +2540,8 @@ fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// The `file:` URLs of the files on the clipboard (`CF_HDROP`: files
-/// copied in Explorer).
-pub(crate) fn clipboard_files() -> Vec<String> {
+/// The absolute file paths on the clipboard (`CF_HDROP`: files copied in Explorer).
+fn clipboard_paths() -> Vec<std::path::PathBuf> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 
     use windows::Win32::{
@@ -2574,13 +2573,57 @@ pub(crate) fn clipboard_files() -> Vec<String> {
                 }
                 let path = PathBuf::from(OsString::from_wide(&name[..copied as usize]));
                 if path.is_absolute() {
-                    files.push(clipboard::file_url(&path.to_string_lossy()));
+                    files.push(path);
                 }
             }
         }
         let _ = CloseClipboard();
     }
     files
+}
+
+fn file_urls(paths: Vec<std::path::PathBuf>) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|path| clipboard::file_url(&path.to_string_lossy()))
+        .collect()
+}
+
+/// The `file:` URLs of the files on the clipboard (`CF_HDROP`: files
+/// copied in Explorer).
+pub(crate) fn clipboard_files() -> Vec<String> {
+    file_urls(clipboard_paths())
+}
+
+/// File URLs and fallback image for `onPaste`: avoids duplicating a copied
+/// image file as both a file URI and an inline bitmap, while still falling
+/// back to the clipboard image when a `CF_HDROP` path cannot be read.
+pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<Vec<u8>>) {
+    let paths = clipboard_paths();
+    let (paths, image) = if paths.is_empty() || clipboard_has_image() {
+        select_paste_files(paths, clipboard_image)
+    } else {
+        (paths, None)
+    };
+    (file_urls(paths), image)
+}
+
+fn select_paste_files(
+    mut paths: Vec<std::path::PathBuf>,
+    mut read_image: impl FnMut() -> Option<Vec<u8>>,
+) -> (Vec<std::path::PathBuf>, Option<Vec<u8>>) {
+    if paths.is_empty() {
+        return (paths, read_image());
+    }
+    // The bitmap can be another representation of a copied file. Keep
+    // non-files as paths and read the image once, only to replace unreadable files.
+    let mut image = None;
+    paths.retain(|path| {
+        path.metadata().is_ok_and(|metadata| !metadata.is_file())
+            || std::fs::File::open(path).is_ok()
+            || image.get_or_insert_with(&mut read_image).is_none()
+    });
+    (paths, image.flatten())
 }
 
 /// True when the clipboard has text.
@@ -2950,6 +2993,38 @@ mod tests {
         assert_eq!(
             mix(Color(0x0000_00ff), Color(0xffff_ffff), 0.5),
             Color(0x8080_80ff)
+        );
+    }
+
+    #[test]
+    fn paste_prefers_readable_files_to_a_clipboard_image() {
+        let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let (paths, image) = select_paste_files(vec![file.clone()], || {
+            panic!("a readable file does not need the clipboard image")
+        });
+        assert_eq!((paths, image), (vec![file], None));
+    }
+
+    #[test]
+    fn paste_replaces_unreadable_paths_only_if_the_image_is_available() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let file = dir.join("Cargo.toml");
+        let missing = file.join("unavailable.png");
+        let paths = vec![missing, file.clone(), dir.clone()];
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        assert_eq!(
+            select_paste_files(paths.clone(), || Some(gif.clone())),
+            (vec![file, dir], Some(gif))
+        );
+        assert_eq!(select_paste_files(paths.clone(), || None), (paths, None));
+    }
+
+    #[test]
+    fn paste_keeps_an_image_without_file_paths() {
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        assert_eq!(
+            select_paste_files(vec![], || Some(gif.clone())),
+            (vec![], Some(gif))
         );
     }
 }
