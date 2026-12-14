@@ -136,6 +136,12 @@ the HUD when it is part of an app frame. An uninstrumented transport displays `-
 terminal phase history includes every app frame. The budget and baseline are in [Performance](performance.md#terminal-frame-budget).
 Changes to terminal rendering, input or layout include before / after benchmark numbers and trace counts.
 
+To check a small change in scroll time, build both revisions in release mode and run
+`bench_terminal_scroll` in pairs on the same machine. Run each revision first in half the pairs
+to limit the effect of run order. For each workload, record the apply + draw median and p95 from
+each run. Report the median and range of each metric across runs, along with the number of pairs
+and any runs that missed the frame budget.
+
 For a full-terminal embedder, enable `AppOptions::fps` or call `AppView::set_fps_monitor(bool)`, wrap the
 writer with `view.measure_writer(writer)` and the backend with `view.measure_backend(backend)`, then draw with
 `view.draw_terminal(&mut terminal)` (as `run_app` does). The adapters remain pass-through while the monitor is
