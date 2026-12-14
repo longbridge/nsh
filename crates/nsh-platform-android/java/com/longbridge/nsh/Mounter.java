@@ -1270,7 +1270,7 @@ final class Mounter {
         }
     }
 
-    private void delete(int id) {
+    void delete(int id) {
         View v = views.get(id);
         // Still in the tree: a subtree released at once comes as deletes
         // without a remove, and each detaches its view here.
@@ -1308,6 +1308,11 @@ final class Mounter {
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
+        // Ids are never reused, so nothing overwrites these entries later (#6028).
+        effects.remove(id);
+        stickyHosts.remove(id);
+        forgetStickyOffset(id);
+        if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
         detach(v);
         releaseImages(v);
         if (v instanceof WebBox) ((WebBox) v).destroy();
@@ -1522,7 +1527,7 @@ final class Mounter {
     }
 
     /** The effects last applied to each view. */
-    private final SparseArray<Effects> effects = new SparseArray<>();
+    final SparseArray<Effects> effects = new SparseArray<>();
     private final SparseArray<ValueAnimator> transitions = new SparseArray<>();
     private final SparseArray<ValueAnimator> keyframeAnimators = new SparseArray<>();
     private final SparseArray<Effects.Motion> motions = new SparseArray<>();
@@ -2165,7 +2170,7 @@ final class Mounter {
     private static final int COMPONENT_NUMBER = 70000, COMPONENT_COLOR = 140000;
 
     /** How much further each sticky cell sticks (px; an animated `StickyCell::offset`). */
-    private final java.util.HashMap<Integer, Float> stickyOffsets = new java.util.HashMap<>();
+    final java.util.HashMap<Integer, Float> stickyOffsets = new java.util.HashMap<>();
     /** The scroll view that pins each sticky cell. */
     final java.util.HashMap<Integer, ScrollBox> stickyHosts = new java.util.HashMap<>();
 
