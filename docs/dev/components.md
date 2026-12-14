@@ -1267,7 +1267,8 @@ is for, never by replacing one popup with another everywhere. A `Menu`, `Context
 `presentation` over that (`MenuPresentation`: `"auto"`, the table below; `"popover"` and `"sheet"`, one of its two columns on any device), as a
 host's conventions may want either on the same device. A change makes a menu again the other way, an open one staying open (`menu.rs`'s
 `presented`); a dropdown takes it at its next opening (`popup::dropdown` makes it again only while it is closed and gone, so its `onOpen` and
-`onClose` come once each). In a sheet a dropdown acts as on a touch screen (`DatePicker`'s tap on a day closes it) whatever the device:
+`onClose` come once each). In a sheet a dropdown acts as on a touch screen (`DatePicker`'s tap on a day closes it) whatever the device; on the desktops
+its sheet gives the keyboard focus back to the trigger as it closes, as its popup does:
 
 | | Desktops (and desktop browsers) | Phones and tablets |
 |---|---|---|

@@ -403,3 +403,52 @@ fn a_select_or_date_picker_popup_closes_from_its_trigger_on_a_phone() {
     app.app.run_for(Duration::from_millis(600)).unwrap();
     assert!(!app.app.shows("prev"), "{:?}", app.app.screen().texts());
 }
+
+/// How many times the view `selector` names was told to take the focus.
+fn focus_count(app: &App, selector: &str) -> usize {
+    let screen = app.app.screen();
+    let to = screen
+        .press_target(selector)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no `{selector}`"));
+    screen
+        .commands()
+        .iter()
+        .filter(|(id, c)| *id == to && *c == nsh_core::Command::Focus)
+        .count()
+}
+
+/// On Windows, where a dropdown a press opened gives the focus to its
+/// trigger as it closes (macOS gives it back where it was).
+#[test]
+fn a_sheet_on_the_desktop_gives_the_focus_back_as_it_closes() {
+    let mut app = select_app(MenuPresentation::Sheet, Os::Windows, Idiom::Desktop);
+    open_select(&mut app);
+    let before = focus_count(&app, "role:combobox");
+    app.app.press_key("escape").unwrap();
+    app.app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.app.screen().matches("role:listbox").unwrap());
+    assert!(
+        focus_count(&app, "role:combobox") > before,
+        "the select's trigger has the focus again"
+    );
+
+    let mut app = start(
+        nsh_testing::windowed_root_with::<ComboboxScreen>(|| ScreenProps {
+            presentation: MenuPresentation::Sheet,
+        }),
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    app.app.press("text:Pick").unwrap();
+    app.app.wait_for("role:listbox").unwrap();
+    app.app.run_for(Duration::from_millis(600)).unwrap();
+    let before = focus_count(&app, "role:combobox");
+    app.app.press_key("escape").unwrap();
+    app.app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.app.screen().matches("role:listbox").unwrap());
+    assert!(
+        focus_count(&app, "role:combobox") > before,
+        "the combobox's input has the focus again"
+    );
+}

@@ -869,8 +869,8 @@ pub(crate) struct Presence {
     pub(crate) dismiss: Rc<dyn Fn(OpenChangeReason)>,
     /// It is all there (`true`) or all gone (`false`).
     pub(crate) shown: Rc<dyn Fn(bool)>,
-    /// The desktops: it closed and starts to go (a popup that was made);
-    /// the keyboard focus goes from the popup it is given where the
+    /// The desktops: it closed and starts to go (a popup or sheet that
+    /// was made); the keyboard focus goes from the surface it is given where the
     /// component puts it (its trigger, unless what closed it took the
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
@@ -928,6 +928,9 @@ pub(crate) fn dropdown(
     let decided = stored(None::<bool>);
     let sheet = {
         let open = presence.open.clone();
+        // The write to `decided` is the latch: the memo keeps the
+        // presentation it last chose while the dropdown is open or going,
+        // and takes the wanted one again once it is closed and gone.
         computed(move || {
             let wanted = dropdown_is_sheet(frame.presentation.get());
             let idle = !open() && !there.get();
@@ -1007,18 +1010,22 @@ fn presented(
     // The keyboard focus goes back as the popup closes, not once it is
     // gone: on its way out it takes no presses, nor keys. Only a popup
     // that was made: one closed before the trigger's first layout never
-    // took the focus, so it has none to give back.
-    if !sheet {
+    // took the focus, so it has none to give back. A sheet on the desktops
+    // (the app's `presentation`) gives it back too, for a keyboard user;
+    // on a touch screen a sheet leaves it, as it always did.
+    let panel = element_ref();
+    if !sheet || is_desktop() {
         let open = presence.open.clone();
         let back = presence.back.clone();
         let made = stored(false);
+        let from = if sheet { panel } else { popup.popup() };
         effect(move || {
             if open() {
-                if popup.mounted() {
+                if (sheet && motion.shown.get()) || (!sheet && popup.mounted()) {
                     made.replace(true);
                 }
             } else if made.replace(false) {
-                untracked(|| back(popup.popup()));
+                untracked(|| back(from));
             }
         });
     }
@@ -1056,6 +1063,7 @@ fn presented(
                 .inline_style(frame.backdrop_style)
                 .on_press(move || dismiss(OpenChangeReason::BackdropPress));
             let panel = overlay()
+                .element_ref(&panel)
                 .left_0()
                 .right_0()
                 // Above the keyboard, below the status bar, whatever the
