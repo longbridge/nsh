@@ -119,6 +119,21 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   while the content stands still;
   the web, whose scroll events trail the browser's scrolling by a frame, puts each in a track spanning that travel
   instead and lets the browser's `position: sticky` keep it pinned (`nsh.js` `op_sticky`).
+- **Scroll ownership while following the end** (`ListState::ownership`, `scroll_lifecycle`): a list that follows
+  its end (`maintainVisibleContentPosition`, or `alignment="bottom"` without a threshold using its 2 pt slack)
+  mounts the scroll lifecycle events for itself — `Node::mounted_events` adds `onScrollDragStart`, `onScrollDragEnd`,
+  `onMomentumStart` and `onScrollEnd` to the mask of a `watches_scroll_ownership` list, and the core consumes them
+  before JS (`dispatch_event`: the event reaches JS only when JS subscribed to it). A drag (`Dragging`) owns the
+  scroll until it ends, and the release stays owned (`Settling`) until `onScrollEnd`, so the platform's own
+  momentum and bounce never race a follow `ScrollBy`; a `Settling` quiet for 500 ms without an offset report heals
+  to `Idle` in case `ScrollEnd` never comes, and `moved_to` refreshes that clock so a long fling stays owned to
+  rest. While the user owns it, `anchor_end` keeps recording the end it did not follow, so growth past the
+  threshold during the hold stays unfollowed on release. `scrollToEnd` takes the scroll back even mid-drag;
+  `scrollTo` / `scrollToIndex` only end a settling release (`ListState::command_scrolled`). A `ScrollEnd` that
+  arrives under a new drag (a late `didEndDecelerating`, a programmatic scroll ending with a finger down) is not
+  the new drag's end, and discrete wheel notches and key scrolls are not drags: their short animations simply
+  settle, and the next growth within the threshold follows. Above-viewport anchoring (`kept`) and `inverted`
+  lists are untouched, and `viewport="parent"` lists never watch — the view around them owns the drag.
 - **Loading at either end** (`ListState::update_window`, which returns the `Edges` to raise; both raised by the core):
   `onLoadMore` fires once per item count when the viewport comes within `loadMoreThreshold` viewports of the end (also
   where the list opens: a first page shorter than that asks for the next). `onLoadMoreAtStart` is its counterpart at

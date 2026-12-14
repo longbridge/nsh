@@ -1246,6 +1246,18 @@ impl Node {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
         }
+        // A list that follows its end listens to the scroll lifecycle
+        // itself (`ListState::scroll_lifecycle`), whether JS subscribed
+        // to these events or not.
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|l| l.watches_scroll_ownership())
+        {
+            for event in list::SCROLL_OWNERSHIP_EVENTS {
+                events.set(event, true);
+            }
+        }
         events
     }
 
@@ -8287,7 +8299,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Inverted(inverted) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_inverted(inverted);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8295,7 +8311,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::FollowEnd(threshold, animated) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_follow_end(threshold.map(|t| t.0), animated);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8303,7 +8323,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::ListAlignment(alignment) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_alignment(alignment);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -11787,7 +11811,7 @@ impl<M: TextEngine> Core<M> {
         {
             flags |= dirty::VIEW;
         }
-        if !node.events.is_empty() {
+        if !node.mounted_events().is_empty() {
             flags |= dirty::EVENTS;
         }
         if kind == Kind::Text {
@@ -15601,6 +15625,9 @@ impl<M: TextEngine> Core<M> {
                 Command::ScrollTo { animated, .. } => (None, animated),
                 _ => continue,
             };
+            // `scrollToEnd` takes the scroll back even mid-drag;
+            // `scrollTo` / `scrollToIndex` only end a settling release.
+            list.command_scrolled(pin == Some(PinTarget::End));
             let offset = match (pin, &*command) {
                 (Some(pin), _) => list.target_offset(pin),
                 (None, &Command::ScrollTo { x, y, .. }) => {

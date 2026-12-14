@@ -530,6 +530,8 @@ list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 设置 `animated: true`（Rust 中为 `.follow_end_animated(true)`）后，当末尾一次后移很多（达到列表高度的四分之一或更多，例如回复中出现一张图表或卡片），列表会以动画滚动到末尾而不是直接跳过去，内容继续增长时动画也会跟上。较小的增长（例如逐字写入的文字），以及列表自身宽度或高度变化引起的后移（条目重新排版，例如旁边的侧边栏展开），仍立即跟随。用户把列表拖离末尾后，跟随停止，与不设置时相同。
 
+当用户的手势持有滚动时——手指或滚动条滑块按住列表，或轻扫后的惯性滑行——跟随会暂停，而不会把列表从手势下拽回去。按住期间内容的增长仍会计入阈值（`alignment="bottom"` 未显式设置阈值时使用其 2 点容差），因此如果内容在按住期间远远越过阈值，列表会停在用户留下的位置；在阈值内松手后，下一次增长会重新跟随。`scrollToEnd()` 总是能夺回滚动权，即使在拖拽中。
+
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>
   {(m) => <Bubble message={m()} />}
