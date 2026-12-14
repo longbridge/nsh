@@ -457,6 +457,7 @@ impl KeyboardMotion {
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
             layer.addAnimation_forKey(&copy, Some(&key));
         }
+        crate::native_view::sync_scroll_mask(view);
     }
 }
 
@@ -1517,7 +1518,7 @@ impl Mounter {
                         self.asset_base.clone(),
                     ))),
                     ViewKind::Scroll => {
-                        let scroll = UIScrollView::new(self.mtm);
+                        let scroll = crate::native_view::scroll_view(self.mtm);
                         // Layout already accounts for safe areas.
                         scroll.setContentInsetAdjustmentBehavior(
                             UIScrollViewContentInsetAdjustmentBehavior::Never,
@@ -1567,7 +1568,9 @@ impl Mounter {
                     && let Some(c) = self.views.get_mut(child as usize)
                 {
                     // Back before its removal finished animating.
-                    c.native.view().layer().removeAllAnimations();
+                    let view = c.native.view();
+                    view.layer().removeAllAnimations();
+                    crate::native_view::sync_scroll_mask(view);
                     if apply_dynamic(c, &self.animator, true).1 {
                         self.untransformed.push(child);
                     }
@@ -6675,6 +6678,7 @@ impl Mounter {
             let view = s.native.view();
             view.removeFromSuperview();
             view.layer().removeAllAnimations();
+            crate::native_view::sync_scroll_mask(view);
             apply_dynamic(s, &self.animator, true);
         }
     }

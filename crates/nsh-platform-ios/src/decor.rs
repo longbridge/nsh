@@ -423,7 +423,7 @@ impl Decor {
             self.apply(view, kind, style, background, mtm);
             return;
         };
-        let before = self.sized_values(&layer);
+        let before = self.sized_values(view, &layer);
         self.apply(view, kind, style, background, mtm);
         for (l, key, from) in before {
             let Some(to) = crate::interaction::value(&l, key) else {
@@ -456,6 +456,7 @@ impl Decor {
     /// and key: those a running animation shows, else the model's.
     fn sized_values(
         &self,
+        view: &UIView,
         layer: &CALayer,
     ) -> Vec<(Retained<CALayer>, &'static NSString, Retained<AnyObject>)> {
         let own: Vec<&UIView> = [
@@ -501,7 +502,13 @@ impl Decor {
             values.push((layer.retain(), ns_string!("cornerRadius"), v));
         }
         for l in layers {
+            // An owned scroll mask's position tracks `bounds.origin` (and its
+            // animation) in `NshScrollView::sync_mask`, never resize layout.
+            let skip_position = crate::native_view::owns_scroll_mask(view, &l);
             for key in sized_keys() {
+                if skip_position && key == ns_string!("position") {
+                    continue;
+                }
                 if let Some(v) = shown(&l, key) {
                     values.push((l.clone(), key, v));
                 }
@@ -727,10 +734,11 @@ impl Decor {
                 let m = shape_mask(&mut self.mask, local, radii);
                 // SAFETY: a mask layer owned by this decoration.
                 unsafe { layer.setMask(Some(&m)) };
-            } else {
-                // SAFETY: clearing the mask.
+            } else if let Some(prev) = self.mask.take()
+                && layer.mask().is_some_and(|m| std::ptr::eq(&*m, &**prev))
+            {
+                // SAFETY: clearing the corner mask owned by this decoration.
                 unsafe { layer.setMask(None) };
-                self.mask = None;
             }
         } else {
             layer.setMasksToBounds(false);
@@ -770,15 +778,8 @@ impl Decor {
             layer.setShadowOpacity(0.0);
             layer.setShadowPath(None);
         }
-        self.visual.apply(
-            view,
-            self.glass.as_deref(),
-            style,
-            local,
-            radii,
-            kind == Kind::Text,
-            mtm,
-        );
+        self.visual
+            .apply(view, self.glass.as_deref(), style, local, radii, kind, mtm);
     }
 
     /// Draws borders with differing sides: the ring between the outer and
@@ -1235,11 +1236,290 @@ pub(crate) fn cg_color(color: Color) -> Option<Retained<CGColor>> {
 mod tests {
     use std::sync::Arc;
 
-    use nsh_core::{BoxShadow, Effects};
-    use objc2_core_graphics::CGPath;
+    use nsh_core::{BoxShadow, Effects, Style, StyleValue};
+    use nsh_platform_apple::canvas_image::bitmap_context;
+    use objc2_core_graphics::{CGBitmapContextGetData, CGPath};
     use objc2_quartz_core::CASpringAnimation;
 
     use super::*;
+
+    #[test]
+    fn scroll_masks_stay_in_the_viewport() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let viewport = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0));
+        let host = UIView::initWithFrame(UIView::alloc(mtm), viewport);
+        host.addSubview(&crate::native_view::scroll_view(mtm));
+        let scroll = crate::mount::first_scroll_view(&host).unwrap();
+        scroll.setFrame(viewport);
+        scroll.setContentSize(CGSize::new(500.0, 500.0));
+        let content = UIView::new(mtm);
+        content.setFrame(CGRect::new(CGPoint::ZERO, scroll.contentSize()));
+        content.setBackgroundColor(Some(&UIColor::blackColor()));
+        scroll.addSubview(&content);
+
+        // Render through the parent so Core Animation applies the scroll
+        // layer's bounds origin, just as it does on screen.
+        let sample = || {
+            let cx = bitmap_context(100, 100).unwrap();
+            host.layer().renderInContext(&cx);
+            // SAFETY: the live bitmap has 100 tightly packed rows of BGRA.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    100 * 100 * 4,
+                )
+            };
+            let alpha = |x: usize, y: usize| pixels[4 * ((99 - y) * 100 + x) + 3];
+            [alpha(50, 50), alpha(50, 5), alpha(50, 94), alpha(5, 50)]
+        };
+        let scroll_to = |x, y| {
+            let offset = CGPoint::new(x, y);
+            scroll.setContentOffset(offset);
+            assert_eq!(scroll.bounds().origin, offset);
+            // A bitmap shows the model layer, not an implicit animation
+            // that would leave the mask trailing the scroll on screen.
+            let mask = scroll.layer().mask().unwrap();
+            // SAFETY: a plain getter.
+            assert!(unsafe { mask.animationForKey(ns_string!("position")) }.is_none());
+            sample()
+        };
+        let mut style = Style::default();
+        let mut decor = Decor::default();
+        let mut set = |key, value| {
+            style.set(key, StyleValue::Str(value)).unwrap();
+            decor.apply(&scroll, Kind::Scroll, &style.view, Color::TRANSPARENT, mtm);
+        };
+        set(
+            "maskImage",
+            "linear-gradient(transparent, black 20%, black 80%, transparent)",
+        );
+        let fade @ [center, top, bottom, left] = sample();
+        assert_eq!((center, left), (255, 255));
+        assert!((1..100).contains(&top) && (1..100).contains(&bottom));
+        assert_eq!(scroll_to(0.0, 200.0), fade);
+        assert_eq!(scroll_to(-2.0, -2.0), fade);
+        assert_eq!(scroll_to(200.0, 0.0), fade);
+
+        set("clipPath", "inset(0 0 0 10px)");
+        let clipped = [255, top, bottom, 0];
+        assert_eq!(sample(), clipped);
+        assert_eq!(scroll_to(100.0, 200.0), clipped);
+        set("clipPath", "none");
+        assert_eq!(sample(), fade);
+        set("clipPath", "inset(0 0 0 10px)");
+        set("maskImage", "none");
+        assert_eq!(sample(), [255, 255, 255, 0]);
+        assert_eq!(scroll_to(200.0, 0.0), [255, 255, 255, 0]);
+        set("clipPath", "none");
+        assert_eq!(sample(), [255; 4]);
+    }
+
+    fn mask_styles() -> [ViewStyle; 2] {
+        let mut style = Style::default();
+        [
+            ("maskImage", "linear-gradient(black, transparent)"),
+            ("clipPath", "inset(5px)"),
+        ]
+        .map(|(key, value)| {
+            style.set(key, StyleValue::Str(value)).unwrap();
+            style.view.clone()
+        })
+    }
+
+    #[test]
+    fn scroll_masks_resize_without_animating_the_scroll_offset() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        for style in mask_styles() {
+            let scroll = crate::native_view::scroll_view(mtm);
+            scroll.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0)));
+            scroll.setContentSize(CGSize::new(100.0, 500.0));
+            let mut decor = Decor::default();
+            decor.apply(&scroll, Kind::Scroll, &style, Color::TRANSPARENT, mtm);
+
+            scroll.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 160.0)));
+            let key = ns_string!("bounds.size");
+            let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+            resize.setDuration(1.0);
+            scroll.layer().addAnimation_forKey(&resize, Some(key));
+            decor.apply_along(&scroll, Kind::Scroll, &style, Color::TRANSPARENT, mtm);
+            scroll.setContentOffset(CGPoint::new(0.0, 200.0));
+
+            // A non-additive position animation would pin the mask to
+            // its pre-scroll position until the resize finished.
+            let mask = scroll.layer().mask().unwrap();
+            // SAFETY: a plain getter.
+            let animates = |key| unsafe { mask.animationForKey(key) }.is_some();
+            assert!(!animates(ns_string!("position")));
+            assert!(animates(ns_string!("bounds")));
+            if style.clip_path().is_some() {
+                assert!(animates(ns_string!("path")));
+                assert_eq!(mask.mask().unwrap().position(), CGPoint::ZERO);
+            }
+            assert_eq!(mask.position(), CGPoint::new(0.0, 200.0));
+        }
+    }
+
+    #[test]
+    fn a_keyboard_pan_does_not_change_a_views_mask_origin() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        view.setBounds(CGRect::new(
+            CGPoint::new(0.0, 40.0),
+            CGSize::new(100.0, 100.0),
+        ));
+        let mut decor = Decor::default();
+        for style in mask_styles() {
+            decor.apply(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+            assert_eq!(view.layer().mask().unwrap().frame().origin, CGPoint::ZERO);
+        }
+    }
+
+    #[test]
+    fn scrolling_leaves_an_externally_attached_mask_alone() {
+        // SAFETY: the view and mask live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let scroll = crate::native_view::scroll_view(mtm);
+        scroll.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0)));
+        scroll.setContentSize(CGSize::new(100.0, 400.0));
+        let foreign = CALayer::new();
+        foreign.setName(Some(ns_string!("nsh.scrollMask")));
+        foreign.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0)));
+        let before = foreign.position();
+        assert_eq!(foreign.anchorPoint(), CGPoint::new(0.5, 0.5));
+        // SAFETY: the scroll layer owns this foreign mask.
+        unsafe { scroll.layer().setMask(Some(&foreign)) };
+        // Restyling without an NSH mask must keep the host-attached mask intact.
+        let mut decor = Decor::default();
+        decor.apply(
+            &scroll,
+            Kind::Scroll,
+            &Style::default().view,
+            Color::TRANSPARENT,
+            mtm,
+        );
+        assert!(
+            scroll
+                .layer()
+                .mask()
+                .is_some_and(|m| Retained::as_ptr(&m) == Retained::as_ptr(&foreign))
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 200.0));
+        assert_eq!(foreign.position(), before);
+        assert_eq!(foreign.frame().origin, CGPoint::ZERO);
+    }
+
+    #[test]
+    fn clearing_scroll_mask_style_drops_ownership_even_behind_a_foreign_mask() {
+        // SAFETY: the views and layers live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let scroll = crate::native_view::scroll_view(mtm);
+        scroll.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0)));
+        scroll.setContentSize(CGSize::new(100.0, 400.0));
+        let mut decor = Decor::default();
+        let masked = mask_styles().into_iter().next().unwrap();
+        decor.apply(&scroll, Kind::Scroll, &masked, Color::TRANSPARENT, mtm);
+        let former = scroll.layer().mask().unwrap();
+        // Host swaps in its own mask while NSH still has maskImage, then NSH clears maskImage.
+        let foreign = CALayer::new();
+        // SAFETY: the scroll layer owns this foreign mask.
+        unsafe { scroll.layer().setMask(Some(&foreign)) };
+        decor.apply(
+            &scroll,
+            Kind::Scroll,
+            &Style::default().view,
+            Color::TRANSPARENT,
+            mtm,
+        );
+        // Host restores the former mask later: NSH must no longer treat it as owned.
+        // SAFETY: the scroll layer owns this restored mask.
+        unsafe { scroll.layer().setMask(Some(&former)) };
+        let before = former.position();
+        scroll.setContentOffset(CGPoint::new(0.0, 120.0));
+        assert_eq!(former.position(), before);
+    }
+
+    #[test]
+    fn animated_bounds_origin_is_mirrored_onto_the_scroll_mask() {
+        // SAFETY: the view and layers live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let scroll = crate::native_view::scroll_view(mtm);
+        scroll.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 200.0)));
+        scroll.setContentSize(CGSize::new(100.0, 600.0));
+        let mut decor = Decor::default();
+        let [masked, both] = mask_styles();
+        decor.apply(&scroll, Kind::Scroll, &masked, Color::TRANSPARENT, mtm);
+        let mask = scroll.layer().mask().unwrap();
+
+        // Simulate UIKit's additive `bounds.origin` animation (as installed by
+        // keyboard avoidance inside `UIView::animateWithDuration`).
+        let key = ns_string!("bounds.origin");
+        let anim = CABasicAnimation::animationWithKeyPath(Some(key));
+        anim.setDuration(0.5);
+        anim.setAdditive(true);
+        scroll.layer().addAnimation_forKey(&anim, Some(key));
+        scroll.setContentOffset(CGPoint::new(0.0, 80.0));
+        let mirrored = |layer: &CALayer| {
+            // SAFETY: plain Core Animation getter.
+            unsafe { layer.animationForKey(ns_string!("position")) }
+                .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+        };
+        let pos = mirrored(&mask).expect("mask mirrors the running bounds.origin animation");
+        assert!(pos.isAdditive());
+        assert_eq!(pos.duration(), 0.5);
+        assert_eq!(mask.position(), CGPoint::new(0.0, 80.0));
+
+        // Retiming `bounds.origin` (as `KeyboardMotion::aligned` does) updates the mirror.
+        let retimed = CABasicAnimation::animationWithKeyPath(Some(key));
+        retimed.setDuration(0.5);
+        retimed.setAdditive(true);
+        retimed.setBeginTime(123.5);
+        scroll.layer().addAnimation_forKey(&retimed, Some(key));
+        crate::native_view::sync_scroll_mask(&scroll);
+        assert_eq!(mirrored(&mask).unwrap().beginTime(), 123.5);
+
+        // Swapping the outer mask mid-animation (adding `clipPath`) carries the mirror
+        // over to the new outer clip and clears the old mirror from the now-nested gradient.
+        decor.apply(&scroll, Kind::Scroll, &both, Color::TRANSPARENT, mtm);
+        let swapped = scroll.layer().mask().unwrap();
+        assert_ne!(Retained::as_ptr(&swapped), Retained::as_ptr(&mask));
+        let swapped_pos = mirrored(&swapped).expect("swapped outer mask inherits mirror");
+        assert!(swapped_pos.isAdditive());
+        assert_eq!(swapped_pos.beginTime(), 123.5);
+        assert_eq!(swapped.position(), CGPoint::new(0.0, 80.0));
+        assert!(mirrored(&swapped.mask().unwrap()).is_none());
+
+        // A concurrent animated resize (`apply_along`) must keep the mirrored additive
+        // position animation intact instead of replacing it with a non-additive one.
+        scroll.setBounds(CGRect::new(
+            CGPoint::new(0.0, 80.0),
+            CGSize::new(100.0, 240.0),
+        ));
+        let resize_key = ns_string!("bounds.size");
+        let resize = CABasicAnimation::animationWithKeyPath(Some(resize_key));
+        resize.setDuration(1.0);
+        scroll
+            .layer()
+            .addAnimation_forKey(&resize, Some(resize_key));
+        decor.apply_along(&scroll, Kind::Scroll, &both, Color::TRANSPARENT, mtm);
+        let after_resize = mirrored(&swapped).expect("mirror survives resize");
+        assert!(after_resize.isAdditive());
+        assert_eq!(after_resize.beginTime(), 123.5);
+
+        // Cancelling all animations on the scroll layer (as removal cancellation does)
+        // clears the mirrored animation when synchronized.
+        scroll.layer().removeAllAnimations();
+        crate::native_view::sync_scroll_mask(&scroll);
+        assert!(mirrored(&swapped).is_none());
+        assert_eq!(swapped.position(), CGPoint::new(0.0, 80.0));
+
+        // Once the origin animation is gone, an immediate scroll keeps no mirrored animation.
+        scroll.setContentOffset(CGPoint::new(0.0, 140.0));
+        assert!(mirrored(&swapped).is_none());
+        assert_eq!(swapped.position(), CGPoint::new(0.0, 140.0));
+    }
 
     fn size_of(value: &AnyObject, key: &NSString) -> CGSize {
         if key.to_string() == "bounds" {
