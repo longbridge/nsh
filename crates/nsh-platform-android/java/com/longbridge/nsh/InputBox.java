@@ -610,7 +610,7 @@ final class InputBox extends FrameLayout implements Node {
         // TextView's own `selectAllOnFocus`: any focus (a tap, a key, `requestFocus`) selects the text; a tap that
         // focuses keeps that selection rather than placing the caret, and one on the focused field places it.
         edit.setSelectAllOnFocus(selectOnFocus);
-        edit.setHighlightColor(hasSelectionColor ? (selectionColor & 0x00ffffff) | 0x55000000 : 0x5533b5e5);
+        edit.setHighlightColor(hasSelectionColor ? TextBox.highlightColor(selectionColor) : 0x5533b5e5);
         tintHandles(hasSelectionColor ? selectionColor : null);
         boolean first = !configured;
         configured = true;

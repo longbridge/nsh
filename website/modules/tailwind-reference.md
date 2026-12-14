@@ -616,7 +616,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 
 ### Placeholder and selection
 
-`placeholder:` applies to an `<Input>`'s placeholder and only takes a text color: `placeholder:text-zinc-400` (the style key `placeholderColor`). `selection:` applies to the selection of an `<Input>` or a selectable `<Text>`, and on any element to those inside it (Tailwind's `& *::selection`; the nearest element's wins), and takes its background, the highlight: `selection:bg-violet-200` (the style key `selectionColor`, which also tints an input's caret where the platform draws them in one color).
+`placeholder:` applies to an `<Input>`'s placeholder and only takes a text color: `placeholder:text-zinc-400` (the style key `placeholderColor`). `selection:` applies to the selection of an `<Input>` or a selectable `<Text>`, and on any element to those inside it (Tailwind's `& *::selection`; the nearest element's wins), and takes its background, the highlight: `selection:bg-violet-200` (the style key `selectionColor`, which also tints an input's caret where the platform draws them in one color). An opaque color is a tint, which the highlight draws at the opacity of the system's own, and a color with an alpha of its own is the highlight as written: `selection:bg-primary/20` is the theme's primary at 20% on every platform.
 
 ### Important
 
