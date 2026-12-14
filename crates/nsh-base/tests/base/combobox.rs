@@ -1337,3 +1337,72 @@ fn a_controlled_open_combobox_hides_and_blocks_interaction_while_disabled() {
     app.gone("role:listbox");
     app.see("Value: swift");
 }
+
+/// A combobox with pressable views in its `prefix` and `suffix`, which
+/// report what they heard.
+#[derive(Clone, PartialEq, Props)]
+struct SlotsHarnessProps {
+    disabled: bool,
+}
+
+#[component]
+fn SlotsHarness(props: SlotsHarnessProps) -> impl IntoElement {
+    let presses = signal(String::new());
+    view()
+        .pt(px(100.0))
+        .child(
+            combobox()
+                .items(tags())
+                .disabled(props.disabled)
+                .accessibility_label("Tags")
+                .test_id("combo")
+                .prefix(
+                    view()
+                        .test_id("prefix-chip")
+                        .on_press(move || presses.update(|p| *p = format!("{p}prefix ")))
+                        .child(text("Chip")),
+                )
+                .suffix(
+                    view()
+                        .test_id("suffix-chip")
+                        .on_press(move || presses.update(|p| *p = format!("{p}suffix ")))
+                        .child(text("Tail")),
+                )
+                .w(px(240.0)),
+        )
+        .child(text(move || format!("Presses: {}", presses.get())))
+}
+
+fn start_slots(disabled: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<SlotsHarness>(move || {
+            SlotsHarnessProps { disabled }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Presses:").unwrap();
+    app
+}
+
+#[test]
+fn a_disabled_combobox_takes_no_presses_in_its_slots_and_shows_disabled() {
+    let mut app = start_slots(true);
+    // A press of a disabled view is an error, as the combobox's own input's
+    // is: the slots are disabled over the disabled root (#6043).
+    assert!(app.press("id:prefix-chip").is_err());
+    assert!(app.press("id:suffix-chip").is_err());
+    app.settle();
+    app.wait_for("text:Presses: ").unwrap();
+    assert!(!app.screen().enabled("id:combo").unwrap());
+}
+
+#[test]
+fn an_enabled_combobox_takes_presses_in_its_slots() {
+    let mut app = start_slots(false);
+    app.press("id:prefix-chip").unwrap();
+    app.settle();
+    app.wait_for("text:Presses: prefix ").unwrap();
+}

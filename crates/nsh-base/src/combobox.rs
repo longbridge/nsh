@@ -889,21 +889,22 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     view()
         .element_ref(&anchor)
         .flex_row()
+        // The field below takes presses of its own and says disabled to
+        // screen readers; the root carries it for the app's classes
+        // (`disabled:opacity-50`), for `Screen::enabled`, and so the
+        // app's prefix and suffix take no presses (#6043).
+        .disabled(props.disabled)
         .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
-        // A terminal keeps a column between the field and the app's
-        // prefix and suffix (a `⌘K` after the ` ▾`).
-        .child(
-            props
-                .prefix
-                .place(move |p| if terminal { p.mr(px(8.0)) } else { p }),
-        )
+        .child(props.prefix.place(move |p| {
+            let p = if terminal { p.mr(px(8.0)) } else { p };
+            p.disabled(props.disabled)
+        }))
         .child(text_field)
         .child(clear)
         .child(trigger_button)
-        .child(
-            props
-                .suffix
-                .place(move |s| if terminal { s.ml(px(8.0)) } else { s }),
-        )
+        .child(props.suffix.place(move |s| {
+            let s = if terminal { s.ml(px(8.0)) } else { s };
+            s.disabled(props.disabled)
+        }))
         .child(listbox::present(lb, anchor, width, parts, hooks))
 }
