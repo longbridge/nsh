@@ -228,6 +228,11 @@ final class Decor extends Drawable {
         return false;
     }
 
+    /** Whether this decoration draws only inside its view's bounds: no outer box shadow, no outline. */
+    boolean drawsInside() {
+        return !hasOuterShadows() && !(outlineWidth > 0 && Color.alpha(outlineColor) > 0);
+    }
+
     /** Whether this decoration draws anything of its own. */
     boolean hasAnyDecoration() {
         return Color.alpha(fill) > 0

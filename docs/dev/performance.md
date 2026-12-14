@@ -1634,6 +1634,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   the process ~118 → ~112%, 121 fps both; scrolled to the bottom (the intraday chart's pulsing ring out of sight) the
   UI thread ~24.2 → ~17.5%, RenderThread ~48.8 → ~46.3%, the process ~117 → ~107%, ~121 → ~111 fps. What still
   draws there every frame is in sight: the trade flow's springing bars and the price flashes.
+- Android, a frame's damage and corner pieces (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64;
+  fresh processes; `Box.recheck`, `Box.childDrawsIn` per piece, `docs/dev/pitfalls.md`). Progress idle (only its
+  indeterminate bar moves; 10 s of `top -H`, builds alternated, four rounds each): damage the scroll view → the bar
+  (~310 × 16 px, `atrace` "Drawing"), RenderThread 55–60 → 34–35%, hwuiTask0/1 5–7 → ~1%, the process 80–90 →
+  54–58%, the UI thread 8–10 → 12–14% (the new checks ~1.1% of it, timed; the rest is the UI thread landing on the
+  little cores more often, 42 → 59% of its running time). Styles, dragged up and down over its Liquid Glass and
+  progressive-blur cards (ten drags in ~11 s, three rounds): 21 → 558 frames, p50 3400 → 29 ms, p99 3450 → 48–81 ms;
+  the RenderThread's `prepareTree` 1669 → 0.96 ms a frame, its `Drawing` 24 → 13 ms. Stocks and the rest of a
+  13-page `gallery_sweep` are unchanged within run-to-run noise.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
