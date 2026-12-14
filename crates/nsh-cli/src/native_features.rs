@@ -73,6 +73,9 @@ pub(crate) struct RustCodeUse {
     pub sound: bool,
     /// It may load a sound, or make an audio player or a video.
     pub media: bool,
+    /// It may call `prompt_for_update`, whose window on the desktops is
+    /// `nsh/base`'s `text_view` part's.
+    pub prompt_for_update: bool,
 }
 
 /// The runner features for an app whose bundle uses `uses` (`None`: not
