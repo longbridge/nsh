@@ -523,15 +523,20 @@ fn query_of(props: Query, own: Signal<String>) -> String {
 }
 
 impl Listbox {
-    pub(crate) fn new(items: Prop<Vec<SelectItem>>, searchable: Prop<bool>, query: Query) -> Self {
+    pub(crate) fn new(
+        items: Prop<Vec<SelectItem>>,
+        searchable: Prop<bool>,
+        filterable: Prop<bool>,
+        query: Query,
+    ) -> Self {
         let own_query = signal(String::new());
         let index = computed(move || Indexed(Rc::new(items.with(|items| Index::new(items)))));
         let narrow = stored(None::<Narrow>);
         let shown = computed(move || {
             let index = index.get().0;
-            // Without a search field nothing filters: neither what the
-            // field held nor the app's query (as `Command`'s).
-            let query = match searchable.get() {
+            // Without a search field or with filtering off, nothing filters:
+            // neither what the field held nor the app's query (as `Command`'s).
+            let query = match searchable.get() && filterable.get() {
                 true => query_of(query, own_query).to_lowercase(),
                 false => String::new(),
             };
@@ -1125,6 +1130,9 @@ pub(crate) struct Parts {
     pub(crate) render_item: Prop<Option<Renderer<SelectEntry>>>,
     pub(crate) render_group: Prop<Option<Renderer<SelectGroup>>>,
     pub(crate) empty: Prop<Option<Slot>>,
+    /// A search is under way: `empty` waits and the listbox is busy for
+    /// screen readers (`Combobox`'s `loading`).
+    pub(crate) loading: Prop<bool>,
     /// The content below the rows, in a part of its own (`Combobox`'s
     /// `footer`); none for `Select`.
     pub(crate) footer: Option<Footer>,
@@ -1279,6 +1287,10 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
     let list = scroll()
         .role(AccessibilityRole::Listbox)
         .element_ref(&lb.listbox)
+        .accessibility_state(move || AccessibilityState {
+            busy: parts.loading.get(),
+            ..AccessibilityState::default()
+        })
         .flex_shrink(1.0)
         .min_h(px(0.0))
         // An option acts on the first tap while the software keyboard is
@@ -1289,8 +1301,10 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
         .child(rows);
+    // While a search is under way no item showing is no answer yet, not
+    // no match.
     let empty = when(
-        move || lb.shown.with(|s| s.rows.is_empty()),
+        move || lb.shown.with(|s| s.rows.is_empty()) && !parts.loading.get(),
         move || parts.empty.place(|e| e),
     );
     // A terminal draws a rule under the field, as `Command` does: its

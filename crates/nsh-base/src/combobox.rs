@@ -29,7 +29,8 @@
 //!   `gpui-base`'s secondary `Confirm`.
 //! - **The query is the app's** when it sets `query`, reported with
 //!   `onQueryChange({ query })` (`gpui-component`'s `query` / `set_query`);
-//!   each opening starts from `defaultQuery`, else empty.
+//!   each opening starts from `defaultQuery`, else empty. With
+//!   `filterable={false}` the app answers it itself (`items`, `loading`).
 //! - **A footer** (`footer`) shows below the rows.
 
 use std::rc::Rc;
@@ -78,6 +79,18 @@ pub struct ComboboxProps {
     pub query: Prop<Option<SharedString>>,
     /// The query each opening starts with, while `query` is not set.
     pub default_query: Prop<Option<SharedString>>,
+    /// The query filters the items (default `true`). Off, every item
+    /// shows whatever the query (`gpui-component`'s `filterable`): for a
+    /// search the app answers itself (a server's, set as `items`), which
+    /// `onQueryChange` tells it of; a new query still highlights the first
+    /// item.
+    #[prop(default = true)]
+    pub filterable: Prop<bool>,
+    /// A search is under way (`gpui-component`'s `set_loading`): `empty`
+    /// does not show while no item does, and the list is busy for screen
+    /// readers.
+    #[prop(default)]
+    pub loading: Prop<bool>,
     /// A clear button while an item is selected (`gpui-component`'s
     /// `cleanable`): a press clears the value, reported by
     /// `onChange({ value: [] })`, and leaves the list as it is.
@@ -207,7 +220,7 @@ pub struct ComboboxProps {
     /// Content after the trigger button (`gpui-component`'s `suffix`).
     pub suffix: Prop<Option<Slot>>,
     /// What the list shows while no item does (a search that matches
-    /// nothing, no items).
+    /// nothing, no items; not while `loading`).
     pub empty: Prop<Option<Slot>>,
     /// What shows below the rows (`gpui-component`'s `footer`): an action,
     /// a count.
@@ -338,8 +351,9 @@ enum Opening {
 /// Escape, back and a press outside close it; with `cleanable` a button
 /// after the input clears the value, and `footer` shows below the rows. The value
 /// is `value` and `onChange` (or the combobox's own, from `defaultValue`),
-/// `onConfirm` tells it as the list closes. It looks like nothing: the app
-/// styles every part or draws the rows (`renderItem`, `renderGroup`).
+/// `onConfirm` tells it as the list closes. With `filterable={false}` the
+/// app answers the query itself (`items`, `loading`). It looks like nothing:
+/// the app styles every part or draws the rows (`renderItem`, `renderGroup`).
 ///
 /// In a terminal the input is one row as wide as the room left (no
 /// `inputClass` / `inputStyle`), then the terminal's own ` ×` in place of
@@ -380,6 +394,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let lb = Listbox::new(
         props.items,
         Prop::new(true),
+        props.filterable,
         Query {
             controlled: props.query,
             default: props.default_query,
@@ -663,6 +678,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         render_item: props.render_item,
         render_group: props.render_group,
         empty: props.empty,
+        loading: props.loading,
         footer: Some(Footer {
             content: props.footer,
             class: props.footer_class,

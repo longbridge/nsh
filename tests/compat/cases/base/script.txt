@@ -2470,6 +2470,15 @@ prop label:ClearOwn role button
 frame label:ClearOwn 154 0 20 20
 tap label:ClearOwn
 expect Own: 0
+# A search the app answers: its query filters nothing, and while it is
+# `loading` the list is busy and `empty` waits.
+tap id:server
+expect Apple
+expect Carrot
+absent NoServerFood
+prop scroll:label:Apple accessibilityState busy=true
+event label:Apple onCancel
+absent Apple
 covers [props] Combobox.open
 covers [props] Combobox.defaultOpen
 covers [props] Combobox.popupClass
@@ -2489,6 +2498,8 @@ covers [props] Combobox.suffix
 covers [props] Combobox.renderItem
 covers [props] Combobox.renderGroup
 covers [props] Combobox.defaultQuery
+covers [props] Combobox.filterable
+covers [props] Combobox.loading
 covers [props] Combobox.empty
 covers [props] Combobox.cleanable
 covers [props] Combobox.clearButton
