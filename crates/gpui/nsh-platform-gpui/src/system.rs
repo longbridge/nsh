@@ -1601,17 +1601,18 @@ fn pick_images(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::PickRe
     });
 }
 
-/// `Picker.pickFiles`: GPUI's open dialog. It filters nothing, so the files
-/// whose extension the request does not take are left out; they are read on
-/// a thread of their own.
+/// `Picker.pickFiles` and `Picker.pickFolder`: GPUI's open dialog. It
+/// filters nothing, so the files whose extension the request does not take
+/// are left out; they are read on a thread of their own, a folder's with
+/// its subfolders'.
 fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePickRequest) {
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
     crate::rt::on_app(move |cx| {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !request.folder,
+            directories: request.folder,
             multiple: request.multiple(),
             prompt: None,
         });
@@ -1623,7 +1624,7 @@ fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePic
                 .flatten()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|p| nsh_core::file_dialog::passes(&request.filters, p))
+                .filter(|p| request.folder || nsh_core::file_dialog::passes(&request.filters, p))
                 .collect();
             std::thread::spawn(move || {
                 let files = nsh_core::picker::read_picked_files(&paths, &request);
