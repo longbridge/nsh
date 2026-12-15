@@ -11,6 +11,7 @@ use nsh_core::{
     platform::Os,
     prelude::*,
 };
+use rustc_hash::FxHashMap;
 
 use super::{
     resize_handle::{
@@ -550,6 +551,65 @@ struct DragState {
     flexible: Option<u64>,
 }
 
+/// Cached visible-set metrics refreshed after mutations to `Model`.
+struct LayoutSummary {
+    min_scale: Option<f32>,
+    all_sized: bool,
+    frames_ready: bool,
+}
+
+impl Default for LayoutSummary {
+    fn default() -> Self {
+        Self {
+            min_scale: None,
+            all_sized: true,
+            frames_ready: true,
+        }
+    }
+}
+
+impl LayoutSummary {
+    /// Walks visible panels in layout order once, preserving the exact float
+    /// accumulation order of the uncached formulas.
+    fn compute<'a>(
+        entries: impl Iterator<Item = Option<&'a Entry>>,
+        axis: Axis,
+        container: Option<Bounds<Points>>,
+    ) -> Self {
+        let mut total = Points::ZERO;
+        let mut gaps = Points::ZERO;
+        let mut prev_frame: Option<Bounds<Points>> = None;
+        let mut all_sized = true;
+        let mut frames_ready = true;
+        for entry in entries {
+            let Some(entry) = entry else {
+                frames_ready = false;
+                continue;
+            };
+            total += entry.props.range().start;
+            // The app's gaps between the panels are not theirs to share.
+            if let (Some(a), Some(b)) = (prev_frame, entry.frame) {
+                let end = a.origin.along(axis) + a.size.along(axis);
+                gaps += (b.origin.along(axis) - end).max(Points::ZERO);
+            }
+            prev_frame = entry.frame;
+            all_sized &= entry.wanted().is_some();
+            frames_ready &= entry
+                .frame
+                .is_some_and(|frame| frame.size.along(axis) > Points::ZERO);
+        }
+        let min_scale = container.and_then(|container| {
+            let room = (container.size.along(axis) - gaps).max(Points::ZERO);
+            (total.is_finite() && total > room && total > Points::ZERO).then(|| room / total)
+        });
+        Self {
+            min_scale,
+            all_sized,
+            frames_ready,
+        }
+    }
+}
+
 /// The group's panels, the sizes a drag decided and the drag going on.
 ///
 /// The layout is flexbox's: a panel's size is what it wants (its basis),
@@ -560,6 +620,8 @@ struct Model {
     axis: Axis,
     /// Every panel, in the order they were made.
     entries: Vec<Entry>,
+    /// Index from panel `id` to its slot in `entries`.
+    by_id: FxHashMap<u64, usize>,
     /// The ids of the visible panels, as laid out.
     ids: Vec<u64>,
     /// The sizes a drag or a step decided, until the panels are laid out
@@ -568,6 +630,7 @@ struct Model {
     /// The group's frame, once laid out.
     container: Option<Bounds<Points>>,
     drag: Option<DragState>,
+    summary: LayoutSummary,
 }
 
 impl Default for Model {
@@ -575,24 +638,28 @@ impl Default for Model {
         Self {
             axis: Axis::Horizontal,
             entries: Vec::new(),
+            by_id: FxHashMap::default(),
             ids: Vec::new(),
             expected: None,
             container: None,
             drag: None,
+            summary: LayoutSummary::default(),
         }
     }
 }
 
 impl Model {
     fn entry(&self, id: u64) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.id == id)
+        self.by_id.get(&id).map(|&slot| &self.entries[slot])
     }
 
     fn entry_mut(&mut self, id: u64) -> Option<&mut Entry> {
-        self.entries.iter_mut().find(|e| e.id == id)
+        self.by_id.get(&id).map(|&slot| &mut self.entries[slot])
     }
 
     fn register(&mut self, id: u64, props: PanelProps, emit: Rc<dyn Fn(Points)>) {
+        debug_assert!(!self.by_id.contains_key(&id), "duplicate panel id {id}");
+        let slot = self.entries.len();
         self.entries.push(Entry {
             id,
             props,
@@ -600,11 +667,17 @@ impl Model {
             dragged: None,
             emit,
         });
+        self.by_id.insert(id, slot);
         self.sync();
     }
 
     fn unregister(&mut self, id: u64) {
-        self.entries.retain(|e| e.id != id);
+        if let Some(slot) = self.by_id.remove(&id) {
+            self.entries.remove(slot);
+            for (offset, entry) in self.entries[slot..].iter().enumerate() {
+                self.by_id.insert(entry.id, slot + offset);
+            }
+        }
         self.sync();
     }
 
@@ -627,6 +700,7 @@ impl Model {
     fn set_container(&mut self, frame: Bounds<Points>) -> Option<EndedDrag> {
         let prev = self.container;
         self.container = Some(frame);
+        self.refresh_layout_summary();
         let main_axis_changed =
             prev.is_some_and(|old| old.size.along(self.axis) != frame.size.along(self.axis));
         if !main_axis_changed {
@@ -638,32 +712,24 @@ impl Model {
         ended
     }
 
+    fn refresh_layout_summary(&mut self) {
+        self.summary = LayoutSummary::compute(
+            self.ids
+                .iter()
+                .map(|id| self.by_id.get(id).map(|&slot| &self.entries[slot])),
+            self.axis,
+            self.container,
+        );
+    }
+
     /// The smallest `entry` gets: its `minSize`, unless the group is too
     /// short for the visible panels' minimums together; then they share
     /// its length in proportion to them, so the panels never overflow it.
     fn min_of(&self, entry: &Entry) -> Points {
         let min = entry.props.range().start;
-        let Some(container) = self.container else {
-            return min;
-        };
-        let panels: Vec<&Entry> = self.ids.iter().filter_map(|&id| self.entry(id)).collect();
-        let total = panels
-            .iter()
-            .fold(Points::ZERO, |sum, e| sum + e.props.range().start);
-        // The app's gaps between the panels are not theirs to share.
-        let gaps = panels
-            .windows(2)
-            .filter_map(|pair| {
-                let (a, b) = (pair[0].frame?, pair[1].frame?);
-                let end = a.origin.along(self.axis) + a.size.along(self.axis);
-                Some((b.origin.along(self.axis) - end).max(Points::ZERO))
-            })
-            .fold(Points::ZERO, |sum, gap| sum + gap);
-        let room = (container.size.along(self.axis) - gaps).max(Points::ZERO);
-        if total.is_finite() && total > room && total > Points::ZERO {
-            min * (room / total)
-        } else {
-            min
+        match self.summary.min_scale {
+            Some(scale) => min * scale,
+            None => min,
         }
     }
 
@@ -711,13 +777,37 @@ impl Model {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => a.1.cmp(&b.1),
         });
-        let ids: Vec<u64> = visible.iter().map(|v| v.2).collect();
-        if ids != self.ids {
+        let changed = visible.len() != self.ids.len()
+            || visible.iter().zip(&self.ids).any(|(v, &id)| v.2 != id);
+        if changed {
             // Another set of panels: what was decided for the old one goes.
-            self.ids = ids;
+            self.ids.clear();
+            self.ids.extend(visible.iter().map(|v| v.2));
             self.expected = None;
             self.drag = None;
         }
+        self.summary = LayoutSummary::compute(
+            visible
+                .iter()
+                .map(|&(_, slot, _)| Some(&self.entries[slot])),
+            self.axis,
+            self.container,
+        );
+    }
+
+    /// The visible panel at `ix`'s size now, matching
+    /// `self.current_sizes()?.get(ix).copied()` without cloning the vector.
+    fn current_size(&self, ix: usize) -> Option<Points> {
+        if let Some(expected) = &self.expected
+            && expected.len() == self.ids.len()
+        {
+            return expected.get(ix).copied();
+        }
+        if !self.summary.frames_ready {
+            return None;
+        }
+        let frame = self.entry(*self.ids.get(ix)?)?.frame?;
+        Some(frame.size.along(self.axis)).filter(|&len| len > Points::ZERO)
     }
 
     /// The visible panels' sizes now: what a drag or a step decided, else
@@ -727,6 +817,9 @@ impl Model {
             && expected.len() == self.ids.len()
         {
             return Some(expected.clone());
+        }
+        if !self.summary.frames_ready {
+            return None;
         }
         self.ids
             .iter()
@@ -762,12 +855,7 @@ impl Model {
         if let Some(wanted) = entry.wanted() {
             let basis = self.clamp(entry, wanted);
             flex.basis = Some(basis);
-            let all_sized = self
-                .ids
-                .iter()
-                .filter_map(|&i| self.entry(i))
-                .all(|e| e.wanted().is_some());
-            flex.grow = if all_sized { basis.0 } else { 0.0 };
+            flex.grow = if self.summary.all_sized { basis.0 } else { 0.0 };
             flex.shrink = 1.0;
         }
         if entry.fixed() {
@@ -785,37 +873,43 @@ impl Model {
         if self.ids.len() < 2 {
             return Vec::new();
         }
-        let frames: Option<Vec<Bounds<Points>>> = self
-            .ids
-            .iter()
-            .map(|&id| self.entry(id).and_then(|e| e.frame))
-            .collect();
-        let (Some(frames), Some(sizes)) = (frames, self.current_sizes()) else {
+        let expected = self
+            .expected
+            .as_deref()
+            .filter(|sizes| sizes.len() == self.ids.len());
+        if expected.is_none() && !self.summary.frames_ready {
+            return Vec::new();
+        }
+        let Some(mut prev) = self.entry(self.ids[0]).and_then(|e| e.frame) else {
             return Vec::new();
         };
-        let start = |f: &Bounds<Points>| f.origin.along(axis);
-        let end = |f: &Bounds<Points>| f.origin.along(axis) + f.size.along(axis);
-        let mut at = start(&frames[0]);
-        (0..frames.len() - 1)
-            .map(|index| {
-                let gap = start(&frames[index + 1]) - end(&frames[index]);
-                at += sizes[index];
-                let boundary = at + gap / 2.0;
-                at += gap;
-                HandleSpot {
-                    axis,
-                    index,
-                    at: boundary - HANDLE_PADDING,
-                }
-            })
-            .collect()
+        let start = |f: Bounds<Points>| f.origin.along(axis);
+        let end = |f: Bounds<Points>| f.origin.along(axis) + f.size.along(axis);
+        let mut at = start(prev);
+        let mut spots = Vec::with_capacity(self.ids.len() - 1);
+        for (index, &next_id) in self.ids[1..].iter().enumerate() {
+            let Some(next) = self.entry(next_id).and_then(|e| e.frame) else {
+                return Vec::new();
+            };
+            let gap = start(next) - end(prev);
+            at += expected.map_or_else(|| prev.size.along(axis), |sizes| sizes[index]);
+            let boundary = at + gap / 2.0;
+            at += gap;
+            spots.push(HandleSpot {
+                axis,
+                index,
+                at: boundary - HANDLE_PADDING,
+            });
+            prev = next;
+        }
+        spots
     }
 
     /// Where the handle after panel `ix` is, for screen readers: that
     /// panel's size in its range.
     fn handle_value(&self, ix: usize) -> Option<AccessibilityValue> {
         let entry = self.entry(*self.ids.get(ix)?)?;
-        let size = *self.current_sizes()?.get(ix)?;
+        let size = self.current_size(ix)?;
         Some(AccessibilityValue {
             min: Some(self.min_of(entry).0),
             max: entry.props.max().map(|max| max.0),
@@ -837,6 +931,7 @@ impl Model {
             }
         }
         self.expected = None;
+        self.refresh_layout_summary();
     }
 
     /// The handle after panel `ix` moved by `by` at once, as a whole drag
@@ -858,24 +953,23 @@ impl Model {
         let mut state = ResizableState::new(self.axis);
         state.sync_panels_count(self.axis, sizes.len());
         state.set_container_size(sizes.iter().fold(Points::ZERO, |sum, &s| sum + s));
+        let mut flexible = None;
+        let mut flexible_count = 0usize;
+        let mut held = Vec::with_capacity(self.ids.len());
         for (i, (&id, &size)) in self.ids.iter().zip(&sizes).enumerate() {
             if let Some(entry) = self.entry(id) {
                 let range = self.min_of(entry)..entry.props.range().end;
                 state.update_panel(i, Some(size), range, entry.fixed());
+                if entry.wanted().is_none() {
+                    flexible_count += 1;
+                    flexible = Some(id);
+                }
+                held.push(entry.dragged);
+            } else {
+                held.push(None);
             }
         }
         state.start_resizing(ix);
-        let flexible: Vec<u64> = self
-            .ids
-            .iter()
-            .copied()
-            .filter(|&id| self.entry(id).is_some_and(|e| e.wanted().is_none()))
-            .collect();
-        let held = self
-            .ids
-            .iter()
-            .map(|&id| self.entry(id).and_then(|e| e.dragged))
-            .collect();
         self.drag = Some(DragState {
             ix,
             handle,
@@ -883,7 +977,7 @@ impl Model {
             before: sizes,
             held,
             state,
-            flexible: (flexible.len() == 1).then(|| flexible[0]),
+            flexible: (flexible_count == 1).then_some(flexible).flatten(),
         });
     }
 
@@ -894,19 +988,37 @@ impl Model {
             return;
         };
         drag.state.resize_panel_at_handle(drag.ix, drag.from + by);
-        let sizes = drag.state.sizes().to_vec();
-        let (before, held, flexible) = (drag.before.clone(), drag.held.clone(), drag.flexible);
-        for (((&id, &now), &was), &held) in self.ids.iter().zip(&sizes).zip(&before).zip(&held) {
-            if Some(id) == flexible {
-                continue;
-            }
-            if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-                // Back at its size at the press: it wants what it wanted
-                // then, not the size an earlier move of this drag gave it.
-                entry.dragged = if now == was { held } else { Some(now) };
+        let sizes = drag.state.sizes();
+        let flexible = drag.flexible;
+        let full_cover = sizes.len() == self.ids.len()
+            && drag.before.len() == self.ids.len()
+            && drag.held.len() == self.ids.len();
+        let mut all_sized = true;
+        for (((&id, &now), &was), &held) in
+            self.ids.iter().zip(sizes).zip(&drag.before).zip(&drag.held)
+        {
+            if let Some(&slot) = self.by_id.get(&id) {
+                if Some(id) != flexible {
+                    // Back at its size at the press: it wants what it wanted
+                    // then, not the size an earlier move of this drag gave it.
+                    self.entries[slot].dragged = if now == was { held } else { Some(now) };
+                }
+                if self.entries[slot].wanted().is_none() {
+                    all_sized = false;
+                }
             }
         }
-        self.expected = Some(sizes);
+        if let Some(expected) = &mut self.expected {
+            expected.clear();
+            expected.extend_from_slice(sizes);
+        } else {
+            self.expected = Some(sizes.to_vec());
+        }
+        if full_cover {
+            self.summary.all_sized = all_sized;
+        } else {
+            self.refresh_layout_summary();
+        }
     }
 
     /// The drag ended: every visible panel's size, and the panels whose
@@ -1241,5 +1353,191 @@ mod tests {
         assert_eq!(m.flex(0).min, Points::ZERO);
         assert_eq!(m.flex(0).max, Some(Points::ZERO));
         assert_eq!(m.flex(0).basis, Some(Points::ZERO));
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn panel(size: Option<f32>, min: f32, max: Option<f32>, visible: bool) -> PanelProps {
+        PanelProps {
+            size: size.map(px),
+            min: px(min),
+            max: max.map(px),
+            fixed: false,
+            visible,
+        }
+    }
+
+    fn add(m: &mut Model, id: u64, size: Option<f32>, min: f32, max: Option<f32>) {
+        m.register(id, panel(size, min, max, true), Rc::new(|_| {}));
+    }
+
+    fn set_frames(m: &mut Model, specs: &[(u64, f32, f32)]) {
+        for &(id, x, w) in specs {
+            m.set_frame(id, rect(x, 0.0, w, 100.0));
+        }
+    }
+
+    #[test]
+    fn min_scale_cache_tracks_every_mutator() {
+        let mut m = Model::default();
+        for (id, min) in [(0, 100.0), (1, 200.0), (2, 100.0)] {
+            add(&mut m, id, None, min, None);
+        }
+        assert_eq!(m.flex(0).min, px(100.0));
+
+        // Gaps: 10 + 15 = 25; first container set (None -> Some) scales 400 into 200.
+        set_frames(&mut m, &[(0, 0.0, 60.0), (1, 70.0, 60.0), (2, 145.0, 60.0)]);
+        assert!(m.set_container(rect(0.0, 0.0, 225.0, 100.0)).is_none());
+        assert_eq!(
+            (m.flex(0).min, m.flex(1).min, m.flex(2).min),
+            (px(50.0), px(100.0), px(50.0))
+        );
+
+        // Cross-axis change keeps horizontal scale; frame shift widens gap to 85 (room = 140).
+        assert!(m.set_container(rect(0.0, 0.0, 225.0, 40.0)).is_none());
+        assert_eq!(m.flex(0).min, px(50.0));
+        m.set_frame(2, rect(205.0, 0.0, 60.0, 100.0));
+        assert_eq!(m.flex(1).min, px(200.0) * (px(140.0) / px(400.0)));
+
+        // Hiding panel 1 leaves [0, 2]: total = 200, gap = 145, room = 80 (hidden 1 uses same scale).
+        m.set_props(1, panel(None, 200.0, None, false));
+        assert_eq!(m.flex(0).min, px(100.0) * (px(80.0) / px(200.0)));
+        assert_eq!(m.flex(1).min, px(200.0) * (px(80.0) / px(200.0)));
+
+        // NaN min + inverted max normalizes to 50 (total = 150); axis flip uses height = 40, gaps = 0.
+        m.set_props(0, panel(None, f32::NAN, Some(50.0), true));
+        assert_eq!(m.flex(0).min, px(50.0) * (px(80.0) / px(150.0)));
+        (m.axis, m.drag, m.expected) = (Axis::Vertical, None, None);
+        m.sync();
+        assert_eq!(m.flex(0).min, px(50.0) * (px(40.0) / px(150.0)));
+        assert_eq!(m.flex(2).min, px(100.0) * (px(40.0) / px(150.0)));
+    }
+
+    #[test]
+    fn handle_value_and_current_sizes_preserve_all_or_nothing_frames() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 300.0, 100.0));
+        for id in 0..3 {
+            add(&mut m, id, None, 50.0, None);
+        }
+        set_frames(&mut m, &[(0, 0.0, 100.0), (1, 100.0, 100.0)]);
+        assert!(
+            m.current_sizes().is_none() && m.handle_value(0).is_none() && m.handles().is_empty()
+        );
+
+        // Zero-length frame blocks frame-based sizes, while matching `expected` overrides.
+        m.set_frame(2, rect(200.0, 0.0, 0.0, 100.0));
+        assert!(m.current_sizes().is_none() && m.handle_value(0).is_none());
+        m.expected = Some(vec![px(90.4), px(109.6), px(100.0)]);
+        assert_eq!(m.handle_value(0).unwrap().now, Some(90.0));
+        assert_eq!(m.handle_value(1).unwrap().now, Some(110.0));
+        assert_eq!(m.handles().len(), 2);
+
+        // Valid frames restore frame-based values once `expected` clears.
+        m.set_frame(2, rect(200.0, 0.0, 100.0, 100.0));
+        assert_eq!(m.current_sizes(), Some(vec![px(100.0); 3]));
+        assert_eq!(m.handle_value(0).unwrap().now, Some(100.0));
+        assert_eq!(m.handle_value(2).unwrap().now, Some(100.0));
+        assert!(m.handle_value(3).is_none());
+    }
+
+    #[test]
+    fn drag_uses_id_index_after_middle_unregister_and_reorder() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 500.0, 100.0));
+        add(&mut m, 0, Some(150.0), 50.0, None);
+        add(&mut m, 1, Some(100.0), 50.0, None);
+        add(&mut m, 2, None, 50.0, None);
+        add(&mut m, 3, Some(150.0), 50.0, Some(250.0));
+        m.unregister(1);
+        m.unregister(99);
+        assert!(m.entry(1).is_none());
+
+        // Reorder frames to [3, 0, 2]; panel 2 is the sole flexible panel.
+        set_frames(
+            &mut m,
+            &[(3, 0.0, 150.0), (0, 150.0, 150.0), (2, 300.0, 200.0)],
+        );
+        assert_eq!(m.ids, [3, 0, 2]);
+        let (stepped, _) = m.step(0, px(20.0)).expect("step resized");
+        assert_eq!(stepped, [px(170.0), px(130.0), px(200.0)]);
+        set_frames(
+            &mut m,
+            &[(3, 0.0, 170.0), (0, 170.0, 130.0), (2, 300.0, 200.0)],
+        );
+
+        // Drag handle 1 forward then back to press: restores `held` on 0, keeps 2 flexible.
+        m.start_drag(1, None);
+        m.drag(px(30.0));
+        assert_eq!((m.flex(0).basis, m.flex(2).basis), (Some(px(160.0)), None));
+        m.drag(px(0.0));
+        assert_eq!(m.entry(0).unwrap().dragged, Some(px(130.0)));
+        assert_eq!(m.entry(3).unwrap().dragged, Some(px(170.0)));
+        assert_eq!(m.entry(2).unwrap().dragged, None);
+        assert!(m.end_drag().is_none());
+    }
+
+    #[test]
+    fn drag_clears_and_keeps_expected_like_baseline() {
+        let mut m = model();
+        m.start_drag(0, None);
+        m.drag(px(40.0));
+        // Same-order frame during active drag keeps drag and expected; out-of-order clears both.
+        m.set_frame(0, rect(0.0, 0.0, 210.0, 100.0));
+        assert!(m.drag.is_some());
+        assert_eq!(m.expected, Some(vec![px(240.0), px(360.0)]));
+        m.set_frame(0, rect(250.0, 0.0, 210.0, 100.0));
+        assert_eq!(m.ids, [1, 0]);
+        assert!(m.drag.is_none() && m.expected.is_none());
+        // Non-drag frame clears expected after a step.
+        m.set_frame(0, rect(0.0, 0.0, 200.0, 100.0));
+        m.step(0, px(25.0)).expect("step resized");
+        assert_eq!(m.expected, Some(vec![px(225.0), px(375.0)]));
+        m.set_frame(0, rect(0.0, 0.0, 225.0, 100.0));
+        assert!(m.expected.is_none());
+    }
+
+    #[test]
+    fn all_sized_cache_updates_on_drag_reset_and_visibility() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 600.0, 100.0));
+        add(&mut m, 0, Some(150.0), 100.0, None);
+        add(&mut m, 1, None, 100.0, Some(225.0));
+        add(&mut m, 2, None, 100.0, None);
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 150.0), (1, 150.0, 225.0), (2, 375.0, 225.0)],
+        );
+        assert_eq!(m.flex(0).grow, 0.0);
+
+        // Hiding unsized panels flips `all_sized` on once none remain visible.
+        m.set_props(2, panel(None, 100.0, None, false));
+        assert_eq!(m.flex(0).grow, 0.0);
+        m.set_props(1, panel(None, 100.0, Some(225.0), false));
+        assert_eq!(m.flex(0).grow, 150.0);
+        m.set_props(1, panel(None, 100.0, Some(225.0), true));
+        m.set_props(2, panel(None, 100.0, None, true));
+        assert_eq!(m.flex(0).grow, 0.0);
+
+        // Dragging past panel 1's min gives 1 and 2 dragged sizes; drag(0) restores `held`.
+        m.start_drag(0, None);
+        m.drag(px(150.0));
+        assert_eq!(m.flex(0).grow, 300.0);
+        m.drag(px(0.0));
+        assert_eq!(m.flex(0).grow, 0.0);
+        m.drag(px(150.0));
+        m.end_drag().expect("drag resized");
+        assert_eq!(m.flex(0).grow, 300.0);
+
+        // `reset_at`, `unregister`, and `register` keep `all_sized` in sync.
+        m.reset_at(1);
+        assert_eq!(m.flex(0).grow, 0.0);
+        m.unregister(1);
+        m.unregister(2);
+        assert_eq!(m.flex(0).grow, 300.0);
+        add(&mut m, 3, None, 100.0, None);
+        assert_eq!(m.flex(0).grow, 0.0);
     }
 }

@@ -421,6 +421,7 @@ const Application: {
   setLaunchAtLogin(enabled: boolean): Promise<void>;
   on(event: "secondInstance", listener: (launch: { args: string[]; cwd: string }) => void): () => void;
   on(event: "openFiles", listener: (files: { paths: string[] }) => void): () => void;
+  on(event: "openText", listener: (text: { text: string; subject: string }) => void): () => void;
   on(event: "quit", listener: () => void): () => void;
   on(event: "quitRequest", listener: () => void): () => void;
   on(event: "reopen", listener: () => void): () => void;
@@ -437,6 +438,7 @@ const Application: {
 | `setLaunchAtLogin(enabled)` | `set_launch_at_login(enabled)` | 打开或关闭登录时打开应用。 |
 | `on("secondInstance", listener)` | `next_second_instance()` | 应用运行时再次被启动（[单实例](#单实例)）。 |
 | `on("openFiles", listener)` | `next_open_files()` | 系统用应用声明的类型的文件打开了它（[打开文件](#打开文件)）。 |
+| `on("openText", listener)` | `next_open_text()` | 其他应用把文本分享给了它（[分享的文本](#分享的文本)）。 |
 | `on("quit", listener)` | `on_app_quit(f)` | 应用正在退出：运行它的清理（[退出](#退出)）。 |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | 用户要求退出；监听期间由应用决定何时退出（[退出](#退出)）。 |
 | `on("reopen", listener)` | `on_reopen(f)` | 系统要求应用显示自己：macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动。应用自己打开或聚焦想要的窗口；不会隐式显示任何窗口。 |
@@ -627,6 +629,26 @@ Linux 和 Windows 会丢弃文件夹；macOS 把 Launch Services 交来的内容
 | Windows | 文件资源管理器中文件夹右键菜单的 `Open with <name>`（`HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\<app id>`，启动时写入，应用不再声明文件夹时删除；Windows 11 上在「显示更多选项」里），以及作为参数传入的文件夹。MSIX 包不声明 |
 | Linux | 桌面条目 `MimeType` 中的 `inode/directory`：文件管理器的「打开方式」，以及作为参数传入的文件夹 |
 | iOS、Android | 不支持：系统不会把文件夹交给应用 |
+
+### 分享的文本
+
+其他应用分享过来的文本送到 `Application.on("openText")`：浏览器里选中的文字、一条消息、一段笔记。
+目前只有 Android 的分享面板，应用在 `fileTypes` 的 `mimeTypes` 里列出 `text/plain` 就能收到；文本带着发送方给的主题
+`subject`，没有时为 `""`。没有监听时到达的文本，包括启动应用的那次分享，会立即交给下一个监听者（最多 16 条，丢弃最早的）。
+同时带文件的分享，文件另外通过 [`openFiles`](#打开文件) 送达。
+
+```json
+{ "fileTypes": [{ "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] }] }
+```
+
+```tsx
+import { Application } from "nsh/desktop";
+
+Application.on("openText", ({ text, subject }) => compose(text, subject));
+```
+
+Rust 代码 await `nsh_core::prelude` 的 `next_open_text()`，得到带 `text` 和 `subject` 的 `SharedText`。文本是其他应用的输入：
+按纯文本处理，不要当作标记或命令。
 
 ### 本地文件
 

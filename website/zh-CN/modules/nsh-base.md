@@ -136,6 +136,7 @@ import type {
   DataTableSort,
   DialogProps,
   DiffAnnotation,
+  DiffDecoration,
   DiffFile,
   DiffHunk,
   DiffLineRange,

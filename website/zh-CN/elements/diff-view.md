@@ -144,6 +144,65 @@ const files = signal<DiffFile[]>([]);
 <DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
+<a id="your-own-highlighting"></a>
+
+## 应用自己的高亮
+
+`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
+
+```tsx tabs
+import { DiffView, type DiffDecoration } from "nsh/base";
+
+// `highlight` 代表应用的高亮器：给出每个记号的行、列和颜色。
+function colored(side: "old" | "new", text: string): DiffDecoration[] {
+  return highlight(text).map((t) => ({
+    side,
+    range: { start: { line: t.line, column: t.start }, end: { line: t.line, column: t.end } },
+    style: { color: t.color },
+  }));
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={[...colored("old", OLD), ...colored("new", NEW)]}
+  class="flex-1"
+/>
+```
+
+```rust tabs
+use nsh_base::{
+    DiffDecoration, DiffSide, diff_view,
+    editor::{EditorPosition, EditorRange},
+};
+use nsh_core::{element::StyleRefinement, prelude::*};
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    // 新文本第一行的 `fn`，紫色。
+    let range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 2));
+    let keyword = DiffDecoration::new(DiffSide::New, range)
+        .style(StyleRefinement::default().text_color(rgb(0xc678dd)));
+    diff_view()
+        .old_value(OLD)
+        .new_value(NEW)
+        .highlighting(false)
+        .decorations(vec![keyword])
+        .flex_1()
+}
+```
+
+- **重叠。** 装饰重叠时，最内层的那个优先：开始得晚的优先，其次是更短的，再其次是列表中靠后的。它的 `token` 生效，它的 class 和 style 盖在其他装饰之上。
+- **改动的单词**在装饰的颜色下保留底色（`wordAdded`、`wordDeleted`）。装饰的 `bg-*` 会盖住这层底色。
+- **统一布局。** 删除的行显示旧侧的装饰，其余各行显示新侧的装饰，因为未改动的行显示的是新文本。
+- **按行列，不按文字。** 折叠和展开行不影响装饰。文本变化后，装饰仍作用在新文本的同一行同一列上，所以换文本时请一并给出新文本的装饰。
+- **超出范围。** 超过行尾的列止于行尾，超过最后一行的范围不起作用。结束在后面某行第 0 列的范围止于前一行，和 `Editor` 相同。
+- **补丁。** 显示 `patch` 时，装饰用 `path` 指明文件（`files()` 给出的 `path`），`range` 按该文件的行计算：第 `n` 行就是行号为 `n + 1` 的那一行。视图只显示文件中各 hunk 的行，其他行上的装饰不起作用。补丁中没有 `path` 的装饰不起作用；显示两段文本时不读取 `path`。
+- **行的尺寸不变。** `DiffView` 按同一字体的列宽测量各行，所以装饰不设字体、不显示标签，也没有行号栏标记和概览标尺标记：`Editor` 装饰中的这些字段不在 `DiffDecoration` 里。
+
 <a id="collapsed-lines"></a>
 
 ## 折叠的行
@@ -529,6 +588,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | 在所在行的下方绘制一条批注。 |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | 应用用来添加批注的控件，在指针所在行和最后一个选中行旁边。 |
 | `renderFileHeader` | `.render_file_header(..)` | `(file: DiffFile) => JSX.Element` | | 绘制补丁中每个文件的标题，高一行。 |
+| `decorations` | `.decorations(..)` | `DiffDecoration[]` | `[]` | 应用为任一侧文本设置样式的范围：`{ side, range, path?, class?, style?, token?, lineClass?, lineStyle? }`（[应用自己的高亮](#your-own-highlighting)）。 |
+| `highlighting` | `.highlighting(..)` | `boolean` | `true` | 内置的语法高亮；关闭后不解析文本（[应用自己的高亮](#your-own-highlighting)）。 |
 | `classes` | `.classes(..)` | `DiffViewClasses` | `{}` | 按部件的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `DiffViewStyles` | `{}` | 按部件的内联样式，优先于类。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 视图的盒子。 |
