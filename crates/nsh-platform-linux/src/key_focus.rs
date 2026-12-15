@@ -56,6 +56,15 @@ pub(crate) fn tabbing() -> bool {
     TABBING.get()
 }
 
+/// Runs `f` as a Tab moving the focus: the stops take part in GTK's
+/// traversal ([`offer`]).
+pub(crate) fn tab_with<R>(f: impl FnOnce() -> R) -> R {
+    let was = TABBING.replace(true);
+    let res = f();
+    TABBING.set(was);
+    res
+}
+
 /// Lets a view take part in the Tab GTK is moving the focus for
 /// (`GtkWidget::focus`): only stops do, only then.
 pub(crate) fn offer(view: &NshView) {
@@ -130,6 +139,10 @@ pub(crate) fn focus(view: &NshView) {
     if !is_stop(view) || view.is_focus() {
         return;
     }
+    // A `focusable` component's own widget may take it instead.
+    if crate::native::focus(view) {
+        return;
+    }
     view.set_focusable(true);
     if !view.grab_focus() {
         view.set_focusable(false);
@@ -138,7 +151,7 @@ pub(crate) fn focus(view: &NshView) {
 
 /// `blur()` on a view that is not an input, when it has the focus.
 pub(crate) fn blur(view: &NshView) {
-    if view.is_focus()
+    if (view.is_focus() || crate::native::holds_focus_within(view))
         && let Some(root) = view.root()
     {
         root.set_focus(None::<&gtk::Widget>);
@@ -255,6 +268,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
             // The screen reader follows the keyboard focus again.
             crate::access::clear_reader_focus(&surface);
             moved(&surface, window, &current);
+            crate::native::focus_moved(&surface);
         }
     });
 }

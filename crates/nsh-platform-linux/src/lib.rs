@@ -74,7 +74,7 @@ mod xtest;
 
 pub use gtk4;
 pub use nsh_core::{
-    file_type,
+    FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{

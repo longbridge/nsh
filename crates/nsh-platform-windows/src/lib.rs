@@ -81,7 +81,7 @@ mod window_close;
 mod window_state;
 
 pub use nsh_core::{
-    Cursor, file_type,
+    Cursor, FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{
