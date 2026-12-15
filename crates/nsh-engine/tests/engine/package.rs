@@ -22,20 +22,19 @@ fn counter(build_number: u64, bytecode_version: &str) -> Contents {
     })
     .unwrap();
     let bytecode = nsh_js::compile_bytecode(&bundle.code, true).unwrap();
-    Contents {
-        app: App {
-            id: "com.example.counter".into(),
-            name: "Counter".into(),
-            version: "1.0.0".into(),
-            build: build_number,
-        },
-        capabilities: Some(serde_json::json!({ "network": { "hosts": ["api.example.com"] } })),
-        source: bundle.code,
-        bytecode: Some((bytecode, bytecode_version.into())),
-        source_map: bundle.source_map,
-        assets: vec![("img/dot.png".into(), vec![1, 2, 3])],
-        min_runtime: None,
-        extension: None,
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: build_number,
+    };
+    let contents = Contents::new(app, bundle.code)
+        .capabilities(serde_json::json!({ "network": { "hosts": ["api.example.com"] } }))
+        .bytecode(bytecode, bytecode_version)
+        .asset("img/dot.png", vec![1, 2, 3]);
+    match bundle.source_map {
+        Some(source_map) => contents.source_map(source_map),
+        None => contents,
     }
 }
 
@@ -154,17 +153,14 @@ fn capabilities_of_newer_runtimes_are_not_granted() {
     let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
     let mut trust = TrustStore::new();
     trust.add_root(root.public());
-    let newer = Contents {
-        capabilities: Some(serde_json::json!({
-            "bluetooth": { "devices": ["*"] },
-            "clipboard": true,
-            "network": {
-                "hosts": ["api.example.com"],
-                "http": [{ "host": "quotes.example.com", "ports": [8443] }]
-            }
-        })),
-        ..counter(1, nsh_js::BYTECODE_VERSION)
-    };
+    let newer = counter(1, nsh_js::BYTECODE_VERSION).capabilities(serde_json::json!({
+        "bluetooth": { "devices": ["*"] },
+        "clipboard": true,
+        "network": {
+            "hosts": ["api.example.com"],
+            "http": [{ "host": "quotes.example.com", "ports": [8443] }]
+        }
+    }));
     let bytes = build(&newer, &release, &cert).unwrap();
     let bundle = nsh_engine::load_package(&mut trust, &bytes, &dir)
         .unwrap()
@@ -293,21 +289,19 @@ fn a_verified_package_reports_its_headers_app_info() {
     // Its bytecode (as shipped) and its source alone (another runtime's
     // bytecode) both report the header's.
     for bytecode_version in [nsh_js::BYTECODE_VERSION, "other"] {
-        let contents = Contents {
-            app: App {
+        let mut contents = Contents::new(
+            App {
                 id: "com.example.signed".into(),
                 name: "Signed".into(),
                 version: "2.0.0".into(),
                 build: 7,
             },
-            capabilities: None,
-            source: bundle.code.clone(),
-            bytecode: Some((bytecode.clone(), bytecode_version.into())),
-            source_map: bundle.source_map.clone(),
-            assets: Vec::new(),
-            min_runtime: None,
-            extension: None,
-        };
+            bundle.code.clone(),
+        )
+        .bytecode(bytecode.clone(), bytecode_version);
+        if let Some(source_map) = &bundle.source_map {
+            contents = contents.source_map(source_map);
+        }
         let bytes = build(&contents, &release, &cert).unwrap();
         let loaded = nsh_engine::verify_package(&trust, &bytes, &dir.join("packages")).unwrap();
         assert_eq!(loaded.app.build, 7);

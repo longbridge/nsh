@@ -136,10 +136,30 @@ The version is `MAJOR.MINOR.PATCH`; a pre-release suffix (`0.2.0-beta.1`) counts
 be newer than the CLI. Try the package on a host app with that runtime before you upload it: an import or a function
 the older runtime lacks fails when the module loads.
 
+### Native code a package needs
+
+Besides the runtime, a package can name the native code it calls into, so a host can tell whether it has it before
+running anything:
+
+- **nshm** (`requires` in the header): the Rust nshm it uses, by crate name, each with the lowest version that has
+  what the package uses. A host meets one when it links that crate at a compatible version that is not lower: `0.3.0`
+  is met by `0.3.x` from `0.3.0` on but not by `0.4.0`, `1.2.0` by any `1.x` from `1.2.0` on. Pre-release suffixes
+  are ignored, as for the minimum runtime. An entry marked optional is also met by a host that does not
+  link the crate, but not by one that links an incompatible version. nshm written in TypeScript are compiled into the
+  bundle and are not listed, nor is the app's own crate.
+- **Runtime parts** (`parts`): the optional parts of the runtime, such as `plot` or `rich-editor`, without which
+  the package does not load. Parts whose absence only degrades it are not listed.
+
+Both are left out when a package needs none. A runtime that does not know them runs the package as before (the
+minimum runtime still applies). A host describes what it offers as a host profile: its runtime version, the nshm it
+links and the runtime parts it has. Rust hosts and distribution services compare a profile with a package's
+requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
+
 ### What a package holds
 
 A package is one file: a JSON header (app id, name, version, build, the declared capabilities, the bytecode version,
-the minimum runtime, the signing time, the release key's certificate and a table of files with their SHA-256), then
+the minimum runtime, the [native code it needs](#native-code-a-package-needs), the signing time, the release key's
+certificate and a table of files with their SHA-256), then
 the files, then the release key's Ed25519 signature over everything before it. The files are:
 
 - the app's JS source (always),
@@ -184,8 +204,8 @@ com.example.counter-2.nshpkg: com.example.counter 1.0.0 (build 2), signed again 
 | `-o, --out <file>` | The package to write. It may be the package read. Default: `.nsh/out/<id>-<build>.nshpkg`. |
 
 The package keeps everything CI put in it: the files, the app id, version and build, the declared capabilities, the
-[minimum runtime](#which-runtimes-run-a-package) and what a [newer version of NSH](#packages-from-newer-versions-of-nsh)
-wrote. The certificate, the signing time and the signature become the new key's, so the package has a SHA-256 of its
+[minimum runtime](#which-runtimes-run-a-package), the [native code it needs](#native-code-a-package-needs) and what a
+[newer version of NSH](#packages-from-newer-versions-of-nsh) wrote. The certificate, the signing time and the signature become the new key's, so the package has a SHA-256 of its
 own, the one to [revoke](#revoke-keys-and-packages) it by.
 
 Before it signs, `nsh publish` checks that the package is intact (signed by the key its certificate names, its file

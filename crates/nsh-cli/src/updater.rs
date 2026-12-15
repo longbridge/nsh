@@ -754,21 +754,16 @@ mod tests {
     fn signed_package(dir: &Path, root: &nsh_package::SecretKey, id: &str) -> PathBuf {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: id.into(),
                 name: "App".into(),
                 version: "1.2.1".into(),
                 build: 7,
             },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-            extension: None,
-        };
+            "1",
+        )
+        .min_runtime("0.1.0");
         let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
         let path = dir.join(format!("{id}-7.nshpkg"));
         fs::write(&path, bytes).unwrap();
@@ -936,24 +931,20 @@ mod tests {
         let root = nsh_package::SecretKey::generate().unwrap();
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: "com.example.app.tools".into(),
                 name: "Tools".into(),
                 version: "1.0.0".into(),
                 build: 2,
             },
-            capabilities: None,
-            source: "export default () => {}".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-            extension: Some(nsh_package::Extension::new(
-                "com.example.app",
-                nsh_package::ApiVersion::new(1, 2),
-            )),
-        };
+            "export default () => {}",
+        )
+        .min_runtime("0.1.0")
+        .extension(nsh_package::Extension::new(
+            "com.example.app",
+            nsh_package::ApiVersion::new(1, 2),
+        ));
         let path = dir.join("tools-2.nshpkg");
         fs::write(
             &path,
@@ -988,24 +979,19 @@ mod tests {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
         let write = |name: &str, host: &str, api: (u32, u32)| {
-            let contents = nsh_package::Contents {
-                app: nsh_package::App {
+            let contents = nsh_package::Contents::new(
+                nsh_package::App {
                     id: "com.example.app.tools".into(),
                     name: "Tools".into(),
                     version: "1.0.0".into(),
                     build: 1,
                 },
-                capabilities: None,
-                source: "export default () => {}".into(),
-                bytecode: None,
-                source_map: None,
-                assets: Vec::new(),
-                min_runtime: None,
-                extension: Some(nsh_package::Extension::new(
-                    host,
-                    nsh_package::ApiVersion::new(api.0, api.1),
-                )),
-            };
+                "export default () => {}",
+            )
+            .extension(nsh_package::Extension::new(
+                host,
+                nsh_package::ApiVersion::new(api.0, api.1),
+            ));
             let path = dir.join(SHIPPED_EXTENSIONS).join(name);
             fs::write(
                 &path,

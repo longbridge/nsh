@@ -1078,21 +1078,17 @@ mod tests {
         }
 
         fn package(&self, id: &str, build_number: u64) -> Vec<u8> {
-            let contents = Contents {
-                app: nsh_package::App {
+            let contents = Contents::new(
+                nsh_package::App {
                     id: id.into(),
                     name: "App".into(),
                     version: format!("1.0.{build_number}"),
                     build: build_number,
                 },
-                capabilities: Some(serde_json::json!({ "clipboard": true })),
-                source: format!("globalThis.build = {build_number};"),
-                bytecode: None,
-                source_map: None,
-                assets: vec![("a.txt".into(), build_number.to_string().into_bytes())],
-                min_runtime: None,
-                extension: None,
-            };
+                format!("globalThis.build = {build_number};"),
+            )
+            .capabilities(serde_json::json!({ "clipboard": true }))
+            .asset("a.txt", build_number.to_string().into_bytes());
             let cert = if id == ID {
                 self.cert.clone()
             } else {
@@ -1365,24 +1361,23 @@ mod tests {
 
     impl Keys {
         fn extension(&self, ext: Ext<'_>) -> Vec<u8> {
-            let contents = Contents {
-                app: nsh_package::App {
+            let mut contents = Contents::new(
+                nsh_package::App {
                     id: ext.id.into(),
                     name: "Tools".into(),
                     version: format!("0.1.{}", ext.build),
                     build: ext.build,
                 },
-                capabilities: ext.capabilities,
-                source: format!("export default () => {};", ext.build),
-                bytecode: None,
-                source_map: None,
-                assets: vec![("a.txt".into(), ext.build.to_string().into_bytes())],
-                min_runtime: None,
-                extension: Some(nsh_package::Extension::new(
-                    ext.host,
-                    ApiVersion::new(ext.api.0, ext.api.1),
-                )),
-            };
+                format!("export default () => {};", ext.build),
+            )
+            .asset("a.txt", ext.build.to_string().into_bytes())
+            .extension(nsh_package::Extension::new(
+                ext.host,
+                ApiVersion::new(ext.api.0, ext.api.1),
+            ));
+            if let Some(capabilities) = ext.capabilities {
+                contents = contents.capabilities(capabilities);
+            }
             build(&contents, &self.release, &self.cert).unwrap()
         }
 

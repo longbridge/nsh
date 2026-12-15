@@ -228,16 +228,21 @@ pub(crate) fn contents(
         crate::ui::bytes(built.bytecode.len()),
         assets.len()
     );
-    let contents = nsh_package::Contents {
-        app,
-        capabilities: built.capabilities.as_ref().map(|c| c.to_json()),
-        source: built.code,
-        bytecode: Some((built.bytecode, nsh_js::BYTECODE_VERSION.to_owned())),
-        source_map: built.source_map,
-        assets,
-        min_runtime: config.min_runtime.clone(),
-        extension: Some(host),
-    };
+    let mut contents = nsh_package::Contents::new(app, built.code)
+        .bytecode(built.bytecode, nsh_js::BYTECODE_VERSION)
+        .extension(host);
+    if let Some(capabilities) = &built.capabilities {
+        contents = contents.capabilities(capabilities.to_json());
+    }
+    if let Some(source_map) = built.source_map {
+        contents = contents.source_map(source_map);
+    }
+    for (path, bytes) in assets {
+        contents = contents.asset(path, bytes);
+    }
+    if let Some(min_runtime) = &config.min_runtime {
+        contents = contents.min_runtime(min_runtime);
+    }
     Ok((contents, summary))
 }
 
