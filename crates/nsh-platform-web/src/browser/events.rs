@@ -153,6 +153,18 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 },
             ),
         ])?,
+        EventPayload::AuxClick(a) => {
+            let out = object([
+                ("position", point(a.position)?),
+                ("pagePosition", point(a.page_position)?),
+                ("modifiers", modifiers(&a.modifiers)?),
+                ("button", Value::string(a.button.name())?),
+            ])?;
+            if let Some(native_button) = a.button.native_button() {
+                out.set("nativeButton", &number(native_button))?;
+            }
+            out
+        }
         EventPayload::Pinch(p) => object([
             ("position", point(p.position)?),
             ("pagePosition", point(p.page_position)?),

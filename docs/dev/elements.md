@@ -175,8 +175,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Android's API level), `idiom` (`phone` / `pad` / `mac` / `tv` / `desktop` / `terminal`: `Environment::reported_idiom()`, `terminal` in the terminal idiom, else `desktop` exactly where `Environment::desktop()` holds, else the platform's idiom, so a test's `Os::Linux` + `Idiom::Phone` reports `desktop`), `desktop` (`Environment::desktop()`), `catalyst` (`Os::is_catalyst()`: an iOS build for `target_abi = "macabi"`, in the iPad and the Mac idiom alike), `select` (the OS, then `desktop` / `mobile` by `Environment::desktop()`, `native` (not on the web), `default`); NSH's one definition of desktop (`api-naming.md`): `Environment::desktop()`, a desktop OS, the web in the desktop idiom, or the terminal idiom, which `platform.desktop`, the `desktop` idiom (outside a terminal), `select`'s `desktop` and `desktop={{…}}` all follow; Mac Catalyst is mobile (the iOS backend, `ios={{…}}`, its idiom `pad` or `mac`); `nsh/desktop`'s `isAvailable` is `Os::is_desktop()`, where its window and menu APIs work), `pixelRatio()` (an accessor: the window moving to another screen writes it), `nsh`'s
   `announce(message)` and `setAccessibilityFocus(ref)` (Rust, the node passed as `{ $node: id }`), reactive `screenReaderEnabled()` / `reduceMotion()`. The environment carries `pixelRatio`,
   `screenReader`, `osVersion` and `idiom` (VoiceOver / TalkBack changes are observed natively).
-- **`disabled`** on any element applies `disabled:` classes and removes its press and `onContextMenu` listeners from what
-  is mounted (no press, no feedback; a secondary click goes on to the nearest enabled listener around it).
+- **`disabled`** on any element applies `disabled:` classes and removes its press, `onAuxClick` and `onContextMenu`
+  listeners from what is mounted (no press, no feedback; an auxiliary or secondary click goes on to the nearest enabled
+  listener around it).
 - **`onMouseEnter` / `onMouseLeave` / `onMouseMove`** (any element; the DOM's `mouseenter` / `mouseleave` / `mousemove`,
   GPUI's `MouseMoveEvent`) tell JS, after the fact, that the mouse came over a view, left it, or moved over it, with or
   without a button down. All three pass a `MouseEvent` (`EventPayload::Mouse`, JS `{ position, pagePosition, modifiers,
@@ -248,6 +249,28 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   over the view (or a view inside it) is reported: the event has no pointer capture, so a release after the pointer
   leaves the view or the window is not heard. The headless
   driver's `rightClick` and the desktop test agents (Linux's included) release the secondary button too.
+- **`onAuxClick`** (host views; the DOM's `auxclick`): a non-primary mouse button was pressed and released within the
+  10-point Euclidean `PRESS_SLOP` without an existing action taking either transition (`EventKind::AuxClick`,
+  `EventPayload::AuxClick(AuxClickEvent)`, `AuxClickButton`; Rust `Interactive::on_aux_click`). Tracked per
+  `(surface, pointer, button)` by `nsh_core::input::AuxClickTracker` (and `nsh.js`'s `auxDown` / `auxMove` / `auxUp` on
+  the web, including W3C chorded `pointermove` transitions) so overlapping non-primary buttons never clobber each other
+  and primary clicks never participate. Existing context-menu handling (`onContextMenu`, macOS Control-click, native
+  field/selection/link menus), link middle-click navigation, and back/forward mouse navigation keep priority; if either
+  press or release is consumed, the sequence ends without `onAuxClick`. Crossing `PRESS_SLOP`, losing pointer capture
+  (`WM_CAPTURECHANGED`, `GrabBroken`, `pointercancel`), window deactivation (`WM_ACTIVATE(WA_INACTIVE)`,
+  `windowDidResignKey`, GTK `is-active` false, GPUI window deactivation, `window` `blur`, TUI `Focus(false)` or
+  modal/menu opening), or removing the pressed view (including during `onMouseUp`) cancels the sequence irreversibly.
+  When valid, `onAuxClick` fires **after** `onMouseUp`, bubbling inside out from the nearest live view shared by the
+  press and release hit paths to enabled listening ancestors (`DISABLED_OFF` unmounts `AuxClick`). Named buttons
+  (`"right"`, `"middle"`, `"back"`, `"forward"`) omit `nativeButton` in JS; extra buttons report
+  `{ button: "other", nativeButton }` / `AuxClickButton::Other(u32)`: Web DOM `e.button >= 5` (browsers report
+  Control-click with primary button `0`, so it never emits `onAuxClick` on the web), macOS AppKit `OtherMouse*`
+  `buttonNumber >= 5` (`RightMouse*` is classified by event type rather than `buttonNumber`; unconsumed Control-click
+  emits `"right"`), and Linux GDK4 `ButtonEvent::button() >= 10` (`2` middle, `3` right, `4..=7` X11 wheel buttons
+  ignored, `8` back, `9` forward).
+  Win32 and GPUI have a closed 5-button model (no `Other`), TUI `crossterm` reports `Middle` and `Right`, and iOS /
+  Android do not emit `onAuxClick` in v1. Headless `rightClick` and `press({ button })` emit `onAuxClick` after
+  `onMouseUp` when unconsumed.
 - **`onContextMenu`** (any element): the secondary button was pressed over a view (a right click; Control-click on
   macOS, in GPUI on macOS too; the browser's `contextmenu`), or a context menu was asked for without a pointer (below). The platform
   decides on the main thread from the mounted event masks, walking out from the view under the pointer: the first

@@ -20,6 +20,8 @@ pub use crate::element::{
     Appearance,
     // Host elements and their settings.
     AutoCapitalize,
+    AuxClickButton,
+    AuxClickEvent,
     BackPhase,
     BackProgressEvent,
     BackdropMaterial,

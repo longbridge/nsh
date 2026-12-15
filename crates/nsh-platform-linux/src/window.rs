@@ -728,6 +728,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         if let Some(surface) = weak.upgrade()
             && crate::navigation::go_back_in(&surface, id)
         {
+            crate::input::cancel_aux_surface_button(&surface, id, nsh_core::AuxClickButton::Back);
             gesture.set_state(gtk::EventSequenceState::Claimed);
         }
     });
@@ -760,6 +761,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         if let Some(surface) = weak.upgrade()
             && !window.is_visible()
         {
+            crate::input::window_deactivated(&surface, id);
             lost_key(&surface, window);
         }
     });
@@ -769,6 +771,9 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             // The user activated it: the one that would be active too.
             if in_background() && window.is_active() {
                 became_key(&surface, window);
+            }
+            if !window.is_active() {
+                crate::input::window_deactivated(&surface, id);
             }
             active_changed(&surface, id, is_focused(window));
             state_changed(&surface, id);
@@ -2274,6 +2279,8 @@ pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
                     became_key(&surface, window);
                 }
                 launcher_urgent(&surface, false);
+            } else {
+                crate::input::window_deactivated(&surface, nsh_core::ROOT_ID);
             }
             main_state_changed(&surface);
         }

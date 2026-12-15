@@ -550,6 +550,10 @@ impl crate::ops::EventPayload {
                 point(&mut e.position);
                 point(&mut e.page_position);
             }
+            P::AuxClick(e) => {
+                point(&mut e.position);
+                point(&mut e.page_position);
+            }
             P::ContextMenu(e) => {
                 point(&mut e.position);
                 point(&mut e.page_position);

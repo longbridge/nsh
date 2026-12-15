@@ -855,6 +855,13 @@ pub(crate) fn mouse(p: &EventPayload) -> Option<Cow<'_, MouseEvent>> {
     }
 }
 
+pub(crate) fn aux_click(p: &EventPayload) -> Option<Cow<'_, crate::AuxClickEvent>> {
+    match p {
+        EventPayload::AuxClick(e) => Some(Cow::Borrowed(e)),
+        _ => None,
+    }
+}
+
 pub(crate) fn context_menu(p: &EventPayload) -> Option<Cow<'_, ContextMenuEvent>> {
     match p {
         EventPayload::ContextMenu(e) => Some(Cow::Borrowed(e)),

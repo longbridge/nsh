@@ -182,6 +182,9 @@ const REFRESH_SPACE = 56;
  * `input::PAN_SLOP`): less than the browsers' own, so the move that
  * decides comes before they start scrolling. */
 const PAN_SLOP = 6;
+/** Euclidean distance (points) a pointer moves before a press or auxiliary
+ * click is cancelled (`nsh-core`'s `input::PRESS_SLOP`). */
+const PRESS_SLOP = 10;
 /** One Ctrl + wheel notch's scale and size in points (`ZOOM_STEP` and
  * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
 const ZOOM_STEP = 1.1;
@@ -3962,6 +3965,7 @@ class Player {
   op_r([, id]) {
     const el = this.view(id);
     if (!el) return;
+    this.cancelAuxIn(el);
     this.hideHosted(el);
     if (el._kind === "modal") {
       this.goneModals?.delete(el);
@@ -4032,6 +4036,7 @@ class Player {
   op_d([, id]) {
     const el = this.view(id);
     if (!el) return;
+    this.cancelAuxIn(el);
     this.views.delete(id);
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
@@ -8611,7 +8616,10 @@ class Player {
     // The address of the app's first entry, where every run starts, and of
     // the entry shown (a page the app keeps on a back keeps it).
     this.firstUrl = this.shownUrl = location.href;
-    window.addEventListener("popstate", (e) => this.popState(e));
+    window.addEventListener("popstate", (e) => {
+      this.cancelAllAux();
+      this.popState(e);
+    });
     this.watchLeaving();
   }
 
@@ -11864,6 +11872,190 @@ class Player {
     }
   }
 
+  /** The `onAuxClick` button descriptor for DOM `button`, or null for the
+   * primary button (`0`) and invalid numbers. Named buttons omit
+   * `nativeButton`; extra buttons (`>= 5`) report `{ button: "other",
+   * nativeButton }`. */
+  auxButton(button) {
+    if (!Number.isInteger(button) || button <= 0) return null;
+    const named = MOUSE_BUTTON_NAMES[button];
+    return named ? { button: named } : { button: "other", nativeButton: button };
+  }
+
+  /** Whether DOM mouse button `e.button` is currently held in `e.buttons`
+   * (used for W3C chorded `pointermove` transitions). */
+  isMouseButtonHeld(e) {
+    const bit = MOUSE_BUTTON_BITS[e.button] ?? (e.button < 31 ? 1 << e.button : 0);
+    return bit ? !!(e.buttons & bit) : !this.auxPresses?.has(`${e.pointerId}:${e.button}`);
+  }
+
+  /** Whether view `el` is still attached inside `this.root` and not leaving
+   * the tree. */
+  isLiveAuxView(el) {
+    for (let up = el; up; up = up.parentNode) {
+      if (up._removing || up._dying || up._removedFrom || up._leaving || up._popping) return false;
+      if (up === this.root) return true;
+    }
+    return false;
+  }
+
+  /** Whether a secondary click at `target` is consumed by `onContextMenu` or
+   * a native link, field, selectable text or hosted control menu. */
+  takesContextMenu(target) {
+    if (!target || this.inComponent?.(target)) return true;
+    if (target.closest?.(".nsh-dialog-input, iframe, video")) return true;
+    const view = this.viewOf(target);
+    if (!view) return true;
+    const textLink = target.closest?.("a.nsh-link[href]") ?? null;
+    for (const el of this.ancestors(view)) {
+      if (el._events?.has("onContextMenu")) return true;
+      if ((el.localName === "a" && el.hasAttribute?.("href")) || (el === view && textLink)) return true;
+      if (el.matches?.(".nsh-field, .nsh-selectable")) return true;
+    }
+    return false;
+  }
+
+  /** Whether a mouse back-button press (`button === 3`) is consumed by app or
+   * browser history back navigation. */
+  takesBack() {
+    if (this.history) {
+      if ((this.historyIndex ?? 0) > 0) return true;
+      if (globalThis.navigation?.canGoBack === true) return true;
+      const index = navigationIndex();
+      if (index != null && index > 0) return true;
+    }
+    const modal = this.root?.children ? this.topModal() : null;
+    if (!modal && this.root?._events?.has("onBackPress")) return true;
+    return !!(modal || (this.root?.children && this.backStack(modal)));
+  }
+
+  /** Whether a mouse forward-button press (`button === 4`) is consumed by
+   * browser history forward navigation. */
+  takesForward() {
+    if (!this.history) return false;
+    if ((this.historyIndex ?? 0) + 1 < (this.historyUrls?.length ?? 0)) return true;
+    if (globalThis.navigation?.canGoForward === true) return true;
+    const index = navigationIndex();
+    const entries = typeof globalThis.navigation?.entries === "function" ? globalThis.navigation.entries() : null;
+    return index != null && Array.isArray(entries) && index + 1 < entries.length;
+  }
+
+  /** Whether an existing browser or NSH action consumes `button` at `target`. */
+  auxConsumed(button, target) {
+    if (!target || this.inComponent?.(target) || target.closest?.("iframe, video")) return true;
+    if (button === 1 && target.closest?.(LINK_SELECTOR)) return true;
+    if (button === 2 && this.takesContextMenu(target)) return true;
+    if (button === 3 && this.takesBack()) return true;
+    if (button === 4 && this.takesForward()) return true;
+    return false;
+  }
+
+  /** Records a non-primary mouse press for `onAuxClick`. */
+  auxDown(e) {
+    if (!this.auxButton(e.button)) return;
+    const key = `${e.pointerId}:${e.button}`;
+    this.auxPresses?.delete(key);
+    const hit = e.target && this.isLiveAuxView(this.viewOf(e.target))
+      ? e.target
+      : globalThis.document?.elementFromPoint?.(e.clientX, e.clientY);
+    if (!hit || this.auxConsumed(e.button, hit)) return;
+    const target = this.viewOf(hit);
+    if (!target || !this.isLiveAuxView(target)) return;
+    const layer = this.windowLayer?.(hit) ?? null;
+    const [startX, startY] = this.point(e, layer);
+    (this.auxPresses ??= new Map()).set(key, {
+      pointerId: e.pointerId,
+      button: e.button,
+      startX,
+      startY,
+      layer,
+      target,
+      chain: this.ancestors(target),
+    });
+  }
+
+  /** Updates active non-primary mouse presses for `e.pointerId`, dropping any
+   * sequence that crossed Euclidean `PRESS_SLOP`. */
+  auxMove(e) {
+    if (!this.auxPresses?.size) return;
+    for (const [key, entry] of [...this.auxPresses]) {
+      if (entry.pointerId !== e.pointerId) continue;
+      const [x, y] = this.point(e, entry.layer);
+      if (Math.hypot(x - entry.startX, y - entry.startY) > PRESS_SLOP) {
+        this.auxPresses.delete(key);
+      }
+    }
+  }
+
+  /** Completes a non-primary mouse press after `mouseUp`, dispatching
+   * `onAuxClick` from the nearest live shared ancestor outward. */
+  auxUp(e) {
+    const desc = this.auxButton(e.button);
+    if (!desc || !this.auxPresses?.size) return;
+    const key = `${e.pointerId}:${e.button}`;
+    const entry = this.auxPresses.get(key);
+    if (!entry) return;
+    this.auxPresses.delete(key);
+    const [x, y] = this.point(e, entry.layer);
+    if (Math.hypot(x - entry.startX, y - entry.startY) > PRESS_SLOP) return;
+    if (!this.isLiveAuxView(entry.target)) return;
+    const hit = globalThis.document?.elementFromPoint?.(e.clientX, e.clientY);
+    if (!hit || this.auxConsumed(e.button, hit)) return;
+    const releaseView = this.viewOf(hit);
+    if (!releaseView || !this.isLiveAuxView(releaseView)) return;
+    const releaseChain = this.ancestors(releaseView);
+    const startIdx = releaseChain.findIndex((el) => this.isLiveAuxView(el) && entry.chain.includes(el));
+    if (startIdx < 0) return;
+    const modifiers = { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey };
+    const [pageX, pageY] = this.point(e);
+    for (let i = startIdx; i < releaseChain.length; i++) {
+      const el = releaseChain[i];
+      if (!this.isLiveAuxView(el) || el._props?.disabled || !el._events?.has("onAuxClick")) continue;
+      const position = this.mousePoint(el, e);
+      if (!position) continue;
+      this.event(el._id, "onAuxClick", {
+        position: { x: position[0], y: position[1] },
+        pagePosition: { x: pageX, y: pageY },
+        modifiers,
+        ...desc,
+      });
+    }
+  }
+
+  cancelAuxButton(pointerId, button) {
+    this.auxPresses?.delete(`${pointerId}:${button}`);
+  }
+
+  cancelAuxPointer(pointerId) {
+    if (!this.auxPresses?.size) return;
+    for (const [key, entry] of [...this.auxPresses]) {
+      if (entry.pointerId === pointerId) this.auxPresses.delete(key);
+    }
+  }
+
+  cancelAuxByButton(button) {
+    if (!this.auxPresses?.size) return;
+    for (const [key, entry] of [...this.auxPresses]) {
+      if (entry.button === button) this.auxPresses.delete(key);
+    }
+  }
+
+  cancelAuxIn(removed) {
+    if (!this.auxPresses?.size || !removed) return;
+    for (const [key, entry] of [...this.auxPresses]) {
+      for (let up = entry.target; up; up = up.parentNode) {
+        if (up === removed) {
+          this.auxPresses.delete(key);
+          break;
+        }
+      }
+    }
+  }
+
+  cancelAllAux() {
+    this.auxPresses?.clear();
+  }
+
   installInput() {
     const root = this.root;
     this.installFileDrop(root);
@@ -11903,6 +12095,7 @@ class Player {
     window.addEventListener("pointercancel", (e) => this.pointerUp(e, true));
     window.addEventListener("blur", () => {
       this.hoverButtons = 0;
+      this.cancelAllAux();
       for (const [pointerId, p] of [...this.pointers]) {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
@@ -11916,7 +12109,9 @@ class Player {
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
     root.addEventListener("mousedown", (e) => this.mouseDown(e));
-    root.addEventListener("contextmenu", (e) => this.contextMenu(e));
+    root.addEventListener("contextmenu", (e) => {
+      if (this.contextMenu(e)) this.cancelAuxByButton(2);
+    });
     root.addEventListener("copy", (e) => this.copyText(e));
     // A mouse drag that selects text, for `mendTextSelection`.
     root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
@@ -11938,9 +12133,18 @@ class Player {
     root.addEventListener("pointermove", (e) => {
       this.mouseMoved(e);
       if (e.pointerType !== "mouse") return;
-      // A button released while another is still held comes as a move
-      // that names it (`pointerup` is only the last button's release).
-      if (e.button >= 0 && !(e.buttons & MOUSE_BUTTON_BITS[e.button])) this.mouseUp(e);
+      this.auxMove(e);
+      // A button pressed or released while another is still held comes as a
+      // move that names it (`pointerdown`/`pointerup` are only the first and
+      // last buttons).
+      if (e.button >= 0) {
+        if (!this.isMouseButtonHeld(e)) {
+          this.mouseUp(e);
+          if (e.button > 0) this.auxUp(e);
+        } else if (e.button > 0) {
+          this.auxDown(e);
+        }
+      }
       this.hover = [e.clientX, e.clientY];
       this.hoverButtons = e.buttons;
       // Reveal only a draggable thumb under the pointer.
@@ -13559,7 +13763,10 @@ class Player {
     // fires no hover move (`modifiersChanged`).
     if (e.pointerType === "mouse") this.hoverButtons = e.buttons;
     Player.active = this;
-    if (e.button > 0) return;
+    if (e.button > 0) {
+      if (e.pointerType === "mouse") this.auxDown(e);
+      return;
+    }
     // A click with a modifier key on a link is the browser's, as a middle
     // click is: it opens the link in a new tab or window (the click
     // listener of `installInput` leaves it to the browser), so the link
@@ -13788,6 +13995,10 @@ class Player {
   }
 
   pointerMove(e) {
+    if (e.pointerType === "mouse" && this.auxPresses?.size) {
+      this.auxMove(e);
+      if (e.button > 0 && !this.isMouseButtonHeld(e)) this.cancelAuxButton(e.pointerId, e.button);
+    }
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
     if (p.mode === "bar") {
@@ -14041,7 +14252,14 @@ class Player {
       this.hoverButtons = e.buttons;
       // Before the press's end, as the desktops report it, and for every
       // button: a secondary click tracks no pointer down (`pointerDown`).
-      if (!cancelled) this.mouseUp(e);
+      if (!cancelled) {
+        this.mouseUp(e);
+        if (e.button > 0) this.auxUp(e);
+      } else {
+        this.cancelAuxPointer(e.pointerId);
+      }
+    } else if (cancelled) {
+      this.cancelAuxPointer(e.pointerId);
     }
     const p = this.pointers.get(e.pointerId);
     if (!p) return;

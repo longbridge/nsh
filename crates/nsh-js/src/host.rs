@@ -1632,6 +1632,15 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("tiltX", e.tilt_x)?;
             obj.set("tiltY", e.tilt_y)?;
         }
+        EventPayload::AuxClick(e) => {
+            obj.set("position", point_object(cx, e.position)?)?;
+            obj.set("pagePosition", point_object(cx, e.page_position)?)?;
+            obj.set("modifiers", modifiers_object(cx, &e.modifiers)?)?;
+            obj.set("button", e.button.name())?;
+            if let Some(native_button) = e.button.native_button() {
+                obj.set("nativeButton", native_button)?;
+            }
+        }
         EventPayload::Key(event) => {
             obj.set("key", event.key.as_str())?;
             obj.set("code", event.code.as_str())?;
@@ -2916,6 +2925,39 @@ const report = (v) => text(String(v));
             assert_eq!(obj.get::<_, String>("button").unwrap(), "right");
             let pressed: Value = obj.get("pressedButton").unwrap();
             assert!(pressed.is_null());
+        });
+    }
+
+    #[test]
+    fn aux_click_payload_omits_native_button_for_named_buttons_and_includes_it_for_other() {
+        let host = Host::new().unwrap();
+        let named = nsh_core::AuxClickEvent::new(
+            point(px(3.0), px(4.5)),
+            point(px(30.0), px(40.5)),
+            nsh_core::keymap::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            nsh_core::AuxClickButton::Middle,
+        );
+        let extra = nsh_core::AuxClickEvent::new(
+            point(px(7.0), px(8.0)),
+            point(px(70.0), px(80.0)),
+            Default::default(),
+            nsh_core::AuxClickButton::Other(5),
+        );
+        host.cx.with(|cx| {
+            let named_val = payload_object(&cx, &EventPayload::AuxClick(named)).unwrap();
+            let named_obj = named_val.as_object().unwrap();
+            assert_eq!(named_obj.get::<_, String>("button").unwrap(), "middle");
+            assert!(!named_obj.contains_key("nativeButton").unwrap());
+            let modifiers: rquickjs::Object = named_obj.get("modifiers").unwrap();
+            assert!(modifiers.get::<_, bool>("alt").unwrap());
+
+            let extra_val = payload_object(&cx, &EventPayload::AuxClick(extra)).unwrap();
+            let extra_obj = extra_val.as_object().unwrap();
+            assert_eq!(extra_obj.get::<_, String>("button").unwrap(), "other");
+            assert_eq!(extra_obj.get::<_, u32>("nativeButton").unwrap(), 5);
         });
     }
 

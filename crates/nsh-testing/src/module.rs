@@ -2692,9 +2692,10 @@ impl App {
     /// `id:<key>` or its label: it presses it, or opens its menu.
     /// `options.button` presses with the mouse's middle, back or forward
     /// button instead: the view and those around it listening hear
-    /// `onMouseUp` with that `button`, and no `onPress` (the back button
-    /// goes back too, as in browsers). Desktops and the web, headless
-    /// only for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
+    /// navigation consumed `"back"`, and no `onPress` (the back button goes
+    /// back too, as in browsers). Desktops and the web, headless only for
+    /// now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn press(
         this: Instance<Self>,
         selector: String,
@@ -2830,7 +2831,9 @@ impl App {
     /// The mouse's secondary button over the middle of what `selector`
     /// names: it, or the nearest view around it listening, hears
     /// `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
-    /// with `menu()`). Desktops and the web only: a phone has no mouse.
+    /// with `menu()`), followed by `onMouseUp` (`"right"`) and, when
+    /// unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web
+    /// only: a phone has no mouse.
     pub async fn right_click(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.right_click(&selector)).await
     }
