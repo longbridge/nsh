@@ -30,6 +30,9 @@ apps that never use it.
 - **System-standard GUI capabilities are welcome.** As a GUI framework, NSH supports what the operating system
   defines as part of an app's standard interface, such as the tray icon and the macOS Dock menu, even when a
   capability exists on only some platforms. What stays out is non-essential functionality an nshm can provide.
+- **Optional features are acceptable.** A capability behind an optional Cargo feature, off by default, such as
+  speech recognition, can live in NSH even when it is not core: apps that do not enable it pay nothing in size,
+  build time or dependencies. It still needs a real use case and follows the API rules below.
 - **Other single-platform features face a higher bar.** A feature that works on only one platform (iOS only,
   macOS only and so on) and is not a system-standard GUI capability is reviewed with extra care. It must close a
   real gap that apps cannot fill with an nshm, and the PR must explain how other platforms behave. NSH does not
