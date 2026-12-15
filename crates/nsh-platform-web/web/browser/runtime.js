@@ -250,6 +250,7 @@ export function createBrowserHost(player) {
           createHost, createStandard, createResource, createLists, configureAPIs, createHot } = scope;
         values = new Values();
         values.trace = () => player.wasm.nsh_browser_trace();
+        values.attachReactive(player.wasm, values.trace);
         values.report = report;
         current.values = values;
         current.imports = values.imports(() => player.wasm.memory);

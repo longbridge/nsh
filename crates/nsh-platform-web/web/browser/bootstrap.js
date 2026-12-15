@@ -2859,7 +2859,16 @@
 		}
 		bind(wasm) {
 			this.trace = () => wasm.nsh_browser_trace();
+			this.attachReactive(wasm, this.trace);
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
+		}
+		attachReactive(wasm, trace) {
+			if (typeof wasm.nsh_browser_read === "function") this.readSignal = (id, gen) => this.boundary(() => this.result(wasm.nsh_browser_read(id, gen)), trace);
+			if (typeof wasm.nsh_browser_write === "function") this.writeSignal = (id, gen, value) => this.boundary(() => {
+				const vid = this.put(value);
+				this.ok(wasm.nsh_browser_write(id, gen, vid));
+				return value;
+			}, trace);
 		}
 		retain(id) {
 			id >>>= 0;
@@ -2892,8 +2901,12 @@
 				for (let i = ids.length - 1; i >= 0; i--) this.release(ids[i]);
 			}
 		}
+		ok(id) {
+			if (id >>> 0 === 4294967295 || this.hasError) this.result(EXCEPTION);
+		}
 		result(id) {
-			if (id >>> 0 === 4294967295) {
+			if (id >>> 0 === 4294967295 || this.hasError) {
+				if (id >>> 0 !== 4294967295) this.release(id);
 				const error = this.error, pending = this.hasError;
 				this.error = null;
 				this.hasError = false;
@@ -3229,15 +3242,24 @@
 			if (live()) call(114, handle);
 		});
 		const accessor = (handle) => {
-			const read = () => call(101, handle);
+			const [id, gen] = handle;
+			const read = values?.readSignal ? () => {
+				if (!live()) throw new Error("the app was disposed");
+				return values.readSignal(id, gen);
+			} : () => call(101, handle);
 			finalizers.register(read, handle);
-			values?.accessors.set(values.accessorKey(handle[0], handle[1]), new WeakRef(read));
+			values?.accessors.set(values.accessorKey(id, gen), new WeakRef(read));
 			values?.reconcile();
 			return read;
 		};
 		if (values) values.rustSignal = (handle) => {
-			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
-			return [read, (value) => {
+			const [id, gen] = handle;
+			const read = accessor(handle), key = values.accessorKey(id, gen);
+			return [read, values.writeSignal ? (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				values.writeSignal(id, gen, value);
+				return true;
+			} : (value) => {
 				if (!live() || !values.accessors.get(key)?.deref()) return false;
 				call(102, handle, value);
 				return true;
@@ -3245,9 +3267,13 @@
 		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
+			const [id, gen] = handle;
 			const read = accessor(handle);
 			values?.signals.add(read);
-			read.set = (value) => {
+			read.set = values?.writeSignal ? (value) => {
+				if (!live()) throw new Error("the app was disposed");
+				return values.writeSignal(id, gen, value);
+			} : (value) => {
 				return call(102, handle, value);
 			};
 			read.update = (update) => untracked(() => read.set(update(read())));

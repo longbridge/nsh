@@ -21,13 +21,17 @@ pub(super) fn invoke(op: u32, a: u32, b: u32, c: u32, number: f64) -> f64 {
 pub(super) struct Value(pub u32);
 impl Clone for Value {
     fn clone(&self) -> Self {
-        invoke(16, self.0, 0, 0, 0.0);
+        if self.0 >= 4 {
+            invoke(16, self.0, 0, 0, 0.0);
+        }
         Self(self.0)
     }
 }
 impl Drop for Value {
     fn drop(&mut self) {
-        invoke(17, self.0, 0, 0, 0.0);
+        if self.0 >= 4 {
+            invoke(17, self.0, 0, 0, 0.0);
+        }
     }
 }
 impl Value {
@@ -37,7 +41,9 @@ impl Value {
         id
     }
     pub(super) fn borrowed(id: u32) -> Self {
-        invoke(16, id, 0, 0, 0.0);
+        if id >= 4 {
+            invoke(16, id, 0, 0, 0.0);
+        }
         Self(id)
     }
     pub(super) fn checked(id: f64) -> Result<Self, PropError> {
