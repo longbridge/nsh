@@ -360,6 +360,7 @@ fn windows(cx: &mut TestAppContext) {
     the_cursor_follows_the_view_under_the_mouse(cx);
     a_view_removed_under_the_mouse_hears_no_leave(cx);
     an_embedded_surface_takes_the_keyboard_when_its_app_focuses_a_field(cx);
+    an_engine_batch_focuses_a_new_field_without_another_input(cx);
     text_typed_ahead_of_enter_or_a_binding_lands_in_the_next_field(cx);
     a_popovers_field_follows_its_trigger_in_the_tab_order(cx);
     tab_wraps_around_inside_an_open_dialog(cx);
@@ -392,6 +393,85 @@ fn standalone_windows(cx: &mut TestAppContext) {
     // GPUI's test platform cannot minimize, which hides on Linux.
     #[cfg(not(target_os = "linux"))]
     a_background_app_s_hidden_main_window_is_not_focused(cx);
+}
+
+/// A shell, then a field. The test asks the engine to mount the field
+/// after the window has drawn, with no GPUI input event after that.
+const FIELD_MOUNTED_BY_THE_ENGINE: &str = r#"
+import { View, mount, signal } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  const shown = signal(false);
+  return (
+    <View style={{ flex: 1 }} onPress={() => shown.set(true)}>
+      <If when={shown()}>
+        <Input autoFocus value="hi" style={{ height: 30 }} />
+      </If>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// An engine commit that mounts an autoFocus field, with no input event
+/// after it, still draws a frame and the field takes focus.
+///
+/// The test platform draws a dirty window inside `flush_effects`, so it
+/// cannot miss the Wayland `schedule_frame` that a compositor callback
+/// already in flight ignores. This is the same batch that stall drops.
+fn an_engine_batch_focuses_a_new_field_without_another_input(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", FIELD_MOUNTED_BY_THE_ENGINE, &[]).unwrap();
+    // No `window.focus`: nothing after the engine batch is a GPUI input.
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    let targets = |view: &Entity<AppView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let mut ids = Vec::new();
+            press_targets(&view.surface().root, &mut ids);
+            ids
+        })
+    };
+    wait_until_window(cx, "the shell is up", |cx| !targets(&view, cx).is_empty());
+    let ids = targets(&view, cx);
+    view.read_with(cx, |view, _| {
+        let surface = view.surface();
+        for id in ids {
+            surface.event(
+                id,
+                nsh_core::EventKind::Press,
+                nsh_core::EventPayload::Press(nsh_core::PressEvent {
+                    clicks: 1,
+                    ..Default::default()
+                }),
+            );
+        }
+    });
+    let mut text = None;
+    let mut drawn = false;
+    for _ in 0..32 {
+        cx.run_until_parked();
+        text = field_text(&view, cx);
+        drawn = view.read_with(cx, |view, _| !view.surface().invalidated());
+        if text.as_deref() == Some("hi") && drawn {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(text.as_deref(), Some("hi"), "the field never took focus");
+    assert!(drawn, "the engine batch never drew a frame");
+}
+
+fn press_targets(view: &crate::view::NshView, ids: &mut Vec<nsh_core::NodeId>) {
+    let listens = view.state().events.contains(nsh_core::EventKind::Press);
+    let id = view.id();
+    let children = view.child_views();
+    if listens {
+        ids.push(id);
+    }
+    for child in children {
+        press_targets(&child, ids);
+    }
 }
 
 fn keys_reach_the_fields_of_a_surface_showing_a_native_component(cx: &mut TestAppContext) {

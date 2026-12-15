@@ -1053,24 +1053,48 @@ impl Drop for Surface {
 }
 
 /// Notifies the views of this thread's surfaces that changed, and those
-/// of their windows of their own.
+/// of their windows of their own, and asks each surface's window for a
+/// frame.
+///
+/// `notify` dirties a window only while GPUI tracked the view on the last
+/// frame. A retained ancestor does not. And on Wayland `schedule_frame` does
+/// nothing while a compositor callback is already in flight, so the callback
+/// would draw the tree from before this batch and then park. Refreshing on
+/// that callback, before it decides whether to draw, puts the batch in the
+/// frame. No key has to arrive first.
 pub(crate) fn flush_all(cx: &mut gpui::App) {
-    let ids: Vec<gpui::EntityId> = SURFACES.with(|s| {
-        let mut ids = Vec::new();
+    let pending: Vec<(gpui::EntityId, Option<gpui::AnyWindowHandle>)> = SURFACES.with(|s| {
+        let mut pending = Vec::new();
         for surface in s.borrow().values().filter_map(Weak::upgrade) {
+            let mut ids = Vec::new();
             crate::window::changed_windows(&surface, &mut ids);
+            pending.extend(ids.into_iter().map(|id| (id, None)));
             if !surface.invalid.get() {
                 continue;
             }
             if let Some(stats) = surface.stats.borrow_mut().as_mut() {
                 stats.notified();
             }
-            ids.extend(surface.entity.get());
+            if let Some(id) = surface.entity.get() {
+                pending.push((id, surface.main_window.get()));
+            }
         }
-        ids
+        pending
     });
-    for id in ids {
+    for (id, window) in pending {
         cx.notify(id);
+        let Some(window) = window else {
+            continue;
+        };
+        // The window is borrowed while it draws. The job [`Surface::invalidate`]
+        // queued runs once that draw has returned. The callback runs before
+        // the frame decides to draw, so a callback already in flight (Wayland
+        // ignores `schedule_frame` then) still rebuilds this batch.
+        let _ = window.update(cx, |_, window, _| {
+            window.on_next_frame(|window, _| {
+                window.refresh();
+            });
+        });
     }
 }
 
