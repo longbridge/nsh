@@ -19,7 +19,10 @@
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
   holds the last frame so removing the animation leaves it visible. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
-  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Windows, Linux and GPUI decode
+  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
+  shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
+  plays on from it once it comes into sight (`ImageBox.invalidateDrawable`, `Mounter.heldImages`): hwui draws a window
+  frame for any view invalidated, seen or not. Windows, Linux and GPUI decode
   GIF and WebP with `nsh_core::image::animation` at the view's size bucket: frames over 48 MiB stream on Windows and
   Linux (the encoded file kept, a worker decoding two frames ahead of the one showing while the view is drawn, streams
   sharing 128 MiB of working memory, four at once), so an enlarged screen recording keeps its detail; GPUI, which draws
