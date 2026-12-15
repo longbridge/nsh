@@ -1249,7 +1249,11 @@ fn field_css(c: &InputConfig) -> String {
         );
     }
     if input::shows_nothing(c) {
-        css.push_str("opacity:0;");
+        // Not a scroll container the user can scroll either: a textarea's
+        // `overflow: auto` makes each sink (narrow, so its text overflows)
+        // a composited scroller, three layers apiece in Chrome (nsh#6214). Hidden, the browser still scrolls it to keep the
+        // caret in view for the input method.
+        css.push_str("opacity:0;overflow:hidden;");
     }
     css
 }
@@ -2377,6 +2381,22 @@ mod tests {
         let css = text_css(&style, None, false);
         assert!(!css.contains("small-caps"));
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
+    }
+
+    /// An editor's text sink (a field that shows nothing) is no scroller
+    /// the user can scroll: a textarea's own `overflow: auto` made each one
+    /// three composited layers in Chrome (nsh#6214). A field that shows its
+    /// text keeps the browser's overflow, so a TextArea still scrolls.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_sink_does_not_scroll_by_itself() {
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        assert!(!field_css(&config).contains("overflow"));
+        config.caret_hidden = true;
+        config.style.color = Color(0);
+        let css = field_css(&config);
+        assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
     }
 
     /// A field's `selectionColor` is its `::selection`'s background, by
