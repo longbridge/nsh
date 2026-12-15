@@ -2642,7 +2642,7 @@ impl WebHost {
         ) else {
             return;
         };
-        let color = view.style().background_color;
+        let color = view.state().style().background_color;
         let opaque = opaque_background(color);
         // SAFETY: WebKit's documented API (`drawsBackground` by key, as
         // when the web view is made; `underPageBackgroundColor` since
