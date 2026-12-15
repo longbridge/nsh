@@ -196,6 +196,8 @@ const BAR_THICK = 4;
 const BAR_MARGIN = 2;
 const BAR_GRAB = 12;
 const BAR_HOLD = 700;
+/** How long the thumb's fade takes (ms): `.nsh-bar > div`'s transition. */
+const BAR_FADE = 300;
 /** How long (ms) an animated scroll command of the core's takes here, the
  * length its own animation runs for on the other platforms (`nsh-core`'s
  * `scroll::ANIMATION`, eased out cubically): the browser's
@@ -423,6 +425,9 @@ const KEYFRAMES = `
 .nsh-desktop .nsh-scroll::-webkit-scrollbar { display: none; }
 .nsh-bar { position: sticky; left: 0; top: 0; width: 0; height: 0; z-index: 2147483000; pointer-events: none; }
 .nsh-bar > div { position: absolute; border-radius: 2px; background: rgba(0,0,0,.45); transition: opacity .3s; }
+/* A thumb taken away after its fade (fadeBar) fades in when shown again;
+   the first one shows at once. */
+@starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
 /* Underlines unbroken, as the native backends draw them (skipping
    descenders left a link's "gp" without one), and clear of the text: a
@@ -4267,9 +4272,9 @@ class Player {
       const v = isNaN(Number(value)) ? value : Number(value);
       // The animator sends every bound value with each batch: a value
       // that stayed draws nothing again. Only a canvas view creates
-      // `_slots`: a shader view whose layer drew nothing (a runtime
-      // without the shader gate) reaches this branch too, and keeps its
-      // slots nowhere instead of throwing out of the batch.
+      // `_slots`: a shader view whose shader has not mounted yet (a lazily
+      // loaded `feature:shader`, #6235) keeps them until `op_sh` writes
+      // them, instead of throwing out of the batch.
       const slots = (el._slots ??= []);
       if (slots[slot] === v) return;
       slots[slot] = v;
@@ -5400,6 +5405,14 @@ class Player {
       textures: kept0?.textures ?? [null, null, null, null],
       stale: 0,
     };
+    // Animated values that arrived before the shader did (a lazily loaded
+    // `feature:shader` mounts it later) were kept in `_slots`: write them
+    // now: once an animation settles its value is not sent again.
+    if (!el._canvas && el._slots) {
+      const pending = el._slots;
+      el._slots = undefined;
+      pending.forEach((v, slot) => this.shaderSlot(el, slot, v));
+    }
     // Bits of the pictures it reads: 1 content, 2 backdrop, 4 from, 8 to.
     el._shader.reads = layer.pictures.reduce((bits, [, input]) => bits | (1 << input), 0);
     const role = layer.role;
@@ -5762,10 +5775,19 @@ class Player {
     return [el._frame[2], el._frame[3], Math.max(0, s.layer.overflow || 0)];
   }
 
+  /**
+   * Device pixels per point of a view's pictures: a fill's `renderScale`
+   * scales them as it scales its output, as the shader samples them by
+   * position (painting and uploading them is most of a backdrop's cost).
+   */
+  pictureRatio(s) {
+    return (devicePixelRatio || 1) * (s.layer.renderScale ?? 1);
+  }
+
   /** The canvas of a view's picture `input`, covering its box and the overflow around it; its context in points from the view's top-left. */
   pictureCanvas(el, input, [w, h, m]) {
     const s = el._shader;
-    const ratio = devicePixelRatio || 1;
+    const ratio = this.pictureRatio(s);
     const c = (s.pictures[input] ??= document.createElement("canvas"));
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
@@ -5854,7 +5876,6 @@ class Player {
    * (`backdropSets`); the others paint their own in `paintInputs`.
    */
   shareBackdrops() {
-    const ratio = devicePixelRatio || 1;
     const due = [];
     const others = [];
     for (const el of this.shaderViews) {
@@ -5876,14 +5897,15 @@ class Player {
       d.y = r.top - m;
       d.right = r.right + m;
       d.bottom = r.bottom + m;
-      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
-      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+      d.ratio = this.pictureRatio(d.el._shader);
+      d.pw = Math.max(1, Math.round((w + 2 * m) * d.ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
     const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
     if (apart.length < 2) return;
-    for (const set of this.backdropSets(apart, ratio)) {
-      const { x, y, w, h, at } = set;
+    for (const set of this.backdropSets(apart)) {
+      const { x, y, w, h, at, ratio } = set;
       const c = (this._sharedBackdrop ??= document.createElement("canvas"));
       const cx = c.getContext("2d");
       const limit = 4 * w * h;
@@ -5923,13 +5945,16 @@ class Player {
    * more, each with its union in points and pixels and where each picture
    * starts in it.
    */
-  backdropSets(due, ratio) {
+  backdropSets(due) {
     const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
     const sets = [];
     for (const d of due) {
       const px = d.pw * d.ph;
+      const ratio = d.ratio;
       let joined = false;
       for (const set of sets) {
+        // One painting has one scale: only views at the same one share it.
+        if (set.ratio !== ratio) continue;
         const dx = (d.x - set.x) * ratio;
         const dy = (d.y - set.y) * ratio;
         if (!whole(dx) || !whole(dy)) continue;
@@ -5948,13 +5973,14 @@ class Player {
         joined = true;
         break;
       }
-      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio });
     }
     const out = [];
     for (const set of sets) {
       if (set.members.length < 2) continue;
+      const { ratio } = set;
       const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
-      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at, ratio });
     }
     return out;
   }
@@ -6965,7 +6991,8 @@ class Player {
   showBar(el) {
     const thumb = this.barShown(el) ? this.barThumb(el) : null;
     if (!thumb) {
-      if (el._bar) el._bar.firstChild.style.opacity = "0";
+      clearTimeout(el._barTimer);
+      this.fadeBar(el);
       return;
     }
     const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
@@ -6980,7 +7007,21 @@ class Player {
       ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
       : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
     clearTimeout(el._barTimer);
-    if (!el._barHeld) el._barTimer = setTimeout(() => el._bar && (el._bar.firstChild.style.opacity = "0"), BAR_HOLD);
+    if (!el._barHeld) el._barTimer = setTimeout(() => this.fadeBar(el), BAR_HOLD);
+  }
+
+  /** Fades `el`'s thumb out, then takes it away until `showBar` places it
+   * again. A thumb lies within the view it was placed for: once the view
+   * shrinks, the browser would still count it as scrollable overflow,
+   * faded or not, and keep the offset past the content's end. */
+  fadeBar(el) {
+    if (!el._bar) return;
+    el._bar.firstChild.style.opacity = "0";
+    el._barTimer = setTimeout(() => {
+      if (!el._bar) return;
+      el._bar.classList.add("nsh-faded");
+      el._bar.firstChild.style.display = "none";
+    }, BAR_FADE);
   }
 
   /** Whether the pointer reaches the draggable thumb, even while faded. */

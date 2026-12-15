@@ -49,7 +49,7 @@ use crate::{
         self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso,
         parse_date, written,
     },
-    popup::{self, DropdownFrame, OpenChangeReason, OpenState, Presence},
+    popup::{self, DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, Presence},
     roving::{Pattern, Roving, member},
     time_field::{self, FieldConfig, HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision},
 };
@@ -437,6 +437,21 @@ pub struct DatePickerProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
@@ -814,6 +829,10 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        platform: PopupPlatform {
+            macos: props.popup_macos,
+            windows: props.popup_windows,
+        },
     };
     let config = Config {
         default_month: props.default_month,

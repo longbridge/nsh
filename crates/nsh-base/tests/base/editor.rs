@@ -185,7 +185,19 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .w(px(20.0))
                         .h(px(20.0))
                         .on_press(move || wrap.update(|w| *w = !*w)),
-                ),
+                )
+                .child(button("set-bar", Box::new(|a| a.set_value("bar".into()))))
+                .child(
+                    view()
+                        .test_id("parent-bar")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || value.set("bar".into())),
+                )
+                .child(button(
+                    "undo-sel",
+                    Box::new(|a| a.run(EditorCommand::UndoSelection)),
+                )),
         )
 }
 
@@ -2672,4 +2684,133 @@ fn editor_sink_accessibility_selection_rects_cover_only_visible_rows() {
         "{} rects for a {line_count}-row select-all",
         value.text_selection_rects.len()
     );
+}
+
+#[test]
+fn programmatic_text_replacement_updates_search_matches_selections_and_history() {
+    // 1. Imperative `set_value` replacement.
+    let mut app = start(props("foo bar foo"));
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:8-0:11");
+
+    app.press("id:set-bar").unwrap();
+    see(&mut app, &value("bar"));
+    see(&mut app, "Changes 1");
+    see(&mut app, "Matches 0 -");
+    see(&mut app, "Sel 0:3");
+
+    // Selection history from the replaced document must not be restored.
+    app.press("id:undo-sel").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Sel 0:3"));
+
+    // 2. Controlled `value` prop replacement (still does not emit `onChange`).
+    let mut app = start(HarnessProps {
+        controlled: true,
+        ..props("foo bar foo")
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:8-0:11");
+
+    app.press("id:parent-bar").unwrap();
+    see(&mut app, &value("bar"));
+    see(&mut app, "bar");
+    see(&mut app, "Matches 0 -");
+    see(&mut app, "Sel 0:3");
+    assert!(app.shows("Changes 0"));
+
+    // Selection history from the replaced document must not be restored.
+    app.press("id:undo-sel").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Sel 0:3"));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FoldReplaceProps {
+    controlled: bool,
+}
+
+#[component]
+fn FoldReplaceHarness(props: FoldReplaceProps) -> impl IntoElement {
+    let initial = "fn a() {\n    one\n    two\n}\nend";
+    let value = signal(initial.to_owned());
+    let folds = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    let mut el = editor()
+        .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_fold_change(move |all: &Vec<nsh_base::editor::EditorFoldRange>| {
+            let text = all
+                .iter()
+                .map(|r| format!("{}-{}", r.start_line, r.end_line))
+                .collect::<Vec<_>>()
+                .join(" ");
+            folds.set(if text.is_empty() { "-".into() } else { text });
+        })
+        .component_ref(&ed)
+        .size_full();
+    el = match props.controlled {
+        true => el.value(move || SharedString::from(value.get())),
+        false => el.default_value(initial),
+    };
+    view()
+        .child(view().test_id("editor").w(px(600.0)).h(px(400.0)).child(el))
+        .child(text(move || format!("Folds {}", folds.get())))
+        .child(
+            view()
+                .test_id("fold")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.fold(0);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("replace")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if props.controlled {
+                        value.set("bar".into());
+                    } else if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_value("bar".into());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn programmatic_text_replacement_reports_cleared_folds() {
+    for controlled in [false, true] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<FoldReplaceHarness>(
+                move || FoldReplaceProps { controlled },
+            ))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        see(&mut app, "Folds -");
+
+        app.press("id:fold").unwrap();
+        see(&mut app, "Folds 0-2");
+
+        app.press("id:replace").unwrap();
+        see(&mut app, "Folds -");
+    }
 }

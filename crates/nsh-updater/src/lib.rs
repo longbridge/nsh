@@ -11,7 +11,7 @@
 //! A manifest may also offer a signed package (`.nshpkg`) of the app's TSX
 //! ([`PackageAsset`]): an app whose `nsh.json` trusts package roots
 //! ([`Packages`]) runs a newer build of its code without a new app
-//! ([`Config::check_package_for`]; verifying and running it is
+//! ([`Config::check_package`]; verifying and running it is
 //! `nsh-engine`'s `updates`). Its entry states what it needs of the host as
 //! its header does (minimum runtime, nshm, runtime parts), so the client and
 //! any service distributing packages decide with the same
@@ -508,9 +508,12 @@ impl Config {
 
     /// The package the manifest offers, if the app takes packages, its
     /// build is newer than `running_build` (the running package's, or the
-    /// shipped bundle's) and `runtime` (this runtime's version) is at least
-    /// its minimum runtime. Its other needs (nshm, runtime parts) are not
-    /// compared: [`Config::check_package_for`] compares everything. Fails as
+    /// shipped bundle's) and `host` meets everything its entry needs
+    /// ([`PackageAsset::requirements`], compared by [`HostProfile::check`],
+    /// as the runtime compares the package's header before running it). An
+    /// entry the host cannot run is not offered, and the reason is logged.
+    /// A host that links no nshm and has no runtime parts passes
+    /// [`HostProfile::new`] with its runtime version. Fails as
     /// [`Config::check`] does, and on a package entry without a SHA-256. The
     /// package itself is not trusted from this: whoever downloads it
     /// verifies its signature against [`Packages::roots`].
@@ -519,32 +522,7 @@ impl Config {
         manifest: &[u8],
         signature: Option<&[u8]>,
         running_build: u64,
-        runtime: &str,
-    ) -> Result<Option<AvailablePackage>, Error> {
-        self.package_on(manifest, signature, running_build, RunsOn::Runtime(runtime))
-    }
-
-    /// [`Config::check_package`] for a host that offers `host`: the package
-    /// is offered only if `host` meets everything its entry says it needs
-    /// ([`PackageAsset::requirements`], compared by [`HostProfile::check`],
-    /// as the runtime compares the package's header before running it). An
-    /// entry the host cannot run is not offered, and the reason is logged.
-    pub fn check_package_for(
-        &self,
-        manifest: &[u8],
-        signature: Option<&[u8]>,
-        running_build: u64,
         host: &HostProfile,
-    ) -> Result<Option<AvailablePackage>, Error> {
-        self.package_on(manifest, signature, running_build, RunsOn::Host(host))
-    }
-
-    fn package_on(
-        &self,
-        manifest: &[u8],
-        signature: Option<&[u8]>,
-        running_build: u64,
-        on: RunsOn<'_>,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.package_roots().is_empty() {
             return Ok(None);
@@ -553,7 +531,7 @@ impl Config {
         let parsed = self.open(manifest, signature)?;
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
             || self.packages.as_ref().is_some_and(|p| p.allow_http);
-        self.offered_package(parsed, running_build, on, allow_http)
+        self.offered_package(parsed, running_build, host, allow_http)
     }
 
     /// This configuration with `url` as the feed of an extension's newer
@@ -577,49 +555,19 @@ impl Config {
 
     /// The build of extension `id` the manifest offers (its `package`), if
     /// the app runs extensions, the manifest is that extension's, its build
-    /// is newer than `installed_build` and `runtime` is at least its minimum
-    /// runtime (its other needs are compared by
-    /// [`Config::check_extension_for`]). Fails as [`Config::check_package`]
-    /// does, and on a manifest of another id. The package itself is not
-    /// trusted from this: whoever downloads it verifies its signature
-    /// against [`Extensions::roots`], and its host and API against the app's.
+    /// is newer than `installed_build` and `host` meets its entry's needs,
+    /// compared as [`Config::check_package`] compares a package. Fails as
+    /// [`Config::check_package`] does, and on a manifest of another id. The
+    /// package itself is not trusted from this: whoever downloads it
+    /// verifies its signature against [`Extensions::roots`], and its host
+    /// and API against the app's.
     pub fn check_extension(
         &self,
         id: &str,
         manifest: &[u8],
         signature: Option<&[u8]>,
         installed_build: u64,
-        runtime: &str,
-    ) -> Result<Option<AvailablePackage>, Error> {
-        self.extension_on(
-            id,
-            manifest,
-            signature,
-            installed_build,
-            RunsOn::Runtime(runtime),
-        )
-    }
-
-    /// [`Config::check_extension`] for a host that offers `host`, compared
-    /// as [`Config::check_package_for`] compares a package.
-    pub fn check_extension_for(
-        &self,
-        id: &str,
-        manifest: &[u8],
-        signature: Option<&[u8]>,
-        installed_build: u64,
         host: &HostProfile,
-    ) -> Result<Option<AvailablePackage>, Error> {
-        self.extension_on(id, manifest, signature, installed_build, RunsOn::Host(host))
-    }
-
-    fn extension_on(
-        &self,
-        id: &str,
-        manifest: &[u8],
-        signature: Option<&[u8]>,
-        installed_build: u64,
-        on: RunsOn<'_>,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.extension_roots().is_empty() {
             return Ok(None);
@@ -633,16 +581,16 @@ impl Config {
             )));
         }
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
-        self.offered_package(parsed, installed_build, on, allow_http)
+        self.offered_package(parsed, installed_build, host, allow_http)
     }
 
     /// The package `parsed` offers, if it is newer than `running_build` and
-    /// runs `on` this host, its URLs checked.
+    /// `host` runs it, its URLs checked.
     fn offered_package(
         &self,
         parsed: Manifest,
         running_build: u64,
-        on: RunsOn<'_>,
+        host: &HostProfile,
         allow_http: bool,
     ) -> Result<Option<AvailablePackage>, Error> {
         let Some(package) = parsed.package else {
@@ -651,7 +599,7 @@ impl Config {
         if package.build <= running_build {
             return Ok(None);
         }
-        if let Err(why) = on.runs(&package) {
+        if let Err(why) = host.check(&package.requirements()) {
             // A feed offers one package: when this host cannot run it there
             // is nothing to offer, and the reason is all a developer gets.
             log::warn!(
@@ -744,31 +692,6 @@ impl Config {
         let parsed: Manifest =
             serde_json::from_slice(manifest).map_err(|e| Error::Manifest(e.to_string()))?;
         Ok(parsed)
-    }
-}
-
-/// What a feed's package entry is compared with.
-#[derive(Debug, Clone, Copy)]
-enum RunsOn<'a> {
-    /// This runtime's version, against the minimum runtime only.
-    Runtime(&'a str),
-    /// Everything the host offers, against everything the entry needs.
-    Host(&'a HostProfile),
-}
-
-impl RunsOn<'_> {
-    /// `Ok` when `package` runs here, or why not.
-    fn runs(self, package: &PackageAsset) -> Result<(), String> {
-        match self {
-            RunsOn::Runtime(runtime) if version_at_least(runtime, &package.min_runtime) => Ok(()),
-            RunsOn::Runtime(runtime) => Err(format!(
-                "this host cannot run the package: it needs runtime {} or newer; the host runs {runtime}",
-                package.min_runtime
-            )),
-            RunsOn::Host(host) => host
-                .check(&package.requirements())
-                .map_err(|e| e.to_string()),
-        }
     }
 }
 
@@ -1643,7 +1566,12 @@ mod tests {
     fn only_a_newer_package_this_runtime_runs_is_offered() {
         let check = |config: &Config, build, min: &str, running| {
             config
-                .check_package(&package_manifest(build, min), None, running, "0.5.0")
+                .check_package(
+                    &package_manifest(build, min),
+                    None,
+                    running,
+                    &runtime_only(),
+                )
                 .unwrap()
         };
         let available = check(&takes_packages(), 5, "0.5.0", 3).unwrap();
@@ -1663,7 +1591,7 @@ mod tests {
         let plain = manifest("1.3.0", "a.tar.gz");
         assert!(
             takes_packages()
-                .check_package(&plain, None, 3, "0.5.0")
+                .check_package(&plain, None, 3, &runtime_only())
                 .unwrap()
                 .is_none()
         );
@@ -1685,6 +1613,11 @@ mod tests {
         serde_json::to_vec(&manifest).unwrap()
     }
 
+    /// A host on runtime 0.5.0 that links no nshm and has no parts.
+    fn runtime_only() -> HostProfile {
+        HostProfile::new("0.5.0")
+    }
+
     /// A host on runtime 0.5.0 linking `acme-ui` 0.3.2 with part `plot`.
     fn acme_host() -> HostProfile {
         HostProfile::new("0.5.0")
@@ -1696,7 +1629,7 @@ mod tests {
     fn only_a_package_the_host_runs_is_offered() {
         let check = |manifest: &[u8], host: &HostProfile| {
             takes_packages()
-                .check_package_for(manifest, None, 3, host)
+                .check_package(manifest, None, 3, host)
                 .unwrap()
         };
         let host = acme_host();
@@ -1738,7 +1671,7 @@ mod tests {
         // Only a newer build is offered, as without needs.
         assert!(
             takes_packages()
-                .check_package_for(&fits, None, 5, &host)
+                .check_package(&fits, None, 5, &host)
                 .unwrap()
                 .is_none()
         );
@@ -1749,10 +1682,10 @@ mod tests {
         // A feed written before entries carried needs: only the minimum
         // runtime counts, whatever the host links.
         let old = package_manifest(5, "0.5.0");
-        for host in [HostProfile::new("0.5.0"), acme_host()] {
+        for host in [runtime_only(), acme_host()] {
             assert_eq!(
                 takes_packages()
-                    .check_package_for(&old, None, 3, &host)
+                    .check_package(&old, None, 3, &host)
                     .unwrap()
                     .unwrap()
                     .build,
@@ -1761,22 +1694,32 @@ mod tests {
         }
         assert!(
             takes_packages()
-                .check_package_for(&package_manifest(5, "0.6.0"), None, 3, &acme_host())
+                .check_package(&package_manifest(5, "0.6.0"), None, 3, &acme_host())
                 .unwrap()
                 .is_none()
         );
-        // The runtime-only check still compares only the minimum runtime.
-        let needy = needy_manifest(
-            5,
-            serde_json::json!({ "acme-ui": { "version": "9.0.0" } }),
-            &["x"],
-        );
-        assert!(
+        // A host that knows only its runtime links no nshm and has no parts:
+        // an entry needing either is not offered, an optional nshm still is.
+        let check = |requires: serde_json::Value, parts: &[&str]| {
             takes_packages()
-                .check_package(&needy, None, 3, "0.5.0")
+                .check_package(
+                    &needy_manifest(5, requires, parts),
+                    None,
+                    3,
+                    &runtime_only(),
+                )
                 .unwrap()
-                .is_some()
+        };
+        assert!(
+            check(
+                serde_json::json!({ "acme-ui": { "version": "0.3.0" } }),
+                &[]
+            )
+            .is_none()
         );
+        assert!(check(serde_json::json!({}), &["plot"]).is_none());
+        let optional = serde_json::json!({ "acme-ui": { "version": "0.3.0", "optional": true } });
+        assert!(check(optional, &[]).is_some());
     }
 
     #[test]
@@ -1824,7 +1767,7 @@ mod tests {
         };
         let check = |bytes: &[u8]| {
             let signature = signed(bytes);
-            feed.check_extension_for(
+            feed.check_extension(
                 "com.example.tools",
                 bytes,
                 Some(signature.as_bytes()),
@@ -1870,7 +1813,7 @@ mod tests {
         for min in UNREADABLE_VERSIONS {
             assert!(
                 takes_packages()
-                    .check_package(&package_manifest(5, min), None, 3, "0.5.0")
+                    .check_package(&package_manifest(5, min), None, 3, &runtime_only())
                     .unwrap()
                     .is_none(),
                 "{min:?}"
@@ -1893,7 +1836,7 @@ mod tests {
                 let min = format!("{base}{suffix}");
                 assert_eq!(
                     takes_packages()
-                        .check_package(&package_manifest(5, &min), None, 3, "0.5.0")
+                        .check_package(&package_manifest(5, &min), None, 3, &runtime_only())
                         .unwrap()
                         .is_some(),
                     offered,
@@ -1910,11 +1853,15 @@ mod tests {
             ..takes_packages()
         };
         let bytes = package_manifest(5, "0.1.0");
-        assert!(signed.check_package(&bytes, None, 3, "0.5.0").is_err());
+        assert!(
+            signed
+                .check_package(&bytes, None, 3, &runtime_only())
+                .is_err()
+        );
         let signature = sign(SECRET, &bytes).unwrap();
         assert!(
             signed
-                .check_package(&bytes, Some(signature.as_bytes()), 3, "0.5.0")
+                .check_package(&bytes, Some(signature.as_bytes()), 3, &runtime_only())
                 .unwrap()
                 .is_some()
         );
@@ -1926,7 +1873,7 @@ mod tests {
         .unwrap();
         assert!(
             takes_packages()
-                .check_package(&plain, None, 3, "0.5.0")
+                .check_package(&plain, None, 3, &runtime_only())
                 .is_err()
         );
     }
@@ -1994,7 +1941,7 @@ mod tests {
                 &manifest,
                 Some(signature.as_bytes()),
                 installed,
-                "0.5.0",
+                &runtime_only(),
             )
         };
         let found = check(extension_at("com.example.tools", 5, "tools-5.nshpkg"), 3)
@@ -2013,7 +1960,7 @@ mod tests {
         assert!(check(extension_at("com.example.other", 5, "t.nshpkg"), 3).is_err());
         let manifest = extension_at("com.example.tools", 5, "t.nshpkg");
         assert!(
-            feed.check_extension("com.example.tools", &manifest, None, 3, "0.5.0")
+            feed.check_extension("com.example.tools", &manifest, None, 3, &runtime_only())
                 .is_err()
         );
         assert!(
@@ -2034,7 +1981,7 @@ mod tests {
                 &manifest,
                 Some(signature.as_bytes()),
                 3,
-                "0.5.0"
+                &runtime_only()
             )
             .unwrap()
             .is_none()
@@ -2059,7 +2006,7 @@ mod tests {
                     &bytes,
                     Some(signature.as_bytes()),
                     3,
-                    "0.5.0",
+                    &runtime_only(),
                 )
                 .unwrap()
                 .is_none(),
@@ -2153,7 +2100,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            only.check_package(&package_manifest(5, "0.1.0"), None, 3, "0.5.0")
+            only.check_package(&package_manifest(5, "0.1.0"), None, 3, &runtime_only())
                 .is_err()
         );
     }
@@ -2199,7 +2146,7 @@ mod tests {
         let manifest = serde_json::to_vec(&bytes).unwrap();
         let signature = signed(&manifest);
         let available = package
-            .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
             .unwrap()
             .unwrap();
         assert_eq!(available.url, "http://10.0.0.2:8080/updates/app.nshpkg");
@@ -2254,7 +2201,7 @@ mod tests {
             .unwrap();
         let check = |manifest: Vec<u8>| {
             let signature = signed(&manifest);
-            feed.check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            feed.check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
         };
         let found = check(package_at(5, "app-5.nshpkg", Some("notes.ja.md")))
             .unwrap()
@@ -2285,7 +2232,7 @@ mod tests {
         let signature = signed(&manifest);
         assert!(
             secure
-                .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+                .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
                 .is_err()
         );
     }
@@ -2300,12 +2247,15 @@ mod tests {
             .unwrap();
         let newer = package_at(7, "app-7.nshpkg", None);
         let signature = signed(&newer);
-        assert!(feed.check_package(&newer, None, 5, "0.5.0").is_err());
+        assert!(
+            feed.check_package(&newer, None, 5, &runtime_only())
+                .is_err()
+        );
         let mut forged = newer.clone();
         let at = forged.len() - 2;
         forged[at] = b' ';
         assert!(
-            feed.check_package(&forged, Some(signature.as_bytes()), 5, "0.5.0")
+            feed.check_package(&forged, Some(signature.as_bytes()), 5, &runtime_only())
                 .is_err()
         );
         // A replay of the running build's manifest, or an older one.
@@ -2313,14 +2263,14 @@ mod tests {
             let old = package_at(build, "app.nshpkg", None);
             let signature = signed(&old);
             assert!(
-                feed.check_package(&old, Some(signature.as_bytes()), 5, "0.5.0")
+                feed.check_package(&old, Some(signature.as_bytes()), 5, &runtime_only())
                     .unwrap()
                     .is_none(),
                 "build {build}"
             );
         }
         assert!(
-            feed.check_package(&newer, Some(signature.as_bytes()), 5, "0.5.0")
+            feed.check_package(&newer, Some(signature.as_bytes()), 5, &runtime_only())
                 .unwrap()
                 .is_some()
         );

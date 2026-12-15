@@ -56,7 +56,7 @@ use crate::{
     listbox::{self, Typeahead},
     menu_button::{MenuButtonItem, menu_json},
     popup::{
-        OpenChangeReason, OpenState, PopupPresence, SheetMotion, StateLooks,
+        OpenChangeReason, OpenState, PopupPlatform, PopupPresence, SheetMotion, StateLooks,
         bottom_panel_max_height, keyboard_lift, lifecycle,
     },
     roving::{bar_trigger, leave_bar, popup_bar},
@@ -1686,6 +1686,8 @@ struct Surface {
     grabber_accessibility_label: Prop<Option<SharedString>>,
     /// As a popup: a press outside closes it (`closeOnPressOutside`).
     close_on_press_outside: Prop<bool>,
+    /// The popup's, the submenus' popups' and the sheet's platform props.
+    platform: PopupPlatform,
 }
 
 impl Surface {
@@ -1698,6 +1700,7 @@ impl Surface {
             starting_style: self.popup_starting_style,
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
+            platform: Some(self.platform),
         }
     }
 
@@ -2102,7 +2105,9 @@ fn surface(
                         .on_press(move || dismiss(OpenChangeReason::BackdropPress))
                 };
                 let swiped = dismiss.clone();
-                let panel = overlay()
+                let panel = parts
+                    .platform
+                    .apply(overlay())
                     .left_0()
                     .right_0()
                     // Above the keyboard, below the status bar, whatever
@@ -2272,6 +2277,21 @@ pub struct MenuProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// As a popup: classes the popup (and its submenus' popups) has in
     /// its first frame, which its `transition` classes animate from
     /// (Tailwind's `starting:`, CSS's `@starting-style`): its entrance. A
@@ -2455,6 +2475,10 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
         close_on_press_outside: props.close_on_press_outside,
+        platform: PopupPlatform {
+            macos: props.popup_macos,
+            windows: props.popup_windows,
+        },
     };
     let toggle = change.clone();
     // In a toolbar, the trigger is one of its items.
@@ -2599,6 +2623,21 @@ pub struct ContextMenuProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from: its entrance (as `Menu`'s).
     pub popup_starting_class: Prop<Option<SharedString>>,
@@ -2800,6 +2839,10 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
         close_on_press_outside: props.close_on_press_outside,
+        platform: PopupPlatform {
+            macos: props.popup_macos,
+            windows: props.popup_windows,
+        },
     };
     // Open and left open by a press outside, it is the surface's
     // `LeftOpen` (the drawn menu only: the system's has its own way).

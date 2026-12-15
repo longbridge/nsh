@@ -1222,11 +1222,24 @@ fn input_json(c: &InputConfig) -> String {
 /// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
     let mut css = text_css(&c.style, None, false);
-    match c.align {
-        nsh_core::TextAlign::Center => css.push_str("text-align:center;"),
-        nsh_core::TextAlign::Right => css.push_str("text-align:right;"),
-        _ => css.push_str("text-align:left;"),
-    }
+    // `Left` and `Right` come already flipped for the node's direction;
+    // `Auto` is the direction's start, as on the other platforms: right in
+    // a right-to-left layout (`Justify`, never spread in a field, too). The
+    // field's own direction follows the node's, not the page's, so a
+    // left-to-right field in a right-to-left app types as written. The
+    // placeholder takes both.
+    css.push_str(match c.align {
+        nsh_core::TextAlign::Center => "text-align:center;",
+        nsh_core::TextAlign::Right => "text-align:right;",
+        nsh_core::TextAlign::Left => "text-align:left;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify if c.rtl => "text-align:right;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify => "text-align:left;",
+    });
+    css.push_str(if c.rtl {
+        "direction:rtl;"
+    } else {
+        "direction:ltr;"
+    });
     if c.style.line_height.0 > 0.0 {
         let _ = write!(css, "line-height:{}px;", c.style.line_height.0);
     }
@@ -1249,7 +1262,11 @@ fn field_css(c: &InputConfig) -> String {
         );
     }
     if input::shows_nothing(c) {
-        css.push_str("opacity:0;");
+        // Not a scroll container the user can scroll either: a textarea's
+        // `overflow: auto` makes each sink (narrow, so its text overflows)
+        // a composited scroller, three layers apiece in Chrome (nsh#6214). Hidden, the browser still scrolls it to keep the
+        // caret in view for the input method.
+        css.push_str("opacity:0;overflow:hidden;");
     }
     css
 }
@@ -2379,6 +2396,22 @@ mod tests {
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
     }
 
+    /// An editor's text sink (a field that shows nothing) is no scroller
+    /// the user can scroll: a textarea's own `overflow: auto` made each one
+    /// three composited layers in Chrome (nsh#6214). A field that shows its
+    /// text keeps the browser's overflow, so a TextArea still scrolls.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_sink_does_not_scroll_by_itself() {
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        assert!(!field_css(&config).contains("overflow"));
+        config.caret_hidden = true;
+        config.style.color = Color(0);
+        let css = field_css(&config);
+        assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
     /// A field's `selectionColor` is its `::selection`'s background, by
     /// the rule every platform draws a selection with: a translucent color
     /// as written, an opaque one at 30%. Without one the browser's stays.
@@ -2400,6 +2433,30 @@ mod tests {
             "{}",
             field_css(&config)
         );
+    }
+
+    /// A field without an alignment starts at the writing direction's
+    /// start: right in a right-to-left layout, as GTK's `xalign` and the
+    /// Apple platforms' natural alignment do; explicit sides stay.
+    #[test]
+    fn an_input_auto_alignment_follows_rtl() {
+        use nsh_core::TextAlign;
+        let css = |align, rtl| {
+            field_css(&InputConfig {
+                align,
+                rtl,
+                ..Default::default()
+            })
+        };
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;"));
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;direction:ltr;"));
+        assert!(css(TextAlign::Auto, true).contains("text-align:right;direction:rtl;"));
+        assert!(css(TextAlign::Justify, true).contains("text-align:right;"));
+        assert!(css(TextAlign::Justify, false).contains("text-align:left;"));
+        // Explicit sides arrive already flipped for the node's direction.
+        assert!(css(TextAlign::Left, true).contains("text-align:left;"));
+        assert!(css(TextAlign::Right, false).contains("text-align:right;"));
+        assert!(css(TextAlign::Center, true).contains("text-align:center;"));
     }
 
     #[test]

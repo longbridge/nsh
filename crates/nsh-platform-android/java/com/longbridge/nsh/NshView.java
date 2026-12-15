@@ -879,6 +879,9 @@ public class NshView extends FrameLayout {
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
         if (screen != null) screen.surfaceChanged();
+        // Backdrop needs API 31; checking first keeps older systems from loading it.
+        BackdropWatch.changed(this, target, android.os.Build.VERSION.SDK_INT >= 31
+                && target == Backdrop.inside && !Backdrop.any());
     }
 
     @Override

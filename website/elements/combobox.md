@@ -164,7 +164,10 @@ app's `prefix` before it (the chosen items as chips, an icon) and, after it, the
 
 The query is the combobox's own, starting each opening from `defaultQuery` (else empty), or the app's with `query`:
 `onQueryChange({ query })` reports what is typed, and the app sets `query` to follow it, to filter its own way or to
-suggest a starting point.
+suggest a starting point. With `filterable={false}`, the combobox skips its built-in title filter and shows every item
+in `items` as given (a new query still highlights the first enabled item), so the app can answer the query from a
+server or custom matcher in `onQueryChange`; set `loading` while results are on their way so `empty` waits and the
+list is busy for screen readers.
 
 ## Footer
 
@@ -202,6 +205,8 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `placeholder` | `.placeholder(..)` | `string` | none | The input's placeholder, while it is empty. |
 | `query` | `.query(..)` | `string` | none | The query, owned by the app. |
 | `defaultQuery` | `.default_query(..)` | `string` | none | The query each opening starts with, without `query`. |
+| `filterable` | `.filterable(..)` | `boolean` | `true` | The query filters the items. Turned off, every item shows: for a search the app answers itself (a server's results set as `items`). A new query still highlights the first item. |
+| `loading` | `.loading(..)` | `boolean` | `false` | A search is under way: `empty` waits, and the list is busy for screen readers. |
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | A clear button while an item is selected; a press empties the value. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed and takes no presses or keyboard focus. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What the choice is about, for screen readers. |
@@ -211,6 +216,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens). |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look once closed, over its own: it stays while its transitions run. |
+| `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup (or the sheet), as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Give the popup a translucent background, or none, for it to show. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The backdrop behind the sheet. |
 | `listClass`, `listStyle` | `.list_class(..)`, `.list_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The list, the scroll view of the rows. |
 | `itemClass`, `itemStyle` | `.item_class(..)`, `.item_style(..)` | `string`, `StyleProp<TextStyle>` | none | Each item's row: `focus:` while highlighted, `selected:` while selected, `disabled:` while it cannot be. |
@@ -225,7 +231,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `triggerButton` | `.trigger_button(..)` | `JSX.Element` | none | A button after the input (a chevron): a press opens and closes the list. |
 | `prefix` | `.prefix(..)` | `JSX.Element` | none | Content before the input: chips, an icon. |
 | `suffix` | `.suffix(..)` | `JSX.Element` | none | Content after the trigger button. |
-| `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does. |
+| `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does (not while `loading`). |
 | `footer` | `.footer(..)` | `JSX.Element` | none | What shows below the rows. |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | none | An item's row, drawn by the app from what the item is, never its state: the content follows the row's `group-focus:`, `group-selected:` and `group-disabled:` (`group` in `itemClass`), so a move of the highlight or a toggle draws nothing again; the item's title otherwise. |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | none | A section's header, drawn by the app; its title otherwise. |
@@ -285,7 +291,7 @@ Page Up and Page Down move the highlight by a page.
 - The input is a combobox for screen readers: its label is `accessibilityLabel`, its value the selected items'
   titles, joined with commas, and it says whether the list is expanded. `disabled` dims it.
 - The list is a listbox and each row an option, named by its title; the selected options are selected and a disabled
-  one dimmed. Sections' headers are headers.
+  one dimmed. Sections' headers are headers. While `loading`, the list is busy.
 - The clear button is a button named by `clearButtonAccessibilityLabel`; it is no stop of Tab. The trigger button
   is hidden from screen readers, as the input says whether the list is open, and is no stop of Tab either.
 

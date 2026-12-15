@@ -39,8 +39,23 @@ fn now() -> u64 {
 /// `nsh keygen <name>`: `<name>.secret` (readable by the owner only) and
 /// `<name>.pub`. Never overwrites a key.
 pub(crate) fn keygen(name: &Path) -> anyhow::Result<()> {
-    let secret_path = name.with_extension("secret");
-    let public_path = name.with_extension("pub");
+    // Appended, not `with_extension`: that replaces whatever follows a
+    // name's last dot (`keys/acme.ci` would give `keys/acme.secret`). A
+    // name given as one of the two files still names that pair.
+    let name = match name.extension().and_then(|e| e.to_str()) {
+        Some("secret" | "pub") => name.with_extension(""),
+        _ => name.to_path_buf(),
+    };
+    let Some(file_name) = name.file_name() else {
+        bail!("{}: give the key a name, as in keys/root", name.display());
+    };
+    let key_file = |suffix: &str| {
+        let mut file = file_name.to_owned();
+        file.push(suffix);
+        name.with_file_name(file)
+    };
+    let secret_path = key_file(".secret");
+    let public_path = key_file(".pub");
     for path in [&secret_path, &public_path] {
         if path.exists() {
             bail!("{} exists; keys are never overwritten", path.display());
@@ -523,6 +538,42 @@ mod tests {
         (root, key)
     }
 
+    /// The key files are the whole name plus `.secret` / `.pub`, dots in
+    /// the name included; a name given with one of those suffixes keeps
+    /// naming the same pair.
+    #[test]
+    fn keygen_names_the_files_after_the_whole_name() {
+        let dir = std::env::temp_dir().join(format!("nsh-keygen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        keygen(&dir.join("acme.ci")).unwrap();
+        keygen(&dir.join("acme.root")).unwrap();
+        keygen(&dir.join("release.pub")).unwrap();
+        keygen(&dir.join("ci.secret")).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "acme.ci.pub",
+                "acme.ci.secret",
+                "acme.root.pub",
+                "acme.root.secret",
+                "ci.pub",
+                "ci.secret",
+                "release.pub",
+                "release.secret"
+            ]
+        );
+        assert!(keygen(&dir.join("acme.ci")).is_err());
+        assert!(keygen(&dir.join("..")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resign_writes_the_package_signed_by_the_new_key() {
         let dir = std::env::temp_dir().join(format!("nsh-resign-{}", std::process::id()));
@@ -570,21 +621,13 @@ mod tests {
         write(&dir.join("root.secret"), root.to_base64().as_bytes()).unwrap();
         let cert =
             Certificate::from_json(&fs::read_to_string(dir.join("release.cert")).unwrap()).unwrap();
-        let contents = Contents {
-            app: App {
-                id: "com.example.demo".into(),
-                name: "Demo".into(),
-                version: "1.0.0".into(),
-                build: 1,
-            },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: None,
-            extension: None,
+        let app = App {
+            id: "com.example.demo".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: 1,
         };
+        let contents = Contents::new(app, "1");
         let package = build(&contents, &key, &cert).unwrap();
         let list = dir.join("revoked.json");
         let sign_list = |keys: &[String], packages: &[String]| {

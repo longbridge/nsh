@@ -276,10 +276,10 @@ followed by a whole one; `[text`, `[text]` at the end and `[text](partial` show 
 `![alt](partial` are removed (a footnote reference and an alert marker stay); an HTML tag being typed
 (`<di`, `<a href="x`) is removed; a table's header followed by the start of its delimiter row is completed to a table
 (and a lone `-` under it is no heading). A last line not yet ended whose meaning the next characters decide is held
-back: a list marker alone, digits that may become one, an item's task box alone (`- [x]`), a line of `-` or `=` (an
-underline now, a rule, an item or text later), a fence's opening line and the start of its closer; a lone `*` inside a
-word (`a*b`) is never closed. So a reply never flashes literal `**` or `[` while the next chunk is on its way. The
-repair is a `Cow`: text with nothing open is parsed as it is.
+back: a list marker alone, digits that may become one, an item's task box alone (`- [x]`), a heading's `#` markers alone
+(an empty heading now), a line of `-` or `=` (an underline now, a rule, an item or text later), a fence's opening line
+and the start of its closer; a lone `*` inside a word (`a*b`) is never closed. So a reply never flashes literal `**` or
+`[` while the next chunk is on its way. The repair is a `Cow`: text with nothing open is parsed as it is.
 
 ### Reading only what can change
 

@@ -225,6 +225,15 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
 
+    /**
+     * Whether it plays an animated image: an `AnimatedImageDrawable` on a hardware canvas is advanced by the
+     * RenderThread, invalidating nothing on the UI thread ({@link BackdropWatch}).
+     */
+    boolean playsAnimation() {
+        Object content = current == null ? null : current.content;
+        return content instanceof Animatable && ((Animatable) content).isRunning();
+    }
+
     private static BitmapShader shader(Bitmap bitmap) {
         return new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     }

@@ -6173,6 +6173,139 @@ fn left_behind_list_cells_hide_when_relaid_out_on_cross_resize() {
     }
 }
 
+#[test]
+fn left_behind_list_cells_hide_when_overlapping_folded_overscan() {
+    use StyleValue::Number;
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    // At offset 0 (viewport 400, overscan 400), the unused top overscan folds
+    // below the viewport so rows 0..25 bind across 0..1250 even though
+    // `render_window` ends at 800.
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    c.commit();
+
+    // Growing row 0 by 200 pt shifts rows 17..20 onto y = 1000..1200 and
+    // unbinds rows 21..24 whose mounted frames sit at y = 1050..1250.
+    // Even though 1050 >= render_window.1 (800), those unbound cells overlap
+    // the folded-overscan cells just placed there and must hide.
+    apply(
+        &mut c,
+        vec![style_op(cells[0], &[("height", Number(250.0))])],
+    );
+    let batch = c.commit().unwrap();
+    for &cell in &cells[21..24] {
+        assert_eq!(
+            hidden_in(&batch, cell),
+            (Some(true), Some(true)),
+            "unbound cell {cell} overlapping folded overscan should hide"
+        );
+    }
+
+    // Shrinking row 0 back reclaims those cells for their rows and shows them
+    // again immediately (without needing a fresh JS render).
+    apply(
+        &mut c,
+        vec![style_op(cells[0], &[("height", Number(50.0))])],
+    );
+    let restored = c.commit().unwrap();
+    for &cell in &cells[21..24] {
+        assert_eq!(
+            hidden_in(&restored, cell),
+            (Some(false), Some(false)),
+            "reclaimed cell {cell} should show again"
+        );
+    }
+}
+
+#[test]
+fn left_behind_list_cells_hide_when_inverted_content_length_changes() {
+    use StyleValue::Number;
+    let mut c = core();
+    thousand_rows(&mut c);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Inverted(true),
+        }],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    // At the bottom, 30 pt rows grow the pool past 25 cells.
+    while render_binds(&mut c, &mut next_id, &mut cells, 30.0) > 0 {
+        c.commit();
+    }
+    assert!(cells.len() > 25, "{}", cells.len());
+
+    // Scroll up where rows are 50 pt: the window reuses only 25 cells,
+    // leaving the remaining bottom cells untouched (`relaid == false`,
+    // `left_behind == true`) below the render window.
+    c.set_scroll_offset(2, point(px(0.0), px(40_000.0)), u32::MAX);
+    c.commit();
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    let placed = c.commit().unwrap();
+    let left_behind: Vec<NodeId> = cells
+        .iter()
+        .copied()
+        .filter(|&cell| frame_of(&placed, cell).is_none())
+        .collect();
+    let visible_cell = cells
+        .iter()
+        .copied()
+        .find(|&cell| frame_of(&placed, cell).is_some())
+        .expect("visible cell");
+    assert!(!left_behind.is_empty());
+
+    // Grow one visible row above those left-behind cells: `content_len` grows
+    // by 200 pt and every inverted coordinate below it shifts by +200 pt. The
+    // untouched left-behind cells now hold stale frames and must hide.
+    apply(
+        &mut c,
+        vec![style_op(visible_cell, &[("height", Number(250.0))])],
+    );
+    let grew = c.commit().unwrap();
+    for &cell in &left_behind {
+        assert_eq!(
+            hidden_in(&grew, cell),
+            (Some(true), Some(true)),
+            "left-behind inverted cell {cell} should hide when content_len changes"
+        );
+    }
+
+    // Scrolling back to the end reuses those cells at the shifted bottom
+    // coordinates and shows them again.
+    let content_h = grew
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::ScrollContent { id: 2, size } => Some(size.height.0),
+            _ => None,
+        })
+        .expect("updated content height");
+    c.set_scroll_offset(2, point(px(0.0), px(content_h - 400.0)), u32::MAX);
+    let mut batches: Vec<MountBatch> = c.commit().into_iter().collect();
+    while render_binds(&mut c, &mut next_id, &mut cells, 30.0) > 0 {
+        batches.extend(c.commit());
+    }
+    let mut shown_again = 0usize;
+    for batch in &batches {
+        for &cell in &left_behind {
+            if frame_of(batch, cell).is_some() {
+                assert_eq!(
+                    hidden_in(batch, cell),
+                    (Some(false), Some(false)),
+                    "reused inverted cell {cell} should show again"
+                );
+                shown_again += 1;
+            }
+        }
+    }
+    assert_eq!(shown_again, left_behind.len());
+}
+
 /// A dialog in a view that goes `display: none` is taken off: the
 /// platforms present a modal over the whole window whatever is around it,
 /// so it would stay there, empty, over everything (#4815). Shown again, it

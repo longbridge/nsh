@@ -1010,7 +1010,7 @@ define_class!(
             // frame (an absolutely positioned menu over a web view),
             // ignores layer transforms and hidden layers, and reaches
             // views animating out or under `pointerEvents: "none"`.
-            let root = self.ivars().has_surface() || self.ivars().has_window();
+            let root = self.is_window_root();
             match hit {
                 Some(_) if root => Some(self.root_hit(point)),
                 other => other,
@@ -1035,11 +1035,21 @@ define_class!(
             // AppKit's own first-responder move on a click is refused
             // while a field edits: `input::down` decides where the press
             // leaves the focus (a selection keeps it in the field).
+            //
+            // Window roots (both the surface root and each app `<Window>` root)
+            // accept first responder so AppKit's `_opaqueRectForWindowMoveWhenInTitlebar`
+            // consults `mouseDownCanMoveWindow` (`false`) for the whole window
+            // instead of leaving non-key-stop views in a hidden title bar's
+            // strip exposed to WindowServer window dragging. Use
+            // `unblocked_content_surface` (side-effect-free, `window::is_blocked`)
+            // because AppKit calls this during display cycles (`_resetDragMargins`),
+            // where `input::enter` or `window::blocked`'s beep must not run, while
+            // views in a window under a modal dialog still refuse first responder.
             let view = NshView(self.retain());
-            (view.id() == ROOT_ID || crate::input::is_key_stop(&view))
-                && self.keyboard_surface().is_some_and(|s| {
-                    !(crate::text_input::editing(&s) && clicking(self.mtm()))
-                })
+            (self.is_window_root() || crate::input::is_key_stop(&view))
+                && self
+                    .root_surface(Self::unblocked_content_surface)
+                    .is_some_and(|s| !(crate::text_input::editing(&s) && clicking(self.mtm())))
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -1053,7 +1063,7 @@ define_class!(
                 crate::native::focus_moved(Some(self));
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID {
+                if !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
                     // view, as a field does; one a click focuses is
@@ -1084,7 +1094,7 @@ define_class!(
                 let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
                 // The stops Tab reaches report it, as inputs do.
-                if focused && view.id() != ROOT_ID {
+                if focused && !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
                 }
             }
@@ -1990,6 +2000,11 @@ impl ViewObj {
         None
     }
 
+    /// Whether this view is a window root (the surface's root or an app `<Window>`'s root).
+    fn is_window_root(&self) -> bool {
+        self.ivars().has_surface() || self.ivars().has_window()
+    }
+
     fn surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.ivars().upgrade_surface()
     }
@@ -2006,6 +2021,19 @@ impl ViewObj {
     /// responder is a focused child (a Tab stop).
     fn menu_surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.root_surface(Self::content_surface)
+    }
+
+    /// [`Self::content_surface`], unless this root's window is under a modal
+    /// dialog ([`crate::window::is_blocked`]): side-effect-free (no
+    /// `input::enter`, no beep), for AppKit queries like
+    /// `acceptsFirstResponder`.
+    fn unblocked_content_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        if let Some(surface) = self.surface() {
+            return (!crate::window::is_blocked(&surface, None)).then_some(surface);
+        }
+        let surface = self.ivars().upgrade_window()?;
+        let root = NshView(self.retain());
+        (!crate::window::is_blocked(&surface, Some(&root))).then_some(surface)
     }
 
     /// The surface an event reaching this view goes to, when it is a root:

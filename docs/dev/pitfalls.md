@@ -1141,6 +1141,14 @@ Things that were found the hard way. Read the section of the area you change bef
   it does not accept the first mouse, so in a window that never becomes key (a background test host) a press there
   is lost, while a key window hands it on to the content under it. The test hosts' window does that too
   (`window.rs` `NshWindow`).
+- **In a `FullSizeContentView` window, AppKit's `-[NSView _opaqueRectForWindowMoveWhenInTitlebar]` checks
+  `acceptsFirstResponder` before `mouseDownCanMoveWindow`** when computing the WindowServer draggable title-bar
+  region (`_resetDragMargins`). If a window's root `NshView` (including an app `<Window>` root whose node id is not
+  `ROOT_ID`) returns `false` from `acceptsFirstResponder`, AppKit skips `mouseDownCanMoveWindow` (`false`) on the
+  root and leaves non-key-stop (`focusable={false}`) views inside the system title-bar strip exposed to WindowServer
+  window dragging and delayed/dropped non-key clicks. Both `ROOT_ID` and `<Window>` roots must accept first responder
+  (without mutating input state during display cycles: `view.rs` `accepts_first_responder`), and `input::window_drag`
+  handles unclaimed hidden-title-bar drags for every window (`window::hidden_title_bar_top`).
 - `window.sendEvent:` delivers an event without making it `NSApp.currentEvent`, and synthesized mouse moves only arrive
   when the window accepts mouse moved events; a window-less `CGEvent`'s location is in screen coordinates. The test
   agent's input posts to the application's queue (`synth.rs`).
