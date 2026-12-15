@@ -1719,6 +1719,7 @@ final class Mounter {
         layoutAnimators.clear();
         transitions.clear();
         keyframeAnimators.clear();
+        heldKeyframes.clear();
         motions.clear();
         for (Animator a : running) a.cancel();
     }
@@ -1743,7 +1744,13 @@ final class Mounter {
         a.setRepeatCount(fx.iterations < 0 ? ValueAnimator.INFINITE : Math.max(0, fx.iterations - 1));
         int kind = fx.keyframes;
         float[] easing = fx.animationEasing.clone();
+        boolean endless = fx.iterations < 0;
         a.addUpdateListener(animation -> {
+            // An endless one out of sight pauses where it is: its frames would show nothing.
+            if (endless && !inSight(v)) {
+                holdKeyframes(id, v, (ValueAnimator) animation);
+                return;
+            }
             Effects.keyframes(kind, (float) animation.getAnimatedValue(), v.getHeight(), easing, motion);
             Dynamic d = statics.get(id);
             if (d != null) applyDynamic(v, d);
@@ -1756,11 +1763,24 @@ final class Mounter {
     void keyframeVisibility(int id, boolean visible) {
         ValueAnimator animator = keyframeAnimators.get(id);
         if (animator == null || animator.getRepeatCount() != ValueAnimator.INFINITE) return;
+        View v = views.get(id);
         if (visible && animator.isPaused()) {
-            animator.resume();
+            // Shown again, but out of sight it stays paused until it comes into sight ({@link #heldKeyframes}).
+            if (v != null && !inSight(v)) holdKeyframes(id, v, animator);
+            else animator.resume();
         } else if (!visible && !animator.isPaused()) {
             animator.pause();
         }
+    }
+
+    /**
+     * Pauses {@code animator}, the endless keyframe animation of {@code v}, out of sight until it comes into sight
+     * ({@link #showHeld}): each of its frames redrew the window for nothing (a skeleton's pulse scrolled away).
+     */
+    private void holdKeyframes(int id, View v, ValueAnimator animator) {
+        animator.pause();
+        heldKeyframes.put(id, animator);
+        listenForHeld(v);
     }
 
     // --- Interaction states (`active:`, `hover:`, `focus:`) ---------------
@@ -2267,7 +2287,7 @@ final class Mounter {
             }
             animated(v, id, prop, value);
         }
-        if (held.size() > 0 || heldCanvases.size() > 0 || heldImages.size() > 0) showHeld();
+        if (held.size() > 0 || heldCanvases.size() > 0 || heldImages.size() > 0 || heldKeyframes.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
         else reportMoves();
     }
@@ -2333,6 +2353,8 @@ final class Mounter {
      * into sight: a chart's pulsing dot scrolled away would redraw the canvas and the window every frame.
      */
     private final SparseArray<CanvasBox> heldCanvases = new SparseArray<>();
+    /** The endless keyframe animations paused out of sight ({@link #holdKeyframes}), resumed once they come into sight. */
+    private final SparseArray<ValueAnimator> heldKeyframes = new SparseArray<>();
     /**
      * The animated images (GIF, animated WebP) paused out of sight ({@link ImageBox#invalidateDrawable}), played
      * again once they come into sight: each frame of one scrolled away redrew the window for nothing.
@@ -2424,13 +2446,28 @@ final class Mounter {
             heldImages.removeAt(i);
             image.showHeld();
         }
+        for (int i = heldKeyframes.size() - 1; i >= 0; i--) {
+            int id = heldKeyframes.keyAt(i);
+            ValueAnimator animator = heldKeyframes.valueAt(i);
+            View v = views.get(id);
+            // Stopped, or replaced by another animation, since: nothing of it to resume.
+            if (v == null || keyframeAnimators.get(id) != animator) {
+                heldKeyframes.removeAt(i);
+                continue;
+            }
+            if (!inSight(v)) continue;
+            heldKeyframes.removeAt(i);
+            // Hidden meanwhile (`keyframeVisibility` paused it): it resumes as it is shown again.
+            if (v.isShown() && v.getWindowVisibility() == View.VISIBLE) animator.resume();
+        }
         // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
         // the activity. Its observer went with it.
         for (int i = heldRoots.size() - 1; i >= 0; i--) {
             View root = heldRoots.get(i);
             if (root != host && root.getParent() == null) heldRoots.remove(i);
         }
-        if (held.size() == 0 && heldCanvases.size() == 0 && heldImages.size() == 0 && heldListener != null) {
+        if (held.size() == 0 && heldCanvases.size() == 0 && heldImages.size() == 0 && heldKeyframes.size() == 0
+                && heldListener != null) {
             for (View root : heldRoots) {
                 android.view.ViewTreeObserver observer = root.getViewTreeObserver();
                 if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
