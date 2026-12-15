@@ -970,6 +970,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
             nsh_core::platform::LocaleSettings::parse(locale.unwrap_or(env.locale.as_str()));
         let preferences = &mut env.locale_settings;
         preferences.hour_cycle = parsed.hour_cycle;
+        preferences.short_date_pattern = parsed.short_date_pattern;
         preferences.first_day_of_week = parsed.first_day_of_week;
         preferences.measurement_system = parsed.measurement_system;
         preferences.temperature_unit = parsed.temperature_unit;

@@ -79,9 +79,9 @@ pub use nsh_core::{
     js::{HostLimits, Limits},
     main_thread::MainThreadTask,
     platform::{
-        ColorScheme, Environment, FetchEvent, FetchOp, HostEnvironment, HourCycle, HttpBody,
-        HttpCache, HttpHead, HttpRequest, Idiom, Languages, Lifecycle, Locale, LocaleSettings,
-        MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
+        ColorScheme, DatePattern, Environment, FetchEvent, FetchOp, HostEnvironment, HourCycle,
+        HttpBody, HttpCache, HttpHead, HttpRequest, Idiom, Languages, Lifecycle, Locale,
+        LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
     },
     storage::{StorageBackend, StorageChange},
     time::Clock,

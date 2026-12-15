@@ -645,8 +645,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`Languages`: the system's preferred languages, most preferred first, at most 8, never empty, an embedding app's own
   language first; the web the browser's), `timeZone` (`TimeZone`: the zone's name as the system gives it, an IANA name
   or an offset zone; the platforms write the system's, the web the browser's, read again when the page shows or gets
-  the focus), and the regional preferences `hourCycle`, `firstDayOfWeek`, `measurementSystem`, `temperatureUnit` (the
-  system's settings, else the region's, CLDR 48's (`LocaleSettings::of`); `LocaleSettings::parse` reads a platform
+  the focus), and the regional preferences `hourCycle`, `shortDatePattern`, `firstDayOfWeek`, `measurementSystem`,
+  `temperatureUnit` (the system's settings, else the region's, CLDR 48's (`LocaleSettings::of`; the short date
+  pattern from a table of common languages, `SHORT_DATES`, else root's `y-MM-dd`; `DatePattern`, inline and `Copy`,
+  `DatePattern::from_windows` reading a Windows date picture); `LocaleSettings::parse` reads a platform
   identifier's region and its `-u-` / `@` keywords (`hc`, `fw`, `ms`, `mu`, `rg`); the web the browser's hour cycle
   and first day for its language, its likely region's units; both are `#[doc(hidden)]` plumbing for the platforms, as
   are `Languages::parse` / `one`, `TimeZone::posix` and `HourCycle::of_pattern`), `lifecycle()` (`Environment::lifecycle`, `Lifecycle`: `active` / `inactive` /

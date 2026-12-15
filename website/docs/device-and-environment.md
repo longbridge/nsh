@@ -333,6 +333,7 @@ An app shown inside a native app that sets its own language has that language fi
 The systems keep a few settings of how the user reads times, weeks and measurements beside the language (Language & Region on iPhone and Mac, regional preferences on Android, Region on Windows):
 
 - `hour_cycle` (TSX: `hourCycle`): 12- or 24-hour time, as `Intl` names its hour cycles: `h12` (`12:30 PM`), `h23` (`00:30`), and the rarer `h11` (`0:30 PM`) and `h24` (`24:30`).
+- `short_date_pattern` (TSX: `shortDatePattern`): the short date format, as an ICU / CLDR date pattern (`M/d/yy`, `dd.MM.y`, `y-MM-dd`). On Linux and the web, which tell no such setting, it is the region's (CLDR's for common languages, else `y-MM-dd`).
 - `first_day_of_week` (TSX: `firstDayOfWeek`): the day weeks start on, a calendar's first column; TSX numbers it as ISO 8601 does, 1 for Monday to 7 for Sunday.
 - `measurement_system` (TSX: `measurementSystem`): `metric`, `us` (feet, miles, pounds, gallons) or `uk` (metric, with miles and pints).
 - `temperature_unit` (TSX: `temperatureUnit`): `celsius` or `fahrenheit`.

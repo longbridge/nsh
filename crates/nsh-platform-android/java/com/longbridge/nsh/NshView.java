@@ -1013,6 +1013,7 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                shortDatePattern(),
                 // `accentColor()`: the dynamic colors' primary in light and
                 // in dark (Material 3's tones 40 and 80), Android 12 on.
                 Build.VERSION.SDK_INT >= 31 ? new int[] {
@@ -1037,6 +1038,28 @@ public class NshView extends FrameLayout {
         if (modalKeyboard == px) return;
         modalKeyboard = px;
         publishEnvironment(getRootWindowInsets());
+    }
+
+    /** {@link #shortDatePattern}'s last answer, and the locales it was read for. */
+    private String shortDate = "";
+    private String shortDateLocales;
+
+    /**
+     * The user's short date format as a pattern (`localeSettings()`'s `shortDatePattern`):
+     * {@code DateFormat.getDateFormat}'s, which follows the system's date format setting where the
+     * system has one, else the locale's short date. Empty when it is no pattern. Read again only when
+     * the locales change, as the environment is published on every inset change.
+     */
+    private String shortDatePattern() {
+        String locales = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag() + ";"
+                + getResources().getConfiguration().getLocales().toLanguageTags();
+        if (!locales.equals(shortDateLocales)) {
+            java.text.DateFormat format = android.text.format.DateFormat.getDateFormat(getContext());
+            shortDate = format instanceof java.text.SimpleDateFormat
+                    ? ((java.text.SimpleDateFormat) format).toPattern() : "";
+            shortDateLocales = locales;
+        }
+        return shortDate;
     }
 
     /** The system's time zone's ID (`localeSettings()`'s `timeZone`). */

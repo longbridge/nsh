@@ -326,6 +326,7 @@ text(move || if twelve_hour.get() { "3:00 PM" } else { "15:00" })
 除了语言，系统还保存几项用户如何读时间、星期和度量的设置（iPhone 和 Mac 上的“语言与地区”、Android 的地区偏好、Windows 的“区域”）：
 
 - `hour_cycle`（TSX：`hourCycle`）：12 小时制或 24 小时制，用 `Intl` 对小时周期的命名：`h12`（`12:30 PM`）、`h23`（`00:30`），以及较少见的 `h11`（`0:30 PM`）和 `h24`（`24:30`）。
+- `short_date_pattern`（TSX：`shortDatePattern`）：短日期格式，ICU / CLDR 日期模式（`M/d/yy`、`dd.MM.y`、`y-MM-dd`）。Linux 和 Web 不提供这项设置，那里是所在地区的（常见语言用 CLDR 的，否则是 `y-MM-dd`）。
 - `first_day_of_week`（TSX：`firstDayOfWeek`）：每周从哪一天开始，即日历的第一列；TSX 按 ISO 8601 编号，1 是星期一，7 是星期日。
 - `measurement_system`（TSX：`measurementSystem`）：`metric`（公制）、`us`（英尺、英里、磅、加仑）或 `uk`（公制，但距离用英里、容量用品脱）。
 - `temperature_unit`（TSX：`temperatureUnit`）：`celsius` 或 `fahrenheit`。

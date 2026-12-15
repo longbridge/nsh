@@ -341,11 +341,12 @@ final class Native {
      * languages: the preferred languages' tags, most preferred first, comma-separated.
      * regional: the system's format locale's tag, with Android 14's regional
      * preferences as its Unicode extension (`en-US-u-fw-mon-mu-celsius`).
+     * shortDate: the user's short date format as a pattern (`M/d/yy`), or empty.
      * accent: the system's accent color in light and in dark (ARGB), or null
      * without one (before Android 12).
      */
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
-            String languages, String regional, int[] accent);
+            String languages, String regional, String shortDate, int[] accent);
 
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
 

@@ -27,9 +27,9 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, Edges, Engine, EngineConfig, EngineControl, Environment,
-    HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy, Root,
-    TimeZone,
+    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
+    Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
+    Root, TimeZone,
 };
 
 use crate::{
@@ -1514,7 +1514,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
-/// `accent`: the dynamic colors' primary in light and in dark (ARGB), null
+/// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
 /// before Android 12.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_environment(
@@ -1527,6 +1527,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     time_zone: JString<'_>,
     languages: JString<'_>,
     regional: JString<'_>,
+    short_date: JString<'_>,
     accent: jni::objects::JIntArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
@@ -1603,6 +1604,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         settings.first_day_of_week = preferences.first_day_of_week;
         settings.measurement_system = preferences.measurement_system;
         settings.temperature_unit = preferences.temperature_unit;
+        settings.short_date_pattern = preferences.short_date_pattern;
+    }
+    // The user's short date format over the region's.
+    if let Some(pattern) = env
+        .get_string(&short_date)
+        .ok()
+        .and_then(|p| DatePattern::parse(&String::from(p)))
+    {
+        settings.short_date_pattern = pattern;
     }
     environment.color_scheme = if dark != 0 {
         ColorScheme::Dark

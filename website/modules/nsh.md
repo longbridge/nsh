@@ -1125,6 +1125,7 @@ interface LocaleSettings {
   readonly languages: readonly string[];
   readonly timeZone: string;
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  readonly shortDatePattern: string;
   readonly firstDayOfWeek: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   readonly measurementSystem: "metric" | "us" | "uk";
   readonly temperatureUnit: "celsius" | "fahrenheit";
@@ -1134,7 +1135,7 @@ interface LocaleSettings {
 The user's locale settings beside the locale: what the systems keep with the language and region and change
 together. Reactive: it changes when any of them does; read one of them in a `computed` to follow it alone. Rust:
 `locale_settings() -> LocaleSettings`, with the same fields in snake case (`languages`, `time_zone`, `hour_cycle`,
-`first_day_of_week`, `measurement_system`, `temperature_unit`). The names and values are `Intl`'s, so they pass into its
+`short_date_pattern`, `first_day_of_week`, `measurement_system`, `temperature_unit`). The names and values are `Intl`'s, so they pass into its
 options as they are ([Device and environment](../docs/device-and-environment.md#locale-settings)):
 
 - `languages`: the preferred languages as BCP 47 tags, most preferred first (`["de-DE", "en-US"]`): the system's list,
@@ -1151,6 +1152,11 @@ options as they are ([Device and environment](../docs/device-and-environment.md#
   locale's own hour cycle: pass it as its `hourCycle` option to write them as the user reads them. `TimeField`'s and
   `DatePicker`'s `hourCycle` is `"h12"` for `"h11"` and `"h12"`, `"h23"` for the others. Rust: `HourCycle`
   (`twelve_hour()` for AM and PM).
+- `shortDatePattern`: how the user writes a short date, as an ICU / CLDR date pattern (Unicode TR 35's field letters:
+  `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`; text in single quotes is literal). The system's short date format with the
+  user's change to it on macOS, iOS, Windows and Android; elsewhere the region's (CLDR's for common languages, else
+  `"y-MM-dd"`). `Intl`'s `dateStyle: "short"` writes the locale's own: read this to write dates in the order and form
+  the user set. Rust: `DatePattern` (`as_str()` is the pattern).
 - `firstDayOfWeek`: the day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s `firstDay`): 1 for Monday to
   7 for Sunday. A calendar's first column. The system's setting, else the region's (7 in the US, 1 in Germany, 6 in
   Egypt). `Calendar`'s and `DatePicker`'s `firstDayOfWeek` count from 0 for Sunday: pass `firstDayOfWeek % 7`. Rust:
