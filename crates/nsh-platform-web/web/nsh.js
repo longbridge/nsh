@@ -5762,10 +5762,21 @@ class Player {
     return [el._frame[2], el._frame[3], Math.max(0, s.layer.overflow || 0)];
   }
 
-  /** The canvas of a view's picture `input`, covering its box and the overflow around it; its context in points from the view's top-left. */
+  /**
+   * A view's pictures' pixels per point: the device's, at a fill's
+   * `renderScale` (`drawShader`), whose frames show no more pixels than
+   * that. Rasterizing a picture, uploading it and keeping its texture cost
+   * about as much as its pixels, which a browser without an accelerated 2D
+   * canvas does on the main thread; the shading itself costs little.
+   */
+  pictureRatio(el) {
+    return (devicePixelRatio || 1) * (el._shader.layer?.renderScale ?? 1);
+  }
+
+  /** The canvas of a view's picture `input`, covering its box and the overflow around it (`pictureRatio`); its context in points from the view's top-left. */
   pictureCanvas(el, input, [w, h, m]) {
     const s = el._shader;
-    const ratio = devicePixelRatio || 1;
+    const ratio = this.pictureRatio(el);
     const c = (s.pictures[input] ??= document.createElement("canvas"));
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
@@ -5854,7 +5865,6 @@ class Player {
    * (`backdropSets`); the others paint their own in `paintInputs`.
    */
   shareBackdrops() {
-    const ratio = devicePixelRatio || 1;
     const due = [];
     const others = [];
     for (const el of this.shaderViews) {
@@ -5876,14 +5886,15 @@ class Player {
       d.y = r.top - m;
       d.right = r.right + m;
       d.bottom = r.bottom + m;
-      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
-      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+      d.ratio = this.pictureRatio(d.el);
+      d.pw = Math.max(1, Math.round((w + 2 * m) * d.ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
     const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
     if (apart.length < 2) return;
-    for (const set of this.backdropSets(apart, ratio)) {
-      const { x, y, w, h, at } = set;
+    for (const set of this.backdropSets(apart)) {
+      const { x, y, w, h, ratio, at } = set;
       const c = (this._sharedBackdrop ??= document.createElement("canvas"));
       const cx = c.getContext("2d");
       const limit = 4 * w * h;
@@ -5916,20 +5927,22 @@ class Player {
   }
 
   /**
-   * The sets of backdrops (`shareBackdrops`) one painting can serve: each
-   * starts on a whole pixel of their union, which covers at most twice
-   * their pixels (painting costs about as much as the pixels it covers, so
-   * views far apart paint their own). Greedy, in order; only sets of two or
-   * more, each with its union in points and pixels and where each picture
-   * starts in it.
+   * The sets of backdrops (`shareBackdrops`) one painting can serve: of
+   * one picture ratio (`pictureRatio`), each starts on a whole pixel of
+   * their union, which covers at most twice their pixels (painting costs
+   * about as much as the pixels it covers, so views far apart paint their
+   * own). Greedy, in order; only sets of two or more, each with its union
+   * in points and pixels, its ratio and where each picture starts in it.
    */
-  backdropSets(due, ratio) {
+  backdropSets(due) {
     const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
     const sets = [];
     for (const d of due) {
       const px = d.pw * d.ph;
       let joined = false;
       for (const set of sets) {
+        if (set.ratio !== d.ratio) continue;
+        const ratio = set.ratio;
         const dx = (d.x - set.x) * ratio;
         const dy = (d.y - set.y) * ratio;
         if (!whole(dx) || !whole(dy)) continue;
@@ -5948,13 +5961,14 @@ class Player {
         joined = true;
         break;
       }
-      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, ratio: d.ratio, own: px });
     }
     const out = [];
     for (const set of sets) {
       if (set.members.length < 2) continue;
+      const { ratio } = set;
       const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
-      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, ratio, at });
     }
     return out;
   }

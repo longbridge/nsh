@@ -4964,6 +4964,33 @@ test("a picture of an unchanged size draws into its canvas again without realloc
   }
 });
 
+test("a fill's pictures are taken at its render scale", () => {
+  const { player } = fakePlayer();
+  const transforms = [];
+  const canvas = (index) => ({
+    width: 0,
+    height: 0,
+    getContext: () => ({ setTransform: (...t) => transforms.push([index, t]), clearRect: () => {} }),
+  });
+  const view = (role, renderScale) => ({
+    _shader: { layer: { role, renderScale }, pictures: [canvas(0), canvas(1), null, null], fresh: [false, false, false, false] },
+  });
+  const saved = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 2;
+  try {
+    const half = view(0, 0.5);
+    const backdrop = player.pictureCanvas(half, 1, [100, 50, 4]).canvas;
+    assert.deepEqual([backdrop.width, backdrop.height], [108, 58], "one pixel a point, the overflow too");
+    assert.deepEqual(transforms.at(-1), [1, [1, 0, 0, 1, 4, 4]]);
+    const tiny = player.pictureCanvas(view(0, 0.001), 1, [100, 50, 0]).canvas;
+    assert.deepEqual([tiny.width, tiny.height], [1, 1], "at least a pixel a side");
+    const full = player.pictureCanvas(view(1, undefined), 0, [100, 50, 0]).canvas;
+    assert.deepEqual([full.width, full.height], [200, 100], "an effect's at the device's pixels");
+  } finally {
+    globalThis.devicePixelRatio = saved;
+  }
+});
+
 test("a shader's frames upload the built-ins from one buffer", () => {
   const { player } = fakePlayer();
   const uploads = [];
@@ -5309,9 +5336,9 @@ test("one painting stops at several views and gives each what painting up to it 
 
 test("backdrops close together on whole pixels share one painting", () => {
   const { player } = fakePlayer();
-  const d = (x, y, pw = 80, ph = 60) => ({ x, y, pw, ph });
+  const d = (x, y, pw = 80, ph = 60, ratio = 2) => ({ x, y, pw, ph, ratio });
   const due = [d(0, 0), d(50, 0), d(0, 500), d(100.25, 0), d(0, 520)];
-  const sets = player.backdropSets(due, 2);
+  const sets = player.backdropSets(due);
   assert.deepEqual(
     sets.map((s) => s.at.map(([m, at]) => [due.indexOf(m), at])),
     [
@@ -5319,13 +5346,53 @@ test("backdrops close together on whole pixels share one painting", () => {
       [[2, [0, 0]], [4, [0, 40]]],
     ],
   );
-  assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
+  assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h, sets[0].ratio], [0, 0, 180, 60, 2]);
   const rtl = [d(50, 20), d(0, 0)];
-  const rtlSets = player.backdropSets(rtl, 2);
+  const rtlSets = player.backdropSets(rtl);
   assert.deepEqual(
     rtlSets.map((s) => [s.x, s.y, s.w, s.h, s.at.map(([m, at]) => [rtl.indexOf(m), at])]),
     [[0, 0, 180, 100, [[0, [100, 40]], [1, [0, 0]]]]],
   );
+  // Pictures of another ratio (a fill's `renderScale`) paint their own.
+  const mixed = [d(0, 0), d(50, 0, 40, 30, 1), d(100, 0, 40, 30, 1)];
+  assert.deepEqual(
+    player.backdropSets(mixed).map((s) => [s.ratio, s.w, s.h, s.at.map(([m, at]) => [mixed.indexOf(m), at])]),
+    [[1, 90, 30, [[1, [0, 0]], [2, [50, 0]]]]],
+  );
+});
+
+test("backdrops at a render scale share a painting of their pixels", () => {
+  const { player } = fakePlayer();
+  const reader = (left, renderScale) => ({
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, 0, 40, 40],
+    _shader: { layer: { role: 0, overflow: 0, renderScale }, stale: 2, dirty: false, pictures: [] },
+    getBoundingClientRect: () => ({ left, top: 0, width: 40, height: 40, right: left + 40, bottom: 40 }),
+  });
+  const first = reader(0, 0.5);
+  const second = reader(48, 0.5);
+  player.shaderViews = new Set([first, second]);
+  player.shaderDraws = () => true;
+  const copies = [];
+  player.pictureCanvas = (el) => ({ cx: { setTransform() {}, drawImage: (...a) => copies.push([el, a.slice(1)]) } });
+  const transforms = [];
+  const shared = { width: 0, height: 0, getContext: () => ({ setTransform: (...t) => transforms.push(t), clearRect() {} }) };
+  player._sharedBackdrop = shared;
+  player.paintHost = () => {};
+  const savedRatio = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 2;
+  try {
+    player.shareBackdrops();
+  } finally {
+    globalThis.devicePixelRatio = savedRatio;
+  }
+  assert.deepEqual([shared.width, shared.height], [88, 40], "a pixel a point, as their pictures");
+  assert.deepEqual(transforms, [[1, 0, 0, 1, 0, 0]]);
+  assert.deepEqual(copies, [
+    [first, [0, 0, 40, 40, 0, 0, 40, 40]],
+    [second, [48, 0, 40, 40, 0, 0, 40, 40]],
+  ]);
 });
 
 test("a backdrop that meets another shader drawing this frame paints its own", () => {

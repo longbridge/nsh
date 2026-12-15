@@ -71,7 +71,9 @@ those draw every frame.
 Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale.
 A `Shader`'s `renderScale` (`ShaderRenderScale`, the layer's `render_scale`, 0 to 1) multiplies the scale the same
 way in `ShaderView::pixels` (and in `nsh.js`' `drawShader` on the web): every platform already stretches a frame over
-the box with linear filtering, and `nsh.scale` is derived from the frame's width, so nothing else changes. Effects and
+the box with linear filtering, and `nsh.scale` is derived from the frame's width, so nothing else changes. On the web a
+fill's backdrop picture is painted at the same scale (`pictureRatio`), since painting and uploading it costs more there
+than the shading. Effects and
 transitions ignore it (`set_shader_prop` sets it only on a `ShaderRole::Fill` layer): they picture their children. A GPU
 program that never ends is stopped by the operating system's GPU watchdog (the browser's on the web).
 
