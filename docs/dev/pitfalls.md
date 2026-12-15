@@ -635,11 +635,16 @@ Things that were found the hard way. Read the section of the area you change bef
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
   (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
   (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
-  of them are leaves that draw only inside their bounds (a box without children, a canvas, an image; no outer shadow,
-  outline, filter or elevation) lying inside it or under its `overflow: hidden` (`Box.recheck`): that clips nothing.
-  Only leaves, since an invalidation does not always reach the boxes above (`View.invalidate` reports nothing from a
-  view out of a window, or from an empty one: a DataTable's 0 × 0 box of cells placed outside it), and a box
-  clipping one whose descendants spilled would hide them. Second, a node a frame reaches twice once it changed
+  of them draw only inside their bounds (no outer shadow, outline, filter or elevation) and lie inside it or under its
+  `overflow: hidden` (`Box.recheck`): that clips nothing. A canvas or an image does; a box does when its children
+  all do or it clips them; a text does when its glyphs, measured as its layout is set (`TextBox.measureInk`, each run
+  of one paint by `Paint.getTextBounds`), lie inside it (left to right, unjustified, without ellipsis, decorations
+  or shadow; otherwise it is not known to). An invalidation does not always reach the boxes above (`View.invalidate`
+  reports nothing from a view out of a window, or from an empty one: a DataTable's 0 × 0 box of cells placed outside
+  it), and a box clipping one whose descendants spilled would hide them, so a box or text whose inside-ness changes
+  tells its parent itself (`Box.reportInside`, `TextBox.setLayout`). A first version that counted boxes without
+  that report hid every DataTable cell. Still, one sibling that may draw outside (a button's outer shadow) keeps its
+  box from clipping any child: `setClipChildren` is all or none. Second, a node a frame reaches twice once it changed
   damages without bounds (`RenderNode::prepareTreeImpl`, "We hit the same node a second time"), and
   `drawInCorners` drew every child once per piece. Nested, those pieces also multiplied the nodes the RenderThread's
   `prepareTree` walks each frame: the gallery's Styles page, its blurred cards in view, spent 1.7 s there per frame
@@ -647,8 +652,7 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
   comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
   used to record again on any change inside), and after any layout under it, since a change there can come from a
-  view whose invalidation reports nothing. Text is never a leaf that stays inside (its glyphs may reach past
-  their line boxes), so a changing text still damages up to the nearest clip.
+  view whose invalidation reports nothing.
 - **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
   coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
   for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the

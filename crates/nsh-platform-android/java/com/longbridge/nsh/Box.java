@@ -601,13 +601,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     // inside their bounds, which lie inside the box, clips them: that clips nothing, and their damage stays theirs.
     // `ViewGroup.setClipChildren` sets every child's `clipToBounds`, so it is all children or none.
     //
-    // Only leaves count (a box without children, a canvas, an image): whether they stay inside depends on them alone.
-    // A box with children would depend on its descendants, and a change deep down does not always reach the boxes
-    // above: `View.invalidate` reports nothing from a view that is not attached, or that is empty (a 0 × 0 box
-    // holding cells placed outside it, as a DataTable's are), so a box clipping such a child would hide them all.
-    // A box counts its children again whenever it records (which a layout, a new child or a style change brings),
-    // and between recordings from what its children report: their moves, transforms and styles
-    // ({@link #onDescendantInvalidated}); a box gaining or losing its first child tells its parent itself.
+    // A box with children stays inside when they all do, or when it clips them (`overflow: hidden`). A change deep
+    // down does not always reach the boxes above: `View.invalidate` reports nothing from a view that is not
+    // attached, or that is empty (a 0 × 0 box holding cells placed outside it, as a DataTable's are), and a box
+    // clipping such a child would hide them all. So a box tells its parent itself whenever it comes to draw past
+    // its bounds or stops ({@link #reportInside}), and counts its children again whenever it records (which a
+    // layout, a new child or a style change brings); between recordings it counts from what they report: their
+    // moves, transforms and styles ({@link #onDescendantInvalidated}).
 
     /** Tag of a child of a box whose drawing may reach past its bounds or the box's ({@link #spilling}). */
     private static final int R_SPILLS = 0x7f0e7f03;
@@ -619,8 +619,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public void onViewAdded(View child) {
         super.onViewAdded(child);
         recheck(child);
-        // No longer a leaf ({@link #drawsInside}): an invalidation of this box may not reach the parent.
-        if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
     }
 
     @Override
@@ -631,7 +629,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             spilling--;
         }
         clipChildren();
-        if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
     }
 
     /** Counts every child again ({@link #recheck}): what they report can miss changes made out of a window. */
@@ -650,7 +647,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * Counts {@code child} in {@link #spilling} as it is now. Its moves, transforms, styles and its own clipping
      * all invalidate it or report a property change, which reaches here first ({@link #onDescendantInvalidated}).
      */
-    private void recheck(View child) {
+    void recheck(View child) {
         boolean spills = !inside(child);
         if (spills == (child.getTag(R_SPILLS) != null)) {
             clipChildren();
@@ -662,8 +659,22 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     private void clipChildren() {
-        // Toggling invalidates this box, which reports it to its parent in turn.
         setClipChildren(spilling == 0);
+        reportInside();
+    }
+
+    /** Whether this box counted as drawing inside its bounds ({@link #drawsInside}) when its parent last heard. */
+    private boolean reportedInside;
+
+    /**
+     * Tells the parent when this box comes to draw past its bounds or stops: directly, since an invalidation of an
+     * empty box, or one out of a window, reaches no parent (a DataTable's 0 × 0 box of cells placed outside it).
+     */
+    private void reportInside() {
+        boolean inside = drawsInside(this);
+        if (inside == reportedInside) return;
+        reportedInside = inside;
+        if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
     }
 
     /**
@@ -690,17 +701,21 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     /**
-     * Whether {@code v} is a leaf that draws only inside its bounds: a box without children, a canvas or an image,
-     * without an outer shadow or outline, a filter or layer of its own, a shader (which may reach past the box) or
-     * Material elevation. Text is not: its glyphs may reach past their line boxes (`TextBox.cut`), as in CSS. Views
-     * NSH does not draw itself (components, widgets, web views) are not known to.
+     * Whether {@code v} draws only inside its bounds: a box (its children clipped or all inside it), a canvas, an
+     * image or a text whose glyphs were measured inside it ({@link TextBox#drawsInside}: glyphs may reach past their
+     * line boxes, as in CSS), without an outer shadow or outline, a filter or layer of its own, a shader (which may
+     * reach past the box) or Material elevation. Views NSH does not draw itself (components, widgets, web views) are
+     * not known to.
      */
     static boolean drawsInside(View v) {
         if (Effects.layered(v) || v.getElevation() != 0) return false;
         if (v instanceof ImageBox) return ((ImageBox) v).decor.drawsInside();
+        if (v instanceof TextBox) return ((TextBox) v).drawsInside();
         if (!(v instanceof Box) || v instanceof ComponentBox || v instanceof WidgetBox) return false;
         Box b = (Box) v;
-        return b.getChildCount() == 0 && b.decor.drawsInside() && !b.hasShader() && !b.screen();
+        if (!b.decor.drawsInside() || b.hasShader() || b.screen()) return false;
+        // Its children clipped to its shape, or all of them inside it ({@link #spilling}, which it reports).
+        return b.getChildCount() == 0 || b.clip && b.content == null || b.spilling == 0;
     }
 
     @Override
@@ -754,6 +769,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public void invalidate() {
         if (insideOnly && Backdrop.inside != this) changedAnywhere();
         super.invalidate();
+        // A new style (a shadow, an outline, `overflow`) comes with an invalidation.
+        reportInside();
     }
 
     @Override

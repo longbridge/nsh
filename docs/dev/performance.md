@@ -1698,6 +1698,17 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   the build before it): render passes ~12 → ~2 a frame (`atrace` `OpsTask`: the sparklines' layers are kept), frame
   p50 8 → 6 ms, RenderThread 31.6–32.5 → 26.3–28.4%, the UI thread 15.6–17.2 → 14.1–15.9%, the process 69.7–74.4 →
   66.2–70.2%.
+- Android, boxes and texts that draw inside (Pixel 10 Pro, Android 17, packaged release gallery, arm64; fresh
+  processes, 8 s of `top -H` and `atrace` damage, three rounds each, alternated; `Box.drawsInside`,
+  `TextBox.measureInk`, `docs/dev/pitfalls.md`). Animations idle (its native-motion card loops; rounds at ~60 fps):
+  damage the page below the toolbar (1080 × 2091 px) → the card (996 × 797), RenderThread 41.8–42.1 → 26.1–26.5%,
+  hwuiTask0/1 3.9–4.1 → 0.8–1.0%, the process 57.1–58.3 → 43.9–44.0%; at 120 fps 89.9 → 69.2%. Its UI thread
+  5.8–6.1 → 9.3–10.0%: it ran on the little cores in 10 → 49% of its running samples. Tailwind at its top (an
+  `animate-ping`): damage the page → the 41 × 41 px dot, RenderThread 17.7–18.3 → 12.7–13.0%, the process 27.6–27.8 →
+  22.5–23.7%. Stocks (a shadowed button and chip row keep the page unclipped) and DataTable (an ellipsized status
+  line) still damage the window; there measuring the texts as their layouts are set costs ~16 µs each (timed:
+  ~300 a second on Stocks, ~0.5% of a core), within the run-to-run spread. A 140-shot `shot_sweep` of the gallery
+  differs only in live content.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
