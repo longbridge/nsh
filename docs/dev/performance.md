@@ -1657,6 +1657,10 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   distance only when it moves and ~2.99 G after (-27%), its CPU time ~2.22 → ~2.04 s; `Mounter.outputs` gets 1000+
   values a frame there (ART allocates the array as a large object), every bound value of the page, moved or not.
   RenderThread is unchanged (~18.2 G).
+- Android, a keyframe animation's `animationFrameRate` (Pixel 10 Pro, Android 17, packaged release gallery, arm64; the
+  display at 60 Hz; Tailwind's hero `animate-ping` with `animationFrameRate: 30` added locally, against none; 6 s of
+  `top` for the app and SurfaceFlinger, two rounds each, alternated): 320–324 → 166–168 frames, the app 26.0–27.5 →
+  17.8–18.3%, SurfaceFlinger 20.8–21.3 → 18.0–18.5% (`Mounter.keyframes`, `Effects.animationFrameRate`).
 - Android, endless keyframes out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; the
   gallery's Tailwind page scrolled two screens down, its `animate-ping` above and its `animate-spin` / `-ping` /
   `-pulse` / `-bounce` below out of sight; 6 s of `top` each, two rounds each, alternated): ~50 fps → no frames, the

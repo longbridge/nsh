@@ -45,6 +45,8 @@ final class Effects {
     final float[] transitionEasing = new float[4];
     /** Keyframes: 0 none, 1 spin, 2 ping, 3 pulse, 4 bounce. */
     int keyframes;
+    /** The highest rate the keyframes need, in Hz (`animationFrameRate`); 0: the screen's. */
+    float animationFrameRate;
     float animationDuration, animationDelay;
     final float[] animationEasing = new float[4];
     /** -1 repeats forever. */
@@ -152,6 +154,7 @@ final class Effects {
         e.animationDelay = b.getFloat();
         for (int i = 0; i < 4; i++) e.animationEasing[i] = b.getFloat();
         e.iterations = b.getInt();
+        e.animationFrameRate = b.getFloat();
         return e;
     }
 
