@@ -654,6 +654,7 @@ async def check_context_menu_coordinates(page):
             "position": {"x": (anchor_x - box["x"]) / zoom, "y": box["height"] / zoom},
             "pagePosition": {"x": (anchor_x - root["x"]) / zoom, "y": (box["y"] + box["height"] - root["y"]) / zoom},
             "pointerType": None,
+            "button": None,
             "hasNative": False,
         }, (direction, event)
     assert seen == expected, seen

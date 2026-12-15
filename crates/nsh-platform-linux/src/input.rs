@@ -912,7 +912,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             surface.input.aux_clicks.borrow_mut().move_pointer(
                 &event_root(surface).state().id,
                 &0,
-                point(Points(x), Points(y)),
+                nsh_core::geometry::point(Points(x), Points(y)),
             );
             // `onMouseEnter` / `onMouseLeave` first, the links' too, as in
             // browsers; `onMouseMove` then goes to the views hovered.
@@ -1667,7 +1667,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             surface.input.aux_clicks.borrow_mut().move_pointer(
                 &event_root(surface).state().id,
                 &0,
-                point(Points(x), Points(y)),
+                nsh_core::geometry::point(Points(x), Points(y)),
             );
             hover(surface, x, y, None);
             motion(surface, Key::Mouse, x, y, time);
