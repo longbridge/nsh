@@ -621,6 +621,22 @@ Each type names `extensions` or `contentTypes`. Rust code awaits `next_open_file
 `Vec<PathBuf>`. Files that come while nothing listens go to the next listener at once (up to 64, the oldest dropped).
 NSH takes opened files only for an app that declares file types.
 
+| Platform | How the app opens files |
+| --- | --- |
+| macOS | `CFBundleDocumentTypes` in `Info.plist`; Launch Services opens the app, or hands the files to the one that runs |
+| iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
+| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
+| Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
+| Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
+| Web | Not declared; `fileTypes` is left out of its packages |
+
+On Android the app receives the files other apps share to it (Share, Send to), when a type names `mimeTypes`: only
+`content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per share), and a running app
+keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+NSH also removes copies older than one week when it receives another share.
+
+With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
+
 ### Shared text
 
 Text another app shares comes to `Application.on("openText")`: what the user selected in a browser, a message, a note.
@@ -641,22 +657,6 @@ Application.on("openText", ({ text, subject }) => compose(text, subject));
 
 Rust code awaits `next_open_text()` of `nsh_core::prelude`, whose `SharedText` has `text` and `subject`. The text is
 another app's input: keep it as text, never as markup or a command.
-
-| Platform | How the app opens files |
-| --- | --- |
-| macOS | `CFBundleDocumentTypes` in `Info.plist`; Launch Services opens the app, or hands the files to the one that runs |
-| iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
-| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
-| Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
-| Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
-| Web | Not declared; `fileTypes` is left out of its packages |
-
-On Android the app receives the files other apps share to it (Share, Send to), when a type names `mimeTypes`: only
-`content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per share), and a running app
-keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
-NSH also removes copies older than one week when it receives another share.
-
-With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
 
 ### Local files
 

@@ -13,8 +13,9 @@
 //! The platform reports a share as the root's
 //! [`EventKind::ShareText`](crate::EventKind::ShareText), with the keys
 //! [`TEXT`] and [`SUBJECT`]. Untrusted input: the text is another app's,
-//! kept as it came, bounded to [`MAX_TEXT`] characters (the longest of the
-//! three, at most [`MAX_SHARES`] kept while the app listens for none).
+//! kept as it came, bounded to [`MAX_TEXT`] bytes of text and
+//! [`MAX_SUBJECT`] of subject, at most [`MAX_PENDING`] shares kept while the
+//! app listens for none.
 
 /// The most bytes of text taken from one share: a longer text is cut.
 pub const MAX_TEXT: usize = 100_000;
