@@ -23,8 +23,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
         decor.drawClipped(canvas, this, () -> super.draw(canvas));
     }
 
+    /**
+     * `pointerEvents` (`Box`'s codes): none lets touches through to the views below, box-none to them and its
+     * inline views only, box-only keeps them from its inline views (#6144).
+     */
+    int pointerEvents;
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == 1) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -219,9 +226,22 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
+    /** Hovers follow pointerEvents as touches do: none passes them to the views below (`Box`'s hover routing). */
+    @Override
+    protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
+        return pointerEvents != 1 && super.dispatchHoverEvent(e);
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(android.view.MotionEvent e) {
+        return pointerEvents == 3 || super.onInterceptTouchEvent(e);
+    }
+
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(android.view.MotionEvent e) {
+        // box-none: only its inline views take touches, never the text.
+        if (pointerEvents == 2) return false;
         // In a selectable view, the area selects (across its texts), not the text.
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
             areaGesture = excluded ? null : mounter.selectableViewOf(this);
