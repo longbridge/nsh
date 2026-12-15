@@ -555,7 +555,7 @@ A loading boundary shows a fallback while the data under it loads for the first 
 loading(move || post_list(), || text("Loading…"))
 ```
 
-The children are built at once, hidden, so their loads start. The fallback shows while any resource made under the boundary has its first load running; then the children show and stay shown: a refetch or a new source keeps them (read `state` to tell). A resource with an initial value does not count, and a boundary with no loads shows its children at once. A resource counts for the nearest boundary above it. `fallback` may be an element or a function.
+The children are built at once, hidden, so their loads start. The fallback shows while any resource made under the boundary has its first load running; then the children show and stay shown: a refetch or a new source keeps them (read `state` to tell). A resource with an initial value does not count, and a boundary with no loads shows its children at once. A resource counts for the nearest boundary above where it is *created*, not where it is read: make the `resource` or `computed(async …)` in a component inside `<Loading>`; one made above the boundary never shows its fallback. `fallback` may be an element or a function.
 
 ## What runs, and when
 

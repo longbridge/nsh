@@ -554,7 +554,7 @@ fn profile_card(user: Signal<Option<User>>) -> impl IntoElement {
 loading(move || post_list(), || text("Loading…"))
 ```
 
-子元素会立即构建（隐藏），让它们的加载开始。边界下创建的任一 resource 的第一次加载进行中时显示 fallback；之后子元素显示并一直显示：refetch 或新的 source 不会再隐藏它们（用 `state` 区分）。有初始值的 resource 不计入，没有加载的边界会立即显示子元素。resource 只计入其上方最近的边界。`fallback` 可以是元素或函数。
+子元素会立即构建（隐藏），让它们的加载开始。边界下创建的任一 resource 的第一次加载进行中时显示 fallback；之后子元素显示并一直显示：refetch 或新的 source 不会再隐藏它们（用 `state` 区分）。有初始值的 resource 不计入，没有加载的边界会立即显示子元素。resource 计入的是它*创建*处上方最近的边界，而不是读取处：在 `<Loading>` 里面的组件中创建 `resource` 或 `computed(async …)`；在边界外创建的不会让边界显示 fallback。`fallback` 可以是元素或函数。
 
 ## 什么会运行，何时运行
 
