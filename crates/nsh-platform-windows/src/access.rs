@@ -715,6 +715,7 @@ pub(crate) fn prepare(batch: &MountBatch) {
 
 /// A batch was applied: raises the events for what it changed.
 pub(crate) fn batch_applied(surface: &Rc<Surface>) {
+    uia::clear_sibling_cache();
     let (structure, mut dirty) = PENDING.with_borrow_mut(|p| {
         if !p.listening {
             return (false, Vec::new());

@@ -475,12 +475,25 @@ struct Node {
 thread_local! {
     /// The last change stamped on the views ([`NshView::changed`]).
     static CHANGES: Cell<u64> = const { Cell::new(0) };
+    /// Monotonic stamp bumped on every mutable view state borrow or tree link
+    /// change, used by UIA navigation caching to avoid stale sibling orders.
+    static STATE_STAMP: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The newest change stamp: a picture taken now holds every change up to
 /// it ([`NshView::changes`]).
 pub(crate) fn change_stamp() -> u64 {
     CHANGES.with(Cell::get)
+}
+
+/// The newest view-state / tree-structure stamp for read-only caches.
+pub(crate) fn state_stamp() -> u64 {
+    STATE_STAMP.with(Cell::get)
+}
+
+/// Bumps [`state_stamp`].
+pub(crate) fn bump_state_stamp() {
+    STATE_STAMP.with(|s| s.set(s.get().wrapping_add(1)));
 }
 
 /// A change stamp newer than every one before ([`NshView::changed`],
@@ -584,6 +597,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        bump_state_stamp();
         self.0.state.borrow_mut()
     }
 
@@ -594,7 +608,9 @@ impl NshView {
 
     /// Its state to change, unless an outer UI callback still borrows it.
     pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
-        self.0.state.try_borrow_mut().ok()
+        let guard = self.0.state.try_borrow_mut().ok()?;
+        bump_state_stamp();
+        Some(guard)
     }
 
     /// Node id.
@@ -610,11 +626,13 @@ impl NshView {
     /// Makes this view a surface's root: changes anywhere in its tree call
     /// `invalidate`.
     pub(crate) fn set_invalidate(&self, invalidate: Invalidate) {
+        bump_state_stamp();
         *self.0.invalidate.borrow_mut() = Some(invalidate);
     }
 
     /// It no longer roots a surface's tree ([`Self::set_invalidate`]).
     pub(crate) fn clear_invalidate(&self) {
+        bump_state_stamp();
         self.0.invalidate.borrow_mut().take();
     }
 
@@ -1019,6 +1037,7 @@ impl NshView {
     /// Inserts this view into `parent`, below `before` (on top when `None`
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        bump_state_stamp();
         let old_root = self.attached_root_node();
         let new_root = parent.attached_root_node();
         let new_root_id = new_root.as_ref().map(|n| n.state.borrow().id);
@@ -1108,6 +1127,7 @@ impl NshView {
 
     /// Takes this view out of its parent.
     pub(crate) fn unparent(&self) {
+        bump_state_stamp();
         // Snapshot the subtree's old painted rectangle directly into the old
         // root's damage queue BEFORE unlinking (and before clearing `painted`),
         // so a subsequent `Insert(B)` + paint in another window cannot
