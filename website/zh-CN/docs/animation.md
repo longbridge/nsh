@@ -838,7 +838,7 @@ let remove = move || {
 
 | TSX | Rust | 说明 |
 |---|---|---|
-| `configureNext(config, onEnd?)` | `animate_layout(config)` | 为下一次提交的变化添加动画；在 TSX 中，完成后调用 `onEnd`。 |
+| `configureNext(config, onEnd?)` | `animate_layout(config)` | 为下一次提交的变化添加动画；在 TSX 中，Web 在该批次的布局动画全部结束或取消后调用 `onEnd`；原生平台按所配置阶段中最晚的结束时间（延迟加持续时间）调用。 |
 | `create(duration, type?, property?)` | `LayoutAnimation::all(LayoutTransition::new(curve, ms))` | 三个阶段使用同一曲线的配置。 |
 | `Presets.easeInEaseOut`、`Presets.linear`、`Presets.spring` | `LayoutAnimation::EASE_IN_EASE_OUT`、`LINEAR`、`SPRING` | 现成的配置。 |
 | `easeInEaseOut(onEnd?)`、`linear(onEnd?)`、`spring(onEnd?)` | 用预设调用 `animate_layout` | 使用预设调用 `configureNext`。 |
@@ -918,7 +918,7 @@ use nsh_core::element::{LayoutTransition, Spring};
 region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).damping_ratio(0.6)));
 ```
 
-`configureNext` 的 `onEnd` 在配置的 `duration` 之后调用；有逻辑要等弹簧停下时，把 `duration` 设为弹簧的停稳时间。
+使用物理弹簧时，`configureNext` 会自动将弹簧的停稳时间计入 `onEnd` 的调用时机。
 
 ## 共享元素
 
@@ -948,7 +948,7 @@ view()
 
 移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
 
-只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
+只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。同一个 `Dialog` 或浮层内的视图可以配对，但不能跨越它们配对：核心不知道平台把它放在哪里，所以 `Dialog` 中的视图不会与外部的视图配对。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
 两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容保持原有布局）。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
 

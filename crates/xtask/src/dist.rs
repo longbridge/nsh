@@ -503,11 +503,12 @@ const WINDOWS_GNULLVM: &str = "x86_64-pc-windows-gnullvm";
 
 /// The Windows release runner, into `runtime`. On x86_64 with a gnullvm C
 /// toolchain (llvm-mingw, `CC_x86_64_pc_windows_gnullvm`) it is built for
-/// gnullvm with its link kit `nsh-windows-app.link/` (objects and libraries
-/// without rustc's metadata, `link.rsp`) and the linker in the kit's
-/// `bin/ld.lld.exe` (the toolchain's `rust-lld`, the `windows-linker`
-/// component). Without one, and on arm64, it is built as before, for this
-/// machine and without a kit: `nsh package` then uses it as it is.
+/// gnullvm from the one object of a fat LTO build, with its link kit
+/// `nsh-windows-app.link/` (objects and libraries without rustc's metadata,
+/// `link.rsp`) and the linker in the kit's `bin/ld.lld.exe` (the
+/// toolchain's `rust-lld`, the `windows-linker` component). Without one,
+/// and on arm64, it is built as before, for this machine and without a kit:
+/// `nsh package` then uses it as it is.
 fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<()> {
     let package = "nsh-windows-app";
     let what = "the release runner for Windows";
@@ -532,9 +533,12 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
     // the runner is not there.
     remove(&runner)?;
     remove(&link_args)?;
-    // Without LTO: the kit's objects stay per crate, and the link drops the
-    // sections of a part an app does not import. `--config` wins over the
-    // release workflow's `CARGO_PROFILE_RELEASE_*`.
+    // Fat LTO over one codegen unit, as the release profile and the macOS
+    // runner have it: rustc keeps per-function/per-data COMDAT sections in
+    // the LTO object and leaves `nsh_have_<part>` as global symbols, so
+    // `ld.lld --gc-sections` still drops a part whose gate points at
+    // `nsh_part_none`. `--config` wins over the release workflow's
+    // `CARGO_PROFILE_RELEASE_*`.
     let print = format!("link-args={}", link_args.display());
     cargo(
         &[
@@ -547,9 +551,9 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
             "--target",
             WINDOWS_GNULLVM,
             "--config",
-            "profile.release.lto=false",
+            "profile.release.lto=\"fat\"",
             "--config",
-            "profile.release.codegen-units=16",
+            "profile.release.codegen-units=1",
             "--",
             "-C",
             "save-temps",
@@ -682,13 +686,13 @@ fn nshm_metadata(kit: &Path) -> anyhow::Result<()> {
 
 /// The Linux release runner, into `runtime`, with every part of
 /// `nsh/base` (without WebKitGTK, web views are placeholders). On x86_64 it
-/// is built without LTO and comes with its link kit `nsh-linux-app.link/`
-/// (objects and static libraries without rustc's metadata, glibc's start
-/// files, `link.rsp`) and the linker in the kit's `linker/` (the
-/// toolchain's `rust-lld` and its LLVM library, the `linux-linker`
-/// component): `nsh package`
-/// links it again with only the parts an app imports (#1644). On arm64 it
-/// is built as before, without a kit.
+/// is linked from the one object of a fat LTO build and comes with its link
+/// kit `nsh-linux-app.link/` (objects and static libraries without rustc's
+/// metadata, glibc's start files, `link.rsp`) and the linker in the kit's
+/// `linker/` (the toolchain's `rust-lld` and its LLVM library, the
+/// `linux-linker` component): `nsh package` links it again with only the
+/// parts an app imports (#1644). On arm64 it is built as before, without a
+/// kit.
 fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> anyhow::Result<()> {
     let package = "nsh-linux-app";
     let what = "the release runner for Linux";
@@ -714,17 +718,20 @@ fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> an
     // the runner is not there.
     remove(&runner)?;
     remove(&link_args)?;
-    // Without LTO: the kit's objects stay per crate, and the link drops the
-    // sections of a part an app does not import. `--config` wins over the
-    // release workflow's `CARGO_PROFILE_RELEASE_*`.
+    // Fat LTO over one codegen unit, as the release profile and the macOS
+    // runner have it: rustc keeps per-function/per-data ELF sections in the
+    // LTO object and leaves `nsh_have_<part>` as global symbols, so
+    // `ld.lld --gc-sections` still drops a part whose gate points at
+    // `nsh_part_none`. `--config` wins over the release workflow's
+    // `CARGO_PROFILE_RELEASE_*`.
     let print = format!("link-args={}", link_args.display());
     let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
     args.extend(&features);
     args.extend([
         "--config",
-        "profile.release.lto=false",
+        "profile.release.lto=\"fat\"",
         "--config",
-        "profile.release.codegen-units=16",
+        "profile.release.codegen-units=1",
         "--",
         "-C",
         "save-temps",

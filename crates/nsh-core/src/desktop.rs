@@ -165,6 +165,21 @@ pub enum TitleBarStyle {
     Hidden,
 }
 
+/// Who draws a window's buttons ([`TitleBarOptions::controls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum TitleBarControls {
+    /// The system's: macOS's traffic lights, Windows' caption buttons,
+    /// GTK's window buttons.
+    #[default]
+    System,
+    /// The app's own, drawn with `windowControl` views: the platform draws
+    /// none and the environment's `title_bar` reports zero `left` and
+    /// `right` widths. `closable`, `minimizable` and `maximizable` keep
+    /// their meaning, and on Linux the client-side frame keeps its shadow,
+    /// rounded corners and resize edges.
+    App,
+}
+
 /// When the window's menu bar shows (`Menu.setMenuBar`), where the app's
 /// window draws one (the GPUI backend on Windows and Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -281,6 +296,7 @@ impl JsValue for WindowFrame {
 
 /// How high a window floats (its `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
 pub enum WindowLevel {
     /// The normal level.
     #[default]
@@ -294,6 +310,9 @@ pub enum WindowLevel {
     /// the current z-order (later activation can raise the window).
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
+    /// Above other apps' popup menus on macOS. Topmost on Windows.
+    #[prop(rename = "screenSaver")]
+    ScreenSaver,
 }
 
 /// Whether a window has the system's frame (its `frame`).
@@ -678,9 +697,11 @@ pub enum MenuRole {
     ShowAll,
     /// Quits the app.
     Quit,
-    /// Undo in the focused text field.
+    /// Undo in the focused text field, or what the focused view binds to
+    /// the key (`mod+z`; an editor's or an app canvas's own history).
     Undo,
-    /// Redo in the focused text field.
+    /// Redo in the focused text field, or what the focused view binds to
+    /// the key (`mod+shift+z` on macOS).
     Redo,
     /// Cut the focused text field's selection.
     Cut,
@@ -948,12 +969,15 @@ pub struct MenuAction {
     pub when: When,
     /// What it shows beside its label, the app's own image ([`menu_icon`]).
     pub icon: Option<ImageSource>,
-    /// An SF Symbol name beside its label in iOS header menus; ignored
-    /// elsewhere (including macOS). Prefer this over putting a symbol name
+    /// An SF Symbol name beside its label in iOS header menus and macOS
+    /// menus; ignored elsewhere. Prefer this over putting a symbol name
     /// in [`Self::icon`], which is an image source.
     pub symbol: Option<String>,
     /// Shown as a destructive action on iOS (red); the desktops ignore it.
     pub destructive: bool,
+    /// A second line under its label, on macOS 14.4 and later
+    /// (`NSMenuItem.subtitle`); the other desktops show the label alone.
+    pub subtitle: Option<String>,
 }
 
 impl MenuAction {
@@ -989,8 +1013,8 @@ pub enum MenuItem {
         /// What it shows beside its label ([`menu_icon`]), but for the
         /// top-level menus of a menu bar, which show their titles alone.
         icon: Option<ImageSource>,
-        /// An SF Symbol name beside its label in iOS header menus; ignored
-        /// elsewhere (including macOS).
+        /// An SF Symbol name beside its label in iOS header menus and macOS
+        /// menus; ignored elsewhere.
         symbol: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between
@@ -1276,6 +1300,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let menu = |label: &str, roles: &[Option<MenuRole>]| MenuItem::Submenu {
@@ -1645,6 +1670,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         vec![MenuItem::Submenu {
@@ -1870,6 +1896,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let sub = |items: Vec<MenuItem>| MenuItem::Submenu {
@@ -2053,6 +2080,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let menu = vec![MenuItem::Submenu {
@@ -2085,6 +2113,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let fires = |shortcut, when| item(shortcut, when).fires_while_editing();
         assert!(fires("ctrl+z", When::Always));
@@ -2113,6 +2142,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let items = [
@@ -2248,6 +2278,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let section = |enabled: bool| MenuItem::Submenu {

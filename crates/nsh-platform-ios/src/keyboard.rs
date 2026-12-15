@@ -306,6 +306,7 @@ fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         if captured || listens {
             let mut reported = down;
             reported.default_prevented = captured;
+            reported.is_composing = crate::input::is_composing(view);
             target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(reported));
         }
         state.down(usage);
@@ -370,6 +371,7 @@ fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         if listens || was_held {
             let mut reported = up;
             reported.default_prevented = captures(view, &target, stroke.as_ref());
+            reported.is_composing = crate::input::is_composing(view);
             target.dispatch(view.id(), EventKind::KeyUp, EventPayload::Key(reported));
             handled = true;
         }
@@ -731,7 +733,9 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(flags),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     // The app's shortcuts keep their precedence over the capture, as a
     // UIPress's path does.
     if crate::keymap::tab_binding_consumes(&target, stroke, false, view.takes_presses()) {
@@ -747,6 +751,7 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         // timed now, on the system uptime clock of `UITouch.timestamp`.
         event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
         event.default_prevented = captured;
+        event.is_composing = crate::input::is_composing(view);
         target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(event));
     }
     if captured {
@@ -776,7 +781,9 @@ pub(crate) fn area_tab_command(view: &UIView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(command.modifierFlags()),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     if crate::keymap::tab_binding_consumes(&target, stroke, true, false) {
         return;
     }
@@ -830,6 +837,7 @@ pub(crate) fn root_raw(
         let stroke = crate::keymap::keystroke(&key);
         let captured = target.captures_stroke(id, stroke.as_ref());
         reported.default_prevented = captured;
+        reported.is_composing = crate::input::is_composing(view);
         let kind = if down {
             EventKind::KeyDown
         } else {

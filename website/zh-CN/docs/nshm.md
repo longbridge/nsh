@@ -12,11 +12,11 @@ group: start
 - **Rust nshm** 是一个 Rust crate，发布在 crates.io 或 Git 上。应用可以在 TSX 和 Rust 中使用它：同一份实现，在每个平台上都是原生的。
 - **TSX nshm** 是用版本标签发布的 Git 仓库里的 TSX。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
 
-例如 [nsh-omarchy](https://github.com/huacnlee/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
+例如 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
 
 ```sh
 nsh add nsh-omarchy                  # 来自 crates.io
-nsh add github:huacnlee/nsh-omarchy  # 或来自 GitHub
+nsh add github:native-shell/nsh-omarchy  # 或来自 GitHub
 ```
 
 然后用应用所写的语言使用它。**TSX 应用**中，只要 nshm 向 TSX 导出了组件、模块或类，`nsh add` 安装后就能直接使用：按它的标识导入即可，这里是 `nsh-omarchy`。不需要升级 NSH，也不需要自己写 Rust 代码来扩展，`nsh` 会用这个 crate 构建应用的宿主。
@@ -93,8 +93,8 @@ nshm 让功能不必成为 NSH 的一部分，也能交到需要它的应用手�
 
 ```sh
 nsh add nsh-omarchy                                             # crates.io：最新版本
-nsh add github:huacnlee/nsh-omarchy                             # GitHub：默认分支，或 @<标签>
-nsh add https://github.com/huacnlee/nsh-omarchy.git --rev main  # 任意 Git 地址
+nsh add github:native-shell/nsh-omarchy                             # GitHub：默认分支，或 @<标签>
+nsh add https://github.com/native-shell/nsh-omarchy.git --rev main  # 任意 Git 地址
 nsh add --path ../nsh-omarchy                                   # 本地目录，按当前内容使用
 ```
 
@@ -118,7 +118,9 @@ nsh update nsh-omarchy     # 只更新这一个
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
-每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。Rust 只来自 nshm 的应用，会在 `~/.nsh/builds` 中以优化方式构建一次，所有用到相同 nshm 的应用共用：第一次 `nsh run` 之后，再启动不再编译，直到 nshm 或 nsh 有更新。30 天没有应用用到的构建会被移除。
+每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。
+
+如果某个目标平台的 Rust 依赖全部来自已安装的 nshm，框架会在 `~/.nsh/builds` 中以优化方式构建一次，供使用相同 nshm 的应用共享。第一次 `nsh run` 之后，直到 nshm 或 nsh 有更新才需要重新编译。切换到这个平台时，其他平台链接应用自有 crate 所用的本地 Cargo 工作区会保留。共享构建连续 30 天未使用后会被清理。
 
 应用有自己的 crate 时，Rust nshm 还会加入该 crate 的 `[dependencies]`，应用的 Rust 代码可以直接使用。只要应用的 nshm 里有 Rust nshm，nsh 就会像对带 crate 的应用一样用它构建宿主，因此开发机和 CI 需要 Rust 工具链（[用 Rust 开发](./rust.md)）。nshm 全是 TSX 的应用只需 `nsh` 即可构建。
 
@@ -695,7 +697,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 
 nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-core = "0.6"`，或用 `nsh-core.workspace = true` 沿用工作区的要求），`nsh add` 在编译前会与当前 `nsh` 比对。在 Cargo 工作区里开发的 nshm 会像 Cargo 一样从工作区取得版本号和这项要求；它本身就是工作区的根 package 时，取自它自己的清单。它的 TypeScript 声明由 Rust 类型生成，应用检查 TSX 时会像检查自己的 crate 一样检查对它的使用。
 
-[nsh-omarchy 的 `src/lib.rs`](https://github.com/huacnlee/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
+[nsh-omarchy 的 `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
 
 ### 打包的应用需要什么
 
@@ -828,6 +830,36 @@ Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports
 ### 依赖
 
 nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写法与应用相同：来自 crates.io 或 Git，版本要求尽量宽到它能工作的范围，这样应用和它用到的其他 nshm 才能协调出同一个版本。已发布的 nshm 不能依赖本地目录，也不能写 `"targets"`：链接到哪些 target 由应用决定（[使用 nshm](#使用-nshm)）。某个包从哪里来由应用自己的条目决定：应用可以从 fork 或本地目录取它的 nshm 所依赖的 nshm，而这些 nshm 的版本要求依然有效。
+
+### 构建脚本
+
+当应用的 crate 或它使用的 nshm 要求的 NSH 版本与正在构建它的 `nsh` 不同时，nsh 会以*重定向*（retarget）方式构建它：在构建自己的工作区中生成一份清单副本，源代码、构建脚本和 features 都不变，只把 NSH 依赖换成当前版本。此时 Cargo 交给构建脚本的 `CARGO_MANIFEST_DIR` 是这个生成的文件夹，而不是 crate 自己的文件夹，Cargo 也没有任何设置可以改变这一点。按 crate 相对路径读取文件的构建脚本（`Cargo.toml` 旁的文件、用于读取版本的工作区根清单）可以从生成的清单旁的 `nsh-source-dir` 文件中找到自己的文件夹：其中是 UTF-8 编码的绝对路径。只有重定向构建才有这个文件，因此脚本应回退到 `CARGO_MANIFEST_DIR`：
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
+    // …
+}
+```
+
+脚本只在 `nsh-source-dir` 存在时才监视它：Cargo 会把不存在的被监视文件视为已更改，导致每次构建都重新运行脚本并重新编译 crate。构建脚本一旦输出任何 `cargo:rerun-if-changed`，Cargo 就不再在包内任意文件变化时重新运行它，只在列出的文件变化时运行：请列出脚本读取的每一个文件。以 crate 为基准的相对路径传给 `cargo:rerun-if-changed` 时同样会按 `CARGO_MANIFEST_DIR` 解析：请用 `crate_dir()` 得到的绝对路径。crate 源代码中的 `include_str!` 和 `include_bytes!` 相对于源文件，无需处理。
 
 ## 平台 nshm
 

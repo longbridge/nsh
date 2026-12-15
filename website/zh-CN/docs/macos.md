@@ -237,9 +237,11 @@ view.load(Bundle::source(code).into());
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
 
-应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，随它移动。
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，层级和它相同，随它移动。浮层会避开菜单栏和程序坞，除非你的窗口在它们之上：那时浮层也可以伸到它们上面。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
+
+`AppView::set_ui_scale(scale)` 是你的应用对 NSH 应用的界面缩放（默认 1，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的窗口中布局（[界面缩放](./device-and-environment.md#界面缩放)）。
 
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
 
@@ -287,6 +289,8 @@ Escape、Option+Left、Cmd+[ 和鼠标的后退键会关闭最新的对话框或
 它单独显示在所有窗口最前面，在得到回答之前接收应用的输入，应用本身照常运行。不超过两个操作的提示框操作排成一行（取消操作在最左边，最后一个普通操作是
 Return 的默认操作）；更多操作以及操作表的操作按顺序竖排，取消操作在最后，没有默认操作；Escape 选择取消操作。
 
+视图的按下样式设置为 `cursor: "grabbing"` 时，鼠标按住后会立即显示闭合手形，指针静止时也一样。
+原生拖动手势开始时（在 `onPanStart` 中）把视图切换为 `cursor: "grabbing"`，会一直显示闭合手形，直到松开鼠标按钮，指针移到别处也一样；松开后显示指针下方内容的光标。
 JS 响应器接管拖动后，指针下方设置了 `cursor: "grabbing"` 的视图可以在鼠标按钮仍按住时显示握手光标。
 拖动结束并移除该视图时，光标会根据指针下方的内容刷新。
 
@@ -305,7 +309,7 @@ VoiceOver 和 UI 自动化工具将 `Table` 和 `Grid` 读取为 `AXTable`，将
 | Return | 在 `Input` 中按 `submitBehavior` 的设定：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |
 | Shift+Return、Option+Return、Ctrl+Return | 在 Return 用于提交的多行输入框中换行 |
 | Tab、Shift+Tab（加 Ctrl 亦可） | 按屏幕顺序切换到下一个 / 上一个输入框或可按压视图，限于最新的对话框内；Option+Tab 在多行输入框中输入制表符 |
-| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余窗口仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
+| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若输入框在对话框内则关闭该对话框，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余情况仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
 | Option+Left、Cmd+[、鼠标后退键 | 返回（输入框有焦点时不会：此时 Option+Left 移动光标） |
 | Option / Cmd + 方向键（可加 Shift）；Option+Delete、Cmd+Delete；Ctrl+A / E / K | 在输入框中按词和按行移动、选择和删除，与所有 Mac 应用一致 |
 | Cmd+Z、Shift+Cmd+Z、Cmd+X / C / V / A | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Cmd+A / Cmd+C 选择并复制 可选择的文本 |
@@ -324,7 +328,9 @@ Return 不会提交。`onKeyPress` 报告的内容与 React Native 一致：输�
 
 不支持或有所不同：
 
-- **`brightness()`** 大于 1 不绘制。**`mixBlendMode`** 和**背景材质**由 Core Animation 绘制：
+- **`brightness()`** 大于 1，或视图背景并非完全不透明时小于 1，由 Core Animation 像 CSS 一样按颜色相乘绘制；截图回退、
+  着色器输入图片和页面转场中看不到这种效果。
+- **`mixBlendMode`** 和**背景材质**由 Core Animation 绘制：
   `mixBlendMode` 是视图图层的合成滤镜，`macos={{ backdrop: { material, blending, state } }}` 是视图下方的
   `NSVisualEffectView`（任意 AppKit 材质和状态，无论是否设置了 `backdropFilter`），`glassTintColor` 是 macOS 26 上
   `glassEffect` 的着色，`glassEffect: "regular interactive"` 在 macOS 27 及更高版本上启用互动 Liquid Glass（`NSGlassEffectView.effectIsInteractive`，并按玻璃形状裁剪内容）；macOS 26 之前由模糊代替玻璃。测试代理的合成器截图可以显示这些效果，进程内截图回退则不能。

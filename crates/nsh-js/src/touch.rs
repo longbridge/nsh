@@ -103,7 +103,7 @@ pub(crate) const TOUCH_PROPS: [(&str, &str, &str); 20] = [
         "onResponderGrant",
         decl!("(e: GestureResponderEvent) => boolean | void"),
         decl!(
-            "This view is the responder now. Return true to keep native scroll views from taking the touches."
+            "This view is the responder now. Return true to keep native scroll views and pans around it (a sheet's swipe to close) from taking the touches."
         ),
     ),
     (
@@ -170,6 +170,19 @@ pub(crate) struct Touches {
     pan_states: Cell<u32>,
     /// The gesture since the first finger went down, for the negotiation.
     gesture: Cell<PanGesture>,
+    /// Prototype shared by touch event objects (`stopPropagation` method and
+    /// `nativeEvent` getter returning `this`), owned until `free_all`.
+    event_proto: Cell<Option<JsValue>>,
+}
+
+impl Touches {
+    /// Frees the values the touch system holds (the state is unregistered).
+    pub(crate) fn free_all(&mut self, raw: *mut JsContext) {
+        if let Some(proto) = self.event_proto.take() {
+            // SAFETY: owned prototype; no JS runs from here on.
+            unsafe { qjs::JS_FreeValue(raw, proto) };
+        }
+    }
 }
 
 fn touches<'a>(cx: *mut JsContext) -> &'a Touches {
@@ -308,6 +321,69 @@ unsafe extern "C" fn stop_propagation(
     UNDEFINED
 }
 
+/// `e.nativeEvent` getter: returns `this` without creating a strong self-cycle.
+unsafe extern "C" fn native_event_getter(
+    cx: *mut JsContext,
+    this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    // SAFETY: returns an owned reference to the receiver.
+    unsafe { qjs::JS_DupValue(cx, this) }
+}
+
+/// Cached prototype shared by touch event objects: defines `stopPropagation`
+/// once per context and exposes `nativeEvent` as a getter returning `this` so
+/// touch events are freed immediately by reference counting with no cycle GC.
+fn event_proto(cx: *mut JsContext) -> Result<JsValue, JsValue> {
+    let t = touches(cx);
+    if let Some(proto) = t.event_proto.get() {
+        return Ok(proto);
+    }
+    // SAFETY: a new prototype object owned by `Touches` until `free_all`.
+    unsafe {
+        let proto = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(proto) {
+            return Err(proto);
+        }
+        let stop = reactive::new_function(cx, c"stopPropagation", stop_propagation, 0);
+        if qjs::JS_IsException(stop) {
+            free(cx, proto);
+            return Err(stop);
+        }
+        if let Err(err) = try_set(cx, proto, c"stopPropagation", stop) {
+            free(cx, proto);
+            return Err(err);
+        }
+        let get = reactive::new_function(cx, c"nativeEvent", native_event_getter, 0);
+        if qjs::JS_IsException(get) {
+            free(cx, proto);
+            return Err(get);
+        }
+        let atom = qjs::JS_NewAtom(cx, c"nativeEvent".as_ptr());
+        if atom == qjs::JS_ATOM_NULL {
+            free(cx, get);
+            free(cx, proto);
+            return Err(qjs::JS_EXCEPTION);
+        }
+        let defined = qjs::JS_DefinePropertyGetSet(
+            cx,
+            proto,
+            atom,
+            get,
+            UNDEFINED,
+            (qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_ENUMERABLE) as c_int,
+        );
+        qjs::JS_FreeAtom(cx, atom);
+        if defined < 0 {
+            free(cx, proto);
+            return Err(qjs::JS_EXCEPTION);
+        }
+        t.event_proto.set(Some(proto));
+        Ok(proto)
+    }
+}
+
 /// The event handlers get: about `about`, with `touches` down and
 /// `changed`; `Err(JS_EXCEPTION)` with the exception pending when its
 /// modifiers could not be set.
@@ -319,8 +395,13 @@ fn event(
     timestamp: f64,
     modifiers: &Modifiers,
 ) -> Result<JsValue, JsValue> {
-    // SAFETY: a new object taking its fields.
-    let e = unsafe { qjs::JS_NewObject(cx) };
+    let proto = event_proto(cx)?;
+    // SAFETY: a new object inheriting `stopPropagation` and `nativeEvent`.
+    let e = unsafe { qjs::JS_NewObjectProto(cx, proto) };
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(e) } {
+        return Err(e);
+    }
     set(cx, e, c"identifier", number(about.id as f64));
     set(cx, e, c"locationX", number(about.location.x.0 as f64));
     set(cx, e, c"locationY", number(about.location.y.0 as f64));
@@ -338,14 +419,6 @@ fn event(
     set(cx, e, c"touches", list(touches));
     set(cx, e, c"changedTouches", list(changed));
     set(cx, e, c"stopped", qjs::JS_FALSE);
-    set(
-        cx,
-        e,
-        c"stopPropagation",
-        reactive::new_function(cx, c"stopPropagation", stop_propagation, 0),
-    );
-    // SAFETY: a dup the object holds (a cycle the GC collects).
-    set(cx, e, c"nativeEvent", unsafe { qjs::JS_DupValue(cx, e) });
     Ok(e)
 }
 
@@ -859,6 +932,12 @@ fn update(cx: *mut JsContext, gs: JsValue, last: JsValue, e: JsValue) -> Option<
         return Some(());
     }
     set(cx, gs, c"numberActiveTouches", number(n as f64));
+    if n == 0 {
+        // The last finger lifted: no centroid is left to follow, so the
+        // gesture ends where the fingers were (the release reads it).
+        remember(cx, last, lx, ly, time, 0);
+        return Some(());
+    }
     if n == ln {
         // Timestamps are milliseconds, velocities per second.
         let dt = (time - lt).max(1.0) / 1000.0;
@@ -1154,7 +1233,7 @@ export interface PanResponderCallbacks {
   onPanResponderRelease?: PanHandler;
   onPanResponderTerminate?: PanHandler;
   onPanResponderTerminationRequest?: PanHandler<boolean>;
-  /** Keep native scroll views from taking the touches (default true). */
+  /** Keep native scroll views and pans around it from taking the touches (default true). */
   onShouldBlockNativeResponder?: PanHandler<boolean>;
 }
 
@@ -1286,6 +1365,148 @@ mod tests {
                 command: nsh_core::Command::ClearJsResponder
             }
         )));
+    }
+
+    #[test]
+    fn a_pan_responder_keeps_where_the_last_touch_lifted() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            import { PanResponder } from "nsh";
+            const log = [];
+            globalThis.log = log;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            const state = (g) => [g.moveX, g.moveY, g.dx, g.dy, Math.round(g.vx * 100) / 100, Math.round(g.vy * 100) / 100, g.numberActiveTouches].join(",");
+            const pan = PanResponder.create({
+                onStartShouldSetPanResponder: () => true,
+                onPanResponderEnd: (e, g) => log.push(`end ${state(g)}`),
+                onPanResponderRelease: (e, g) => log.push(`release ${state(g)}`),
+            });
+            spread(inner, pan.panHandlers);
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Start, 10.0, 20.0, 0.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Move, 60.0, 80.0, 16.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::End, 60.0, 80.0, 32.0),
+        );
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let log = ops
+            .iter()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            log, "end 60,80,50,60,2187.5,2625,0|release 60,80,50,60,2187.5,2625,0",
+            "the end and the release read where the finger was"
+        );
+    }
+
+    /// A touch event with fingers `(id, x, y, changed)` on view 4.
+    fn positioned(phase: TouchPhase, fingers: &[(u32, f32, f32, bool)], t: f64) -> EventPayload {
+        let EventPayload::Touch(mut e) = touch(phase, 10.0, 10.0, t) else {
+            unreachable!()
+        };
+        let first = e.points.remove(0);
+        e.points = fingers
+            .iter()
+            .map(|&(id, x, y, changed)| TouchPoint {
+                id,
+                page: point(px(x), px(y)),
+                location: point(px(x), px(y)),
+                changed,
+                ..first.clone()
+            })
+            .collect();
+        EventPayload::Touch(e)
+    }
+
+    #[test]
+    fn a_pan_responder_keeps_the_last_finger_after_others_lift() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            import { PanResponder } from "nsh";
+            const log = [];
+            globalThis.log = log;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            const state = (g) => [g.moveX, g.moveY, g.dx, g.dy,
+                Math.round(g.vx * 100) / 100, Math.round(g.vy * 100) / 100,
+                g.numberActiveTouches].join(",");
+            const pan = PanResponder.create({
+                onStartShouldSetPanResponder: () => true,
+                onPanResponderEnd: (e, g) => log.push(`end ${state(g)}`),
+                onPanResponderRelease: (e, g) => log.push(`release ${state(g)}`),
+            });
+            spread(inner, pan.panHandlers);
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let send = |phase, fingers: &[(u32, f32, f32, bool)], t| {
+            host.dispatch_event(4, EventKind::Touch, &positioned(phase, fingers, t));
+        };
+        send(TouchPhase::Start, &[(1, 10.0, 20.0, true)], 0.0);
+        send(
+            TouchPhase::Start,
+            &[(1, 10.0, 20.0, false), (2, 110.0, 140.0, true)],
+            128.0,
+        );
+        send(
+            TouchPhase::Move,
+            &[(1, 20.0, 30.0, true), (2, 120.0, 150.0, false)],
+            256.0,
+        );
+        send(
+            TouchPhase::End,
+            &[(1, 20.0, 30.0, false), (2, 120.0, 150.0, true)],
+            384.0,
+        );
+        send(TouchPhase::Move, &[(1, 50.0, 70.0, true)], 512.0);
+        send(TouchPhase::End, &[(1, 50.0, 70.0, true)], 640.0);
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let log = ops
+            .iter()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            log,
+            "end 20,30,10,10,54.69,54.69,1|end 50,70,40,50,180.47,235.16,0|release 50,70,40,50,180.47,235.16,0",
+            "one finger lifting keeps the other active; the last lifting freezes it"
+        );
     }
 
     #[test]
@@ -1444,5 +1665,111 @@ mod tests {
             .unwrap();
         // No release: its `onResponderEnd` threw first.
         assert_eq!(log, "grant|grant|grant");
+    }
+
+    #[test]
+    fn touch_event_native_event_and_stop_propagation_without_gc_cycle() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            const log = [];
+            globalThis.log = log;
+            globalThis.moves = 0;
+            globalThis.stopViaNative = false;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            spread(outer, {
+                onTouchStart: () => log.push("outer"),
+            });
+            spread(inner, {
+                onTouchStart: (e) => {
+                    if (e.nativeEvent !== e) throw new Error("nativeEvent !== e");
+                    if (e.nativeEvent.pageX !== e.pageX) throw new Error("pageX mismatch");
+                    if (!("nativeEvent" in e) || !("stopPropagation" in e)) {
+                        throw new Error("missing event properties");
+                    }
+                    log.push("inner");
+                    if (globalThis.stopViaNative) {
+                        e.nativeEvent.stopPropagation();
+                    } else {
+                        e.stopPropagation();
+                    }
+                },
+                onTouchMove: (e) => {
+                    if (e.nativeEvent !== e) throw new Error("move nativeEvent !== e");
+                    if (e.nativeEvent.pageX !== e.pageX) throw new Error("move pageX mismatch");
+                    globalThis.moves += 1;
+                },
+            });
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+
+        // `e.stopPropagation()` and `e.nativeEvent.stopPropagation()` both stop bubbling.
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Start, 10.0, 20.0, 0.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::End, 10.0, 20.0, 1.0),
+        );
+        host.eval_script("mode.js", "globalThis.stopViaNative = true;")
+            .unwrap();
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Start, 15.0, 25.0, 2.0),
+        );
+
+        // Warm up one move so the shared prototype is cached, then dispatch 2,000
+        // moves WITHOUT running cycle GC: QuickJS refcounting must free every
+        // touch event immediately with zero leaked/cyclic objects.
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Move, 16.0, 25.0, 3.0),
+        );
+        let before = host.object_count();
+        for i in 0..2_000 {
+            host.dispatch_event(
+                4,
+                EventKind::Touch,
+                &touch(TouchPhase::Move, 20.0 + i as f32, 25.0, 4.0 + i as f64),
+            );
+        }
+        let after = host.object_count();
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::End, 20.0, 25.0, 2005.0),
+        );
+
+        assert!(
+            after <= before + 20,
+            "touch events leaked cyclic objects without GC: {before} -> {after}"
+        );
+
+        host.eval_source(
+            r#"import { text } from "nsh:rt"; text(`${globalThis.log.join("|")}:${globalThis.moves}`);"#,
+        )
+        .unwrap();
+        host.take_ops(&mut ops);
+        let summary = ops
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(summary, "inner|inner:2001");
     }
 }

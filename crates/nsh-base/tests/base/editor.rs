@@ -13,11 +13,11 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorEvent, EditorSearch, EditorSearchResult,
-    EditorSelection, editor,
+    Editor, EditorApi, EditorCommand, EditorEvent, EditorPosition, EditorSearch,
+    EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
-    MountItem, NodeId, PayloadValue, PointerEvents, Size,
+    AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -704,6 +704,65 @@ fn a_controlled_value_from_the_parent_replaces_the_text() {
     see(&mut app, "Api \"> from parent\\nsecond\"");
 }
 
+/// A parent that passes `onChange` back late: the reports wait in a queue
+/// until `echo` passes the oldest back as `value`, one per press.
+#[component]
+fn LaggingParent() -> impl IntoElement {
+    let value = signal(String::new());
+    let queue = signal(std::collections::VecDeque::<String>::new());
+    let last = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .on_change(move |text: &SharedString| {
+                        last.set(text.to_string());
+                        queue.update(|q| q.push_back(text.to_string()));
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(text(move || format!("Queued {}", queue.get().len())))
+        .child(
+            view()
+                .test_id("echo")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    let mut popped = None;
+                    queue.update(|q| popped = q.pop_front());
+                    if let Some(t) = popped {
+                        value.set(t);
+                    }
+                }),
+        )
+}
+
+/// More keystrokes than any small bound arrive before the parent passes
+/// the first of them back; the late echoes are not taken as new texts
+/// (#5319).
+#[test]
+fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    // The first echo makes the editor controlled.
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, "Queued 1");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    let long = "the quick brown fox jumps over the lazy dog, ".repeat(4);
+    app.type_text("id:editor", &long).unwrap();
+    let n = long.chars().count();
+    see(&mut app, &format!("Queued {n}"));
+    for _ in 0..n {
+        app.press("id:echo").unwrap();
+    }
+    see(&mut app, "Queued 0");
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value(&format!("x{long}!")));
+}
+
 #[test]
 fn a_search_finds_its_matches_and_replace_all_replaces_them() {
     let mut app = start(props("foo bar foo\nfoo"));
@@ -1038,13 +1097,61 @@ fn a_read_only_editor_moves_but_does_not_edit() {
         read_only: true,
         ..props("locked")
     });
-    app.type_text("id:editor", "x").unwrap();
+    // Its sink is a read-only input: nothing can be typed into it.
+    assert!(app.type_text("id:editor", "x").is_err());
+    keys(&mut app, &["tab"]);
     keys(&mut app, &["backspace", "enter", "tab", "mod+/", "right"]);
     see(&mut app, "Sel 0:1");
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(app.shows(&value("locked")));
     assert!(app.shows("Changes 0"));
     assert!(app.shows("locked"));
+}
+
+/// A read-only editor's caret sink is a read-only input, so a phone raises
+/// no soft keyboard for it (nsh#5492), and an editable one's stays
+/// editable; read-only, it is still a stop of Tab whose keys move the
+/// caret.
+#[test]
+fn a_read_only_editor_s_sink_is_a_read_only_input_that_takes_the_focus() {
+    for read_only in [true, false] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+                HarnessProps {
+                    read_only,
+                    ..props("locked")
+                }
+            }))
+        };
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Phone;
+        let mut app = Headless::start(config).expect("the engine starts");
+        let editable = Arc::new(Mutex::new(Vec::new()));
+        let into = editable.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Input { config, .. } = item
+                    && config.multiline
+                {
+                    into.lock().unwrap().push(config.editable);
+                }
+            }
+        });
+        app.wait_for("text:Changes 0").unwrap();
+        assert_eq!(
+            editable.lock().unwrap().last().copied(),
+            Some(!read_only),
+            "the sink is editable exactly when the editor is (read_only {read_only})"
+        );
+    }
+    let mut app = start(HarnessProps {
+        read_only: true,
+        ..props("locked")
+    });
+    keys(&mut app, &["tab", "right"]);
+    see(&mut app, "Sel 0:1");
+    assert!(app.shows(&value("locked")));
 }
 
 /// Scrolling far moves the rows already made to the lines it shows (their
@@ -1194,6 +1301,16 @@ fn row_top(app: &Headless, text: &str) -> f32 {
         .iter()
         .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == text))
         .map(|n| n.bounds.origin.y.0)
+        .unwrap_or_else(|| panic!("no row reads {text:?}"))
+}
+
+/// The left of the row drawn as `text`, in the root view.
+fn row_left(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == text))
+        .map(|n| n.bounds.origin.x.0)
         .unwrap_or_else(|| panic!("no row reads {text:?}"))
 }
 
@@ -1538,6 +1655,84 @@ fn a_label_box_is_kept_only_for_the_same_label() {
     assert!(!app.shows("Tomorrow"));
     let now = app.screen().id(source).expect("the new label's box");
     assert_ne!(now, first);
+}
+
+#[test]
+fn an_empty_range_label_inserts_inline_and_stays_under_the_caret() {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+
+    #[component]
+    fn InlineHints() -> impl IntoElement {
+        let mut hint = EditorDecoration::default();
+        hint.range = EditorRange::new(EditorPosition::new(0, 4), EditorPosition::new(0, 4));
+        hint.label = Some("x: ".into());
+        hint.label_class = Some("text-muted-foreground".into());
+        let mut eol = EditorDecoration::default();
+        eol.range = EditorRange::new(EditorPosition::new(0, 13), EditorPosition::new(0, 13));
+        eol.label = Some("  unknown".into());
+        view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+            editor()
+                .default_value("arc(0.0, 1.5)")
+                .decorations(vec![hint, eol])
+                .size_full(),
+        )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<InlineHints>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "x: ");
+    see(&mut app, "  unknown");
+    assert!(
+        app.screen().texts().iter().any(|t| t.contains("0.0, 1.5)")),
+        "inline labels do not hide buffer text"
+    );
+    focus(&mut app);
+    // Moving the caret onto the empty range keeps the inline label shown.
+    keys(&mut app, &["right", "right", "right", "right"]);
+    assert!(app.shows("x:"));
+    // Moving to EOL keeps the end-of-line label shown.
+    keys(&mut app, &["end"]);
+    assert!(app.shows("unknown"));
+    assert_eq!(
+        app.screen().input_text("id:editor"),
+        Ok(Some("arc(0.0, 1.5)"))
+    );
+}
+
+#[test]
+fn a_deleted_replacing_label_does_not_become_an_inline_label() {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+
+    #[component]
+    fn DeletableLabel() -> impl IntoElement {
+        let mut due = EditorDecoration::default();
+        due.range = EditorRange::new(EditorPosition::new(0, 4), EditorPosition::new(0, 15));
+        due.label = Some("Tomorrow".into());
+        view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+            editor()
+                .default_value("due @2026-11-25 ok\nnext")
+                .decorations(vec![due])
+                .size_full(),
+        )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DeletableLabel>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Tomorrow");
+    focus(&mut app);
+    // Select the first line and delete it, collapsing 4..15 to 0..0.
+    keys(&mut app, &["shift+end", "backspace", "down"]);
+    assert!(!app.shows("Tomorrow"));
 }
 
 /// A block stands between its line and the next, holding what
@@ -2060,4 +2255,421 @@ fn triple_click_on_the_last_line_excludes_the_previous_newline() {
     // newline after the previous line intact.
     keys(&mut app, &["backspace"]);
     see(&mut app, &value("alpha\nbeta\n"));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct RestoredProps {
+    /// The editor starts with soft wrap on.
+    wrap: bool,
+    /// The offset the app sets after the first render.
+    offset_x: f32,
+    offset_y: f32,
+    /// Lines are long, so that the text scrolls sideways when it does not wrap.
+    long: bool,
+    /// The line whose box is read.
+    line: u32,
+}
+
+/// An editor of 400 × 300 with a wrap switch (`id:wrap`), and a button
+/// (`id:read`) that shows where the box of the first four characters of
+/// `line` is (`Box x y`).
+#[component]
+fn Restored(props: RestoredProps) -> impl IntoElement {
+    let box_at = signal(String::from("-"));
+    let wrap = signal(props.wrap);
+    let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        let Some(api) = ed.api::<EditorApi>() else {
+            return;
+        };
+        api.set_scroll_offset(point(px(props.offset_x), px(props.offset_y)));
+    });
+    let pad = if props.long {
+        " ".to_string() + &"x".repeat(150)
+    } else {
+        String::new()
+    };
+    let source = (0..300)
+        .map(|i| format!("line {i}{pad}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view()
+        .w(px(400.0))
+        .h(px(340.0))
+        .child(text(move || format!("Box {}", box_at.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("read")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                let line = nsh_base::EditorRange::new(
+                                    nsh_base::EditorPosition::new(props.line, 0),
+                                    nsh_base::EditorPosition::new(props.line, 4),
+                                );
+                                let at = api
+                                    .range_bounds(line)
+                                    .first()
+                                    .map_or((f32::NAN, f32::NAN), |b| {
+                                        (b.page_bounds.origin.x.0, b.page_bounds.origin.y.0)
+                                    });
+                                box_at.set(format!("{} {}", at.0, at.1));
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("wrap")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || wrap.update(|w| *w = !*w)),
+                ),
+        )
+        .child(
+            view().w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .default_value(source)
+                    .soft_wrap(move || wrap.get())
+                    .read_only(true)
+                    .size_full(),
+            ),
+        )
+}
+
+fn start_restored(props: RestoredProps) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(340.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Restored>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Box -").unwrap();
+    app
+}
+
+/// The first drawn row that starts with `text`, as (x, y) in the root view.
+fn row_at(app: &Headless, text: &str) -> Option<(f32, f32)> {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.starts_with(text))
+        })
+        .map(|n| (n.bounds.origin.x.0, n.bounds.origin.y.0))
+}
+
+/// The box that `id:read` shows.
+fn read_box(app: &mut Headless) -> (f32, f32) {
+    app.press("id:read").unwrap();
+    app.screen()
+        .texts()
+        .iter()
+        .find_map(|t| {
+            let (x, y) = t.trim().strip_prefix("Box ")?.split_once(' ')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        })
+        .expect("the box reads")
+}
+
+/// Presses `id:read` until the box is where the row `text` is drawn (the
+/// editor measures where it is after a layout), or fails after 5 seconds.
+fn box_meets_row(app: &mut Headless, text: &str) {
+    let mut last = String::new();
+    for _ in 0..50 {
+        if let Some(row) = row_at(app, text) {
+            let boxed = read_box(app);
+            if (boxed.0 - row.0).abs() < 1.0 && (boxed.1 - row.1).abs() < 1.0 {
+                return;
+            }
+            last = format!("the box is at {boxed:?}, the row is drawn at {row:?}");
+        }
+        app.wait(Duration::from_millis(100)).unwrap();
+    }
+    panic!("the box never met the row {text:?}: {last}");
+}
+
+/// A scroll offset the app sets as the editor opens, before its first
+/// layout, is where the editor's text is: a box of a line reads where the
+/// line is drawn once the editor shows it. The offset must not be read
+/// ahead of the scroll view that shows it.
+#[test]
+fn a_restored_scroll_offset_puts_the_text_boxes_where_the_text_is() {
+    let mut app = start_restored(RestoredProps {
+        wrap: false,
+        offset_x: 0.0,
+        offset_y: 2400.0,
+        long: false,
+        line: 130,
+    });
+    // The restored offset is applied once the rows are laid out at it.
+    app.wait_until("line 130 drawn", Duration::from_secs(5), |s| {
+        s.layout_nodes()
+            .iter()
+            .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "line 130"))
+    })
+    .unwrap();
+    box_meets_row(&mut app, "line 130");
+    // And past the gutter: line numbers are on, so the text starts right of 0.
+    assert!(row_left(&app, "line 130") > 0.0);
+}
+
+/// The same with soft wrap on.
+#[test]
+fn a_restored_scroll_offset_puts_the_text_boxes_where_the_wrapped_text_is() {
+    let mut app = start_restored(RestoredProps {
+        wrap: true,
+        offset_x: 0.0,
+        offset_y: 2400.0,
+        long: false,
+        line: 130,
+    });
+    app.wait_until("line 130 drawn", Duration::from_secs(5), |s| {
+        s.layout_nodes()
+            .iter()
+            .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "line 130"))
+    })
+    .unwrap();
+    box_meets_row(&mut app, "line 130");
+    assert!(row_left(&app, "line 130") > 0.0);
+}
+
+/// Text scrolled sideways, then wrapped: the text is back at the left, and
+/// the boxes follow it, not the scroll the editor had.
+#[test]
+fn turning_soft_wrap_on_after_a_sideways_scroll_keeps_the_text_boxes_on_the_text() {
+    let mut app = start_restored(RestoredProps {
+        wrap: false,
+        offset_x: 60.0,
+        offset_y: 0.0,
+        long: true,
+        line: 0,
+    });
+    app.wait_until("line 0 drawn", Duration::from_secs(5), |s| {
+        s.layout_nodes().iter().any(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.starts_with("line 0"))
+        })
+    })
+    .unwrap();
+    box_meets_row(&mut app, "line 0");
+    app.press("id:wrap").unwrap();
+    box_meets_row(&mut app, "line 0");
+}
+
+const ACCESSIBILITY_TEXT: &str = "aé中😀z";
+
+#[derive(Clone, PartialEq, Props)]
+struct AccessibilityProps {
+    text: String,
+}
+
+#[component]
+fn AccessibilityScreen(props: AccessibilityProps) -> impl IntoElement {
+    let ed = component_ref::<Editor>();
+    let button = move |id: &'static str, selections: Vec<EditorSelection>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    api.set_selections(selections.clone());
+                }
+            })
+    };
+    let at = |column: u32| EditorPosition::new(0, column);
+    let range = |from: u32, to: u32| EditorSelection::new(at(from), at(to));
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .default_value(props.text)
+                    .accessibility_label("Code")
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .child(button("select-ascii", vec![range(0, 1)]))
+                .child(button("select-latin", vec![range(1, 2)]))
+                .child(button("select-cjk", vec![range(2, 3)]))
+                .child(button("select-emoji", vec![range(3, 5)]))
+                .child(button("select-reversed", vec![range(5, 2)]))
+                .child(button(
+                    "select-multi",
+                    vec![range(0, 1), range(3, 5), range(1, 3)],
+                ))
+                .child(button(
+                    "caret-before-emoji",
+                    vec![EditorSelection::caret(at(3))],
+                )),
+        )
+}
+
+fn start_accessibility(text: &str) -> (Headless, Arc<Mutex<Option<AccessibilityValue>>>) {
+    let text = text.to_string();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<AccessibilityScreen>(
+            move || AccessibilityProps { text: text.clone() },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let seen = Arc::new(Mutex::new(None));
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && props.accessibility.label.as_deref() == Some("Code")
+                && props.accessibility.value.is_some()
+            {
+                *into.lock().unwrap() = props.accessibility.value.clone();
+            }
+        }
+    });
+    app.first_render().unwrap();
+    (app, seen)
+}
+
+fn wait_for_text_selection(
+    app: &mut Headless,
+    seen: &Arc<Mutex<Option<AccessibilityValue>>>,
+    expected: (u32, u32),
+) -> AccessibilityValue {
+    let mut last = None;
+    for _ in 0..100 {
+        if let Some(value) = seen.lock().unwrap().clone()
+            && value.text_selection == Some(expected)
+        {
+            return value;
+        }
+        app.wait(Duration::from_millis(10)).unwrap();
+        last = seen.lock().unwrap().clone();
+    }
+    panic!("expected text_selection {expected:?}, last {last:?}");
+}
+
+#[test]
+fn editor_sink_accessibility_value_follows_primary_selection_in_utf16() {
+    let (mut app, seen) = start_accessibility(ACCESSIBILITY_TEXT);
+    let initial = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sink's accessibility value");
+    assert_eq!(initial.text.as_deref(), Some(ACCESSIBILITY_TEXT));
+    assert_eq!(initial.text_selection, Some((0, 0)));
+    assert_eq!(initial.text_selection_rects.len(), 1);
+    assert_eq!(initial.text_selection_rects[0].origin, Point::default());
+    assert_eq!(initial.text_selection_rects[0].size.width, px(0.0));
+    assert!(initial.text_selection_rects[0].size.height > px(0.0));
+
+    for (button, expected, caret_at_start) in [
+        ("select-ascii", (0, 1), Some(false)),
+        ("select-latin", (1, 2), Some(false)),
+        ("select-cjk", (2, 3), Some(false)),
+        ("select-emoji", (3, 5), Some(false)),
+        ("select-reversed", (2, 5), Some(true)),
+        ("select-multi", (1, 3), Some(false)),
+        ("caret-before-emoji", (3, 3), None),
+    ] {
+        app.press(&format!("id:{button}")).unwrap();
+        let value = wait_for_text_selection(&mut app, &seen, expected);
+        assert_eq!(
+            value.text.as_deref(),
+            Some(ACCESSIBILITY_TEXT),
+            "{button}: the document text"
+        );
+        assert_eq!(value.text_selection_rects.len(), 1, "{button}: one row");
+        let rect = value.text_selection_rects[0];
+        assert_eq!(rect.origin.y, px(0.0), "{button}: the first row");
+        assert!(rect.size.height > px(0.0), "{button}: row height");
+        match caret_at_start {
+            Some(true) => {
+                assert_eq!(rect.origin.x, px(0.0), "{button}: starts at the sink");
+                assert!(
+                    rect.size.width > px(0.0),
+                    "{button}: the selected text has width"
+                );
+            }
+            Some(false) => {
+                assert!(
+                    rect.origin.x < px(0.0),
+                    "{button}: ends at the sink, before the caret"
+                );
+                assert!(
+                    (rect.origin.x.0 + rect.size.width.0).abs() < 0.5,
+                    "{button}: the selection meets the caret"
+                );
+                assert!(
+                    rect.size.width > px(0.0),
+                    "{button}: the selected text has width"
+                );
+            }
+            None => {
+                assert_eq!(rect.origin, Point::default(), "{button}: the caret");
+                assert_eq!(rect.size.width, px(0.0), "{button}: a caret has no width");
+            }
+        }
+    }
+
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    let moved = wait_for_text_selection(&mut app, &seen, (5, 5));
+    assert_eq!(moved.text.as_deref(), Some(ACCESSIBILITY_TEXT));
+    assert_eq!(moved.text_selection_rects.len(), 1);
+    assert_eq!(moved.text_selection_rects[0].origin, Point::default());
+    assert_eq!(moved.text_selection_rects[0].size.width, px(0.0));
+}
+
+#[test]
+fn editor_sink_accessibility_value_accepts_an_empty_document() {
+    let (_app, seen) = start_accessibility("");
+    let value = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sink's accessibility value");
+    assert_eq!(value.text.as_deref(), Some(""));
+    assert_eq!(value.text_selection, Some((0, 0)));
+    assert_eq!(value.text_selection_rects.len(), 1);
+    assert_eq!(value.text_selection_rects[0].origin, Point::default());
+    assert_eq!(value.text_selection_rects[0].size.width, px(0.0));
+    assert!(value.text_selection_rects[0].size.height > px(0.0));
+}
+
+#[test]
+fn editor_sink_accessibility_selection_rects_cover_only_visible_rows() {
+    let line_count = 6_000;
+    let text = (0..line_count)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let utf16_len = text.encode_utf16().count() as u32;
+    let (mut app, seen) = start_accessibility(&text);
+    focus(&mut app);
+    keys(&mut app, &["mod+a"]);
+    let value = wait_for_text_selection(&mut app, &seen, (0, utf16_len));
+    // The 600 × 400 editor has 20-point rows, so 20 rows show at a time.
+    let visible_rows = 20;
+    assert!(
+        (1..=visible_rows + 2).contains(&value.text_selection_rects.len()),
+        "{} rects for a {line_count}-row select-all",
+        value.text_selection_rects.len()
+    );
 }

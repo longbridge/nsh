@@ -11,7 +11,10 @@
 //! tweakcn and shadcn's themes export): `{ "cssVars": { "theme": { … },
 //! "light": { "primary": "oklch(0.205 0 0)", … }, "dark": { … } } }`,
 //! values as CSS writes them (colors, `var(--ring)`, `color-mix()`,
-//! lengths in `rem` or `px` with `var()` and `calc()`, font family lists). An app's
+//! lengths in `rem` or `px` with `var()` and `calc()`, unitless numbers, font
+//! family lists; a number keeps whether it was written without a length
+//! unit, [`Tokens::is_unitless`], so a unitless `text-sm--line-height` is a
+//! multiple of the size, as in CSS). An app's
 //! (`nsh.json` `"theme"`) goes over the default ([`DEFAULT_THEME`], shadcn's
 //! `neutral`); names it adds (`surface`, `up`, `radius-card`) are the app's
 //! own tokens, as variables a CSS theme adds are.
@@ -20,7 +23,8 @@
 //! classes name (`bg-primary`, `bg-up/30`, `rounded-(--radius)`) and TS
 //! reads (`token()` of `nsh`); it reads `nsh.json`'s theme with
 //! [`tokens_of`], which `nsh/base`'s registry brings. What draws with them
-//! is the app's: no component of `nsh/base` reads them, but for the
+//! is the app's: no component of `nsh/base` reads them, but for the code colors of the
+//! `syntax` group ([`crate::syntax`]) and the
 //! default reading typography of `TextView`.
 
 use std::sync::{Arc, LazyLock};
@@ -402,7 +406,10 @@ fn unreadable_reason(value: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("var") {
         return Some("is no color or number");
     }
-    if name.eq_ignore_ascii_case("calc") {
+    if ["calc", "min", "max", "clamp"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+    {
         return Some("is no number");
     }
     let color_fn = matches!(
@@ -488,19 +495,81 @@ fn parse_var_call<'a>(
     Ok((var, fallback, end + 1))
 }
 
+/// What a number token is: a length (written in `px` or `rem`), a unitless
+/// number (`1.4286`), or, when its parts mix them as CSS would refuse
+/// (`calc(4px + 1)`), unknown, which is kept as a length, as every number
+/// was before tokens had kinds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Length,
+    Unitless,
+    Unknown,
+}
+
+impl Kind {
+    /// The kind of `a + b`, `a - b` and of a comparison's arguments: the
+    /// same kind in, that kind out.
+    fn same(self, other: Kind) -> Kind {
+        if self == other { self } else { Kind::Unknown }
+    }
+
+    /// The kind of `a * b`, or of `a / b` (`divide`), as CSS's typed
+    /// arithmetic has it: a length scaled by a number stays a length, a
+    /// length divided by one is a number.
+    fn times(self, other: Kind, divide: bool) -> Kind {
+        match (self, other) {
+            (Kind::Unitless, Kind::Unitless) => Kind::Unitless,
+            (Kind::Length, Kind::Unitless) => Kind::Length,
+            (Kind::Unitless, Kind::Length) if !divide => Kind::Length,
+            (Kind::Length, Kind::Length) if divide => Kind::Unitless,
+            _ => Kind::Unknown,
+        }
+    }
+}
+
+/// A number token's value in points (or bare, when unitless), and its kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Number {
+    value: f32,
+    kind: Kind,
+}
+
+impl Number {
+    fn new(value: f32, kind: Kind) -> Self {
+        Self { value, kind }
+    }
+
+    /// `base`'s number `name`: unitless when it was written so, else a
+    /// length (a Rust host's `set_number`).
+    fn of(base: &Tokens, name: &str) -> Option<Self> {
+        let kind = if base.is_unitless(name) {
+            Kind::Unitless
+        } else {
+            Kind::Length
+        };
+        base.number(name).map(|n| Self::new(n, kind))
+    }
+}
+
 /// The number `name` is in `vars`, with `var(--x[, fallback])` and `calc()`
 /// (`+ - * /` over `px`, `rem`, and unitless numbers) resolved in points: the
-/// file's, else `base`'s. `None` when it is no number. A name that names itself
-/// is an error.
+/// file's, else `base`'s, with what kind it is (a `var()` the kind of what it
+/// names). `None` when it is no number. A name that names itself is an
+/// error.
 fn resolve_number(
     name: &str,
     vars: &FxHashMap<String, String>,
     base: &Tokens,
-) -> Result<Option<f32>, ThemeError> {
+) -> Result<Option<Number>, ThemeError> {
     let mut seen = FxHashSet::default();
     let mut cache = FxHashMap::default();
     resolve_number_inner(name, vars, base, &mut seen, &mut cache, 0)
-        .map(|v| v.map(|n| if n == 0.0 { 0.0 } else { n }))
+        .map(|v| {
+            v.map(|n| Number {
+                value: if n.value == 0.0 { 0.0 } else { n.value },
+                ..n
+            })
+        })
         .map_err(|e| qualify_error(name, e))
 }
 
@@ -509,16 +578,16 @@ fn resolve_number_inner(
     vars: &FxHashMap<String, String>,
     base: &Tokens,
     seen: &mut FxHashSet<String>,
-    cache: &mut FxHashMap<String, f32>,
+    cache: &mut FxHashMap<String, Number>,
     depth: usize,
-) -> Result<Option<f32>, ThemeError> {
+) -> Result<Option<Number>, ThemeError> {
     if let Some(&cached) = cache.get(name) {
         return Ok(Some(cached));
     }
     let Some(value) = vars.get(name) else {
-        return Ok(base.number(name));
+        return Ok(Number::of(base, name));
     };
-    if name.starts_with("font-") {
+    if is_font_family_name(name) {
         return Ok(None);
     }
     if !seen.insert(name.to_owned()) {
@@ -549,6 +618,23 @@ fn resolve_number_inner(
     Ok(value)
 }
 
+/// A CSS comparison function a number token may use.
+#[derive(Clone, Copy)]
+enum Comparison {
+    Min,
+    Max,
+    Clamp,
+}
+
+impl Comparison {
+    fn open_len(self) -> usize {
+        match self {
+            Self::Min | Self::Max => "min(".len(),
+            Self::Clamp => "clamp(".len(),
+        }
+    }
+}
+
 struct NumberParser<'a> {
     name: &'a str,
     input: &'a str,
@@ -556,7 +642,7 @@ struct NumberParser<'a> {
     vars: &'a FxHashMap<String, String>,
     base: &'a Tokens,
     seen: &'a mut FxHashSet<String>,
-    cache: &'a mut FxHashMap<String, f32>,
+    cache: &'a mut FxHashMap<String, Number>,
     depth: usize,
 }
 
@@ -582,11 +668,14 @@ impl<'a> NumberParser<'a> {
     }
 
     /// Parses a standalone number token value: a literal length/number,
-    /// `var(--x[, fallback])`, or `calc(...)`.
-    fn parse_value(&mut self) -> Result<Option<f32>, ThemeError> {
+    /// `var(--x[, fallback])`, `calc(...)`, or `min()`, `max()` or
+    /// `clamp()`.
+    fn parse_value(&mut self) -> Result<Option<Number>, ThemeError> {
         self.skip_ws();
         let value = if self.starts_with_ci("calc(") {
             self.parse_group("calc(".len())?
+        } else if let Some(function) = self.comparison_function() {
+            self.parse_comparison(function)?
         } else if self.starts_with_ci("var(") {
             self.parse_var()?
         } else {
@@ -599,7 +688,7 @@ impl<'a> NumberParser<'a> {
         Ok((self.pos == self.input.len()).then_some(value))
     }
 
-    fn parse_group(&mut self, open_len: usize) -> Result<Option<f32>, ThemeError> {
+    fn parse_group(&mut self, open_len: usize) -> Result<Option<Number>, ThemeError> {
         if self.depth >= MAX_EXPR_DEPTH {
             return Ok(None);
         }
@@ -618,7 +707,7 @@ impl<'a> NumberParser<'a> {
         Ok(Some(value))
     }
 
-    fn parse_add_sub(&mut self) -> Result<Option<f32>, ThemeError> {
+    fn parse_add_sub(&mut self) -> Result<Option<Number>, ThemeError> {
         let Some(mut acc) = self.parse_mul_div()? else {
             return Ok(None);
         };
@@ -642,16 +731,20 @@ impl<'a> NumberParser<'a> {
             let Some(rhs) = self.parse_mul_div()? else {
                 return Ok(None);
             };
-            let next = if op == b'+' { acc + rhs } else { acc - rhs };
+            let next = if op == b'+' {
+                acc.value + rhs.value
+            } else {
+                acc.value - rhs.value
+            };
             if !next.is_finite() {
                 return Ok(None);
             }
-            acc = next;
+            acc = Number::new(next, acc.kind.same(rhs.kind));
         }
         Ok(Some(acc))
     }
 
-    fn parse_mul_div(&mut self) -> Result<Option<f32>, ThemeError> {
+    fn parse_mul_div(&mut self) -> Result<Option<Number>, ThemeError> {
         let Some(mut acc) = self.parse_primary()? else {
             return Ok(None);
         };
@@ -666,22 +759,29 @@ impl<'a> NumberParser<'a> {
             let Some(rhs) = self.parse_primary()? else {
                 return Ok(None);
             };
-            if op == b'/' && rhs == 0.0 {
+            if op == b'/' && rhs.value == 0.0 {
                 return Ok(None);
             }
-            let next = if op == b'*' { acc * rhs } else { acc / rhs };
+            let next = if op == b'*' {
+                acc.value * rhs.value
+            } else {
+                acc.value / rhs.value
+            };
             if !next.is_finite() {
                 return Ok(None);
             }
-            acc = next;
+            acc = Number::new(next, acc.kind.times(rhs.kind, op == b'/'));
         }
         Ok(Some(acc))
     }
 
-    fn parse_primary(&mut self) -> Result<Option<f32>, ThemeError> {
+    fn parse_primary(&mut self) -> Result<Option<Number>, ThemeError> {
         self.skip_ws();
         if self.starts_with_ci("calc(") {
             return self.parse_group("calc(".len());
+        }
+        if let Some(function) = self.comparison_function() {
+            return self.parse_comparison(function);
         }
         if self.starts_with_ci("var(") {
             return self.parse_var();
@@ -692,7 +792,71 @@ impl<'a> NumberParser<'a> {
         Ok(self.parse_signed_literal())
     }
 
-    fn parse_var(&mut self) -> Result<Option<f32>, ThemeError> {
+    /// The CSS comparison function (`min(`, `max(`, `clamp(`) at the
+    /// cursor, if any.
+    fn comparison_function(&self) -> Option<Comparison> {
+        [
+            ("min(", Comparison::Min),
+            ("max(", Comparison::Max),
+            ("clamp(", Comparison::Clamp),
+        ]
+        .into_iter()
+        .find_map(|(open, function)| self.starts_with_ci(open).then_some(function))
+    }
+
+    /// `min(a, ...)`, `max(a, ...)` (one argument or more) or
+    /// `clamp(min, value, max)`, each argument a `calc()` sum.
+    fn parse_comparison(&mut self, function: Comparison) -> Result<Option<Number>, ThemeError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Ok(None);
+        }
+        self.pos += function.open_len();
+        self.depth += 1;
+        let args = self.parse_arguments();
+        self.depth -= 1;
+        let Some(args) = args? else {
+            return Ok(None);
+        };
+        let Some(kind) = args.iter().map(|a| a.kind).reduce(Kind::same) else {
+            return Ok(None);
+        };
+        let args: Vec<f32> = args.iter().map(|a| a.value).collect();
+        Ok(match (function, args.as_slice()) {
+            (Comparison::Min, [first, rest @ ..]) => {
+                Some(rest.iter().fold(*first, |a, b| a.min(*b)))
+            }
+            (Comparison::Max, [first, rest @ ..]) => {
+                Some(rest.iter().fold(*first, |a, b| a.max(*b)))
+            }
+            // CSS: the minimum wins over the maximum when they cross.
+            (Comparison::Clamp, [min, value, max]) => Some(min.max(value.min(*max))),
+            _ => None,
+        }
+        .map(|value| Number::new(value, kind)))
+    }
+
+    /// The comma-separated `calc()` sums up to and including the closing
+    /// `)`.
+    fn parse_arguments(&mut self) -> Result<Option<Vec<Number>>, ThemeError> {
+        let mut args = Vec::new();
+        loop {
+            let Some(arg) = self.parse_add_sub()? else {
+                return Ok(None);
+            };
+            args.push(arg);
+            self.skip_ws();
+            match self.peek_byte() {
+                Some(b',') => self.pos += 1,
+                Some(b')') => {
+                    self.pos += 1;
+                    return Ok(Some(args));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn parse_var(&mut self) -> Result<Option<Number>, ThemeError> {
         self.pos += "var(".len();
         let (var, fallback, consumed) = parse_var_call(self.name, self.rest())?;
         self.pos += consumed;
@@ -701,7 +865,7 @@ impl<'a> NumberParser<'a> {
                 var, self.vars, self.base, self.seen, self.cache, self.depth,
             );
         }
-        if let Some(value) = self.base.number(var) {
+        if let Some(value) = Number::of(self.base, var) {
             return Ok(Some(value));
         }
         if self.base.color(var).is_some() || self.base.font(var).is_some() {
@@ -726,7 +890,7 @@ impl<'a> NumberParser<'a> {
         .parse_value()
     }
 
-    fn parse_signed_literal(&mut self) -> Option<f32> {
+    fn parse_signed_literal(&mut self) -> Option<Number> {
         let neg = match self.peek_byte() {
             Some(b'+') => {
                 self.pos += 1;
@@ -738,11 +902,15 @@ impl<'a> NumberParser<'a> {
             }
             _ => false,
         };
-        let value = self.parse_unsigned_literal()?;
-        Some(if neg { -value } else { value })
+        let n = self.parse_unsigned_literal()?;
+        Some(if neg {
+            Number::new(-n.value, n.kind)
+        } else {
+            n
+        })
     }
 
-    fn parse_unsigned_literal(&mut self) -> Option<f32> {
+    fn parse_unsigned_literal(&mut self) -> Option<Number> {
         let bytes = self.input.as_bytes();
         let start = self.pos;
         let mut i = start;
@@ -789,10 +957,12 @@ impl<'a> NumberParser<'a> {
             }
         }
         let unit = &self.input[unit_start..i];
-        let scale = if unit.is_empty() || unit.eq_ignore_ascii_case("px") {
-            1.0
+        let (scale, kind) = if unit.is_empty() {
+            (1.0, Kind::Unitless)
+        } else if unit.eq_ignore_ascii_case("px") {
+            (1.0, Kind::Length)
         } else if unit.eq_ignore_ascii_case("rem") {
-            REM
+            (REM, Kind::Length)
         } else {
             return None;
         };
@@ -801,8 +971,15 @@ impl<'a> NumberParser<'a> {
             return None;
         }
         self.pos = i;
-        Some(value)
+        Some(Number::new(value, kind))
     }
+}
+
+/// Whether a theme file's `name` is a font family: a `font-*` name, as
+/// Tailwind 4's `--font-*` variables, but for `font-weight-*`, which are
+/// numbers there (`--font-weight-medium: 500`) and here.
+fn is_font_family_name(name: &str) -> bool {
+    name.starts_with("font-") && !name.starts_with("font-weight-")
 }
 
 /// The family of a CSS `font-family` list that the platform draws with:
@@ -879,6 +1056,64 @@ fn apply_onto(
     Ok(ignored)
 }
 
+/// The keys of a theme's `syntax` group: GPUI Kit's `SyntaxColors` names
+/// that NSH's highlighter colors ([`crate::syntax`]).
+pub(crate) const SYNTAX_KEYS: [&str; 8] = [
+    "comment",
+    "keyword",
+    "string",
+    "number",
+    "title",
+    "attribute",
+    "type",
+    "operator",
+];
+
+/// Reads a section's `syntax` group, GPUI Kit's highlight theme
+/// (`{ "keyword": { "color": "#d73a49", "font_style": "italic",
+/// "font_weight": 600 } }`, each field optional), as the section's
+/// values of tokens `syntax-keyword`, `syntax-keyword-italic` (1 or 0)
+/// and `syntax-keyword-font-weight`, which the highlighter reads.
+/// The style fields are numbers, one value for both appearances (`dark`'s
+/// when both write one), as every number token is; colors are per
+/// appearance.
+fn syntax_vars(
+    at: &str,
+    group: &serde_json::Map<String, JsonValue>,
+    out: &mut FxHashMap<String, String>,
+    ignored: &mut Vec<String>,
+) {
+    use crate::syntax::{ITALIC, SYNTAX, WEIGHT};
+    for (key, style) in group {
+        if !SYNTAX_KEYS.contains(&key.as_str()) {
+            ignored.push(format!("{at}.{key}: no such syntax key"));
+            continue;
+        }
+        let JsonValue::Object(fields) = style else {
+            if !style.is_null() {
+                ignored.push(format!("{at}.{key}: expected an object"));
+            }
+            continue;
+        };
+        for (field, value) in fields {
+            let token = |suffix: &str| format!("{SYNTAX}{key}{suffix}");
+            match (field.as_str(), value) {
+                (_, JsonValue::Null) => {}
+                ("color", JsonValue::String(c)) => {
+                    out.insert(token(""), c.clone());
+                }
+                ("font_style", JsonValue::String(v)) if v == "italic" || v == "normal" => {
+                    out.insert(token(ITALIC), if v == "italic" { "1" } else { "0" }.into());
+                }
+                ("font_weight", JsonValue::Number(n)) => {
+                    out.insert(token(WEIGHT), n.to_string());
+                }
+                (field, v) => ignored.push(format!("{at}.{key}.{field}: cannot read {v}")),
+            }
+        }
+    }
+}
+
 /// Applies shadcn's `cssVars`: `theme`'s values in both appearances,
 /// `light`'s in the light one (and the dark one when `dark` leaves them
 /// out), `dark`'s in the dark one. Colors and numbers may name other tokens
@@ -916,6 +1151,9 @@ fn apply_css_vars(
                 JsonValue::Number(n) => {
                     out.insert(key.clone(), n.to_string());
                 }
+                JsonValue::Object(group) if key == "syntax" => {
+                    syntax_vars(&format!("cssVars.{name}.syntax"), group, &mut out, ignored);
+                }
                 v => ignored.push(format!(
                     "cssVars.{name}.{key}: expected a CSS value, got {v}"
                 )),
@@ -933,7 +1171,7 @@ fn apply_css_vars(
     names.sort();
     names.dedup();
     for name in names {
-        if name.starts_with("font-") {
+        if is_font_family_name(name) {
             if let Some(family) = dark_vars.get(name).and_then(|v| font_family(v)) {
                 tokens.set_font(name, family);
             }
@@ -996,7 +1234,13 @@ fn apply_css_vars(
                     }
                 };
                 if let Some(n) = dark_num.or(light_num) {
-                    tokens.set_number(name, n);
+                    tokens.set_number(name, n.value);
+                    // Unitless where a length or a factor may go (a
+                    // `text-<step>--line-height`) is a factor; a kind the
+                    // parts leave unknown stays a length.
+                    if n.kind == Kind::Unitless {
+                        tokens.mark_unitless(name);
+                    }
                     is_number = true;
                 }
                 let mut last_reported: Option<&str> = None;
@@ -1110,7 +1354,7 @@ impl ColorResolver<'_> {
                 .color(name)
                 .map(|c| if self.dark { c.dark } else { c.light }));
         };
-        if name.starts_with("font-")
+        if is_font_family_name(name)
             || value
                 .trim_start()
                 .get(..5)
@@ -1507,6 +1751,124 @@ mod tests {
         }
     }
 
+    /// A number written with a length unit is a length, one written
+    /// without is unitless, and `calc()` / `var()` results have the kind
+    /// CSS's typed arithmetic gives them; mixed kinds stay lengths.
+    #[test]
+    fn number_tokens_know_whether_they_are_lengths() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "px": "20px",
+                "rem": "1.25rem",
+                "bare": "1.4286",
+                "json": 2,
+                "ratio-calc": "calc(1.25 / 0.875)",
+                "length-calc": "calc(var(--radius) + 4px)",
+                "scaled": "calc(var(--px) * 1.5)",
+                "divided": "calc(var(--px) / 2)",
+                "length-ratio": "calc(14px / 7px)",
+                "bare-var": "var(--bare)",
+                "bare-fallback": "var(--missing, 1.5)",
+                "length-fallback": "var(--missing, 12px)",
+                "bare-min": "min(1.2, var(--bare))",
+                "mixed-sum": "calc(4px + 1)",
+                "mixed-min": "min(4px, 1)",
+                "number-over-length": "calc(2 / 4px)",
+                "length-times-length": "calc(2px * 2px)"
+            } } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        let tokens = theme.tokens();
+        for name in [
+            "bare",
+            "json",
+            "ratio-calc",
+            "length-ratio",
+            "bare-var",
+            "bare-fallback",
+            "bare-min",
+        ] {
+            assert!(tokens.is_unitless(name), "{name}");
+        }
+        for name in [
+            "radius",
+            "px",
+            "rem",
+            "length-calc",
+            "scaled",
+            "divided",
+            "length-fallback",
+            "mixed-sum",
+            "mixed-min",
+            "number-over-length",
+            "length-times-length",
+        ] {
+            assert!(!tokens.is_unitless(name), "{name}");
+        }
+        assert_eq!(theme.number("rem"), Some(20.0));
+        assert_eq!(theme.number("ratio-calc"), Some(1.25 / 0.875));
+
+        // A `var()` naming the tokens under the file has their kind; a Rust
+        // host's `set_number` is a length.
+        let mut base = Tokens::default();
+        base.set_number("leading", 1.5);
+        base.mark_unitless("leading");
+        base.set_number("size", 16.0);
+        let mut out = Tokens::default();
+        let ignored = apply_onto(
+            &mut out,
+            &base,
+            r#"{ "cssVars": { "theme": {
+                "from-unitless": "calc(var(--leading) * 1.2)",
+                "from-length": "calc(var(--size) * 1.25)"
+            } } }"#,
+            Layer::Theme,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert!(out.is_unitless("from-unitless"));
+        assert!(!out.is_unitless("from-length"));
+        // Overrides keep their kinds laid over the app's tokens.
+        let overrides =
+            theme_overrides(r#"{ "cssVars": { "theme": { "px": "1.5", "bare": "24px" } } }"#)
+                .unwrap();
+        let tokens = overrides.over(theme.tokens());
+        assert!(tokens.is_unitless("px"));
+        assert!(!tokens.is_unitless("bare"));
+    }
+
+    /// CSS's comparison functions, standalone or in `calc()`, over sums and
+    /// `var()`s: a theme derives a radius that stops at zero.
+    #[test]
+    fn number_tokens_resolve_min_max_and_clamp() {
+        let mut map = serde_json::Map::from_iter([("radius".into(), "0.5rem".into())]);
+        let cases = [
+            ("radius-xs", "calc(max(var(--radius) - 12px, 0px))", 0.0),
+            ("standalone-min", "min(var(--radius), 6px)", 6.0),
+            ("standalone-max", "MAX(2px, var(--radius), 4px)", 8.0),
+            ("one-argument", "min(3px)", 3.0),
+            ("in-a-sum", "calc(min(4px, 10px) + max(1px, 2px) * 2)", 8.0),
+            ("nested", "max(min(1 - (1 - 0.97) / 0.3, 1), 0.8)", 0.9),
+            ("clamp-inside", "clamp(4px, var(--radius), 12px)", 8.0),
+            ("clamp-low", "clamp(10px, var(--radius), 12px)", 10.0),
+            ("clamp-high", "clamp(1px, var(--radius), 6px)", 6.0),
+            // The minimum wins when the bounds cross, as in CSS.
+            ("clamp-crossed", "clamp(10px, 8px, 4px)", 10.0),
+            ("from-a-token", "calc(var(--radius-xs) + 2px)", 2.0),
+        ];
+        for (name, expr, _) in cases {
+            map.insert(name.into(), expr.into());
+        }
+        let json = serde_json::json!({ "cssVars": { "theme": map } }).to_string();
+        let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        for (name, _, expected) in cases {
+            let n = theme.number(name).unwrap_or_else(|| panic!("no `{name}`"));
+            assert!((n - expected).abs() < 1e-5, "{name}: {n}, not {expected}");
+        }
+    }
+
     #[test]
     fn number_var_uses_base_and_fallbacks() {
         let (theme, ignored) = Theme::from_json_lenient(
@@ -1613,6 +1975,27 @@ mod tests {
                 "`from-tracking`: var(--letter-spacing, #ff0000) is no color or number",
             ]
         );
+    }
+
+    /// `font-weight-*` are numbers, as Tailwind 4's `--font-weight-*` are,
+    /// which `var()` and `calc()` name; the other `font-*` stay families.
+    #[test]
+    fn font_weights_are_numbers() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "font-sans": "Inter, sans-serif",
+                "font-weight-medium": "500",
+                "font-weight-strong": "calc(var(--font-weight-medium) + 100)",
+                "label-font-weight": "var(--font-weight-medium)"
+            } } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(theme.number("font-weight-medium"), Some(500.0));
+        assert_eq!(theme.number("font-weight-strong"), Some(600.0));
+        assert_eq!(theme.number("label-font-weight"), Some(500.0));
+        assert_eq!(theme.font("font-weight-medium"), None);
+        assert_eq!(theme.font("font-sans").as_deref(), Some("Inter"));
     }
 
     #[test]
@@ -1727,8 +2110,16 @@ mod tests {
             "calc(var(--primary, 8px) + 4px)",
             "calc(10px / 0)",
             "calc(10px / (4px - 4px))",
-            "calc(min(8px, 12px))",
             "calc()",
+            "min()",
+            "max(8px,)",
+            "max(8px 4px)",
+            "min(8px, 4px",
+            "clamp(1px, 2px)",
+            "clamp(1px, 2px, 3px, 4px)",
+            "max(var(--missing), 4px)",
+            "calc(min(8px, var(--primary)))",
+            "max(8px)garbage",
             "calc(10px + 4px",
             "calc(var(--radius) + 4px))",
             "calc(10px) )",

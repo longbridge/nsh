@@ -403,6 +403,9 @@ impl AppView {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         container.addSubview(root);
+        // Its launch appearance, which the app's first `MountItem::Appearance`
+        // (the same) does not apply again.
+        crate::system::apply_appearance(&surface);
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
         if options.notifications {
@@ -577,6 +580,16 @@ impl AppView {
         crate::input::tracked_counts(&self.surface)
     }
 
+    /// A test hook, only with the `dev` feature: how many times the surface
+    /// looked a sticky cell up by walking its scroll view's subtree rather
+    /// than by node id. The native checks read it to see that the items a
+    /// batch applies to a scroll view find its cells by id
+    /// (`tests/native/sticky_lookup.rs`).
+    #[cfg(feature = "dev")]
+    pub fn sticky_cell_walks(&self) -> usize {
+        self.surface.cell_walks.get()
+    }
+
     /// A test hook, only with the `dev` feature: whether the surface's display
     /// link is currently running (not paused). Used by native checks to verify
     /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
@@ -613,6 +626,24 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -717,6 +748,7 @@ impl QuitRequests {
 /// Shows the standalone app's window as it launches: key, the app active,
 /// or, in the background, in front without activating the app.
 fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
+    crate::window::ensure_main_chrome(surface, window);
     if background {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
@@ -728,7 +760,18 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
     } else {
         window.makeKeyAndOrderFront(None);
         crate::popup::make_first_responder(window, Some(surface.root.ns()));
-        NSApplication::sharedApplication(surface.mtm).activate();
+        // Launch Services brings the app front itself unless the launch
+        // asked it not to (`open -g`, #5491); a process that ran the app
+        // directly leaves it to the app.
+        let app = NSApplication::sharedApplication(surface.mtm);
+        if !crate::window::launch_left_to_system(app.isActive()) {
+            app.activate();
+        }
+        if !app.isActive() {
+            // Shown without the app coming front, as `order_front` shows a
+            // window of an inactive app.
+            window.orderFrontRegardless();
+        }
     }
     crate::box_none::shown(window);
 }
@@ -882,8 +925,11 @@ define_class!(
             }
             // A link opened while the app runs brings it forward. The host
             // stays hidden: the app's `reopen` listeners open or focus the
-            // window they want.
-            app.activate();
+            // window they want. One that launched the app leaves it to
+            // Launch Services (`open -g <url>`, #5491).
+            if !crate::window::launch_left_to_system(app.isActive()) {
+                app.activate();
+            }
             let surface = RUNNING.with(|running| {
                 running
                     .borrow()
@@ -1338,6 +1384,36 @@ fn name_app(name: &str) {
     }
 }
 
+/// Whether this app bundle's `Info.plist` declares URL schemes, document
+/// types, or user activity types that macOS may deliver to the delegate during
+/// launch (`application:openURLs:` / `application:continueUserActivity:`).
+/// Apps declaring none cannot receive launch links, so their engine can start
+/// immediately in parallel with `NSApplication::finishLaunching`.
+fn declares_launch_links() -> bool {
+    let Some(info) = objc2_foundation::NSBundle::mainBundle().infoDictionary() else {
+        return false;
+    };
+    for key in [
+        objc2_foundation::ns_string!("CFBundleURLTypes"),
+        objc2_foundation::ns_string!("CFBundleDocumentTypes"),
+        objc2_foundation::ns_string!("NSUserActivityTypes"),
+    ] {
+        // SAFETY: `objectForKey:` on an `NSDictionary` with an `NSString` key
+        // returns an `Option<Retained<AnyObject>>`.
+        let value: Option<Retained<AnyObject>> = unsafe { msg_send![&*info, objectForKey: key] };
+        let Some(value) = value else { continue };
+        // Non-empty array (or any non-nil non-array entry) counts as declared.
+        if let Ok(array) = value.downcast::<NSArray<AnyObject>>() {
+            if !array.is_empty() {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs `source` in a window until it is closed. Must be called on the
 /// main thread. By default closing the window stops the engine and returns;
 /// `keep_alive_on_close` retains the same engine until Quit or [`quit_app`].
@@ -1346,6 +1422,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    crate::window::note_launch();
     let app = NSApplication::sharedApplication(mtm);
     let policy = activation_policy(&options);
     app.setActivationPolicy(policy);
@@ -1404,11 +1481,24 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
             )
         },
     );
+    // A development host's window waits for its app, which brings the
+    // window's options (`dev_app_came`).
+    let held = loaded.is_none();
+    // The host never shows: the app opens the windows it declares.
+    let shown = !held && launch.visible_at_launch();
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
+    // An unshown host window starts borderless and deferred so AppKit does not
+    // build `NSThemeFrame` / Liquid Glass titlebar chrome or a WindowServer
+    // backing for a window that never shows; `ensure_main_chrome` upgrades it
+    // if anything ever shows or configures its chrome.
+    let style = if shown {
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+    } else {
+        NSWindowStyleMask::Borderless
+    };
     let window = crate::window::new_window(
         mtm,
         frame,
@@ -1416,15 +1506,19 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         true,
         options.keep_size,
         options.background,
+        !shown,
     );
     // SAFETY: the window is kept in `RUNNING` until it closes.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&options.title));
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    crate::system::open_window(&window, options.appearance);
     let view = AppView::new(mtm, options.clone());
-    crate::chrome::show_standard_menu(view.surface());
     view.surface().standalone.set(true);
+    // The application takes the app's appearance from its launch on.
+    crate::system::apply_appearance(view.surface());
+    if !shown {
+        view.surface().main_window.deferred_chrome.set(true);
+    }
     // The standalone window's attributes own its live transparency state;
     // the surface-only flag remains for embedded AppViews.
     view.surface().transparent.set(false);
@@ -1441,11 +1535,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     {
         center_on_display(&window, display);
     }
-    // A development host's window waits for its app, which brings the
-    // window's options (`dev_app_came`).
-    let held = loaded.is_none();
-    // The app starts once launching finished (`start_pending`), after the
-    // links it was launched with.
+    // The app starts once launching finished (`start_pending`) when it may
+    // receive launch links, or immediately before `app.run()` otherwise so the
+    // engine boots in parallel with `NSApplication::finishLaunching`.
     let pending = match loaded {
         Some(App::Rust(root)) => Some(AppSource::Rust(root)),
         Some(App::Js(bundle)) => Some(AppSource::Bundle(bundle)),
@@ -1454,8 +1546,6 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     #[cfg(feature = "dev")]
     let pending = pending.or(dev_server.map(AppSource::DevServer));
     PENDING.with(|p| *p.borrow_mut() = pending);
-    // The host never shows: the app opens the windows it declares.
-    let shown = !held && launch.visible_at_launch();
     if shown {
         show_launched(&window, view.surface(), options.background);
     }
@@ -1479,6 +1569,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         kept.map(|p| p.mode).or(launch.default_mode),
         shown,
     );
+    if !dev_host && !declares_launch_links() {
+        start_pending();
+    }
+    crate::chrome::show_standard_menu(&view_surface);
     app.run();
     stop_running();
     app.setDelegate(None);

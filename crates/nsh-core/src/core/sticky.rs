@@ -43,6 +43,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sticky_changed = true;
         if was != is {
+            self.sync_reclaim_self(key);
             self.restack(key);
         }
     }
@@ -212,6 +213,7 @@ impl<M: TextEngine> Core<M> {
                 start,
                 end,
                 offset,
+                pinned: false,
             },
         ))
     }

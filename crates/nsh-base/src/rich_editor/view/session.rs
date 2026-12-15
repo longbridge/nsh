@@ -22,10 +22,10 @@ use serde_json::{Value, json};
 use super::node_view::NodeView;
 use crate::rich_editor::{
     commands::{BoxCommand, helpers, tiptap::FOCUS_META},
-    formats::{DomParser, slice_from_text},
-    model::{Attrs, Slice},
-    state::{EditorState, KeyEvent, StateError, Transaction, TransactionOrigin},
-    transform::Mapping,
+    formats::{DomParser, slice_from_text_with_marks},
+    model::{Attrs, Mark, Slice},
+    state::{EditorState, StateError, Transaction, TransactionOrigin},
+    transform::StepMap,
 };
 
 /// What a session tells its event listeners about ([`EditorSession::on`]),
@@ -153,21 +153,27 @@ fn change_events(
             }),
         ));
         let count = tr.mapping.maps.len();
+        // The maps before a step, inverted once each and only when a step
+        // deletes: back from the document the step applied to, to the one
+        // before the transaction.
+        let mut inverted: Vec<StepMap> = Vec::new();
         for (i, map) in tr.mapping.maps.iter().enumerate() {
-            // `invert` takes every map of a mapping, whatever its slice
-            // (as ProseMirror's), so the maps before this one are copied.
-            let mut back = Mapping::new();
-            for earlier in (0..i).rev() {
-                back.append_map(tr.mapping.maps[earlier].invert(), None);
-            }
-            let forward = tr.mapping.slice(i + 1, count);
+            let forward = tr.mapping.slice_ref(i + 1, count);
             map.for_each(|old_start, old_end, new_start, new_end| {
                 if old_end > old_start {
+                    let done = inverted.len();
+                    inverted.extend(tr.mapping.maps[done..i].iter().map(StepMap::invert));
+                    let back = |pos: usize, assoc: i8| {
+                        inverted[..i]
+                            .iter()
+                            .rev()
+                            .fold(pos, |pos, map| map.map(pos, assoc))
+                    };
                     events.push(event(
                         SessionEventKind::Delete,
                         json!({
-                            "from": back.map(old_start, 1),
-                            "to": back.map(old_end, -1),
+                            "from": back(old_start, 1),
+                            "to": back(old_end, -1),
                             "newFrom": forward.map(new_start, -1),
                             "newTo": forward.map(new_end, 1),
                         }),
@@ -249,7 +255,7 @@ impl fmt::Debug for NodeViews {
 }
 
 /// What a session asks of the views showing it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum ViewRequest {
     /// Take the keyboard focus.
@@ -274,11 +280,6 @@ pub enum ViewRequest {
     /// Measure where the content is on the page again, for the page
     /// queries (`page_coords_at_pos`): what is around it may have moved.
     Place,
-    /// Do what the view does with this key when no plugin handles it (the
-    /// base keymap, the clipboard keys, deleting and moving the caret), in
-    /// the view that has the keyboard focus: a key a plugin captured, to
-    /// be handled as if it had not been.
-    KeyDefault(KeyEvent),
 }
 
 /// A view's handler of [`ViewRequest`]s.
@@ -716,14 +717,6 @@ impl EditorSession {
         self.request(ViewRequest::Blur);
     }
 
-    /// Asks the view that has the keyboard focus to do what it does with
-    /// `event` when no plugin handles it: a plugin that captured the key
-    /// (its `handle_key_down` returned `true`) hands it back, as a web
-    /// page leaves a key it did not `preventDefault` to the browser.
-    pub fn default_key(&self, event: KeyEvent) {
-        self.request(ViewRequest::KeyDefault(event));
-    }
-
     /// Whether an input method is composing in a view of the session (its
     /// text is not in the document until it commits).
     pub fn composing(&self) -> bool {
@@ -744,7 +737,7 @@ impl EditorSession {
     fn request(&self, request: ViewRequest) {
         let views: Vec<ViewHook> = self.lock().views.iter().map(|(_, h)| h.clone()).collect();
         for view in views {
-            view(request.clone());
+            view(request);
         }
     }
 
@@ -821,8 +814,10 @@ impl JsValue for EditorSession {
 /// What a paste of `text` and `html` is in `state`: HTML through the
 /// plugins' `transform_pasted_html` and the clipboard parser (the schema's
 /// parse rules), else text through `transform_pasted_text` and
-/// `clipboard_text_parser` (`plain`: a paste as plain text). Into code,
-/// HTML is skipped; HTML that parses to nothing falls back to the text.
+/// `clipboard_text_parser` (`plain`: a paste as plain text), and text no
+/// parser takes with the stored marks when set, else the marks at the
+/// selection. Into code, HTML is skipped; HTML that parses to nothing
+/// falls back to the text.
 pub(crate) fn parse_paste(
     state: &EditorState,
     text: &str,
@@ -854,7 +849,16 @@ pub(crate) fn parse_paste(
     Some(
         state
             .some_prop(|p| p.clipboard_text_parser(state, &text, &from, plain))
-            .unwrap_or_else(|| slice_from_text(state.schema(), &text, &from)),
+            .unwrap_or_else(|| {
+                // A format chosen with nothing selected (the stored marks)
+                // is what the next text gets, typed or pasted, as the
+                // toolbar shows it on. ProseMirror's paste takes only the
+                // marks at the selection, which drops it.
+                let marks = state
+                    .stored_marks()
+                    .map_or_else(|| from.marks(), <[Mark]>::to_vec);
+                slice_from_text_with_marks(state.schema(), &text, &from, marks)
+            }),
     )
 }
 
@@ -977,6 +981,31 @@ mod tests {
                 "focus",
                 "blur"
             ]
+        );
+    }
+
+    #[test]
+    fn a_deletion_between_other_steps_is_mapped_to_both_documents() {
+        let s = session();
+        let mut tr = s.state().tr();
+        tr.insert_text("abcdef", None, None);
+        s.dispatch(tr).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let h = heard.clone();
+        s.on(
+            SessionEventKind::Delete,
+            Arc::new(move |e: &SessionEvent| h.lock().unwrap().push(e.payload.clone())),
+        );
+        // "XYabcdef", then "cd" removed, then "Z" before it all.
+        let mut tr = s.state().tr();
+        tr.insert_text("XY", Some(1), None);
+        tr.delete(5, 7).unwrap();
+        tr.insert_text("Z", Some(1), None);
+        s.dispatch(tr).unwrap();
+        assert_eq!(s.state().doc().text_content(), "ZXYabef");
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![json!({"from": 3, "to": 5, "newFrom": 6, "newTo": 6})]
         );
     }
 

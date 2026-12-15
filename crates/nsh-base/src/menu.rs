@@ -86,6 +86,19 @@ thread_local! {
     static HELD: std::cell::Cell<Option<(u32, nsh_core::NodeId)>> = const { std::cell::Cell::new(None) };
 }
 
+/// The surface's open `ContextMenu` that a press outside leaves open
+/// (`closeOnPressOutside` false): who it is, and how to close it. The user
+/// opening another context menu closes it, so one is up at a time.
+///
+/// One slot, the last menu to open: a controlled menu whose app refuses to
+/// close it, or two such menus the app opens itself, leave one open that
+/// the slot no longer holds, which the next opening does not close.
+#[derive(Clone, Default)]
+struct LeftOpen(Option<LeftClose>);
+
+/// A context menu left open: who it is, and how to close it.
+type LeftClose = (Rc<()>, Rc<dyn Fn()>);
+
 /// Whether the hold of the finger starting `e` belongs to a context menu
 /// inside the trigger `me` (one before it on the finger's path).
 fn held_inside(e: &TouchEvent, me: Option<nsh_core::NodeId>) -> bool {
@@ -1634,9 +1647,26 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
         .into_element()
 }
 
+/// How a [`Menu`] or [`ContextMenu`], or the list or calendar of a
+/// `Select`, `Combobox` or `DatePicker`, presents itself (TS: `"auto" |
+/// "popover" | "sheet"`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum MenuPresentation {
+    /// Follows the device (the default): a popup on the desktops, a bottom
+    /// sheet on phones and tablets. A menu also follows a tablet's size
+    /// class: a popup in a regular width, a sheet in a compact one.
+    #[default]
+    Auto,
+    /// Always a popup anchored at the trigger or pointer.
+    Popover,
+    /// Always a sheet at the bottom of the screen over a backdrop.
+    Sheet,
+}
+
 /// The parts and placement both kinds of menus take.
 #[derive(Clone, Copy)]
 struct Surface {
+    presentation: Prop<MenuPresentation>,
     placement: Prop<Placement>,
     align: Prop<Align>,
     offset: Prop<Points>,
@@ -1649,6 +1679,13 @@ struct Surface {
     popup_ending_style: Prop<Style>,
     backdrop_class: Prop<Option<SharedString>>,
     backdrop_style: Prop<Style>,
+    grabber: Prop<bool>,
+    grabber_class: Prop<Option<SharedString>>,
+    grabber_style: Prop<Style>,
+    grabber_content: Prop<Option<Slot>>,
+    grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// As a popup: a press outside closes it (`closeOnPressOutside`).
+    close_on_press_outside: Prop<bool>,
 }
 
 impl Surface {
@@ -1662,6 +1699,17 @@ impl Surface {
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
         }
+    }
+
+    /// The sheet's pinned grabber, shown above the scrolling items.
+    fn grabber_view(self) -> impl IntoElement {
+        view()
+            .flex_shrink(0.0)
+            .app_class(self.grabber_class)
+            .inline_style(self.grabber_style)
+            .accessible(move || self.grabber_accessibility_label.with(Option::is_some))
+            .optional_label(self.grabber_accessibility_label)
+            .child(self.grabber_content.place(|content| content))
     }
 }
 
@@ -1705,9 +1753,19 @@ fn as_sheet() -> bool {
     !(pad && horizontal_size_class() == SizeClass::Regular)
 }
 
-/// The menu's popup or sheet, as [`as_sheet`] has it: made again the other
-/// way when that changes (a tablet's window resized across its size class),
-/// an open menu staying open in its new presentation.
+/// Whether a menu is presented as a bottom sheet for `presentation`.
+fn presents_as_sheet(presentation: MenuPresentation) -> bool {
+    match presentation {
+        MenuPresentation::Auto => as_sheet(),
+        MenuPresentation::Popover => false,
+        MenuPresentation::Sheet => true,
+    }
+}
+
+/// The menu's popup or sheet, as [`presents_as_sheet`] has it: made again
+/// the other way when that changes (a tablet's window resized across its
+/// size class, or `presentation` updated), an open menu staying open in its
+/// new presentation.
 fn presented(
     open: OpenState,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
@@ -1731,9 +1789,12 @@ fn presented(
             )
         }
     };
-    when(as_sheet, make(None))
-        .otherwise(make(Some(at)))
-        .into_element()
+    when(
+        move || presents_as_sheet(parts.presentation.get()),
+        make(None),
+    )
+    .otherwise(make(Some(at)))
+    .into_element()
 }
 
 /// Whether a menu's sheet let go after a swipe down `distance` points
@@ -1810,7 +1871,7 @@ fn surface(
             Rc::new(move |c| typing.type_ahead(c)),
         );
     }
-    let (asks, regain) = (Asks::new(), signal(None::<(u32, usize)>));
+    let (asks, regain, intent) = (Asks::new(), signal(None::<(u32, usize)>), Intent::new());
     // A place to regain is only for the submenu made in place of the one it
     // was in: the focus anywhere else drops it.
     {
@@ -1837,8 +1898,32 @@ fn surface(
         asks,
         regain,
         focus_place: stored(None),
-        intent: Intent::new(),
+        intent,
     });
+    // Moved to the pointer while it is there (a secondary click on its
+    // trigger), it starts over where it now is, as at an opening: its
+    // submenus close the way the pointer on another item closes them (a
+    // controlled one is asked to, a pending opening is dropped).
+    if let Some(At::Pointer(point, _)) = &at {
+        let point = *point;
+        let ran = stored(false);
+        let level = Level {
+            level: 0,
+            open_sub,
+            why,
+            asks,
+            intent,
+        };
+        effect(move || {
+            point.with(|_| ());
+            if ran.replace(true) && presence.mounted_untracked() {
+                untracked(|| {
+                    close_other_submenu(level, None, OpenChangeReason::ContextMenu);
+                    path.set(Vec::new());
+                });
+            }
+        });
+    }
     // An attempt to close it: reported, then it closes (none while it
     // goes).
     let dismiss = {
@@ -2058,6 +2143,10 @@ fn surface(
                         }
                     })
                     .on_cancel(cancel.clone())
+                    .child(when(
+                        move || parts.grabber.get(),
+                        move || parts.grabber_view(),
+                    ))
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
             };
@@ -2071,7 +2160,7 @@ fn surface(
                     .inset_0()
                     .focusable(false)
                     .pointer_events(move || {
-                        if open.get() {
+                        if open.get() && parts.close_on_press_outside.get() {
                             PointerEvents::Auto
                         } else {
                             PointerEvents::None
@@ -2094,6 +2183,7 @@ fn surface(
             };
             let dismiss = dismiss.clone();
             let placed = placed.clone();
+            let kept = emit.clone();
             let room = signal(None::<Points>);
             let popup = presence
                 .part(popup)
@@ -2109,10 +2199,21 @@ fn surface(
                     room.set(Some(p.available.height));
                     placed(MenuEvent::Position(p.placement, p.bounds, p.available))
                 })
+                // Left open by a press outside, it lets a secondary click
+                // there open the menu under the pointer as it hears it.
+                .pass_secondary_press(move || !parts.close_on_press_outside.get())
                 .on_press_outside(move |_: &Point<Points>| {
-                    // A touch screen's went to the overlay under it.
-                    if !touch {
+                    // A touch screen's press: the backdrop took it when it
+                    // closes the menu; left open, the press went to what is
+                    // under the finger and is not reported (as `Popover`).
+                    if touch {
+                        return;
+                    }
+                    if parts.close_on_press_outside.get_untracked() {
                         dismiss(OpenChangeReason::PressOutside)
+                    } else if open.get_untracked() {
+                        // The attempt is reported; the app may close it.
+                        kept(MenuEvent::Cancel);
                     }
                 })
                 .on_cancel(cancel.clone())
@@ -2135,6 +2236,12 @@ pub struct MenuProps {
     /// Open at first, while `open` is not set.
     #[prop(default)]
     pub default_open: Prop<bool>,
+    /// How the menu presents itself: `"auto"` (default, a popup on desktops
+    /// and tablets in a regular width, a bottom sheet on phones and tablets
+    /// in a compact width), `"popover"` (always anchored), or `"sheet"`
+    /// (always a bottom sheet over a backdrop).
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
     /// As a popup: the side of the trigger it goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -2148,6 +2255,17 @@ pub struct MenuProps {
     /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
+    /// As a popup: a press outside it closes it (default true). Set false,
+    /// it stays open: on the desktops `onCancel` still hears the press,
+    /// which goes on to what is under the pointer as always, and a
+    /// secondary click there also opens the menu it asks for (the view's
+    /// `onContextMenu`, the platform's) rather than only closing this one,
+    /// so the app can close this menu and show that one in one click. On
+    /// touch screens the press is then no press of the menu's: it goes to
+    /// what is under the finger, and `onCancel` does not hear it. A
+    /// sheet's backdrop closes it whatever this says.
+    #[prop(default = true)]
+    pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup the items are in, or of the sheet; its
     /// submenus' popups take them too.
     pub popup_class: Prop<Option<SharedString>>,
@@ -2178,6 +2296,23 @@ pub struct MenuProps {
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// As a sheet: shows a grabber at the top of the panel, above the
+    /// scrolling items so it stays pinned while long menus scroll. Looks
+    /// like nothing by default: style it with `grabberClass` /
+    /// `grabberStyle` or pass decoration in `grabberContent`. Ignored in
+    /// popup presentation.
+    #[prop(default)]
+    pub grabber: Prop<bool>,
+    /// As a sheet: the classes of the grabber.
+    pub grabber_class: Prop<Option<SharedString>>,
+    /// As a sheet: the inline style of the grabber, over its classes.
+    #[prop(default)]
+    pub grabber_style: Prop<Style>,
+    /// As a sheet: decoration inside the grabber, separate from its touch
+    /// and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
+    /// As a sheet: what screen readers call the grabber.
+    pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What opens it when pressed.
     pub trigger: Prop<Option<Slot>>,
     /// The items (`MenuItem`, `MenuSeparator`, `Submenu`, anything else),
@@ -2301,6 +2436,7 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     });
     let anchor = element_ref();
     let parts = Surface {
+        presentation: props.presentation,
         placement: props.placement,
         align: props.align,
         offset: props.offset,
@@ -2313,6 +2449,12 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        grabber: props.grabber,
+        grabber_class: props.grabber_class,
+        grabber_style: props.grabber_style,
+        grabber_content: props.grabber_content,
+        grabber_accessibility_label: props.grabber_accessibility_label,
+        close_on_press_outside: props.close_on_press_outside,
     };
     let toggle = change.clone();
     // In a toolbar, the trigger is one of its items.
@@ -2422,12 +2564,36 @@ pub struct ContextMenuProps {
     /// No menu: the secondary button and held fingers do nothing.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// How the drawn menu presents itself: `"auto"` (default, a popup on
+    /// desktops and tablets in a regular width, a bottom sheet on phones
+    /// and tablets in a compact width), `"popover"` (always anchored), or
+    /// `"sheet"` (always a bottom sheet over a backdrop). Ignored when iOS
+    /// or Android shows the system menu (`items`).
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
     /// As a popup: the gap between the pointer and the popup.
     #[prop(default)]
     pub offset: Prop<Points>,
     /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
+    /// As a popup: a press outside it closes it (default true), as
+    /// `Menu`'s. Set false, it stays open: on the desktops `onCancel` still
+    /// hears the press, which goes on to what is under the pointer as
+    /// always, and a secondary click there also opens the menu it asks for
+    /// rather than only closing this one. When that is another
+    /// `ContextMenu`'s, this one closes as it opens (`onOpenChange` with
+    /// `"pressOutside"`), so one context menu is up at a time, in one
+    /// click; on this menu's own trigger it opens again where the pointer
+    /// is. Another view's `onContextMenu` or the platform's menu leaves it
+    /// open, for the app to close in `onCancel`. On touch screens the press
+    /// is then no press of the menu's: it goes to what is under the finger
+    /// (a finger held on another `ContextMenu`'s trigger closes this one as
+    /// that one opens), and `onCancel` does not hear it. A sheet's backdrop
+    /// closes it whatever this says; iOS's and Android's system menus
+    /// (`items`) do not use it.
+    #[prop(default = true)]
+    pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup or of the sheet.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
@@ -2450,6 +2616,20 @@ pub struct ContextMenuProps {
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// As a sheet: shows a grabber at the top of the panel, above the
+    /// scrolling items. Ignored in popup presentation and system menus.
+    #[prop(default)]
+    pub grabber: Prop<bool>,
+    /// As a sheet: the classes of the grabber.
+    pub grabber_class: Prop<Option<SharedString>>,
+    /// As a sheet: the inline style of the grabber, over its classes.
+    #[prop(default)]
+    pub grabber_style: Prop<Style>,
+    /// As a sheet: decoration inside the grabber, separate from its touch
+    /// and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
+    /// As a sheet: what screen readers call the grabber.
+    pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
     /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
@@ -2492,7 +2672,9 @@ pub struct ContextMenuProps {
 /// the finger is on a tablet in a regular width, as a sheet at the bottom
 /// of the screen on phones and on a tablet in a compact width (`Menu`'s
 /// presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
-/// other menu, the app's or the platform's. Shift+F10 or the Menu key on the focused
+/// other menu, the app's or the platform's (with `closeOnPressOutside`
+/// false it opens that menu, and another `ContextMenu`'s or this one's
+/// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused
 /// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
@@ -2539,18 +2721,34 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // first enabled item once they are there.
     let keyed = stored(None::<Keyed>);
     let why = Why::new();
-    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if !next {
-            keyed.replace(None);
+    // Who it is among the surface's context menus a press outside leaves
+    // open (`LeftOpen`).
+    let me = Rc::new(());
+    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new({
+        let me = me.clone();
+        move |next, reason| {
+            if !next {
+                keyed.replace(None);
+            }
+            if next && props.disabled.get_untracked() {
+                return;
+            }
+            // The user opens this one: another left open by the press
+            // outside it that asked for this one closes.
+            if next
+                && matches!(
+                    reason,
+                    OpenChangeReason::ContextMenu | OpenChangeReason::LongPress
+                )
+            {
+                close_left_open(&me);
+            }
+            why.stamp(reason);
+            // The reason a close keeps says where the keyboard goes (`surface`).
+            open.request_for(next, reason, || {
+                cx.emit(ContextMenuEvents::OpenChange(next, reason))
+            });
         }
-        if next && props.disabled.get_untracked() {
-            return;
-        }
-        why.stamp(reason);
-        // The reason a close keeps says where the keyboard goes (`surface`).
-        open.request_for(next, reason, || {
-            cx.emit(ContextMenuEvents::OpenChange(next, reason))
-        });
     });
     // Where the pointer asked for it; none when the app opened it.
     let point = signal(None::<Point<Points>>);
@@ -2559,6 +2757,21 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // asking for its row's menu) rather than by the trigger: below the
     // trigger with the first enabled item focused, as from the keyboard.
     let shown = stored(false);
+    // Without a trigger nothing opens the menu and nothing is shown: the
+    // content it is about passed as children (the menu's items) is a
+    // common slip that type checks. A slot is `Some` only once what fills
+    // it has nodes, and a trigger made by a closure (`dynamic`, a slot
+    // passed on with `place`) gets them after this view is made, in the
+    // same update: so the check waits for the update's views. `shown` is
+    // the menu's own, gone if the menu was taken down meanwhile.
+    nsh_core::element::after_render(move || {
+        if shown.try_with(|_| ()).is_some() && props.trigger.with_untracked(Option::is_none) {
+            log::warn!(
+                target: "js",
+                "`ContextMenu` has no `trigger`: nothing is shown; the content the menu is about goes in `trigger`, its children are the menu's items"
+            );
+        }
+    });
     effect(move || {
         let now = open.get();
         let before = shown.replace(now);
@@ -2568,6 +2781,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         }
     });
     let parts = Surface {
+        presentation: props.presentation,
         placement: Prop::from(Placement::Bottom),
         align: Prop::from(Align::Start),
         offset: props.offset,
@@ -2580,8 +2794,32 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        grabber: props.grabber,
+        grabber_class: props.grabber_class,
+        grabber_style: props.grabber_style,
+        grabber_content: props.grabber_content,
+        grabber_accessibility_label: props.grabber_accessibility_label,
+        close_on_press_outside: props.close_on_press_outside,
     };
-    let hold = stored(None::<(Spawned<()>, Point<Points>)>);
+    // Open and left open by a press outside, it is the surface's
+    // `LeftOpen` (the drawn menu only: the system's has its own way).
+    {
+        let closer: Rc<dyn Fn()> = {
+            let change = change.clone();
+            Rc::new(move || change(false, OpenChangeReason::PressOutside))
+        };
+        let (me, gone) = (me.clone(), me.clone());
+        effect(move || {
+            let left = open.get()
+                && !props.close_on_press_outside.get()
+                && !system.is_some_and(|s| s.get());
+            set_left_open(&me, left.then(|| closer.clone()));
+        });
+        cleanup(move || set_left_open(&gone, None));
+    }
+    // The armed hold: its timer, where the finger went down, and the
+    // Start's timestamp (ms on the touch's own clock).
+    let hold = stored(None::<(Spawned<()>, Point<Points>, f64)>);
     let opener = change.clone();
     let disabled = props.disabled;
     view()
@@ -2621,6 +2859,20 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                 // secondary button does).
                 .on_touch(move |e: &TouchEvent| {
                     let at = e.points.first().map(|p| p.page);
+                    // The hold came due: opens the menu at `page`.
+                    let held = {
+                        let on_hold = on_hold.clone();
+                        move |page: Point<Points>| {
+                            // The finger went to the menu: lifting it
+                            // presses nothing (no `onPress` or
+                            // `onPressUp`) and the trigger's `active:`
+                            // styles reset now.
+                            anchor.cancel_press();
+                            keyed.replace(None);
+                            point.set(Some(page));
+                            on_hold(true, OpenChangeReason::LongPress);
+                        }
+                    };
                     if is_system() {
                         preview.touched(e.phase);
                     }
@@ -2643,36 +2895,42 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                         // iOS opens its system menu itself: the hold is
                         // taken, with no timer.
                         TouchPhase::Start if takes && !opens_itself() => {
-                            let on_hold = on_hold.clone();
                             let page = at.unwrap_or_default();
                             let task = set_timeout(HOLD, move || {
-                                hold.replace(None);
-                                // The finger went to the menu: lifting it
-                                // presses nothing (no `onPress` or
-                                // `onPressUp`) and the trigger's `active:`
-                                // styles reset now.
-                                anchor.cancel_press();
-                                keyed.replace(None);
-                                point.set(Some(page));
-                                on_hold(true, OpenChangeReason::LongPress);
+                                if let Some((_, page, _)) = hold.replace(None) {
+                                    held(page);
+                                }
                             });
-                            if let Some((old, _)) = hold.replace(Some((task, page))) {
+                            if let Some((old, ..)) = hold.replace(Some((task, page, e.timestamp))) {
                                 old.cancel();
                             }
                         }
                         TouchPhase::Move => {
                             let moved = hold.with(|h| {
-                                h.as_ref().zip(at).is_some_and(|((_, from), to)| {
+                                h.as_ref().zip(at).is_some_and(|((_, from, _), to)| {
                                     let (dx, dy) = (to.x.0 - from.x.0, to.y.0 - from.y.0);
                                     dx * dx + dy * dy > SLOP * SLOP
                                 })
                             });
-                            if moved && let Some((old, _)) = hold.replace(None) {
+                            if moved && let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
                             }
                         }
+                        // A release that comes after the hold was due opens
+                        // the menu even if the hold's timer has not run yet:
+                        // the engine handles queued input before the timers
+                        // that came due, so a slow frame would otherwise
+                        // lose the long press (#5966).
+                        TouchPhase::End => {
+                            if let Some((old, page, start)) = hold.replace(None) {
+                                old.cancel();
+                                if e.timestamp - start >= HOLD.as_secs_f64() * 1000.0 {
+                                    held(page);
+                                }
+                            }
+                        }
                         _ => {
-                            if let Some((old, _)) = hold.replace(None) {
+                            if let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
                             }
                         }
@@ -2717,6 +2975,35 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                 }
             }
         })
+}
+
+/// Closes the surface's context menu a press outside left open
+/// (`LeftOpen`) unless it is `me`.
+fn close_left_open(me: &Rc<()>) {
+    let Some(left) = try_global::<LeftOpen>() else {
+        return;
+    };
+    let other = left.with_untracked(|l| match &l.0 {
+        Some((who, close)) if !Rc::ptr_eq(who, me) => Some(close.clone()),
+        _ => None,
+    });
+    if let Some(close) = other {
+        close();
+    }
+}
+
+/// Makes `me` the surface's `LeftOpen`, closed by `close`; with `None`, it
+/// stops being it (another one that took its place stays).
+fn set_left_open(me: &Rc<()>, close: Option<Rc<dyn Fn()>>) {
+    let Some(left) = try_global::<LeftOpen>() else {
+        return;
+    };
+    let mine = left.with_untracked(|l| l.0.as_ref().is_some_and(|(who, _)| Rc::ptr_eq(who, me)));
+    match close {
+        Some(close) => left.update(|l| l.0 = Some((me.clone(), close))),
+        None if mine => left.update(|l| l.0 = None),
+        None => {}
+    }
 }
 
 /// A `ContextMenu`'s preview in the system's menu (`preview`): made while

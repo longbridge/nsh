@@ -1943,6 +1943,24 @@
 	const { Buffer: Buffer$1 } = buffer_exports;
 	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
+		const helpers = {
+			atob: globalThis.atob.bind(globalThis),
+			btoa: globalThis.btoa.bind(globalThis),
+			constants: {
+				MAX_LENGTH: kMaxLength,
+				MAX_STRING_LENGTH: 2 ** 29 - 24
+			}
+		};
+		const bufferModule = {
+			...buffer_exports,
+			...helpers,
+			Blob,
+			File,
+			default: {
+				...buffer,
+				...helpers
+			}
+		};
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
 			if (live()) invoke(905, [id]);
@@ -2138,11 +2156,7 @@
 				...path_default,
 				default: path_default
 			}],
-			["buffer", {
-				...buffer_exports,
-				Blob,
-				File
-			}],
+			["buffer", bufferModule],
 			["crypto", {
 				...crypto,
 				default: crypto
@@ -3527,8 +3541,9 @@
 		"desktop",
 		"web"
 	]);
+	const FOLLOWED = /* @__PURE__ */ new Set(["tooltip", "dragPreview"]);
 	function createDom(invoke, values, reactive, live, wake) {
-		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
 		let touches, measure, hot, platform, base;
 		const prototype = Object.create(null);
 		for (const name of [
@@ -3651,6 +3666,8 @@
 		};
 		const prop = (node, name, value) => {
 			if (name === "children") return;
+			const shadowed = platformKeys.get(node);
+			if (shadowed?.has(name)) shadowed.set(name, true);
 			if (touches?.isProp(name)) {
 				touches.set(node, name, value, owners.get(node));
 				return;
@@ -3660,7 +3677,7 @@
 				ref(value, node);
 				return;
 			}
-			if (name === "tooltip" && typeof value === "function") {
+			if (FOLLOWED.has(name) && typeof value === "function") {
 				bindProp(node, name, value);
 				return;
 			}
@@ -3698,11 +3715,18 @@
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
 			if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
-			const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
+			let keys = platformKeys.get(node);
+			if (!keys) platformKeys.set(node, keys = /* @__PURE__ */ new Map());
+			const old = previous !== null && typeof previous === "object" ? previous : {};
+			const set = (key, value) => {
+				const full = name === "windows" ? `windows.${key}` : key;
+				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
+				prop(node, full, value);
+				if (value === void 0) keys.delete(full);
+				else keys.set(full, false);
+			};
 			const next = value !== null && typeof value === "object" ? value : {};
-			if (previous !== null && typeof previous === "object") {
-				for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, void 0);
-			}
+			for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) set(key, void 0);
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
@@ -3758,6 +3782,17 @@
 			else insert(parent, child);
 		};
 		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const component = (Component, props) => reactive.untracked(() => Component(props));
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
@@ -3818,9 +3853,10 @@
 				};
 			}
 		});
-		const spread = (node, props) => {
+		const spread = (node, source) => {
 			let keys = [];
 			reactive.renderEffect(() => {
+				const props = typeof source === "function" ? source() ?? {} : source;
 				const next = Object.keys(props);
 				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
 				for (const key of next) prop(node, key, props[key]);
@@ -3869,7 +3905,9 @@
 				merge,
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
-				ref
+				ref,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);
@@ -4024,18 +4062,19 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, spread, func) {
+			render(id, prop, key, value, spread, inline, func) {
 				const current = state(id);
 				if (!current) return;
+				const isInline = Boolean(inline);
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
-				if (held?.value) return held.value.set(value);
+				if (held?.value && held.inline === isInline) return held.value.set(value);
 				reactive.runWithOwner(current.owner, () => reactive.protect(() => {
 					this.unrender(id, prop, key);
 					const render = typeof func === "function" ? func : current.props[prop];
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element("view");
+						const holder = dom.rt.element(isInline ? "text" : "view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
 							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
@@ -4049,7 +4088,8 @@
 						entries.set(key, {
 							holder,
 							dispose,
-							value: signal
+							value: signal,
+							inline: isInline
 						});
 					});
 				}));
@@ -4764,7 +4804,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/animation.js
-	function createAnimation(invoke, live, wake, environment) {
+	function createAnimation(invoke, live, wake, environment, afterLayout) {
 		const nodes = /* @__PURE__ */ new WeakMap(), composites = /* @__PURE__ */ new WeakMap(), derived = /* @__PURE__ */ new Map(), pending = /* @__PURE__ */ new Map();
 		let nextNode = 2, nextAnimation = 2, nextComposite = 2;
 		const allocate = (kind) => {
@@ -5150,7 +5190,6 @@
 			if (options.enter !== void 0) motion.play(options.enter, options);
 			return motion;
 		}
-		const timers = /* @__PURE__ */ new Set();
 		const LayoutAnimation = {
 			Types: Object.fromEntries(tables.types.map((name) => [name, name])),
 			Properties: Object.fromEntries(tables.properties.map((name) => [name, name])),
@@ -5171,13 +5210,9 @@
 			},
 			configureNext(config, onEnd) {
 				call(505, [config]);
-				if (typeof onEnd === "function") {
-					const timer = setTimeout(() => {
-						timers.delete(timer);
-						if (live()) onEnd();
-					}, config?.duration);
-					timers.add(timer);
-				}
+				if (typeof onEnd === "function") afterLayout(() => {
+					if (live()) onEnd();
+				});
 			}
 		};
 		for (const name of [
@@ -5215,8 +5250,6 @@
 				if (failure) throw failure;
 			},
 			dispose() {
-				for (const timer of timers) clearTimeout(timer);
-				timers.clear();
 				for (const end of pending.values()) end.resolve(end.read ? 0 : { finished: false });
 				pending.clear();
 				derived.clear();
@@ -5230,6 +5263,14 @@
 		const { signal, computed, effect, untracked, split, batch } = reactive;
 		const rt = dom.rt, pages = /* @__PURE__ */ new WeakSet(), popped = /* @__PURE__ */ new WeakMap();
 		const except = (props, keys) => split(props, keys)[1];
+		function removeEntry(entries, match) {
+			const current = untracked(entries);
+			const index = current.findLastIndex(match);
+			if (index < 0) return;
+			const next = current.slice();
+			next.splice(index, 1);
+			entries.set(next);
+		}
 		function createNavStack(routes) {
 			if (!Array.isArray(routes)) throw new TypeError("createNavStack: an array of routes");
 			const entries = signal(routes.map((route) => ({ route })));
@@ -5238,16 +5279,21 @@
 				fn(next);
 				entries.set(next);
 			};
+			const pop = (count) => {
+				const current = untracked(entries);
+				const keep = Math.max(1, current.length - count);
+				if (keep < current.length) entries.set(current.slice(0, keep));
+			};
 			const state = {
 				routes: computed(() => entries().map((entry) => entry.route)),
 				push(route) {
 					edit((next) => next.push({ route }));
 				},
 				pop(count = 1) {
-					edit((next) => next.splice(Math.max(1, next.length - Math.trunc(Math.max(0, Number(count)) || 0))));
+					pop(Math.trunc(Math.max(0, Number(count)) || 0));
 				},
 				popToRoot() {
-					edit((next) => next.splice(1));
+					pop(Infinity);
 				},
 				replace(route) {
 					edit((next) => {
@@ -5266,10 +5312,7 @@
 					}));
 				},
 				remove(route) {
-					edit((next) => {
-						const index = next.findLastIndex((entry) => entry.route === route);
-						if (index >= 0) next.splice(index, 1);
-					});
+					removeEntry(entries, (entry) => entry.route === route);
 				}
 			};
 			Object.defineProperty(state, "__nshEntries", { value: entries });
@@ -5353,8 +5396,9 @@
 				const entry = untracked(read);
 				const rendered = untracked(() => props.children(entry.route, index));
 				const screenFor = (rendered) => {
+					if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
-					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
+					popped.set(page, () => removeEntry(entries, (value) => value === entry));
 					return page;
 				};
 				if (typeof rendered !== "function") return screenFor(rendered);
@@ -5585,6 +5629,7 @@
 				duration: .25
 			},
 			colorScheme: "light",
+			accentColor: null,
 			fontScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
@@ -5645,14 +5690,27 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
+		let requestedFontScale = null;
+		const setFontScale = (scale) => {
+			const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
+			requestedFontScale = scale === "system" ? null : scale;
+			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+			invoke(410, [requestedFontScale]);
+		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
 			verticalSizeClass: () => fields.verticalSizeClass(),
 			windowSize: () => fields.window(),
 			colorScheme: () => fields.colorScheme(),
 			setColorScheme,
+			accentColor: () => {
+				const accent = fields.accentColor();
+				return accent ? accent[fields.colorScheme()] : null;
+			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
+			setFontScale,
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
 			localeSettings: () => fields.localeSettings(),
@@ -5704,8 +5762,13 @@
 				});
 				reactive.batch(() => {
 					for (const [name, signal] of Object.entries(fields)) {
-						const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (!same(value, reactive.untracked(signal), 4)) signal.set(value);
+						let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+						if (name === "fontScale" && requestedFontScale !== null) {
+							if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
+							else requestedFontScale = null;
+						}
+						const previous = reactive.untracked(signal);
+						if (!same(value, previous, 4)) signal.set(value);
 					}
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);
@@ -6658,6 +6721,26 @@
 				const handler = props["on" + event.name[0].toUpperCase() + event.name.slice(1)];
 				if (typeof handler === "function") handler(event.data);
 			});
+			return node;
+		};
+		nsh.gpuView = (name, spec = {}) => (props = {}) => {
+			const node = dom.rt.element("gpuview");
+			dom.rt.prop(node, "component", name);
+			const own = new Set(spec.props ?? []), eventNames = new Set((spec.events ?? []).map((name) => "on" + name[0].toUpperCase() + name.slice(1)));
+			const forwarded = new Proxy(props, {
+				ownKeys: (target) => Reflect.ownKeys(target).filter((key) => key !== "children" && !own.has(key) && !eventNames.has(key)),
+				getOwnPropertyDescriptor: () => ({
+					configurable: true,
+					enumerable: true
+				})
+			});
+			dom.rt.spread(node, forwarded);
+			for (const key of own) dom.rt.bindProp(node, "$" + key, () => props[key]);
+			if (eventNames.size) dom.rt.prop(node, "onNativeEvent", (event) => {
+				const handler = props["on" + event.name[0].toUpperCase() + event.name.slice(1)];
+				if (typeof handler === "function") handler(event.data);
+			});
+			if ("children" in props) dom.rt.insert(node, () => props.children);
 			return node;
 		};
 		nsh.nativeModule = (specifier) => {

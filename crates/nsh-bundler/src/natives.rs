@@ -102,6 +102,10 @@ pub struct NativeUse {
     /// Windows' runner leaves Media Foundation out when the app makes
     /// none and imports neither `Sound` nor `AudioPlayer`.
     pub video: bool,
+    /// It may read image headers (`imagesize`): it spells `image` (the tag
+    /// compiled `<Image>` passes to `nsh:rt`'s `element`) in a string or
+    /// template, or `onFileDrop` as a key, member, or string.
+    pub image_header: bool,
 }
 
 impl NativeUse {
@@ -193,6 +197,7 @@ impl NativeUse {
         self.scrollbar_theme |= other.scrollbar_theme;
         self.web_view |= other.web_view;
         self.video |= other.video;
+        self.image_header |= other.image_header;
     }
 
     fn import(&mut self, specifier: &str) -> &mut Imported {
@@ -300,6 +305,9 @@ impl<F> Finder<'_, F> {
         }
         if value == "video" {
             self.uses.video = true;
+        }
+        if matches!(value, "image" | "onFileDrop") {
+            self.uses.image_header = true;
         }
     }
 
@@ -528,6 +536,9 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
         }
         if it.name == "scrollbar" {
             self.uses.scrollbar_theme = true;
+        }
+        if it.name == "onFileDrop" {
+            self.uses.image_header = true;
         }
     }
 
@@ -926,6 +937,22 @@ mod tests {
         assert!(uses("_$setProp(el, \"scrollbar\", theme);").scrollbar_theme);
         assert!(uses("view.scrollbar = theme;").scrollbar_theme);
         assert!(!uses("const bar = view;").scrollbar_theme);
+    }
+
+    #[test]
+    fn image_tag_and_file_drop_count_as_image_header() {
+        assert!(uses("_$element(\"image\", {});").image_header);
+        assert!(uses("u(`image`);").image_header);
+        assert!(uses("_$c(View, { onFileDrop: f });").image_header);
+        assert!(uses("_$c(View, { onFileDrop });").image_header);
+        assert!(uses("_$setProp(el, \"onFileDrop\", f);").image_header);
+        assert!(!uses("_$c(Input, { onPaste: f });").image_header);
+        assert!(!uses("const image = view;").image_header);
+        assert!(!uses("_$element(\"view\", { class: \"bg-red-500\" });").image_header);
+        let mut merged = uses("_$element(\"view\", {});");
+        assert!(!merged.image_header);
+        merged.merge(&uses("_$element(\"image\", {});"));
+        assert!(merged.image_header);
     }
 
     #[test]

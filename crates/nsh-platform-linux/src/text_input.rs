@@ -352,11 +352,15 @@ impl Ctx {
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
         if !input.pending.replace(true) {
-            // Reported before the frame the key starts paints
-            // ([`flush_pending`]), or after the key's handlers: the edits of
-            // one key are reported together.
+            // Reported ahead of GDK's redraw (`GDK_PRIORITY_REDRAW`, 120) and
+            // before the frame the key starts paints ([`flush_pending`]): the
+            // edits of one key are reported together without waiting for
+            // default-idle (200) behind redraws.
             PENDING.with(|p| p.borrow_mut().push(self.clone()));
-            glib::idle_add_local_once(flush_pending);
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, || {
+                flush_pending();
+                glib::ControlFlow::Break
+            });
         }
     }
 
@@ -1731,15 +1735,19 @@ fn css(config: &InputConfig) -> String {
     );
     // Always set: GTK themes draw the selection with the background this
     // sheet clears, and hide it while the window is in the backdrop. iOS
-    // tints it with the system blue when there is no `selectionColor`.
-    let selection = config
-        .selection_color
-        .map_or_else(|| "#007aff".to_owned(), css_color);
+    // tints it with the system blue when there is no `selectionColor`; a
+    // translucent one is drawn as written.
+    let selection = css_color(nsh_core::selection::highlight_color(
+        config
+            .selection_color
+            .unwrap_or(nsh_core::Color(0x007a_ffff)),
+        nsh_core::geometry::percentage(0.3),
+    ));
     let _ = writeln!(
         css,
         "text > selection, textview > text > selection, \
          text > selection:backdrop, textview > text > selection:backdrop {{ \
-         background-color: alpha({selection}, 0.3); color: {color}; }}"
+         background-color: {selection}; color: {color}; }}"
     );
     if s.line_height.0 > 0.0 {
         let _ = writeln!(
@@ -1913,12 +1921,25 @@ pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
     String::new()
 }
 
-#[cfg(all(test, feature = "dev"))]
-pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    view.state()
+        .input
+        .as_ref()
+        .is_some_and(|input| input.config.borrow().multiline)
+}
+
+/// Whether an input method is composing in `view`.
+pub(crate) fn is_composing(view: &NshView) -> bool {
     view.state()
         .input
         .as_ref()
         .is_some_and(|i| i.composition.borrow().is_some())
+}
+
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+    is_composing(view)
 }
 
 /// `focus()`.

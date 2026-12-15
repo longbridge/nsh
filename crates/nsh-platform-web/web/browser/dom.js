@@ -1,9 +1,12 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
+// The element props a function may give (a development bundle's component
+// is its hot proxy's memo): followed as bound props.
+const FOLLOWED = new Set(["tooltip", "dragPreview"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
-  const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap();
+  const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
   for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "commitComposition", "sendInput", "load", "seek"]) {
@@ -57,13 +60,17 @@ export function createDom(invoke, values, reactive, live, wake) {
   };
   const prop = (node, name, value) => {
     if (name === "children") return;
+    // A write of a name a platform prop set: the platform prop sets it
+    // again even when unchanged (`platformProps` marks its own writes fresh).
+    const shadowed = platformKeys.get(node);
+    if (shadowed?.has(name)) shadowed.set(name, true);
     if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
-    // A `tooltip` given by a function (in a development bundle an app's
-    // component is its hot proxy's memo) follows what it gives, as QuickJS'
-    // renderer does (`followed` in nsh-js' `dom.rs`).
-    if (name === "tooltip" && typeof value === "function") { bindProp(node, name, value); return; }
+    // A `tooltip` or `dragPreview` given by a function (in a development
+    // bundle an app's component is its hot proxy's memo) follows what it
+    // gives, as QuickJS' renderer does (`followed` in nsh-js' `dom.rs`).
+    if (FOLLOWED.has(name) && typeof value === "function") { bindProp(node, name, value); return; }
     if (/^on[A-Z]/.test(name)) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());
@@ -85,16 +92,25 @@ export function createDom(invoke, values, reactive, live, wake) {
   // The props of this platform's object (`web`, and `desktop` in the
   // desktop idiom) are set as the element's own, those its previous object
   // had and this one has not unset; the other platforms' are ignored, as
-  // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`).
+  // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`). An
+  // unchanged key is set again only when it is a followed `tooltip`
+  // function (or `dragPreview`) or a base prop of the same name wrote over it.
   const platformProps = (node, name, value) => {
     const previous = heldProps.get(node)?.get(name);
     hold(node, name, value);
     if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
-    const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
+    let keys = platformKeys.get(node);
+    if (!keys) platformKeys.set(node, keys = new Map());
+    const old = previous !== null && typeof previous === "object" ? previous : {};
+    const set = (key, value) => {
+      const full = name === "windows" ? `windows.${key}` : key;
+      const same = Object.hasOwn(old, key) && old[key] === value;
+      if (same && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
+      prop(node, full, value);
+      if (value === undefined) keys.delete(full); else keys.set(full, false);
+    };
     const next = value !== null && typeof value === "object" ? value : {};
-    if (previous !== null && typeof previous === "object") {
-      for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, undefined);
-    }
+    for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) set(key, undefined);
     for (const key of Object.keys(next)) set(key, next[key]);
   };
   const dynamic = (value, depth = 0) => typeof value === "function" || (depth < 64 && Array.isArray(value) && value.some(item => dynamic(item, depth + 1)));
@@ -146,6 +162,21 @@ export function createDom(invoke, values, reactive, live, wake) {
     else insert(parent, child);
   };
   const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+  // A static subtree the compiler packed, `[tag, props, ...children]` (a
+  // child a nested array or raw text), made node by node as `element`,
+  // `prop`, `text` and `append` make it: QuickJS' renderer sends each
+  // instance as one op instead (`template` in nsh-js' `dom.rs`).
+  const template = desc => ({ desc });
+  const make = desc => {
+    if (typeof desc === "string") return call(301, [desc]);
+    const node = call(300, [desc[0]]);
+    const props = desc[1];
+    if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+    const children = desc.slice(2).map(make);
+    for (const child of children) append(node, child);
+    return node;
+  };
+  const clone = t => make(t.desc);
   const component = (Component, props) => reactive.untracked(() => Component(props));
   const cond = (when, then, otherwise) => {
     const condition = reactive.computed(() => Boolean(when()));
@@ -192,9 +223,12 @@ export function createDom(invoke, values, reactive, live, wake) {
     ownKeys() { return [...new Set(sources.flatMap(source => Reflect.ownKeys((typeof source === "function" ? source() : source) ?? {})))]; },
     getOwnPropertyDescriptor(_, name) { return { enumerable: true, configurable: true }; },
   });
-  const spread = (node, props) => {
+  // A spread that changes (`{...props()}`) is a function returning the
+  // props: called in the effect, which follows what it reads.
+  const spread = (node, source) => {
     let keys = [];
     reactive.renderEffect(() => {
+      const props = typeof source === "function" ? source() ?? {} : source;
       const next = Object.keys(props);
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
       for (const key of next) prop(node, key, props[key]);
@@ -220,7 +254,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     rt: { element: tag => call(300, [tag]), text: value => call(301, [String(value)]),
       prop, bindProp, insert, append, component, cond, each, merge, spread,
       metaUrl: path => new URL(path, base ?? document.baseURI).href,
-      ref,
+      ref, template, clone,
     },
     mount(App, props) {
       // A hot update running the module again keeps what it mounted.

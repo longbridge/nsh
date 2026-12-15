@@ -45,7 +45,12 @@
 //! named zones the app ships. TypeScript declares all of it in its
 //! ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
 //!
-//! Not there: `Collator`, `PluralRules`, `DisplayNames`, `Segmenter`,
+//! `Intl.Collator` and `String.prototype.localeCompare` compare strings as
+//! the language sorts them (`collate.rs`: accents and case on their own
+//! levels, the language's own letters, `numeric`), without the Unicode
+//! Collation Algorithm's tables.
+//!
+//! Not there: `PluralRules`, `DisplayNames`, `Segmenter`,
 //! `Intl.Locale`; named time
 //! zones the app does not ship, long zone names of languages other than
 //! English;
@@ -54,11 +59,13 @@
 //! `currencySign: "accounting"` (written as `standard`) and currency names
 //! (written as codes). The constructors need `new`.
 
+mod collate;
 mod date;
 mod list;
 mod locale;
 mod number;
 mod numbering;
+mod plural;
 mod relative;
 mod zone;
 
@@ -457,11 +464,7 @@ fn format_number(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
         (nf.locale.clone(), nf.format.clone())
     };
     let value = number_value(cx, value)?;
-    Ok(number::format(
-        &value,
-        &format,
-        &locale.numbers,
-    ))
+    Ok(number::format(&value, &format, &locale.numbers))
 }
 
 native!(
@@ -645,23 +648,23 @@ fn list_format(cx: Ctx, options: Raw) -> R<list::Format> {
     Ok(Format { kind, style })
 }
 
-/// The items of `list`: an array-like object whose items are strings
-/// (ECMA-402's `ToStringList`).
+/// The items of `list`: `undefined` (empty) or an iterable whose items are
+/// string primitives (ECMA-402's `StringListFromIterable`).
 fn list_items(cx: Ctx, list: Raw) -> R<Vec<String>> {
-    if !js::is_object(list) {
-        return Err(js::type_error(cx, "Argument must be an object"));
+    if js::is_undefined(list) {
+        return Ok(Vec::new());
     }
-    let length = js::to_number(cx, js::get(cx, list, "length")?.raw())?;
-    let length = length.max(0.0).min(2f64.powi(53)) as usize;
-    let mut items = Vec::with_capacity(length.min(256));
-    for i in 0..length {
-        let item = js::get(cx, list, &i.to_string())?;
+    let mut items = Vec::new();
+    // `for_each` resolves `Symbol.iterator` via prototype lookup (so string
+    // primitives iterate by code point) and runs `IteratorClose` on error.
+    js::for_each(cx, list, |item| {
         // SAFETY: an inline tag check.
         if !unsafe { qjs::JS_IsString(item.raw()) } {
             return Err(js::type_error(cx, "List items must be strings"));
         }
         items.push(js::to_string(cx, item.raw())?);
-    }
+        Ok(())
+    })?;
     Ok(items)
 }
 
@@ -1016,22 +1019,24 @@ fn fixed_zone(name: &str) -> Option<date::Zone> {
     parse_offset(name).map(date::Zone::Offset)
 }
 
-/// An offset time zone (`+08:00`, `-0530`, `+08`) in minutes east.
+/// An offset time zone (`+08:00`, `-0530`, `+08`, or with U+2212 `−`) in minutes east.
 fn parse_offset(zone: &str) -> Option<i32> {
-    let sign = match zone.as_bytes().first()? {
-        b'+' => 1,
-        b'-' | 0xE2 => -1,
+    let (sign, rest) = if let Some(rest) = zone.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (-1, zone.strip_prefix(['-', '\u{2212}'])?)
+    };
+    let (h1, h2, m1, m2) = match *rest.as_bytes() {
+        [h1, h2] => (h1, h2, b'0', b'0'),
+        [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => (h1, h2, m1, m2),
         _ => return None,
     };
-    let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
-    if !digits.bytes().all(|b| b.is_ascii_digit()) || !(digits.len() == 2 || digits.len() == 4) {
-        return None;
-    }
-    let hours: i32 = digits[..2].parse().ok()?;
-    let minutes: i32 = digits
-        .get(2..)
-        .filter(|m| !m.is_empty())
-        .map_or(Some(0), |m| m.parse().ok())?;
+    let pair = |a: u8, b: u8| match (a, b) {
+        (b'0'..=b'9', b'0'..=b'9') => Some(i32::from(a - b'0') * 10 + i32::from(b - b'0')),
+        _ => None,
+    };
+    let hours = pair(h1, h2)?;
+    let minutes = pair(m1, m2)?;
     (hours < 24 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 
@@ -1299,7 +1304,8 @@ fn time_value(cx: Ctx, v: Raw) -> R<f64> {
     if !ms.is_finite() || ms.abs() > 8.64e15 {
         return Err(js::range_error(cx, "Invalid time value"));
     }
-    Ok(ms)
+    // TimeClip: whole milliseconds, truncated toward zero (not floored).
+    Ok(ms.trunc())
 }
 
 fn format_date(
@@ -1504,6 +1510,161 @@ native!(
     }
 );
 
+// --- Collator ---------------------------------------------------------------
+
+/// The collation options and the language they sort in.
+fn collator(cx: Ctx, locales: Raw, options: Raw) -> R<(Locale, collate::Options, &'static str)> {
+    use collate::{CaseFirst, Options, Sensitivity};
+    // The first tag as written: `requested` keeps only the keywords the
+    // formats read.
+    let first = if js::is_undefined(locales) {
+        None
+    } else if js::is_object(locales) {
+        let item = js::get(cx, locales, "0")?;
+        (!item.is_undefined())
+            .then(|| js::to_string(cx, item.raw()))
+            .transpose()?
+    } else {
+        Some(js::to_string(cx, locales)?)
+    };
+    let o = self::options(cx, options)?;
+    let usage = string_option(cx, &o, "usage", &["sort", "search"])?.unwrap_or("sort");
+    let numeric = bool_option(cx, &o, "numeric")?;
+    let case_first = string_option(cx, &o, "caseFirst", &["upper", "lower", "false"])?;
+    let sensitivity = string_option(
+        cx,
+        &o,
+        "sensitivity",
+        &["base", "accent", "case", "variant"],
+    )?;
+    let ignore_punctuation = bool_option(cx, &o, "ignorePunctuation")?.unwrap_or(false);
+    let locale = resolve(cx, locales)?;
+    // The tag's own keywords (`de-u-kn`, `-u-kf-upper`), under the options.
+    let keyword = |name| {
+        first
+            .as_deref()
+            .and_then(|t| locale::unicode_keyword(t, name))
+    };
+    // `kn` alone means `true` (`unicode_keyword` reads keywords with values).
+    let kn_alone = first.as_deref().is_some_and(|t| {
+        let subtags: Vec<&str> = t.split('-').collect();
+        let u = subtags.iter().position(|s| s.eq_ignore_ascii_case("u"));
+        u.is_some_and(|u| {
+            subtags[u + 1..].iter().enumerate().any(|(i, s)| {
+                s.eq_ignore_ascii_case("kn") && subtags.get(u + 2 + i).is_none_or(|n| n.len() <= 2)
+            })
+        })
+    });
+    let numeric = numeric.unwrap_or_else(|| kn_alone || matches!(keyword("kn"), Some("true")));
+    let case_first = case_first.or(match keyword("kf") {
+        Some("upper") => Some("upper"),
+        Some("lower") => Some("lower"),
+        _ => None,
+    });
+    let options = Options {
+        sensitivity: match sensitivity {
+            Some("base") => Sensitivity::Base,
+            Some("accent") => Sensitivity::Accent,
+            Some("case") => Sensitivity::Case,
+            _ => Sensitivity::Variant,
+        },
+        numeric,
+        case_first: match case_first {
+            Some("upper") => CaseFirst::Upper,
+            Some("lower") => CaseFirst::Lower,
+            _ => CaseFirst::False,
+        },
+        ignore_punctuation,
+    };
+    Ok((locale, options, usage))
+}
+
+fn compare_in(locale: &Locale, options: &collate::Options, a: &str, b: &str) -> f64 {
+    match collate::compare(a, b, locale.tag.language(), options) {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
+    }
+}
+
+struct Collator {
+    locale: Locale,
+    options: collate::Options,
+    usage: &'static str,
+    /// `compare`, bound to the object (made on first read).
+    bound: Option<V>,
+}
+
+trace!(Collator { bound });
+
+impl Object for Collator {}
+
+native!(
+    fn collator_constructor(cx, this, args) {
+        let (locale, options, usage) = collator(cx, args.get(0), args.get(1))?;
+        instance(cx, this, Class::Collator, Collator { locale, options, usage, bound: None })
+    }
+);
+
+native!(
+    fn collator_compare(cx, this, args) {
+        if let Some(bound) = &data::<Collator>(cx, this, "Collator")?.bound {
+            return Ok(bound.clone_ref());
+        }
+        let f = js::closure(cx, vec![V::dup(cx, this)], |cx, captures, args| {
+            let a = js::to_string(cx, args.get(0))?;
+            let b = js::to_string(cx, args.get(1))?;
+            let c = data::<Collator>(cx, captures[0].raw(), "Collator")?;
+            Ok(V::num(compare_in(&c.locale, &c.options, &a, &b)))
+        })?;
+        data::<Collator>(cx, this, "Collator")?.bound = Some(f.clone_ref());
+        Ok(f)
+    }
+);
+
+native!(
+    fn collator_resolved_options(cx, this, args) {
+        use collate::{CaseFirst, Sensitivity};
+        let (locale, f, usage) = {
+            let c = data::<Collator>(cx, this, "Collator")?;
+            (c.locale.clone(), c.options, c.usage)
+        };
+        let o = js::new_object(cx)?;
+        let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
+        let text = |s: &str| js::string(cx, s);
+        set("locale", text(locale.tag.as_str())?)?;
+        set("usage", text(usage)?)?;
+        set("sensitivity", text(match f.sensitivity {
+            Sensitivity::Base => "base",
+            Sensitivity::Accent => "accent",
+            Sensitivity::Case => "case",
+            Sensitivity::Variant => "variant",
+        })?)?;
+        set("ignorePunctuation", V::bool(f.ignore_punctuation))?;
+        set("collation", text("default")?)?;
+        set("numeric", V::bool(f.numeric))?;
+        set("caseFirst", text(match f.case_first {
+            CaseFirst::Upper => "upper",
+            CaseFirst::Lower => "lower",
+            CaseFirst::False => "false",
+        })?)?;
+        Ok(o)
+    }
+);
+
+native!(
+    /// `String.prototype.localeCompare`: `Intl.Collator` without the object.
+    fn string_locale_compare(cx, this, args) {
+        if js::is_nullish(this) {
+            return Err(js::type_error(cx, "String.prototype.localeCompare called on null or undefined"));
+        }
+        let a = js::to_string(cx, this)?;
+        let b = js::to_string(cx, args.get(0))?;
+        let (locale, options, _) = collator(cx, args.get(1), args.get(2))?;
+        Ok(V::num(compare_in(&locale, &options, &a, &b)))
+    }
+);
+
 // --- The prototypes' toLocaleString -----------------------------------------
 
 native!(
@@ -1567,7 +1728,8 @@ native!(
 pub(crate) fn install(cx: Ctx) -> R<()> {
     let g = js::global(cx);
     type Methods = &'static [(&'static std::ffi::CStr, js::Native, c_int)];
-    let methods: [(&str, Methods); 3] = [
+    let methods: [(&str, Methods); 4] = [
+        ("String", &[(c"localeCompare", string_locale_compare, 1)]),
         ("Number", &[(c"toLocaleString", number_to_locale_string, 0)]),
         ("BigInt", &[(c"toLocaleString", number_to_locale_string, 0)]),
         (
@@ -1608,6 +1770,7 @@ pub(crate) fn namespace(cx: Ctx) -> R<V> {
         ("DateTimeFormat", Class::DateTimeFormat),
         ("ListFormat", Class::ListFormat),
         ("RelativeTimeFormat", Class::RelativeTimeFormat),
+        ("Collator", Class::Collator),
     ] {
         let ctor = super::constructor(cx, class)?;
         js::define(cx, global.raw(), name, ctor, false)?;
@@ -1711,6 +1874,18 @@ pub(crate) const SPECS: &[Spec] = &[
         global: false,
         ts: super::ClassTs::NONE,
     },
+    Spec {
+        class: Class::Collator,
+        name: c"Collator",
+        parent: None,
+        constructor: Some((collator_constructor, 0)),
+        methods: &[(Key::Name(c"resolvedOptions"), collator_resolved_options, 0)],
+        accessors: &[(c"compare", collator_compare, None)],
+        statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
+        constants: &[],
+        global: false,
+        ts: super::ClassTs::NONE,
+    },
 ];
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1776,6 +1951,58 @@ mod tests {
             ("GMT+01:00", [60, 60], true),
         ] {
             assert_eq!(may_be_local(name, offsets), local, "{name} at {offsets:?}");
+        }
+    }
+
+    #[test]
+    fn parse_offset_handles_unicode_minus_and_rejects_malformed_offsets() {
+        for (input, expected) in [
+            ("+08:00", Some(480)),
+            ("-05:00", Some(-300)),
+            ("\u{2212}05:00", Some(-300)),
+            ("+0800", Some(480)),
+            ("-0530", Some(-330)),
+            ("\u{2212}0530", Some(-330)),
+            ("+08", Some(480)),
+            ("-05", Some(-300)),
+            ("\u{2212}05", Some(-300)),
+            ("+00:00", Some(0)),
+            ("-00:00", Some(0)),
+            ("\u{2212}00:00", Some(0)),
+            ("+23:59", Some(1439)),
+            ("\u{2212}23:59", Some(-1439)),
+        ] {
+            assert_eq!(parse_offset(input), expected, "{input:?}");
+        }
+        for invalid in [
+            "",
+            "+",
+            "-",
+            "\u{2212}",
+            "05:00",
+            "€05:00",
+            "€05",
+            "—05:00",
+            "–05:00",
+            "+0:800",
+            "+08::00",
+            "+080:0",
+            "+:0800",
+            "+0800:",
+            "+0:8",
+            "+08:",
+            "+:08",
+            "\u{2212}0:500",
+            "+08:0",
+            "+8:00",
+            "+08:00:00",
+            "+24:00",
+            "-24:00",
+            "+08:60",
+            "+０８:００",
+            "+é",
+        ] {
+            assert_eq!(parse_offset(invalid), None, "{invalid:?}");
         }
     }
 }

@@ -205,8 +205,9 @@ impl LayoutCache {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use taffy::Line;
+
+    use super::*;
 
     fn input(width: f32) -> LayoutInput {
         LayoutInput {

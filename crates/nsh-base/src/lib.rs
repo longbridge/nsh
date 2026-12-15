@@ -92,7 +92,7 @@ pub use crate::emoji_picker::EMOJI_DATA;
 /// zstd-compressed (about 230 kB of 500 kB; license in
 /// `fonts/katex.LICENSE.txt`). The native runtimes embed them; `nsh` publishes
 /// them next to a web runtime, which fetches them for its first formula.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "math", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
 mod menu_bar;
@@ -165,7 +165,7 @@ pub use crate::{
         ColorSpace, ColorSwatch, ColorSwatchElement, ColorSwatchEvent, ColorSwatchProps,
         color_area, color_eye_dropper, color_field, color_picker, color_slider, color_swatch,
     },
-    combobox::{Combobox, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
+    combobox::{Combobox, ComboboxApi, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
     command::{
         Command, CommandApi, CommandElement, CommandEntry, CommandEvent, CommandGroup, CommandItem,
         CommandProps, command,
@@ -188,7 +188,7 @@ pub use crate::{
     menu::{
         ContextMenu, ContextMenuElement, ContextMenuEvents, ContextMenuProps, Menu, MenuElement,
         MenuEvent, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
-        MenuListElement, MenuListEntry, MenuListProps, MenuProps, MenuSeparator,
+        MenuListElement, MenuListEntry, MenuListProps, MenuPresentation, MenuProps, MenuSeparator,
         MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
         SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
     },
@@ -236,11 +236,12 @@ pub use crate::{
     },
     sheet::{Sheet, SheetDetent, SheetElement, SheetEvent, SheetProps, sheet},
     slider::{
-        Slider, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumbContext,
-        SliderValue, slider,
+        Slider, SliderApi, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumb,
+        SliderThumbContext, SliderValue, slider,
     },
     split_view::{
-        ColumnVisibility, SplitView, SplitViewElement, SplitViewEvent, SplitViewProps, split_view,
+        ColumnVisibility, SplitColumnWidth, SplitView, SplitViewElement, SplitViewEvent,
+        SplitViewProps, split_view,
     },
     switch::{Switch, SwitchElement, SwitchEvent, SwitchProps, switch},
     table::{
@@ -257,7 +258,7 @@ pub use crate::{
         TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
         TextViewElement, TextViewEvent, TextViewImageContext, TextViewImageLink,
         TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem, TextViewPart,
-        TextViewParts, TextViewProps, TextViewSelectionEvent, TextViewStyles,
+        TextViewParts, TextViewProps, TextViewRange, TextViewSelectionEvent, TextViewStyles,
         TextViewTaskPressEvent, text_view,
     },
     theme::{DEFAULT_THEME, Theme, ThemeError, theme, theme_overrides, tokens_of},
@@ -286,10 +287,11 @@ pub use crate::{
 #[cfg(feature = "editor")]
 pub use crate::{
     diff::{
-        DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
-        DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent,
-        DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffFileStatus, DiffHunk,
+        DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
+        DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView, DiffViewApi,
+        DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
+        DiffViewStyles, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
@@ -545,7 +547,7 @@ pub mod parts {
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.register::<DiffView>();
+        registry.register::<DiffView>().module::<DiffView>();
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its
@@ -743,6 +745,7 @@ mod tests {
             modules,
             [
                 "AlertDialog",
+                "DiffView",
                 "RichEditorApi",
                 "RichExtensionApi",
                 "RichTableApi",

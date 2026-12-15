@@ -12,11 +12,11 @@ An **nshm** (NSH module) is a package that gives Native Shell apps components, m
 - A **Rust nshm** is a Rust crate, published on crates.io or Git. An app uses it from Rust and from TSX: the same implementation, native on every platform.
 - A **TSX nshm** is TSX published as a Git repository with version tags. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
 
-[nsh-omarchy](https://github.com/huacnlee/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
+[nsh-omarchy](https://github.com/native-shell/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
 
 ```sh
 nsh add nsh-omarchy                  # from crates.io
-nsh add github:huacnlee/nsh-omarchy  # or from GitHub
+nsh add github:native-shell/nsh-omarchy  # or from GitHub
 ```
 
 Then use it from the language the app is written in. **In a TSX app**, an nshm that exports components, modules or classes to TSX is ready to use once `nsh add` installs it: import them by its specifier, here `nsh-omarchy`. The app needs no newer NSH and no Rust code of its own, since `nsh` builds the app's hosts with the crate.
@@ -93,8 +93,8 @@ An nshm is how a feature reaches the apps that need it without being part of NSH
 
 ```sh
 nsh add nsh-omarchy                                             # crates.io: the newest version
-nsh add github:huacnlee/nsh-omarchy                             # GitHub: the default branch, or @<tag>
-nsh add https://github.com/huacnlee/nsh-omarchy.git --rev main  # any Git URL
+nsh add github:native-shell/nsh-omarchy                             # GitHub: the default branch, or @<tag>
+nsh add https://github.com/native-shell/nsh-omarchy.git --rev main  # any Git URL
 nsh add --path ../nsh-omarchy                                   # a local directory, as it is
 ```
 
@@ -118,7 +118,9 @@ nsh update nsh-omarchy     # only this one
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
-Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/1.4.0/` from a tag, `github.com/acme/ui/<commit>/` from a commit. A directory added with `--path` is read where it is. An app whose Rust comes from nshm only builds them once, optimized, in `~/.nsh/builds`, shared by every app with the same nshm: after the first `nsh run`, the next start skips compiling until an nshm or nsh changes. Builds no app used for 30 days are removed.
+Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/1.4.0/` from a tag, `github.com/acme/ui/<commit>/` from a commit. A directory added with `--path` is read where it is.
+
+A target whose Rust comes entirely from installed nshm builds them once, optimized, in `~/.nsh/builds`. Apps with the same nshm share that build. After the first `nsh run`, the next start skips compiling until an nshm or nsh changes. Switching to this target keeps the local Cargo workspace for targets that link the app's own crates. Shared builds unused for 30 days are removed.
 
 A Rust nshm is also added to the `[dependencies]` of the app's own crate when it has one, so the app's Rust uses it directly. An app whose nshm include a Rust one gets hosts built with it, as an app with a crate of its own does, so its development machine and CI need the Rust toolchain ([Building with Rust](./rust.md)). An app whose nshm are all TSX builds with `nsh` alone.
 
@@ -840,7 +842,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 
 The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
-[nsh-omarchy's `src/lib.rs`](https://github.com/huacnlee/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
+[nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
 
 ### What the packaged app needs
 
@@ -991,6 +993,47 @@ A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` bes
 ### Dependencies
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.
+
+### Build scripts
+
+When an app's crate, or an nshm it uses, asks for another NSH version than the `nsh` building it, nsh builds it
+*retargeted*: from a generated copy of its manifest in the build's own workspace, with the same sources, build script
+and features, and its NSH dependencies at this version. Cargo then gives the build script that generated folder as
+`CARGO_MANIFEST_DIR`, not the crate's, and no setting of Cargo's can change that. A build script that reads files
+relative to its crate (a file next to its `Cargo.toml`, the workspace's root manifest for the version) finds its folder
+in the file `nsh-source-dir` next to the generated manifest: its absolute path, as UTF-8. The file is there only in a
+retargeted build, so the script falls back to `CARGO_MANIFEST_DIR`:
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
+    // …
+}
+```
+
+The script watches `nsh-source-dir` only when it is there: Cargo counts a watched file that does not exist as changed,
+and would run the script and rebuild the crate on every build. Once a build script prints any `cargo:rerun-if-changed`,
+Cargo no longer runs it again whenever a file in the package changes, only when a listed file does: list every file the
+script reads. Paths given to `cargo:rerun-if-changed` relative to the crate resolve against `CARGO_MANIFEST_DIR` too:
+give them as absolute paths, from `crate_dir()`. `include_str!` and `include_bytes!` in the crate's sources are
+relative to the source file and need nothing.
 
 ## Platform nshm
 

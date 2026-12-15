@@ -10,7 +10,8 @@
 //! view shows it ([`Want`]: the size bucket covering its box in device
 //! pixels, never above its natural size), with the `image` crate when it
 //! shrinks and GDK's own PNG / JPEG / TIFF loaders otherwise (GIF and WebP
-//! with the `image` crate); a view that grows past its bucket loads the
+//! with the `image` crate; WebP with the feature `webp`: without it only
+//! GDK reads one); a view that grows past its bucket loads the
 //! next one. A texture's GPU copy lives as long as the texture: GSK drops
 //! it when the last reference (the cache's, the views') goes. SVG images
 //! (sniffed from their bytes) are drawn by [`nsh_core::svg`] at the
@@ -254,8 +255,8 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 
 /// Decodes an encoded image at `target` (any thread): SVG with the shared
 /// rasterizer, GIF and WebP with the `image` crate (every frame of
-/// animations), an image that shrinks with the `image` crate, others with
-/// GDK's loaders first.
+/// animations; WebP with the feature `webp`), an image that shrinks with
+/// the `image` crate, others with GDK's loaders first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     if nsh_core::svg::sniff(bytes) {
         return decode_svg(bytes, target.longest);
@@ -286,6 +287,15 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         Ok(texture) => return Ok(Picture::still(texture)),
         Err(e) => e,
     };
+    // Without `webp` a WebP is GDK's alone, and this system has no loader
+    // for it.
+    #[cfg(not(feature = "webp"))]
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Err(format!(
+            "{gdk_error}; WebP images need the Linux runtime's feature `webp`, which it was \
+             built without, or a gdk-pixbuf loader of WebP in the system"
+        ));
+    }
     let image = image::load_from_memory(bytes).map_err(|e| format!("{gdk_error}; {e}"))?;
     Ok(Picture::still(texture(image.into_rgba8())))
 }
@@ -996,12 +1006,26 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `view`'s frame changed: an image now shown larger than it was decoded
-/// loads the larger size, showing the smaller one meanwhile.
+/// The size `view` is to show its image at: the frame a running layout
+/// animation heads to, not the in-between one it shows (a load that ends
+/// mid-move would be sized for it and swapped again a bucket later), else
+/// its frame. None while it animates out: it is gone when it ends.
+fn target_size(view: &NshView) -> Option<Size<Points>> {
+    if crate::transition::animating_out(view) {
+        return None;
+    }
+    Some(crate::transition::frame_target(view).map_or(view.state().frame.size, |b| b.size))
+}
+
+/// `view`'s frame changed, or the move it animated ended: an image now
+/// shown larger than it was decoded loads the larger size, showing the
+/// smaller one meanwhile.
 pub(crate) fn resized(surface: &Surface, view: &NshView) {
+    let Some(frame) = target_size(view) else {
+        return;
+    };
     let (generation, source, want) = {
         let s = view.state();
-        let frame = s.frame.size;
         let Some(image) = s.image.as_ref() else {
             return;
         };
@@ -1271,6 +1295,22 @@ fn draw_texture(
     }
 }
 
+/// Draws `texture` at `rect`: its pixels as sharp squares when enlarged
+/// (`imageRendering: "pixelated"`), else as [`draw_texture`] draws them.
+fn draw_picture(
+    snapshot: &gtk::Snapshot,
+    texture: &gdk::Texture,
+    rect: &graphene::Rect,
+    scale: f32,
+    pixelated: bool,
+) {
+    if pixelated && texture.width() as f32 <= rect.width() * scale {
+        snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
+    } else {
+        draw_texture(snapshot, texture, rect, scale);
+    }
+}
+
 /// Draws one picture (`texture`, the frame showing) with the view's mode,
 /// tint and blur.
 fn draw_one(
@@ -1288,6 +1328,7 @@ fn draw_one(
         natural(own, source),
         (w, h),
     );
+    let pixelated = image.options.rendering.is_pixelated();
     // On the device pixel grid (the view's origin is on it): an edge
     // between two pixels is resampled across both.
     let snap = |v: f32| crate::view::snap(v, scale);
@@ -1310,12 +1351,12 @@ fn draw_one(
         Some(tint) => {
             // The mask is recorded first, then the source.
             snapshot.push_mask(gsk::MaskMode::Alpha);
-            draw_texture(snapshot, texture, &rect, scale);
+            draw_picture(snapshot, texture, &rect, scale, pixelated);
             snapshot.pop();
             snapshot.append_color(&crate::decor::rgba(tint), &rect);
             snapshot.pop();
         }
-        None => draw_texture(snapshot, texture, &rect, scale),
+        None => draw_picture(snapshot, texture, &rect, scale, pixelated),
     }
     if blur > 0.0 {
         snapshot.pop();
@@ -1367,8 +1408,10 @@ mod tests {
     }
 
     fn deferred_source_change_and_placeholder_epoch_races_inner() {
-        use nsh_core::image::{Budget, MemoryCache};
-        use nsh_core::{MountItem, ViewKind};
+        use nsh_core::{
+            MountItem, ViewKind,
+            image::{Budget, MemoryCache},
+        };
 
         let surface = crate::gtk_test::surface();
         crate::gtk_test::apply(
@@ -1556,6 +1599,86 @@ mod tests {
             "failed placeholder load must clear placeholder_load"
         );
         assert!(img.placeholder.is_none());
+    }
+
+    /// An image on its way to a larger frame is sized for the frame it is
+    /// heading to, checks again once when the move lands, and is not sized
+    /// at all while it animates out.
+    #[test]
+    fn an_image_is_sized_for_where_its_move_ends() {
+        use nsh_core::{
+            LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, ROOT_ID, ViewKind,
+        };
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let small = crate::gtk_test::frame(0.0, 0.0, 32.0, 32.0);
+            let large = crate::gtk_test::frame(0.0, 0.0, 128.0, 128.0);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: small,
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, 2);
+            assert_eq!(target_size(&view), Some(small.size));
+
+            let linear = LayoutTransition::new(LayoutCurve::Linear, 200.0);
+            let animation = LayoutAnimation {
+                update: Some(linear),
+                delete: Some(linear),
+                ..Default::default()
+            };
+            view.state_mut().frame = large;
+            crate::transition::frame_changed(&surface, &view, small, Some(&animation));
+            assert_eq!(view.state().frame, small, "the old frame shows at first");
+            assert_eq!(
+                target_size(&view),
+                Some(large.size),
+                "it is sized for the target"
+            );
+
+            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(
+                !crate::transition::step_for_test(&view, 100.0),
+                "still on its way"
+            );
+            assert!(view.state().frame.size.width.0 < large.size.width.0);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                crate::transition::step_for_test(&view, 1000.0),
+                "the move landed"
+            );
+            assert_eq!(view.state().frame, large);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                !crate::transition::step_for_test(&view, 1100.0),
+                "it lands once"
+            );
+
+            assert!(crate::transition::removing(
+                &surface,
+                &view,
+                Some(&animation)
+            ));
+            assert_eq!(
+                target_size(&view),
+                None,
+                "a view animating out is not sized"
+            );
+        });
     }
 
     #[test]
@@ -1774,12 +1897,31 @@ mod tests {
             ("bounce.gif", image::ImageFormat::Gif),
             ("spinner.webp", image::ImageFormat::WebP),
         ] {
+            // A WebP animates only with its decoder (the feature `webp`).
+            if format == image::ImageFormat::WebP && cfg!(not(feature = "webp")) {
+                continue;
+            }
             let bytes = std::fs::read(dir.join(name)).unwrap();
             assert_eq!(animation::format(&bytes), Some(format));
             let picture = animation(&bytes, format, 0).unwrap().unwrap();
             let animation = picture.animation.expect(name);
             assert!(animation.len() > 1, "{name}");
             assert!(animation.delays.iter().all(|&d| d >= 20));
+        }
+    }
+
+    // Without `webp` a WebP is GDK's: one frame where the system has a
+    // gdk-pixbuf loader for it, else a failure naming the feature.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn a_webp_is_left_to_gdk_without_the_feature() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/spinner.webp");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(animation::format(&bytes), None);
+        match decoded(&bytes, 0) {
+            Ok(picture) => assert!(picture.animation.is_none()),
+            Err(e) => assert!(e.contains("feature `webp`"), "{e}"),
         }
     }
 

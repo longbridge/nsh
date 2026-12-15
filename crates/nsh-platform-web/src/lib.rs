@@ -37,7 +37,9 @@ mod canvas;
 mod encode;
 mod event;
 mod ffi;
+#[cfg(feature = "browser-core")]
 mod filesystem;
+mod gpu;
 mod net;
 mod shader;
 mod storage;
@@ -60,19 +62,29 @@ use nsh_engine::{
     LocalEngine, MountSink, Os,
 };
 
-use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
+use crate::{animation::UiAnimation, encode::Out, event::key_modifiers, text::WebTextEngine};
 pub use crate::{
-    filesystem::nsh_filesystem_reply,
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
     websocket::{nsh_websocket_event, nsh_websocket_reply},
 };
+
+#[cfg(feature = "browser-core")]
+type FsRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type FsFactoryFn = fn(String) -> std::sync::Arc<dyn nsh_core::filesystem::FileSystem>;
+#[cfg(feature = "browser-core")]
+type FsReplyFn = fn(u32, &str, &[u8]) -> f64;
 
 thread_local! {
     static APP: RefCell<Option<Running>> = const { RefCell::new(None) };
     /// Batches submitted during a pump, applied after it (the sink cannot
     /// reach the running app while it pumps).
     static BATCHES: RefCell<Vec<MountBatch>> = const { RefCell::new(Vec::new()) };
+    /// Encoded DOM batches produced before `pump()` (animation ticks, shaders)
+    /// held until `flush()` so text measurements during `pump()` never force
+    /// a layout of freshly mutated DOM.
+    static PENDING_SUBMITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The bytes of the asset JS hands over in `read_asset`.
     pub(crate) static ASSET: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -104,11 +116,27 @@ thread_local! {
     /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
     /// parts.
     static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
+    /// A Rust app's components whose part of its own UI set the page
+    /// loads on demand, with the part's gate ([`ui_set_parts_on_demand`]).
+    #[cfg(feature = "rust-app-parts")]
+    static APP_PARTS: Cell<&'static [(&'static str, &'static str)]> = const { Cell::new(&[]) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
     #[cfg(feature = "compiler")]
     static COMPILED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// `fs/promises`'s registry builder, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_REGISTRY: Cell<Option<FsRegistryFn>> = const { Cell::new(None) };
+    /// Browser OPFS filesystem constructor, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_FACTORY: Cell<Option<FsFactoryFn>> = const { Cell::new(None) };
+    /// OPFS reply handler, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_REPLY: Cell<Option<FsReplyFn>> = const { Cell::new(None) };
+    /// The running app's persistent browser filesystem namespace (for lazy [`nsh_std_fs`]).
+    #[cfg(feature = "browser-core")]
+    static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// What [`ui_sets!`] gives.
@@ -150,13 +178,58 @@ pub fn add_ui_set_part(
     });
 }
 
+/// Says which of a Rust app's components (`nsh.json` `"root"`, feature
+/// `rust-app-parts`) are registered by a part of its own UI sets the page
+/// loads on demand: `(component, gate)`, the gate a [`ui_set_part!`] exports. An
+/// element of one made by name (`ComponentElement::by_name`) loads its
+/// part the first time it is made, as one of `nsh/base`'s does.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+#[cfg(feature = "rust-app-parts")]
+pub fn ui_set_parts_on_demand(parts: &'static [(&'static str, &'static str)]) {
+    APP_PARTS.with(|p| p.set(parts));
+}
+
+/// Asks the page for each part of the app's own UI sets that registers
+/// component `name` ([`ui_set_parts_on_demand`]): whether one does.
+#[cfg(feature = "rust-app-parts")]
+fn request_app_parts(name: &str) -> bool {
+    let mut any = false;
+    for data in app_part_data(APP_PARTS.with(Cell::get), name) {
+        ffi::load_data(&data);
+        any = true;
+    }
+    any
+}
+
+/// The runtime data (`ui_set:<set>__<part>`, [`ffi::load_data`]) of each
+/// of `parts` that registers component `name`: every one, as two of the
+/// app's sets may each have a component of that name.
+#[cfg(any(feature = "rust-app-parts", test))]
+fn app_part_data<'a>(
+    parts: &'a [(&str, &'a str)],
+    name: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    parts
+        .iter()
+        .filter(move |(component, _)| *component == name)
+        .map(|(_, gate)| {
+            format!(
+                "ui_set:{}",
+                gate.strip_prefix("nsh_ui_set_").unwrap_or(gate)
+            )
+        })
+}
+
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
 /// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
 /// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
 /// sets its sets before the page can start it, and a default would keep
 /// parts of `nsh/base` the app never uses in its module.
 fn ui_sets() -> Vec<Registry> {
-    UI_SETS
+    #[allow(unused_mut)]
+    let mut sets = UI_SETS
         .with(|s| s.borrow().clone())
         .map(with_gated_parts)
         .unwrap_or_else(|| {
@@ -166,16 +239,51 @@ fn ui_sets() -> Vec<Registry> {
             let mut sets = vec![base_set()];
             APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
             sets
-        })
+        });
+    #[cfg(feature = "browser-core")]
+    {
+        if let Some(fs) = fs_registry() {
+            sets.push(fs);
+        }
+        if let Some(audio) = audio_registry() {
+            sets.push(audio);
+        }
+    }
+    sets
 }
 
-/// A Rust app's sets with the parts of `nsh/base` whose gates ran since
-/// (feature `rust-parts`): the side modules of the components it makes by
+/// The `fs/promises` runtime module registry when [`nsh_std_fs`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn fs_registry() -> Option<Registry> {
+    FS_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Opens the browser OPFS filesystem for `namespace` when [`nsh_std_fs`] has run.
+#[cfg(feature = "browser-core")]
+fn open_filesystem(
+    namespace: &str,
+) -> Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>> {
+    FS_FACTORY
+        .with(Cell::get)
+        .map(|open| open(namespace.to_owned()))
+}
+
+#[cfg(feature = "browser-core")]
+fn open_current_filesystem() -> Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>> {
+    FS_NAMESPACE.with(|n| n.borrow().as_deref().and_then(open_filesystem))
+}
+
+/// A Rust app's sets with the parts of `nsh/base`, and of its own sets
+/// when it loads some on demand (feature `rust-app-parts`), whose gates
+/// ran since (feature `rust-parts`): those of its main module, which ran
+/// before it started, and the side modules of the components it makes by
 /// name (`ComponentElement::by_name`).
 fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     #[cfg(feature = "rust-parts")]
     {
         let mut sets = sets;
+        #[cfg(feature = "rust-app-parts")]
+        APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
         for part in nsh_base::gated_parts() {
             let mut set = Registry::ui_set(nsh_base::SPECIFIER);
             part(&mut set);
@@ -190,10 +298,24 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 /// Asks the page for the part of `nsh/base` that registers component
 /// `name`, made by name and not registered yet: it loads the part's side
 /// module and runs its gate, then [`nsh_after_gate`].
+///
+/// Each part of the app's own UI sets that registers a component of that
+/// name ([`ui_set_parts_on_demand`], feature `rust-app-parts`) loads the
+/// same way, by its gate. A name several register loads them all: the
+/// request names no type, and the one whose type the element has makes it.
 #[cfg(feature = "rust-parts")]
 fn request_part(name: &str) {
+    #[cfg(feature = "rust-app-parts")]
+    let app = request_app_parts(name);
     match nsh_base::part_of_component(name) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
+        #[cfg(feature = "rust-app-parts")]
+        None if app => {}
+        #[cfg(feature = "rust-app-parts")]
+        None => log::warn!(
+            "`{name}` is made by name, and neither nsh/base nor a part of the app's UI sets registers it"
+        ),
+        #[cfg(not(feature = "rust-app-parts"))]
         None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
     }
 }
@@ -327,12 +449,147 @@ pub extern "C" fn nsh_feature_woff() {
     ));
 }
 
+/// Links image header inspection (`imagesize`) for `Natural::of` and
+/// `PickedFile`. The page calls it, as every gate the module exports; a
+/// runtime published for an app keeps it in the main module when the entry
+/// uses images, pickers, or file drop, in a side module when only a lazy
+/// chunk does, or leaves it out.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_imagesize() {
+    // `black_box`: as in `nsh_feature_woff`, without it LTO devirtualizes
+    // the slot and keeps `imagesize` in a main module published without the
+    // gate.
+    nsh_core::image_header::set_reader(
+        std::hint::black_box(nsh_core::image_header::read_size as nsh_core::image_header::ReadSize),
+        std::hint::black_box(nsh_core::image_header::sniff as nsh_core::image_header::Sniff),
+    );
+}
+
+/// Links the `fs/promises` runtime module and browser OPFS filesystem
+/// service. The page calls it as every gate the module exports; a runtime
+/// published for an app keeps it in the main module when the entry imports
+/// `fs/promises`, in a side module when only a lazy chunk imports named or
+/// default exports from `fs/promises`, or leaves it out.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_std_fs() {
+    // `black_box`: prevents LTO from devirtualizing the slots and keeping
+    // `runtime::fs` and `filesystem` in a main module published without the gate.
+    FS_REGISTRY.with(|slot| {
+        slot.set(Some(std::hint::black_box(
+            nsh_core::runtime::fs_registry as FsRegistryFn,
+        )));
+    });
+    FS_FACTORY.with(|slot| {
+        slot.set(Some(std::hint::black_box(filesystem::open as FsFactoryFn)));
+    });
+    FS_REPLY.with(|slot| {
+        slot.set(Some(std::hint::black_box(filesystem::reply as FsReplyFn)));
+    });
+}
+
+/// Receives an OPFS operation result and resumes the engine.
+///
+/// # Safety
+/// Both input regions are allocated by `nsh_alloc` and valid for their lengths.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_filesystem_reply(
+    id: u32,
+    p: *const u8,
+    l: usize,
+    bp: *const u8,
+    bl: usize,
+) -> f64 {
+    let Some(reply) = FS_REPLY.with(Cell::get) else {
+        return -1.0;
+    };
+    // SAFETY: guaranteed by the caller.
+    let json = unsafe { string(p, l) };
+    // SAFETY: guaranteed by the caller.
+    let bytes = unsafe { bytes(bp, bl) };
+    reply(id, &json, bytes)
+}
+
 /// Asks the page for the WOFF decoder, which a font needs and this runtime
 /// was published without: it loads the gate's side module (or runs the gate
 /// a module published whole has), then [`nsh_after_gate`]. Fonts registered
 /// until then wait in the core.
 fn request_woff() {
     ffi::load_data("feature:woff");
+}
+
+#[cfg(feature = "browser-core")]
+type AudioRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeAudioFn = fn(&mut encode::Out, u32, &nsh_core::audio::AudioCommand);
+#[cfg(feature = "browser-core")]
+type AudioPayloadFn = fn(&serde_json::Value) -> nsh_core::EventPayload;
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static AUDIO_REGISTRY: Cell<Option<AudioRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_AUDIO: Cell<Option<EncodeAudioFn>> = const { Cell::new(None) };
+    static AUDIO_PAYLOAD: Cell<Option<AudioPayloadFn>> = const { Cell::new(None) };
+}
+
+/// Links `Sound` and `AudioPlayer` (`nsh_core::runtime::audio`) together with
+/// the web runtime's audio command encoder and event decoder. The page calls
+/// it, as every gate the module exports; a runtime published for an app keeps
+/// it in the main module when the entry imports `Sound` or `AudioPlayer`, in
+/// a side module when only a lazy chunk does, or leaves it out otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_audio() {
+    // `black_box`: as in `nsh_feature_shader`, without it LTO calls the one
+    // function each slot ever holds directly and keeps audio in a main module
+    // published without the gate.
+    AUDIO_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::audio_registry as AudioRegistryFn,
+        )))
+    });
+    ENCODE_AUDIO.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_audio as EncodeAudioFn,
+        )))
+    });
+    AUDIO_PAYLOAD.with(|s| {
+        s.set(Some(std::hint::black_box(
+            event::audio_payload as AudioPayloadFn,
+        )))
+    });
+}
+
+/// The gated `Sound` and `AudioPlayer` registry when [`nsh_feature_audio`]
+/// has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn audio_registry() -> Option<Registry> {
+    AUDIO_REGISTRY.with(|s| s.get()).map(|build| build())
+}
+
+/// Encodes an audio command when audio is linked (always in Rust-only apps;
+/// after [`nsh_feature_audio`] in browser apps).
+pub(crate) fn encode_audio_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::audio::AudioCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_AUDIO.with(|s| s.get()) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_audio(out, id, command);
+}
+
+/// Decodes an `onAudio` event payload when [`nsh_feature_audio`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::EventPayload {
+    match AUDIO_PAYLOAD.with(|s| s.get()) {
+        Some(decode) => decode(value),
+        None => nsh_core::EventPayload::None,
+    }
 }
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
@@ -656,7 +913,9 @@ fn page() -> Environment {
 
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
-/// `reduceMotion`, `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
+/// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
+/// without one), `fontScale`, `uiScale` (the page's interface zoom over
+/// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
@@ -741,8 +1000,22 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.rtl = flag("rtl").unwrap_or(env.rtl);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
+    if let Some(accent) = value.get("accentColor") {
+        let shade = |scheme: &str| {
+            accent
+                .get(scheme)
+                .and_then(|v| v.as_str())
+                .and_then(|hex| nsh_core::Hsla::parse_hex(hex).ok())
+        };
+        env.accent_color = shade("light")
+            .zip(shade("dark"))
+            .map(|(light, dark)| nsh_core::element::AdaptiveColor::new(light, dark));
+    }
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
+    }
+    if let Some(scale) = num("uiScale") {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
     }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
@@ -785,7 +1058,9 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.rtl = env.rtl;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
+        e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
+        e.ui_scale = env.ui_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
@@ -842,6 +1117,9 @@ fn init() {
         nsh_core::runtime_data::set_loader(ffi::load_data);
         // The WOFF decoder, when a font needs it and the gate has not run.
         nsh_core::woff::set_requester(request_woff);
+        // URL parsing through the browser's `URL`, so a blank app leaves
+        // `url`, `idna` and ICU's normalization tables out.
+        nsh_core::url_host::set_parser(ffi::parse_url);
         // The parts of `nsh/base` a Rust app makes components of by name.
         #[cfg(feature = "rust-parts")]
         nsh_core::set_part_requester(request_part);
@@ -872,11 +1150,20 @@ pub unsafe extern "C" fn nsh_data(
 
 /// Starts `app` in the page's surface.
 fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limits) -> f64 {
+    // Whatever ran before defined classes for views this app does not have.
+    encode::forget_classes();
     let storage =
         BASE_URL.with(|b| storage::LocalStorage::open(app.app_id(), b.borrow().as_deref()));
-    let namespace = BASE_URL.with(|b| {
-        nsh_engine::local_storage_prefix(app.app_id(), b.borrow().as_deref().unwrap_or(""))
-    });
+    #[cfg(feature = "browser-core")]
+    let filesystem = {
+        let namespace = BASE_URL.with(|b| {
+            nsh_engine::local_storage_prefix(app.app_id(), b.borrow().as_deref().unwrap_or(""))
+        });
+        FS_NAMESPACE.with(|slot| *slot.borrow_mut() = Some(namespace.clone()));
+        open_filesystem(&namespace)
+    };
+    #[cfg(not(feature = "browser-core"))]
+    let filesystem = None;
     #[allow(unused_mut)]
     let mut config = EngineConfig {
         app,
@@ -897,9 +1184,7 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
         data_dir: None,
         // The browser keeps what it downloads in its HTTP cache.
         cache: nsh_engine::CacheOptions::off(),
-        filesystem: Some(std::sync::Arc::new(filesystem::BrowserFileSystem {
-            namespace,
-        })),
+        filesystem,
         storage: Some(storage),
         clock: Default::default(),
         context: Default::default(),
@@ -973,11 +1258,11 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 /// `nsh_feature_*`, an app UI set's) ran once an app had started, as when
 /// a side module loads before a chunk that needs it: the running engine
 /// and its JavaScript host serve the UI sets as they are now to what is
-/// mounted and imported from then on. `gate` names it (for the log only);
-/// the standard modules and the shader compiler need nothing more, as
-/// their calls read what the gate set; fonts that waited for the WOFF
-/// decoder are registered then. Returns the delay (ms) until
-/// [`nsh_pump`] is due, or -1.
+/// mounted and imported from then on. `gate` names it (for the log and for
+/// gates that need post-load wiring: `nsh_feature_woff` registers waiting
+/// fonts, `nsh_feature_shader` submits waiting shaders on Rust apps, and
+/// `nsh_std_fs` attaches the browser OPFS filesystem before extending
+/// registries). Returns the delay (ms) until [`nsh_pump`] is due, or -1.
 ///
 /// # Safety
 ///
@@ -1003,7 +1288,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
             for item in &waiting {
                 encode::encode(&mut out, item);
             }
-            ffi::submit(&out.finish());
+            queue_submit(out);
         }
         return pump();
     }
@@ -1012,6 +1297,12 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     log::debug!(target: "nsh::perf", "{gate} registered after the app started");
+    // Attach the browser OPFS filesystem to the running host when `nsh_std_fs`
+    // loads lazily in a side module.
+    #[cfg(feature = "browser-core")]
+    if gate == "nsh_std_fs" {
+        browser::set_filesystem(open_current_filesystem());
+    }
     let sets = ui_sets();
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().as_mut() {
@@ -1127,7 +1418,10 @@ pub extern "C" fn nsh_test_start() {
 /// `ptr`) from the app's model: the answer's length in bytes, its JSON at
 /// [`nsh_test_answer_ptr`]: `{"done": value}`, `{"failed": message}`, or
 /// `{"page": true}` when the page's views answer it (where a view is, the
-/// viewport, an input's text, a dialog's buttons).
+/// viewport, an input's text, a dialog's buttons). A clock step runs the
+/// engine first (a wait's, on a manual clock), so the page calls this
+/// under its guard against re-entering the engine (`call` in `nsh.js`):
+/// the batch it applies asks the engine for more (a screen's size, a focus).
 ///
 /// # Safety
 ///
@@ -1241,13 +1535,30 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    gpu::clear();
+    encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    PENDING_SUBMITS.with(|p| p.borrow_mut().clear());
+    #[cfg(feature = "browser-core")]
+    FS_NAMESPACE.with(|n| n.borrow_mut().take());
+}
+
+/// Holds an encoded pre-pump DOM batch until [`flush`] so [`pump`] finishes
+/// all text measurements before the page's DOM is mutated.
+fn queue_submit(out: Out) {
+    if !out.is_empty() {
+        PENDING_SUBMITS.with(|p| p.borrow_mut().push(out.finish()));
+    }
 }
 
 /// Applies the submitted batches: animation items to the animator, the
 /// rest to the DOM.
 fn flush() {
+    let pending = PENDING_SUBMITS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for batch in &pending {
+        ffi::submit(batch);
+    }
     let batches = BATCHES.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if batches.is_empty() {
         request_frames();
@@ -1276,7 +1587,17 @@ fn flush() {
                         if let Some(data) = &source.data
                             && app.inline_images.register(source)
                         {
-                            ffi::image_bytes(&source.uri, data);
+                            match data.rgba() {
+                                // An `<img>` shows files only: a pixel
+                                // buffer goes as a PNG made for the hand-over
+                                // and dropped after it, not kept with the
+                                // pixels.
+                                Some((width, height, pixels)) => ffi::image_bytes(
+                                    &source.uri,
+                                    &nsh_core::image::rgba_png(width, height, pixels),
+                                ),
+                                None => ffi::image_bytes(&source.uri, data),
+                            }
                         }
                     }
                 }
@@ -1291,9 +1612,9 @@ fn flush() {
         for uri in app.inline_images.prune() {
             ffi::release_image(&uri);
         }
-        // Bound properties follow the styles just applied: all of them, so
-        // what the batch inserted gets its values.
-        app.animation.outputs(&mut out, true);
+        // Bound properties follow the styles just applied: only changed,
+        // newly bound, restyled, or re-inserted views emit outputs.
+        app.animation.outputs(&mut out, false);
         if !out.is_empty() {
             ffi::submit(&out.finish());
         }
@@ -1371,9 +1692,7 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
             finish_animations(app);
         }
         if std::mem::take(&mut app.js_frame) {
@@ -1879,18 +2198,6 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
     })
 }
 
-/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
-/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
-fn key_modifiers(bits: u32) -> Modifiers {
-    Modifiers {
-        ctrl: bits & 1 != 0,
-        alt: bits & 2 != 0,
-        shift: bits & 4 != 0,
-        cmd: bits & 8 != 0,
-        alt_graph: bits & 16 != 0,
-    }
-}
-
 /// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
 /// characters `text` fires, -1 for none, -2 for a held key's repeat.
 fn typed_match(
@@ -1983,7 +2290,7 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph, `repeat` for an
 /// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
 /// page's time origin, the clock of the touches' time).
 ///
@@ -2020,20 +2327,17 @@ pub unsafe extern "C" fn nsh_key_event(
     let key = unsafe { string(key, key_len) };
     // SAFETY: guaranteed by the caller.
     let code = unsafe { string(code, code_len) };
-    let modifiers = Modifiers {
-        ctrl: modifiers & 1 != 0,
-        alt: modifiers & 2 != 0,
-        shift: modifiers & 4 != 0,
-        cmd: modifiers & 8 != 0,
-        alt_graph: false,
-    };
-    let stroke = key_of(stroke).map(|key| Keystroke { key, modifiers });
-    let mut event = nsh_core::keyboard::KeyEvent::default();
-    event.key = nsh_core::element::SharedString::from(key);
-    event.code = nsh_core::element::SharedString::from(code);
-    event.modifiers = modifiers;
-    event.repeat = repeat != 0;
-    event.timestamp = time;
+    let modifiers = key_modifiers(modifiers);
+    // The capture stroke is the canonical shortcut key: AltGraph is not a
+    // part of it, as on the native backends.
+    let stroke = key_of(stroke).map(|key| Keystroke {
+        key,
+        modifiers: Modifiers {
+            alt_graph: false,
+            ..modifiers
+        },
+    });
+    let event = event::key_event(key, code, modifiers, repeat != 0, time);
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {
@@ -2086,9 +2390,7 @@ pub extern "C" fn nsh_scroll(id: u32, x: f32, y: f32, applied: u32) -> f64 {
         if app.animation.scrolled(id, x, y) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
         app.control.scroll(id, point(px(x), px(y)), applied);
     })
@@ -2142,9 +2444,7 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
         if app.animation.pulled(id, distance) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
     })
 }
@@ -2195,9 +2495,7 @@ pub extern "C" fn nsh_pan(
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let (value_x, value_y) = app.animation.pan_values(id);
         let origin = point(Points(ox), Points(oy));
         let payload = if phase == 3 {
@@ -2240,9 +2538,7 @@ pub extern "C" fn nsh_transform_gesture(id: u32, rotation: u32, phase: u32, amou
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let key = if rotation { "rotation" } else { "scale" };
         let payload = EventPayload::Map(vec![
             (key, PayloadValue::Number(amount as f64)),
@@ -2366,7 +2662,8 @@ pub extern "C" fn nsh_states(id: u32, states: u32) -> f64 {
 
 /// The user gave the page input with a pointer (`modality` 1: a mouse
 /// button, a pen or a finger going down) or the keyboard (0: a key that
-/// is not a modifier alone), before it acts: `focus-visible:` follows it.
+/// is not a modifier alone nor a shortcut, `Modifiers::holds_shortcut`),
+/// before it acts: `focus-visible:` follows it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_input_modality(modality: u32) -> f64 {
     let modality = if modality == 1 {
@@ -2439,5 +2736,28 @@ mod typed_key_tests {
         // Not while a field edits, nor a held key's repeat.
         assert_eq!(typed_match(&table, "a", 0, 1, false, false), -1.0);
         assert_eq!(typed_match(&table, "a", 0, 0, true, false), -2.0);
+    }
+}
+
+#[cfg(test)]
+mod app_part_tests {
+    use super::app_part_data;
+
+    #[test]
+    fn a_name_two_of_the_app_s_sets_register_loads_both_parts() {
+        let parts = [
+            ("Notes", "nsh_ui_set_app_ui__Notes"),
+            ("Editor", "nsh_ui_set_app_ui__Editor"),
+            ("Notes", "nsh_ui_set_app_extra__Notes"),
+        ];
+        assert_eq!(
+            app_part_data(&parts, "Notes").collect::<Vec<_>>(),
+            ["ui_set:app_ui__Notes", "ui_set:app_extra__Notes"]
+        );
+        assert_eq!(
+            app_part_data(&parts, "Editor").collect::<Vec<_>>(),
+            ["ui_set:app_ui__Editor"]
+        );
+        assert_eq!(app_part_data(&parts, "Chart").count(), 0);
     }
 }

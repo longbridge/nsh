@@ -61,6 +61,12 @@ observes the session's updated `composing` value and any committed text, so an a
 while composition is active and release it when it ends. Starting or canceling composition can keep the document
 and its revision unchanged; `onChange` reports document edits.
 
+When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
+`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
+being composed is dropped rather than typed into the new content later. Text the input method already committed is in
+the document as usual, and a change elsewhere in the document leaves the composition going.
+
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
 typing and an input method's commit, once per change. An app can use it to offer editing, as a
@@ -232,15 +238,17 @@ A copy or cut puts the selection on the clipboard in two forms at once, as Prose
 `markdown` extension's `copyAsMarkdown`) and as HTML written by the schema's `renderHTML`, which mail, documents and
 other editors paste with its formatting. The HTML marks the copied slice (`data-pm-slice`), so a paste into a
 `RichEditor` gets the same nodes back, mentions and other inline nodes included, a part of a list item stays a part of
-one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. A Rust plugin changes what
-is copied with `transform_copied`.
+one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. Text pasted without
+formatting (a clipboard with text alone) takes a format turned on or off with nothing selected (a toolbar's Bold just
+before the paste), as typed text does, and otherwise the format where it goes in; a paste with formatting keeps its
+own. A Rust plugin changes what is copied with `transform_copied`.
 
 ### Pasted and dropped files
 
 Files reach the app, which decides what they become (an image node, an attachment, a link to an uploaded copy); the
 editor inserts nothing for them and keeps its selection, where the app inserts what it makes of them. A paste of
 images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
-their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. Set `pasteMaxSize` in bytes to limit which
+their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. On native platforms, receiving the event grants read access to those exact local paths, as with a paste into an `Input`. Set `pasteMaxSize` in bytes to limit which
 files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
 On the desktops, files or web links dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
@@ -292,7 +300,8 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+definition anywhere in the document. Export writes their destinations and optional titles inline.
 
 ## Commands
 
@@ -324,6 +333,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 
 ## The session
 
+`createRichEditor(options)` returns a `RichEditorSession`, the object a `RichEditor` shows (`editor={…}`):
+
 | Member | What it is |
 | --- | --- |
 | `state`, `doc`, `selection` | The state, the document and the selection as JSON, made when read |
@@ -336,12 +347,13 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
 | `on(event, listener)` | Calls `listener` with the payload of every `event`, in JS's next turn: `revision` (`{ revision }`, after every change, from any source), `update`, `selectionUpdate`, `transaction`, `focus`, `blur`, `delete`. Returns a function that stops it; a listener added while a component renders stops with the component |
 | `focus()`, `blur()` | Moves the keyboard focus to or from the views showing the editor |
-| `defaultKey(key)` | Does what the editor does with `key` when no plugin takes it (moves the caret, deletes, runs the base bindings), in the view with the keyboard focus. `key` is named as in `captureKeys`: `"ArrowUp"`, `"Shift-ArrowLeft"`, `"Mod-Backspace"` |
 
 When `insertContent` receives text, Markdown or JSON, the content opens at its edges and fits where it goes: at a
 caret in text, one paragraph joins the text around it, while lists, tables and other blocks that cannot fit inline
 remain blocks. An HTML string follows Tiptap's `insertContent`: bare text or inline markup joins the text, and
-explicit block elements insert as blocks.
+explicit block elements insert as blocks. A block put where only inline content fits, inside a node that cannot be
+split without making up the content its halves require (`details`, whose summary line holds text alone), goes after
+that node instead: the fold stays one fold and the block is placed next to it.
 
 Positions count as ProseMirror's do: a text counts its UTF-16 code units, a leaf node one, a node with content its
 two boundaries. Anything that must outlive edits keeps an id in a node's attributes or a mark. A position query
@@ -550,17 +562,10 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`: while `capturing` is true the editor consumes these keys and tells `handler` which
-  one was pressed, right after; the keyboard stays as quick as with no plugin. A handler that decides not to handle
-  a key hands it back with `editor.defaultKey(key)`, and the editor moves the caret or deletes as if the key had
-  not been captured, as a web page leaves the browser a key it did not `preventDefault`:
-
-  ```tsx
-  const keys = new RichEditorPlugin("keys").captureKeys(["ArrowUp", "ArrowDown", "Backspace"], (key) => {
-    if (!listOpen() || !moveSuggestion(key)) editor.defaultKey(key);
-  });
-  const editor = createRichEditor({ plugins: [starterKit(), keys] });
-  keys.capturing = true;
-  ```
+  one was pressed, right after; the keyboard stays as quick as with no plugin. A handler that returns `false` hands the key back
+  (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
+  been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
+  meanwhile (another key typed first).
 - `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
   document without changing it. They follow every change until set again.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
@@ -680,6 +685,45 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 The popup is the app's: it reads the suggestion's state, places itself at `coordsAtPos(range.from)` and draws the
 items its own way.
 
+## Find and replace
+
+The `search` plugin is ProseMirror's [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search), with
+its names: set a query, every match is highlighted, and commands step through the matches and replace them.
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// The find bar's fields changed:
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // select the next match (Enter), wrapping
+editor.run(findPrev()); // the one before (Shift-Enter)
+editor.run(replaceNext()); // replace the selected match, select the next
+editor.run(replaceAll()); // every match, one undo step
+```
+
+- `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
+  `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
+  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
+  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  a regular expression that is not valid, finds nothing.
+- A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
+  image or a mention.
+- `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
+  `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
+  (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
+  `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
+  matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
+- Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
+  (`bg-amber-400/70`): `search({ matchClass, activeMatchClass })`. `search({ initialQuery, initialRange })` starts
+  with a query.
+
+The find bar is the app's: its fields, keys (Mod-f, Enter, Escape) and where it shows.
+
 ## A block editor
 
 A Notion-style editor is made of the pieces above, with the UI around the document the app's own. The gallery's Block editor demo (`examples/gallery/demos/BlockEditorDemo.tsx`) is one: a `/` menu of blocks, a handle on each block and a toolbar over a selection.
@@ -744,6 +788,11 @@ before the summary, opens or closes it. The fold is the view's, not an edit: it 
 step, does not mark the document changed, and a read-only editor folds too. What a closed block
 does not draw it does not take the caret into — a caret inside one goes to the end of its summary
 line, and a key that would step into it stops at the summary.
+
+A fold that holds nothing — an empty summary line and an empty body — is deleted by Backspace from
+anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
+content, so the whole block goes. A paragraph takes its place, joined into the textblock before
+when there is one, which takes the caret.
 
 ## Tables
 
@@ -831,3 +880,13 @@ The commands, each a helper of `nsh/base`:
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
 written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+
+## Accessibility
+
+Screen readers read the editor as a multi-line text box named by its `accessibilityLabel`, or by its `placeholder`
+when it has none, with the document as it shows: an inline node reads as the text it is drawn as (its `renderText`, so
+a mention reads `@Alice`), an inline image as its `alt`, a line break starts a new line, and each block of text, a
+paragraph, a heading or a list item, is a line of its own. The caret and the selection are reported as places in that
+text. What the editor draws in a line of text is read in that text alone, an inline node view's own elements too: its
+node's `renderText` says what it reads as. The controls the editor draws are reached on their own, a task item's
+checkbox and a `details` block's marker, named by its summary, with whether it is open, and so are block node views.

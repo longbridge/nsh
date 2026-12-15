@@ -70,6 +70,38 @@ test('scrollbar={false} hides the bar on either axis', () => {
   }
 });
 
+test('a scroll reports its current offset without reading layout after painting the thumb', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  const actions = [];
+  p.showBar = () => actions.push('thumb');
+  p.schedule = () => {};
+  p.wasm = { nsh_scroll: (...args) => actions.push(args) };
+  let top = 80;
+  const el = {
+    _id: 3, _applied: 1, _pull: 2,
+    get scrollLeft() { actions.push('left'); return 5; },
+    get scrollTop() { actions.push('top'); return top; },
+  };
+  p.scrolled(el);
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 78, 1]]);
+
+  // A notification raised inside an engine call observes the offset and
+  // the applied command together when it can enter the engine again.
+  actions.length = 0;
+  p.call(() => {
+    p.scrolled(el);
+    top = 100;
+    el._applied = 2;
+  });
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 98, 2]]);
+
+  actions.length = 0;
+  p.trapped = true;
+  p.scrolled(el);
+  assert.deepEqual(actions, ['thumb']);
+});
+
 test('scrollbarInset keeps the bar clear of bars floating over the view', () => {
   shown.length = 0;
   const el = scroll();
@@ -114,6 +146,34 @@ class Node {
     const siblings = this.parentNode?.children ?? [];
     return siblings[siblings.indexOf(this) + 1] ?? null;
   }
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+  contains(node) {
+    for (let n = node; n; n = n.parentNode) if (n === this) return true;
+    return false;
+  }
+  matches(selectors) {
+    const names = this.className.split(/\s+/);
+    return selectors.split(',').some((s) => {
+      const name = s.trim().replace(/^\./, '');
+      return this.classList.contains(name) || names.includes(name);
+    });
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
   insertBefore(child, before) {
     child.remove();
     const at = before ? this.children.indexOf(before) : -1;
@@ -134,12 +194,13 @@ class Node {
   }
 }
 globalThis.document = { createElement: () => new Node() };
+globalThis.getSelection = () => ({ rangeCount: 0 });
 
 /** A list 300 wide with cells 1, 3 and 5 at 0, 40 and 500, 40 tall. */
 function list(horizontal = false) {
   const p = Object.create(Player.prototype);
   p.views = new Map();
-  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node() });
+  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll' });
   el.append(el._spacer);
   p.views.set(0, el);
   for (const [id, at] of [[1, 0], [3, 40], [5, 500]]) {
@@ -208,6 +269,89 @@ test('sticky cells of horizontal lists travel along x', () => {
   assert.deepEqual(cell(1).style, { left: '0px', top: 'auto', width: '40px', height: '300px' });
 });
 
+test('a pinned bar anchors outside the scrolling layer in both axes', () => {
+  const { p, el, cell } = list();
+  const bar = cell(1);
+  bar.classList.add('nsh-box-none');
+  bar.style.pointerEvents = '';
+  el._pull = 24;
+  p.op_scs(['scs', 0, 300, 1000]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  const track = bar.parentNode.parentNode;
+  const anchor = bar.parentNode;
+  assert.equal(track.parentNode, el);
+  assert.equal(track._pinned, true);
+  assert.equal(anchor.style.position, 'sticky');
+  assert.equal(anchor.style.width, '0px');
+  assert.equal(anchor.style.height, '0px');
+  assert.equal(anchor.style.marginRight, 'auto');
+  // The bar keeps its `pointer-events: box-none` semantics: its width and
+  // height are zero across the scroll axis and do not cover the content.
+  assert.equal(track.style.pointerEvents, undefined);
+  assert.equal(bar.style.pointerEvents, '');
+  assert.ok(bar.classList.contains('nsh-box-none'));
+  assert.deepEqual(track.style, {
+    zIndex: '6', left: '0px', top: '-4096px', width: '0px', height: '5096px',
+  });
+  assert.deepEqual(bar.style, {
+    pointerEvents: '', left: '0px', top: '0px', right: 'auto', bottom: 'auto', width: '300px', height: '40px',
+  });
+  // Pulling the content into a layer leaves the bar under the scroll view.
+  const layer = p.ensureLayer(el);
+  assert.equal(track.parentNode, el);
+  assert.equal(anchor.parentNode, track);
+  assert.equal(bar.parentNode, anchor);
+  assert.equal(cell(3).parentNode, layer);
+  // Unpinning restores the cell inside the layer, with its own events.
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(bar.parentNode, layer);
+  assert.equal(bar.style.pointerEvents, '');
+});
+
+test('a removed pinned bar does not come back from its track', () => {
+  const { p, el, cell } = list();
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  const bar = cell(1);
+  const track = bar.parentNode.parentNode;
+  // `MountItem::Remove` may already have taken the view out of the DOM.
+  bar.remove();
+  p.views.delete(1);
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(bar.parentNode, null);
+  assert.equal(el.children.includes(track), false);
+});
+
+test('a pinned horizontal bar stays inside the viewport right to left', () => {
+  const { p, el, cell } = list(true);
+  p.root = { dir: 'ltr' };
+  el._frame = [0, 0, 300, 200];
+  el.clientWidth = 300;
+  p.op_scs(['scs', 0, 1000, 200]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  let track = cell(1).parentNode.parentNode;
+  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  p.op_dir(['dir', true]);
+  track = cell(1).parentNode.parentNode;
+  assert.equal(track.parentNode, el);
+  assert.equal(track._anchor.style.marginRight, 'auto');
+  assert.deepEqual([track.style.left, track.style.width], ['-700px', '5096px']);
+  p.op_dir(['dir', false]);
+  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+});
+
+test('ordering a selectable scroll view skips its pinned bar', () => {
+  const { p, el, cell } = list();
+  p.op_scs(['scs', 0, 300, 1000]);
+  p.op_sticky(['sticky', 0, [[5, 500, 1e9], [1, 0, 460], [3, 0, 0, 1]]]);
+  const normal = [cell(1).parentNode, cell(5).parentNode];
+  const pinned = cell(3).parentNode.parentNode;
+  el.insertBefore(normal[0], null);
+  assert.deepEqual(el.children.filter((n) => n._list), [normal[1], pinned, normal[0]]);
+  p.orderSelecting(el, true);
+  const order = el.children.filter((n) => n._list).map((n) => (n._pinned ? n._anchor.firstElementChild : n.firstElementChild)._id);
+  assert.deepEqual(order, [1, 5, 3]);
+});
+
 test('tracks stay with the cells in a content layer', () => {
   // A layer made after the tracks takes them along.
   const before = list();
@@ -255,14 +399,14 @@ function scroller() {
     nsh_scroll: () => -1,
     nsh_key_scroll: (id, kind, amount) => (p.keyScrolls.push([id, kind, amount]), -1),
   };
-  const el = {
+  const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);
     },
-  };
+  });
   const full = {
     _id: 3, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: el, isConnected: true,
     clientWidth: 300, clientHeight: 100, scrollWidth: 300, scrollHeight: 100, scrollLeft: 0, scrollTop: 0,
@@ -866,7 +1010,8 @@ function moving(t) {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { p, el, full } = scroller();
-  Object.assign(p, { shaderViews: new Set(), call() {}, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+  // A test step calls into the engine as any call does (`call`).
+  Object.assign(p, { shaderViews: new Set(), call(f) { f(this.wasm); }, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
   Object.assign(p.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
   p.root.getAnimations = () => [];
   const animating = () => p.testStep({ query: { query: 'animating' } }).value;
@@ -1003,4 +1148,28 @@ test('a field\'s smooth scroll moves until its scrollend, a second one taking th
   p.op_cmd(['cmd', 5, 'scrollTo', 0, 120, true]);
   clock += 600;
   assert.equal(animating(), false, 'no scrollend: its time');
+});
+
+test('scrollTakes checks whether an inner scroll view can move along a touch drag', () => {
+  const { p } = scroller();
+  const h = scroll(true);
+  h.scrollLeft = 0;
+  assert.equal(p.scrollTakes([h], -20, 0), true, 'horizontal scroll can scroll right from start');
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'horizontal scroll at left edge yields right drag');
+  assert.equal(p.scrollTakes([h], 0, 20), false, 'horizontal scroll ignores vertical drag');
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), true, 'scrolled horizontal view takes right drag back left');
+  h.scrollLeft = 900;
+  assert.equal(p.scrollTakes([h], -20, 0), false, 'horizontal scroll at right edge yields left drag');
+  h._behavior = { enabled: false };
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'disabled scroll view yields');
+
+  const v = scroll(false);
+  v.scrollTop = 0;
+  assert.equal(p.scrollTakes([v], 0, -20), true, 'vertical scroll can scroll down from top');
+  assert.equal(p.scrollTakes([v], 0, 20), false, 'vertical scroll at top yields downward drag');
+  v.scrollTop = 80;
+  assert.equal(p.scrollTakes([v], 0, 20), true, 'scrolled vertical view takes downward drag');
+  assert.equal(p.scrollTakes([v], 20, 0), false, 'vertical scroll ignores horizontal drag');
 });

@@ -59,6 +59,8 @@ frame id:faded 0 299 40 40
 frame id:box 0 356 50 20
 tap id:grow
 frame id:box 0 356 150 20
+wait 300
+expect Layout ends: 1
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
@@ -552,3 +554,15 @@ covers [nsh] WebView
 tap id:case-shaders-available
 expect Shaders available: true
 covers [nsh] shadersAvailable
+# core-templates
+tap id:case-core-templates
+expect Packed once
+frame id:packed 0 64 390 36
+frame id:dot 8 8 20 20
+frame id:show 0 100 40 40
+absent Made on demand
+tap id:show
+expect Made on demand
+frame id:later 0 140 50 30
+covers [nsh:rt] template
+covers [nsh:rt] clone

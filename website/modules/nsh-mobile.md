@@ -11,7 +11,7 @@ order: 12.2
 | API | What it is | Platforms |
 |---|---|---|
 | `TabBar` | The system's tab bar | iOS, Android |
-| [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android |
+| [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android, macOS |
 | [`AppSettings`](#appsettings) | The app's page in the system's settings | iOS, Android |
 | [`InputAccessoryView`](#inputaccessoryview) | A bar over the keyboard | iOS |
 | [`BackHandler`](#backhandler) | The back button | Android |
@@ -38,7 +38,7 @@ use nsh_core::mobile::{TabBarItem, tab_bar};
 
 This module exposes capabilities specific to mobile platforms, such as the system tab bar for top-level app navigation. Common controls belong to [`nsh/base`](./nsh-base.md): its [Switch](../elements/switch.md), for example, shares behavior and API across phones, desktops and the web, with the track, thumb and state styles supplied by the app. `TabBar` serves mobile app navigation; `Tabs` serves tabbed content across platforms. Only capabilities with mobile-specific interaction semantics belong here. A system appearance, size or animation alone does not change a common control’s shared role. This distinction guides which capabilities belong here ([Goals and design principles](../docs/goals.md)).
 
-The system's own segmented control, switch and date and time picker are in the [nsh-system-controls](https://github.com/longbridge/nsh-system-controls) [nshm](../docs/nshm.md): add it with `nsh add nsh-system-controls` and import `SegmentedControl`, `Switch` and `DateTimePicker` from `"nsh-system-controls"` instead of `"nsh/mobile"`. For a control in the app's look on every platform, use `nsh/base`'s [ToggleGroup](../elements/toggle.md) or [RadioGroup](../elements/radio.md), [Switch](../elements/switch.md), and [DatePicker](../elements/date-picker.md) or [TimeField](../elements/time-field.md).
+The system's own segmented control, switch and date and time picker are in the [nsh-system-controls](https://github.com/native-shell/nsh-system-controls) [nshm](../docs/nshm.md): add it with `nsh add nsh-system-controls` and import `SegmentedControl`, `Switch` and `DateTimePicker` from `"nsh-system-controls"` instead of `"nsh/mobile"`. For a control in the app's look on every platform, use `nsh/base`'s [ToggleGroup](../elements/toggle.md) or [RadioGroup](../elements/radio.md), [Switch](../elements/switch.md), and [DatePicker](../elements/date-picker.md) or [TimeField](../elements/time-field.md).
 
 ## isAvailable
 
@@ -135,6 +135,7 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 | `items` | `.items(..)` | `TabBarItem[]` | `[]` | The tabs, in order. |
 | `selectedIndex` | `.selected_index(..)` | `number` | `0` | The selected tab, by index; an index past the tabs selects none. |
 | `hidden` | `.hidden(..)` | `boolean` | `false` | iOS and Android: hides the bar without a transition. The app owns this value across pushes and pops; on iOS it shows when both this prop and the visible stack’s `hidesBottomBarWhenPushed` request are false. Out of sight, it takes no touches. |
+| `labelVisibility` | `.label_visibility(..)` | `"visible" \| "hidden"` | `"visible"` | Whether each tab's label (its `title`) shows under its icon. `"hidden"` shows the icons alone, each centered in its tab, for a bar whose icons say enough on their own. The bar keeps its height, and each tab's title is still what VoiceOver and TalkBack say for it. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Where the bar is: its position and size. Its look is the system's, with the selected tab in the theme's `primary`. On Android a background color (`bg-*`, `backgroundColor`) is the bar's color: give it the color of the page shown, and it changes with it. |
 | `testID` | `.test_id(..)` | `string` | none | Finds the bar in tests and `nsh test --trace`. |
 
@@ -446,7 +447,7 @@ fn open_settings_button() -> impl IntoElement {
 
 ## Haptics
 
-On iOS and Android; elsewhere its calls return at once.
+On iOS, Android and macOS; elsewhere its calls return at once.
 
 ```ts
 const Haptics: {
@@ -456,13 +457,15 @@ const Haptics: {
 };
 ```
 
-The device plays a haptic under the user's finger: a selection that changed, an element that collided, a task that ended. On iOS it is a feedback generator's (`UISelectionFeedbackGenerator`, `UIImpactFeedbackGenerator`, `UINotificationFeedbackGenerator`); on Android, the view's haptic feedback. Nothing plays on a device without haptics, nor when the user turned them off (Android's touch feedback setting, iOS's system haptics).
+The device plays a haptic under the user's finger: a selection that changed, an element that collided, a task that ended. On iOS it is a feedback generator's (`UISelectionFeedbackGenerator`, `UIImpactFeedbackGenerator`, `UINotificationFeedbackGenerator`); on Android, the view's haptic feedback; on macOS, the trackpad's (`NSHapticFeedbackManager`). Nothing plays on a device without haptics, nor when the user turned them off (Android's touch feedback setting, iOS's system haptics, macOS's "Force Click and haptic feedback", which the system applies itself).
 
 | Member | Rust | Description |
 |---|---|---|
 | `selection()` | `haptic(Haptic::Selection)` | A selection changed: a picker's value, a segment, a slider's step. |
 | `impact(style)` | `haptic(Haptic::Impact(HapticImpact::Medium))`, ... | An element collided; `style` is its weight, `"medium"` by default. |
 | `notification(kind)` | `haptic(Haptic::Notification(HapticNotification::Success))`, ... | A task succeeded, produced a warning or failed; `"success"` by default. |
+
+On macOS a selection is the alignment tick (`NSHapticFeedbackPattern.alignment`), a successful notification is the level change, and every other haptic is the generic tap, whatever its weight. The trackpad plays only while a finger rests on it, so a haptic from a key press or a timer is silent.
 
 A name it does not know throws a `TypeError`. Android has no constant for every haptic: it plays the closest one (`CONFIRM` and `REJECT` for success and error, from Android 11; a long press for a warning and, before Android 11, for an error).
 

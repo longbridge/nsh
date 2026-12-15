@@ -29,10 +29,12 @@ nsh run App.tsx --target android       # TSX 应用
 先启动模拟器或连接设备（`adb devices` 会列出它们）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
 连着多台时会提示用的是哪一台。对 Rust 应用，`nsh` 用你的 crate 构建应用的 `libnsh.so`，
 安装 APK 并启动它；修改 crate 的 Rust 代码会重新构建并安装。对 TSX 应用，`nsh` 会安装一个开发宿主 APK（只在运行时变化时重新构建），并通过
-`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。
+`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。宿主以应用的包名
+（`nsh.json` 的 `id`）安装，启动器里显示应用的 `name` 和 Android `icon`；名称或图标变了会重新构建宿主
+（[开发宿主](./dev-server-and-debugging.md#nsh-run)）。
 
 这些开发构建中的 `libnsh.so` 不带调试信息，APK 因此小到能在模拟器上更新；完整的库在它旁边的 `symbols/<abi>/` 中，供 `ndk-stack`
-和调试器使用。设备没有空间更新开发宿主时，NSH 会先卸载它再重新安装：它只保存所运行应用写下的数据。应用自己的 APK 从不会被自动卸载：
+和调试器使用。设备没有空间更新共用的开发宿主（应用没有 `id` 时）时，NSH 会先卸载它再重新安装：它只保存所运行应用写下的数据。应用自己的 APK 从不会被自动卸载：
 错误信息会说明如何腾出空间。
 
 ## 打包
@@ -218,6 +220,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setGrantedCapabilities(String json)` | 接下来加载的应用最多能做什么，JSON 格式与 `nsh.json` 的 `capabilities` 相同；`null` 表示授予每个应用所声明的能力。授权无效时返回 `false`（并被忽略）。 |
 | `setLocale(Locale locale)` | 代替用户设置的语言和地区：`Intl`、`locale()` 和组件立即跟随，此后加载的应用也从它开始。`null` 跟随系统。 |
 | `setFontScale(float scale)` | 代替系统字体大小的文字大小（1 为默认）：文字和输入框按它重新排版，`fontScale()` 读到它，立即生效，此后加载的应用也一样；长度保持原样。`0` 跟随系统。 |
+| `setUiScale(float scale)` | 界面缩放（1 为默认，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的视图中布局，立即生效，此后加载的应用也一样（[界面缩放](./device-and-environment.md#界面缩放)）。 |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | 宿主为自己悬浮在视图上方的界面（如盖在内容上的底部标签栏）额外加到安全区的像素，类似 UIKit 的 `additionalSafeAreaInsets`：`safeAreaInsets()` 读到的是系统栏覆盖部分加上它，内容可以滚到这些界面下方、末尾仍不被遮挡；修改后已显示的页面也会跟着更新。全部传 `0` 即移除。须在 UI 线程调用。 |
 | `setThemeOverrides(String json)` | 把宿主的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件。其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变。立即生效，并作用于之后加载的应用；`null` 恢复应用自己的主题。文件无法解析时抛出 `IllegalArgumentException`。 |
 | `registerFont(byte[] data)` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `IllegalArgumentException`。同一文件再注册一次不会重复加入。 |

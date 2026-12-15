@@ -394,6 +394,10 @@ const data = JSON.stringify({
   .app-card:hover { border-color: var(--brand-line); }
   .app-card__shot { display: block; flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--secondary); }
   .app-card__shot img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top center; }
+  /* Phone screenshots: show the device's top part at phone width instead of a zoomed-in status bar. */
+  .app-card__shot--tall { position: relative; overflow: hidden; }
+  .app-card__shot--tall::before { content: ''; display: block; aspect-ratio: 16 / 10; }
+  .app-card__shot--tall img { position: absolute; top: 1.25rem; left: 27%; width: 46%; height: auto; aspect-ratio: auto; object-fit: initial; border: 1px solid var(--border); border-radius: 0.9rem; box-shadow: 0 2px 10px rgb(0 0 0 / 0.06); }
   .app-card__body { display: flex; flex: 1; flex-direction: column; min-width: 0; padding: 0.75rem 0.75rem 0.375rem; overflow-wrap: anywhere; }
   .app-card__header { display: flex; align-items: start; justify-content: space-between; gap: 0.75rem; }
   .app-card__identity { min-width: 0; }

@@ -136,7 +136,7 @@ final class Effects {
         e.filters = filters(b, density);
         e.backdrop = filters(b, density);
         e.blend = b.getInt();
-        e.outlineWidth = b.getFloat() * density;
+        e.outlineWidth = Decor.snapWidth(b.getFloat() * density);
         e.outlineColor = b.getInt();
         e.outlineStyle = b.getInt();
         e.outlineOffset = b.getFloat() * density;

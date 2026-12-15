@@ -69,6 +69,7 @@ function App() {
     const tiny = defineSchema({ nodes: { doc: { content: "paragraph+" }, paragraph: { content: "text*" }, text: {} } });
     step("Schema", () => `${tiny.nodes.join(",")} ${tiny.marks.length} ${tiny.topNode}`);
     step("Parse", () => `${tiny.parse("a\nb").content?.length} ${schema.parseMarkdown("# H").content?.[0].type}`);
+    step("References", () => schema.serialize(schema.parseMarkdown("[Guide][doc]\n\n[doc]: /guide")).trim());
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);
 
@@ -231,21 +232,6 @@ function App() {
         caught(() => doc.run(command("noSuchCommand"))),
         caught(() => doc.can(setBlockType("noSuchNode"))),
       ].join(" ");
-    });
-    // A key handed back with no view showing the editor changes nothing;
-    // a name with a modifier no platform has is a TypeError.
-    step("DefaultKey", () => {
-      const doc = createRichEditor({ content: "ab" });
-      doc.run(setTextSelection(3));
-      doc.defaultKey("Backspace");
-      doc.defaultKey("Shift-ArrowLeft");
-      let thrown = "none";
-      try {
-        doc.defaultKey("Hyper-x");
-      } catch (e) {
-        thrown = (e as Error).name;
-      }
-      return `${doc.getText()} ${doc.selection.anchor} ${thrown}`;
     });
     step("Error", () => {
       try {

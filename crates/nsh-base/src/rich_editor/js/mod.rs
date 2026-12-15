@@ -31,7 +31,9 @@ use nsh_core::{
 pub(crate) use self::{
     commands::{RichCommand, RichCommandName, RichFormat},
     json::SliceJson,
-    plugins::{RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks},
+    plugins::{
+        RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks, take_key_answer,
+    },
 };
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
@@ -1042,19 +1044,6 @@ impl RichEditorSession {
         self.session.blur();
     }
 
-    /// Does what the editor does with `key` when no plugin takes it (moves
-    /// the caret, deletes, the base keymap's commands), in the view that
-    /// has the keyboard focus: a key a plugin's `captureKeys` consumed,
-    /// handed back once the app decided not to handle it. `key` is named
-    /// as in `captureKeys` (`"ArrowUp"`, `"Shift-ArrowLeft"`,
-    /// `"Mod-Backspace"`).
-    pub(crate) fn default_key(&self, key: String) -> Result<(), JsError> {
-        let event = super::extensions::keymap::key_event(&key, super::commands::base::apple())
-            .map_err(|e| JsError::Type(format!("defaultKey: {e}")))?;
-        self.session.default_key(event);
-        Ok(())
-    }
-
     /// The state of the `suggestion` plugin keyed `key` (`suggestion` by
     /// default), `null` without one. Read it on `update` /
     /// `selectionUpdate` / `transaction` to show the app's list.
@@ -1089,6 +1078,20 @@ impl RichEditorSession {
     #[getter]
     pub(crate) fn character_limit(&self) -> Option<usize> {
         super::extensions::character_count::character_limit(&self.session.state())
+    }
+
+    /// The `search` plugin's query and the range it searches
+    /// (`prosemirror-search`'s `getSearchState`), `null` without the
+    /// plugin.
+    pub(crate) fn get_search_state(&self) -> Option<extensions::RichSearchState> {
+        extensions::search_state_of(&self.session.state())
+    }
+
+    /// The ranges of the matches the `search` plugin highlights, in
+    /// document order (`prosemirror-search`'s `getMatchHighlights`); their
+    /// count is how many there are.
+    pub(crate) fn get_match_highlights(&self) -> Vec<extensions::RichRange> {
+        extensions::match_highlights_of(&self.session.state())
     }
 }
 
@@ -1713,6 +1716,74 @@ impl RichEditorApi {
             suggestion: Some(options.unwrap_or_default()),
             ..RichPluginSpec::default()
         }
+    }
+
+    /// `prosemirror-search`'s find and replace: the matches of the query
+    /// `setSearchState` sets are highlighted; `findNext`, `findPrev`,
+    /// `replaceNext`, `replaceCurrent` and `replaceAll` step through and
+    /// replace them.
+    pub(crate) fn search(options: Option<extensions::RichSearchOptions>) -> RichPluginSpec {
+        RichPluginSpec {
+            plugin: RichPluginKind::Search,
+            search: Some(options.unwrap_or_default()),
+            ..RichPluginSpec::default()
+        }
+    }
+
+    /// Sets the `search` plugin's query and the range it searches (the
+    /// whole document when left out).
+    pub(crate) fn set_search_state(
+        query: extensions::RichSearchQuery,
+        range: Option<extensions::RichRange>,
+    ) -> RichCommand {
+        named(
+            "setSearchState",
+            serde_json::json!({
+                "query": query.query().to_json(),
+                "range": range.map(|r| serde_json::json!({ "from": r.from, "to": r.to })),
+            }),
+        )
+    }
+
+    /// Selects the next match after the selection, wrapping to the first.
+    pub(crate) fn find_next() -> RichCommand {
+        named("findNext", JsonValue::Null)
+    }
+
+    /// Selects the next match after the selection, without wrapping.
+    pub(crate) fn find_next_no_wrap() -> RichCommand {
+        named("findNextNoWrap", JsonValue::Null)
+    }
+
+    /// Selects the match before the selection, wrapping to the last.
+    pub(crate) fn find_prev() -> RichCommand {
+        named("findPrev", JsonValue::Null)
+    }
+
+    /// Selects the match before the selection, without wrapping.
+    pub(crate) fn find_prev_no_wrap() -> RichCommand {
+        named("findPrevNoWrap", JsonValue::Null)
+    }
+
+    /// Replaces the selected match with the query's `replace` and selects
+    /// the next (wrapping); with no match selected, selects the next.
+    pub(crate) fn replace_next() -> RichCommand {
+        named("replaceNext", JsonValue::Null)
+    }
+
+    /// As `replaceNext`, without wrapping.
+    pub(crate) fn replace_next_no_wrap() -> RichCommand {
+        named("replaceNextNoWrap", JsonValue::Null)
+    }
+
+    /// Replaces the selected match and keeps the replacement selected.
+    pub(crate) fn replace_current() -> RichCommand {
+        named("replaceCurrent", JsonValue::Null)
+    }
+
+    /// Replaces every match in one transaction: one undo takes it back.
+    pub(crate) fn replace_all() -> RichCommand {
+        named("replaceAll", JsonValue::Null)
     }
 
     /// `schema` with Tiptap's mention node: an inline atom with `id`,

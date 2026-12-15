@@ -475,6 +475,14 @@ pub enum AnimationOp {
         /// Reported back with the value.
         request: AnimationId,
     },
+    /// The platform's lengths that set values (scroll offsets, pulls,
+    /// drags' translations) are `scale` times the app's: the surface's UI
+    /// scale ([`crate::Core::set_ui_scale`]), which
+    /// [`Graph::input_points`](super::Graph::input_points) divides them by.
+    SetInputScale {
+        /// The UI scale (1.0: the platform's points are the app's).
+        scale: f32,
+    },
 }
 
 /// A composite animation.
@@ -531,19 +539,34 @@ impl Composite {
 
     /// The value nodes it animates.
     pub fn nodes(&self, out: &mut Vec<NodeId>) {
-        match self {
-            Composite::Run { node, .. } => {
-                if !out.contains(node) {
-                    out.push(*node);
+        fn collect(
+            spec: &Composite,
+            out: &mut Vec<NodeId>,
+            seen: &mut Option<rustc_hash::FxHashSet<NodeId>>,
+        ) {
+            match spec {
+                Composite::Run { node, .. } => {
+                    if let Some(set) = seen {
+                        if set.insert(*node) {
+                            out.push(*node);
+                        }
+                    } else if !out.contains(node) {
+                        out.push(*node);
+                        if out.len() >= 16 {
+                            *seen = Some(out.iter().copied().collect());
+                        }
+                    }
                 }
-            }
-            Composite::Sequence(children) | Composite::Parallel { children, .. } => {
-                for c in children {
-                    c.nodes(out);
+                Composite::Sequence(children) | Composite::Parallel { children, .. } => {
+                    for c in children {
+                        collect(c, out, seen);
+                    }
                 }
+                Composite::Delay(_) => {}
+                Composite::Loop { child, .. } => collect(child, out, seen),
             }
-            Composite::Delay(_) => {}
-            Composite::Loop { child, .. } => child.nodes(out),
         }
+        let mut seen = None;
+        collect(self, out, &mut seen);
     }
 }

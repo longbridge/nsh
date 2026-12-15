@@ -92,13 +92,15 @@ const POLL: Duration = Duration::from_millis(20);
 const FRAME_LOOK: Duration = Duration::from_millis(2);
 /// The wall time `ms` milliseconds from the Unix epoch (before it when
 /// negative).
-fn unix_time(ms: f64) -> std::time::SystemTime {
-    let since = Duration::from_secs_f64(ms.abs() / 1000.0);
-    if ms >= 0.0 {
-        std::time::UNIX_EPOCH + since
-    } else {
-        std::time::UNIX_EPOCH - since
-    }
+fn unix_time(ms: f64) -> Option<std::time::SystemTime> {
+    crate::duration::system_time(ms)
+}
+
+/// A timeout or move the wire carries in whole milliseconds, bounded as the
+/// test side bounds it before sending.
+fn wire_time(ms: u64) -> Result<Duration, String> {
+    crate::duration::milliseconds_u64(ms)
+        .ok_or_else(|| format!("a time is milliseconds, zero or more, not {ms}"))
 }
 
 /// How long moving the app's clock may take at most (the timers due on
@@ -304,6 +306,8 @@ impl Model {
             .as_deref()
             .and_then(nsh_core::platform::TemperatureUnit::parse);
         pins.reduce_motion = environment.reduced_motion;
+        pins.font_scale = environment.font_scale.map(|s| s as f32);
+        pins.ui_scale = environment.ui_scale.map(|s| s as f32);
         pins.safe_area =
             environment
                 .safe_area
@@ -323,7 +327,8 @@ impl Model {
             forwarder: forward::Forwarder::new(send),
             clock: environment
                 .clock
-                .map(|ms| nsh_core::time::Clock::manual(unix_time(ms)).with_frames()),
+                .and_then(unix_time)
+                .map(|at| nsh_core::time::Clock::manual(at).with_frames()),
             engine: None,
             host_params: environment.host_params,
             host: None,
@@ -456,13 +461,21 @@ impl Model {
             _ => {}
         }
         let by = match change {
-            ClockChange::RunFor { ms } => Duration::from_millis(ms),
+            ClockChange::RunFor { ms } => wire_time(ms)?,
             ClockChange::FastForward { ms } => {
-                clock.advance_to(clock.now() + Duration::from_millis(ms));
+                let time = wire_time(ms)?;
+                let at = clock
+                    .now()
+                    .checked_add(time)
+                    .ok_or_else(crate::duration::clock_range)?;
+                clock.advance_to(at);
                 Duration::ZERO
             }
             ClockChange::SetSystemTime { unix_ms } => {
-                clock.set_system_time(unix_time(unix_ms));
+                let at = unix_time(unix_ms).ok_or_else(|| {
+                    format!("a time is milliseconds since the Unix epoch, not {unix_ms}")
+                })?;
+                clock.set_system_time(at);
                 return Ok(());
             }
             // (Held or let go above.)
@@ -701,10 +714,12 @@ pub trait Scene: Send + Sync {
     /// Waits until a batch after the `seen`th came or the app threw,
     /// `timeout` at most.
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
             match self.activity() {
-                Ok(a) if a.batches <= seen => std::thread::sleep(POLL.min(timeout)),
+                Ok(a) if a.batches <= seen => {
+                    std::thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())))
+                }
                 _ => return,
             }
         }
@@ -774,6 +789,11 @@ pub trait Scene: Send + Sync {
     /// The window's content is `size` ([`Native::viewport`]): what lies
     /// outside it, and no scroll view brings in, is not on screen.
     fn set_viewport(&self, size: Size<Points>) -> Result<(), String>;
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true` on iOS/Android, `false` elsewhere).
+    fn set_native_header(&self, _native_header: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// The text view showing span `id` (a nested text that takes presses)
     /// and where in its text the span is (UTF-16 units); `None` for a view.
     fn span(&self, id: NodeId) -> Result<Option<(NodeId, u32, u32)>, String>;
@@ -986,13 +1006,11 @@ impl Scene for Model {
         Ok(span)
     }
     fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
-        Ok(self.lock().screen.view_style(selector)?.map(|s| {
-            let mut style = ViewStyle::default();
-            style.background_color = s.background_color;
-            style.opacity = s.opacity;
-            style.effective_opacity = s.effective_opacity;
-            style
-        }))
+        Ok(self
+            .lock()
+            .screen
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
         Ok(self
@@ -1036,6 +1054,10 @@ impl Scene for Model {
     }
     fn set_viewport(&self, size: Size<Points>) -> Result<(), String> {
         self.lock().screen.set_viewport(size);
+        Ok(())
+    }
+    fn set_native_header(&self, native_header: bool) -> Result<(), String> {
+        self.lock().screen.set_native_header(native_header);
         Ok(())
     }
     fn span(&self, id: NodeId) -> Result<Option<(NodeId, u32, u32)>, String> {
@@ -1101,6 +1123,7 @@ impl MenuValue {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             }),
             MenuValue::Submenu {
                 label,
@@ -1307,9 +1330,10 @@ impl Scene for RemoteScene {
         let wire: Wire = self.query(SceneQuery::Activity)?;
         Ok(Activity {
             batches: wire.batches,
-            since_last: wire
-                .since_last_ms
-                .map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0)),
+            since_last: wire.since_last_ms.map(|ms| {
+                Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
+                    .unwrap_or(crate::duration::LONGEST_WAIT)
+            }),
         })
     }
     fn take_errors(&self) -> Result<Vec<String>, String> {
@@ -1451,6 +1475,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
+    /// The frame in window coordinates for `app.layout`, including native
+    /// scrolling. Backends that apply visual transforms in `bounds` can
+    /// supply the frame before those transforms here.
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.bounds(id)
+    }
     /// How far scroll view `id` can still scroll along its axis
     /// (`horizontal`): back towards its start and on towards its end.
     /// `None` where the platform does not say: the agent's gestures find
@@ -1604,7 +1634,7 @@ pub trait Native: Send + Sync {
     /// ends with nothing committed.
     fn compose(&self, text: &str) -> Result<(), String> {
         let _ = text;
-        Err("`compose` runs headless, on macOS, iOS and Android for now".into())
+        Err("`compose` runs headless, on macOS, Windows, iOS and Android for now".into())
     }
     /// Chooses the action of the open context menu (`Menu.popup`) at the
     /// end of `path`: the labels of the submenus on the way, then its own.
@@ -1623,6 +1653,12 @@ pub trait Native: Send + Sync {
     /// [`Native::choose_menu_item`] chooses from it and
     /// [`Native::close_menu`] closes it.
     fn system_menu_open(&self) -> bool {
+        false
+    }
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true` on iOS and Android, which mount `headerLeft`/`headerRight`/
+    /// `headerTitle` and ignore `header`; `false` elsewhere).
+    fn native_header(&self) -> bool {
         false
     }
     /// Where a control the system draws for the app is on screen, one the
@@ -2066,6 +2102,7 @@ pub struct Agent {
 impl Agent {
     /// An agent on the app `scene` sees, acting through `native`.
     pub fn new(scene: std::sync::Arc<dyn Scene>, native: Box<dyn Native>) -> Agent {
+        let _ = scene.set_native_header(native.native_header());
         Agent {
             scene,
             native,
@@ -2107,7 +2144,9 @@ impl Agent {
             self.sync_viewport()?;
         }
         match step {
-            TestStep::Ready { timeout_ms } => done(self.ready(Duration::from_millis(timeout_ms))),
+            TestStep::Ready { timeout_ms } => {
+                done(wire_time(timeout_ms).and_then(|timeout| self.ready(timeout)))
+            }
             TestStep::Press { selector } => done(self.press(&selector, None)),
             TestStep::PressAt { selector, x, y } => {
                 done(self.press(&selector, Some(point(px(x), px(y)))))
@@ -2179,8 +2218,9 @@ impl Agent {
             TestStep::Back => done(self.native.back().and_then(|()| self.settled())),
             TestStep::Forward => done(self.native.forward().and_then(|()| self.settled())),
             TestStep::Wait { ms } => {
+                let time = wire_time(ms)?;
                 self.clear_quiet();
-                std::thread::sleep(Duration::from_millis(ms));
+                std::thread::sleep(time);
                 done(self.check())
             }
             TestStep::Clock { change } => {
@@ -2190,18 +2230,19 @@ impl Agent {
                 selector,
                 timeout_ms,
                 gone,
-            } => done(self.wait_for(&selector, Duration::from_millis(timeout_ms), gone)),
+            } => done(
+                wire_time(timeout_ms).and_then(|timeout| self.wait_for(&selector, timeout, gone)),
+            ),
             TestStep::NextChange { timeout_ms } => {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
-                self.scene
-                    .wait_for_batch(seen, Duration::from_millis(timeout_ms));
+                self.scene.wait_for_batch(seen, wire_time(timeout_ms)?);
                 done(self.check())
             }
             TestStep::NextFrame { ms } => {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
-                let left = Duration::from_millis(ms);
+                let left = wire_time(ms)?;
                 if self.scene.manual_clock() && !self.scene.clock_held() {
                     self.next_frame(seen, left)?;
                 } else {
@@ -2210,8 +2251,18 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
-            TestStep::Count { selector } => Ok(Value::from(self.scene.count(&selector)?)),
-            TestStep::Shows { selector } => Ok(Value::from(self.scene.matches(&selector)?)),
+            TestStep::Count { selector } => {
+                let count = self.scene.count(&selector)?;
+                let count = if count == 0 && self.system_control(&selector).is_some() {
+                    1
+                } else {
+                    count
+                };
+                Ok(Value::from(count))
+            }
+            TestStep::Shows { selector } => Ok(Value::from(
+                self.scene.matches(&selector)? || self.system_control(&selector).is_some(),
+            )),
             TestStep::Enabled { selector } => Ok(Value::from(self.scene.enabled(&selector)?)),
             TestStep::SpanStyle { selector } => {
                 serde_json::to_value(self.scene.span_style(&selector)?).map_err(|e| e.to_string())
@@ -2466,7 +2517,7 @@ impl Agent {
         if scrollers.is_empty() {
             return Ok(Some(layout));
         }
-        let Some(bounds) = self.native.bounds(id) else {
+        let Some(bounds) = self.native.layout_bounds(id) else {
             return Ok(Some(layout));
         };
         let bounds = Bounds::new(
@@ -2477,7 +2528,7 @@ impl Agent {
         layout.y = bounds.origin.y.0;
         layout.clipped = scrollers.iter().any(|&(scroller, _)| {
             self.native
-                .bounds(scroller)
+                .layout_bounds(scroller)
                 .is_some_and(|b| b.intersect(&bounds) != bounds)
         });
         Ok(Some(layout))
@@ -2915,8 +2966,9 @@ impl Agent {
     }
 
     /// The bounds of the control the system draws for the app that
-    /// `selector` names alone (`id:<key>`, `label:<label>` or a bare name,
-    /// as a test id, else a label), when the platform shows one.
+    /// `selector` names alone (`id:<key>`, `label:<label>`,
+    /// `role:button[<label>]`, or a bare name as a test id, else a label),
+    /// when the platform shows one.
     fn system_control(&self, selector: &str) -> Option<Bounds<Points>> {
         use crate::selector::{Matcher, TextMatch};
         let parsed = Selector::parse(selector).ok()?;
@@ -2931,6 +2983,10 @@ impl Agent {
             Matcher::Label(TextMatch::Exact(label)) => {
                 self.native.system_control(SystemName::Label(label))
             }
+            Matcher::Role {
+                role,
+                name: Some(TextMatch::Exact(label)),
+            } if role == "button" => self.native.system_control(SystemName::Label(label)),
             Matcher::Any(name) => self
                 .native
                 .system_control(SystemName::TestId(name))
@@ -2942,9 +2998,10 @@ impl Agent {
 
     fn long_press(&self, selector: &str) -> Result<(), String> {
         let (id, at) = self.find(selector, "pressable view", PickTarget::LongPressable)?;
-        let hold = self.scene.long_press_delay(id)?.map_or(LONG_PRESS, |ms| {
-            Duration::from_secs_f64(f64::from(ms.max(0.0)) / 1000.0)
-        });
+        let hold = self
+            .scene
+            .long_press_delay(id)?
+            .map_or(Ok(LONG_PRESS), crate::duration::long_press_delay)?;
         // A little past the delay, as a finger holds on.
         let hold = hold + Duration::from_millis(100);
         if !self.scene.manual_clock() {
@@ -3156,13 +3213,14 @@ impl Agent {
     /// headless; it fails once that much real time passed too.
     fn wait_for(&self, selector: &str, timeout: Duration, gone: bool) -> Result<(), String> {
         Selector::parse(selector)?;
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
         // On a manual clock: how far the wait moved it.
         let mut moved =
             (self.scene.manual_clock() && !self.scene.clock_held()).then_some(Duration::ZERO);
         loop {
             let seen = self.scene.activity()?.batches;
-            let holds = self.scene.matches(selector)? != gone;
+            let holds =
+                (self.scene.matches(selector)? || self.system_control(selector).is_some()) != gone;
             self.check()?;
             if holds {
                 return Ok(());
@@ -3172,7 +3230,7 @@ impl Agent {
             // for what comes from outside the app, until as much real time
             // passed.
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
                 let what = if gone { "gone" } else { "showing" };
                 return Err(format!(
@@ -3576,6 +3634,7 @@ mod tests {
     struct Page {
         offset: Mutex<f32>,
         target: f32,
+        translation_y: f32,
         undone: Vec<usize>,
         /// Where each gesture's finger landed, along the scroll view.
         landed: Arc<Mutex<Vec<f32>>>,
@@ -3611,6 +3670,11 @@ mod tests {
 
     impl Native for Page {
         fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            let mut bounds = self.layout_bounds(id)?;
+            bounds.origin.y += px(self.translation_y);
+            Some(bounds)
+        }
+        fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             let y = match id {
                 2 => 0.0,
                 4 => self.insets.0 + self.target - *self.offset.lock().unwrap(),
@@ -3833,6 +3897,60 @@ mod tests {
     }
 
     #[test]
+    fn a_long_press_delay_that_is_no_time_fails_the_step() {
+        use nsh_core::{EventMask, MountItem, ViewKind, ViewProps};
+        for ms in [f32::INFINITY, 3.4e38, 1e22] {
+            let model = Arc::new(Model::default());
+            let mut events = EventMask::default();
+            events.set(EventKind::LongPress, true);
+            let props = ViewProps {
+                long_press_delay: Some(ms),
+                ..ViewProps::default()
+            };
+            model.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 1,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: Bounds::new(point(px(0.0), px(0.0)), size(px(40.0), px(40.0))),
+                    },
+                    MountItem::Events { id: 2, events },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(props),
+                    },
+                ],
+            });
+            let agent = Agent::new(
+                model,
+                Box::new(Field {
+                    did: Arc::default(),
+                    focused: Mutex::new(false),
+                }),
+            );
+            let outcome = agent.take(TestStep::LongPress {
+                selector: "view:2".into(),
+            });
+            assert!(
+                matches!(
+                    outcome,
+                    StepOutcome::Failed { ref message }
+                        if message.contains("a long-press delay is milliseconds")
+                ),
+                "ms={ms}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_view_under_the_insets_of_its_scroll_view_comes_out_from_under_them() {
         // The scroll view runs under a header 103 points tall and keeps 34
         // clear at its bottom, scrolled down 200 points: view 4's middle is
@@ -3937,6 +4055,7 @@ mod tests {
             let page = Page {
                 offset: Mutex::new(200.0),
                 target,
+                translation_y: 500.0,
                 ..Page::default()
             };
             let agent = Agent::new(model, Box::new(page));
@@ -4259,8 +4378,35 @@ mod tests {
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         // Not one of the app's views: the platform's control of that name,
-        // by its id, its label, or either for a bare name.
-        for selector in ["id:more", "label:More", "more", "More"] {
+        // by its id, its label, role:button[label], or either for a bare name.
+        for selector in ["id:more", "label:More", "role:button[More]", "more", "More"] {
+            assert_eq!(
+                agent.take(TestStep::Shows {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::Value::Bool(true)
+                },
+                "shows {selector}"
+            );
+            assert_eq!(
+                agent.take(TestStep::Count {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::json!(1)
+                },
+                "count {selector}"
+            );
+            assert_eq!(
+                agent.take(TestStep::WaitFor {
+                    selector: selector.into(),
+                    timeout_ms: 500,
+                    gone: false,
+                }),
+                ok,
+                "waitFor {selector}"
+            );
             assert_eq!(
                 agent.take(TestStep::Press {
                     selector: selector.into()
@@ -4271,7 +4417,21 @@ mod tests {
         }
         // Named by nothing the platform draws (or by more than a name): the
         // app's views' failure.
-        for selector in ["id:less", "text:More", "id:more >> nth=0"] {
+        for selector in [
+            "id:less",
+            "text:More",
+            "role:link[More]",
+            "id:more >> nth=0",
+        ] {
+            assert_eq!(
+                agent.take(TestStep::Shows {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::Value::Bool(false)
+                },
+                "shows {selector}"
+            );
             assert!(
                 matches!(
                     agent.take(TestStep::Press { selector: selector.into() }),
@@ -4291,6 +4451,7 @@ mod tests {
         assert_eq!(
             *log.lock().unwrap(),
             [
+                "press 500",
                 "press 500",
                 "press 500",
                 "press 500",

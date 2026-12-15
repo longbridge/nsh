@@ -46,8 +46,12 @@ const MAX_TASK_ROUNDS: u32 = 64;
 struct ByName {
     id: std::any::TypeId,
     props: Box<dyn crate::element::builder::AnyProps>,
-    /// Where it was made: its context comes from there.
+    /// The run that made its host: it goes with that run, and reads its
+    /// context until a view places it.
     owner: crate::element::Owner,
+    /// Where its element was built: it reads what this one sees and its
+    /// placement does not.
+    caller: crate::element::Owner,
 }
 
 thread_local! {
@@ -96,8 +100,25 @@ type Rows = (u32, Option<Rc<[u64]>>);
 /// content reads, and the content's owner.
 type CellRows = Rc<RefCell<CellRowMap>>;
 
+/// The index, owner, and (for [`virtual_list::ListKeys::At`]) last hashed key
+/// of one live cell part of a view's list.
+struct CellRow {
+    index: crate::element::Signal<usize>,
+    owner: crate::element::Owner,
+    key: std::cell::Cell<Option<u64>>,
+}
+
 /// The index and owner of each part of a list's cells showing a row.
-type CellRowMap = FxHashMap<NodeId, (crate::element::Signal<usize>, crate::element::Owner)>;
+type CellRowMap = FxHashMap<NodeId, CellRow>;
+
+/// Up to this many rows, [`crate::element::List::key_at`] hashes every row
+/// into a full key slice for whole-list matching; larger lists match only
+/// their live cells against a local window around them.
+const INDEXED_FULL_LIMIT: u32 = 4096;
+
+/// Rows probed on each side of the live cells' span when matching a large
+/// [`crate::element::List::key_at`] list.
+const INDEXED_WINDOW_PAD: u32 = 256;
 
 /// A component's own list.
 struct VirtualListState {
@@ -111,6 +132,9 @@ struct VirtualListState {
     row: RowFn,
     count: u32,
     keys: Option<Rc<[u64]>>,
+    /// Per-index key hasher for [`crate::element::List::key_at`], kept so
+    /// newly bound cells record their current row's key on demand.
+    key_at: Option<virtual_list::KeyAtFn>,
     separator: Option<SeparatorFn>,
     /// The cells, by recycling slot.
     cells: Vec<NodeId>,
@@ -500,6 +524,8 @@ pub(super) struct Instance {
     pub(super) above: Option<NodeId>,
     /// What the view this one is in fills its slots with ([`Fill`]).
     pub(super) fills: Vec<Fill>,
+    /// Version of the latest slot-fill placement in this view.
+    fill_placements: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
     /// after the root's own, as the styles do.
@@ -668,6 +694,9 @@ pub(super) struct Fill {
     from: NodeId,
     /// Where the nested view places them.
     pub(super) at: Placement,
+    /// Increased for each placeholder application; the placeholder keeps
+    /// the version it established.
+    placement_version: u32,
     /// The slot of a component in the nested view whose fill places this
     /// one (`.fill(name, props.slot.place(|s| s))`): its nodes go there.
     forwarded: Option<(NodeId, &'static str)>,
@@ -722,6 +751,7 @@ impl Instance {
             rooted: None,
             above: None,
             fills: Vec::new(),
+            fill_placements: 0,
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
@@ -811,6 +841,10 @@ pub(super) struct Expanded {
     /// A list's layout, when this element is a `List`.
     list: Option<Box<ListConfig>>,
     pub(super) part: Part,
+    /// The placement version a `Filled` part established when this element
+    /// was applied. `fill.at` is the current placement: an older part
+    /// leaving after a newer one moved the fill must not take it away again.
+    filled_placement: u32,
     pub(super) children: Vec<Expanded>,
 }
 
@@ -828,8 +862,24 @@ impl Expanded {
             events: EventMask::default(),
             list: None,
             part,
+            filled_placement: 0,
             children: Vec::new(),
         }
+    }
+
+    /// Whether this expanded element is a bare view node with no children,
+    /// text, or ref (as every `RowPlaceholder` is).
+    pub(super) fn is_plain_placeholder(&self) -> bool {
+        self.part == Part::Node
+            && self.tag == Tag::View
+            && self.children.is_empty()
+            && self.text.is_none()
+            && self
+                .attrs
+                .rare
+                .as_ref()
+                .and_then(|r| r.element_ref.as_ref())
+                .is_none()
     }
 }
 
@@ -1229,6 +1279,16 @@ struct OpenFiles {
     next: Option<AnswerSlot<Vec<std::path::PathBuf>>>,
 }
 
+/// Text other apps shared to the app ([`crate::share_text`]).
+#[derive(Default)]
+struct SharedTexts {
+    /// Shares no listener took yet, at most
+    /// [`crate::share_text::MAX_PENDING`].
+    pending: std::collections::VecDeque<crate::share_text::SharedText>,
+    /// The listener waiting for a share.
+    next: Option<AnswerSlot<crate::share_text::SharedText>>,
+}
+
 /// Later launches of the app ([`crate::single_instance`]).
 #[derive(Default)]
 struct SecondInstances {
@@ -1270,6 +1330,15 @@ pub(super) struct Components {
     /// Region hosts to clean before the next binding/event round. Several
     /// regions of one view can release nodes in the same patch batch.
     pub(super) released_hosts: FxHashSet<NodeId>,
+    /// JS child -> the host JS inserted it in: JS moves a node by
+    /// inserting it elsewhere (no `Remove` first), which the host must
+    /// hear as the child leaving it ([`Core::apply`]).
+    pub(super) js_child_hosts: FxHashMap<NodeId, NodeId>,
+    /// JS children that left a host placing them one by one
+    /// (`children_each`), detached then, whose element in the host's view
+    /// goes at its next render -> that host. Releasing that element leaves
+    /// the node where JS has put it since. Cleared after each commit.
+    pub(super) left_each: FxHashMap<NodeId, NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1301,6 +1370,10 @@ pub(super) struct Components {
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
     pub(super) position_work: std::cell::Cell<usize>,
+    /// Nodes a group's change looked at, and the readers it restyled
+    /// (`Core::restyle_group_readers`).
+    #[cfg(test)]
+    pub(super) group_work: std::cell::Cell<(usize, usize)>,
     /// Watched nodes looked at to tell which start and stop listening to
     /// touches or the pointer for the overlays (`Core::rewatch`).
     #[cfg(test)]
@@ -1329,6 +1402,11 @@ pub(super) struct Components {
     /// Slot nodes whose element gives them more than styles -> where that
     /// goes ([`super::slots`]).
     pub(super) slot_targets: FxHashMap<NodeId, super::slots::SlotTarget>,
+    /// Version of the latest placement of each slot node, and its source:
+    /// a `Part::Slot` leaving after a newer one placed the node elsewhere
+    /// must not take it away (as `Fill::placement_version` for fills).
+    pub(super) slot_placements: FxHashMap<NodeId, u32>,
+    pub(super) slot_placement_generation: u32,
     /// The app's elements a slot's props go to -> their slot node.
     pub(super) adopted: FxHashMap<NodeId, NodeId>,
     /// The nodes views wrap a slot's fill in (the place gives it more than
@@ -1396,6 +1474,8 @@ pub(super) struct Components {
     url_schemes: UrlScheme,
     second_instances: SecondInstances,
     open_files: OpenFiles,
+    /// Text other apps shared to the app ([`crate::share_text`]).
+    shared_texts: SharedTexts,
     /// Calls of the embedding app's functions (`nsh/host`), by request id:
     /// their answers.
     host_calls:
@@ -1418,6 +1498,9 @@ pub(super) struct Components {
     /// The language the app asked to show in (`Some(None)`: the user's
     /// again), for the engine ([`Core::take_locale_request`]).
     pub(super) locale_request: Option<Option<crate::platform::Locale>>,
+    /// The text size the app asked for (`Some(None)`: the user's again),
+    /// for the engine ([`Core::apply_environment_requests`]).
+    pub(super) font_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1469,12 +1552,13 @@ pub(super) struct Components {
     pub(super) presses: Vec<(NodeId, crate::PressEvent, AnswerSlot<bool>)>,
     /// Pointers to pass on inside elements as the next commit starts
     /// ([`crate::element::ElementRef::hover_at`]); `None`: it left.
-    pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>)>,
+    pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>)>,
     /// The web views' downloads ([`crate::webview::downloads`]): the
     /// sessions, their files and the platform's replies.
     pub(super) downloads: crate::webview::downloads::Downloads,
     /// The next id of a platform command answering a web view request
     /// (shared by the downloads' commands).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     next_webview_request: u64,
     /// The components' own lists, by node.
     virtual_lists: FxHashMap<NodeId, VirtualListState>,
@@ -1551,6 +1635,8 @@ impl Default for Components {
             owners: FxHashMap::default(),
             release_generation: 0,
             released_hosts: FxHashSet::default(),
+            js_child_hosts: FxHashMap::default(),
+            left_each: FxHashMap::default(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -1570,6 +1656,8 @@ impl Default for Components {
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
+            group_work: Default::default(),
+            #[cfg(test)]
             watch_work: Default::default(),
             #[cfg(test)]
             retag_work: Default::default(),
@@ -1584,6 +1672,8 @@ impl Default for Components {
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
+            slot_placements: FxHashMap::default(),
+            slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
             styles: FxHashMap::default(),
@@ -1605,6 +1695,7 @@ impl Default for Components {
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
             locale_request: None,
+            font_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -1624,6 +1715,7 @@ impl Default for Components {
             url_schemes: UrlScheme::default(),
             second_instances: SecondInstances::default(),
             open_files: OpenFiles::default(),
+            shared_texts: SharedTexts::default(),
             host_calls: FxHashMap::default(),
             next_host_call: 1,
             host_requests: Vec::new(),
@@ -1641,6 +1733,7 @@ impl Default for Components {
             presses: Vec::new(),
             hovers: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
+            #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
             virtual_lists: FxHashMap::default(),
             list_counts: FxHashMap::default(),
@@ -1830,7 +1923,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let waiting = self.components.by_name.remove(&host).expect("waiting");
-            inner.place(host, waiting.owner);
+            inner.place(host, waiting.owner, waiting.caller);
             inner.set_props(waiting.props.as_any());
             // Its view is made in place of the empty one it showed.
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -1845,23 +1938,27 @@ impl<M: TextEngine> Core<M> {
     /// Makes `host` the host of component element `c`: by its type, or
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
-        let Some(id) = c.by_name else {
-            self.create_instance_of(host, c.name, c.make, c.spec);
+        let Some(type_id) = c.by_name else {
+            self.create_instance_of(host, c.name, c.make, c.spec, c.caller);
             return;
         };
+        let id = type_id();
         if self.is_host(host) {
             return;
         }
         match self.components.registry.make_type(id) {
-            Some((spec, inner)) => self.insert_instance(host, Some(spec), Inner::Component(inner)),
+            Some((spec, inner)) => {
+                self.insert_instance(host, Some(spec), Inner::Component(inner), c.caller)
+            }
             None => {
-                self.insert_instance(host, None, Inner::Missing);
+                self.insert_instance(host, None, Inner::Missing, c.caller);
                 self.components.by_name.insert(
                     host,
                     ByName {
                         id,
                         props: c.props.clone_box(),
                         owner: crate::element::Owner::current(),
+                        caller: c.caller,
                     },
                 );
                 let name = crate::element::component::export_name(c.name);
@@ -2023,6 +2120,25 @@ impl<M: TextEngine> Core<M> {
     /// environment it gives the core and JS.
     pub fn take_locale_request(&mut self) -> Option<Option<crate::platform::Locale>> {
         self.components.locale_request.take()
+    }
+
+    /// Drains both app overrides together. Even a reset to the previous
+    /// value needs a report: JS may have shown another value this turn.
+    #[doc(hidden)]
+    pub fn apply_environment_requests(
+        &mut self,
+        app: &mut crate::platform::HostEnvironment,
+    ) -> bool {
+        let mut requested = false;
+        if let Some(locale) = self.take_locale_request() {
+            app.locale = locale;
+            requested = true;
+        }
+        if let Some(scale) = self.components.font_scale_request.take() {
+            app.font_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+            requested = true;
+        }
+        requested
     }
 
     /// The functions components, tasks and module functions asked to run
@@ -2211,7 +2327,11 @@ impl<M: TextEngine> Core<M> {
         }
         let ratio = self.components.environment.pixel_ratio;
         let window = self.components.environment.window;
+        let cues_changed = self.components.environment.keyboard_cues != environment.keyboard_cues;
         self.components.environment = environment;
+        if cues_changed {
+            self.keyboard_cues_changed();
+        }
         // Width and orientation variants follow the window `windowSize()`
         // reports (`Core::class_window`).
         if window != environment.window {
@@ -2288,6 +2408,16 @@ impl<M: TextEngine> Core<M> {
     /// of (their timers, IO and background work run on it).
     pub fn set_task_runtime(&mut self, runtime: tokio::runtime::Handle) {
         self.components.executor.set_runtime(runtime);
+    }
+
+    /// Like [`Self::set_task_runtime`], deferring runtime creation until a
+    /// component task is first polled or a blocking task starts.
+    #[doc(hidden)]
+    pub fn set_task_runtime_lazy(
+        &mut self,
+        init: impl FnOnce() -> tokio::runtime::Handle + 'static,
+    ) {
+        self.components.executor.set_lazy_runtime(init);
     }
 
     /// When the components' soonest timer is due ([`crate::element::timer`]):
@@ -2648,6 +2778,12 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let (moved, at) = inst.js_children.insert_before(child, before);
+                // Back in the host it left: its element there stays its own.
+                if !self.components.left_each.is_empty()
+                    && self.components.left_each.get(&child) == Some(&parent)
+                {
+                    self.components.left_each.remove(&child);
+                }
                 if is_text {
                     inst.js_texts.insert(child, kind == Kind::RawText);
                 } else if moved {
@@ -2689,6 +2825,9 @@ impl<M: TextEngine> Core<M> {
                 let place = inst.children_at;
                 let empty = inst.js_children.is_empty();
                 if removed {
+                    if place == Placement::Each {
+                        self.components.left_each.insert(child, parent);
+                    }
                     self.mark_js_children_changed(parent);
                     if empty || place == Placement::Each {
                         self.components.mark(parent);
@@ -3131,6 +3270,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Slot node `id` leaves its host.
     fn unslot(&mut self, id: NodeId) {
+        self.components.slot_placements.remove(&id);
         self.drop_slot_target(id);
         if let Some(host) = self.components.slot_hosts.remove(&id) {
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -3159,7 +3299,7 @@ impl<M: TextEngine> Core<M> {
                 (None, Inner::Missing)
             }
         };
-        self.insert_instance(host, spec, inner);
+        self.insert_instance(host, spec, inner, crate::element::Owner::detached());
     }
 
     /// View `host` becomes the host of the component `make` creates (a
@@ -3170,6 +3310,7 @@ impl<M: TextEngine> Core<M> {
         name: &'static str,
         make: fn() -> Box<dyn AnyInstance>,
         spec: fn() -> ComponentSpec,
+        caller: crate::element::Owner,
     ) {
         if self.is_host(host) {
             return;
@@ -3180,14 +3321,17 @@ impl<M: TextEngine> Core<M> {
             .entry(name)
             .or_insert_with(|| Arc::new(spec()))
             .clone();
-        self.insert_instance(host, Some(spec), Inner::Component(make()));
+        self.insert_instance(host, Some(spec), Inner::Component(make()), caller);
     }
 
+    /// `caller`: where a Rust element of the component was built (none for
+    /// JS's), whose context it reads after its own.
     fn insert_instance(
         &mut self,
         host: NodeId,
         spec: Option<Arc<ComponentSpec>>,
         mut inner: Inner,
+        caller: crate::element::Owner,
     ) {
         // A style JS set before the component prop.
         let app_style = self
@@ -3196,9 +3340,10 @@ impl<M: TextEngine> Core<M> {
             .map(|k| self.nodes[k as usize].rare().inline_style.clone())
             .filter(|p| !p.is_empty());
         // A component is made where it is: its lifetime is that run's, and
-        // so is its context until a view places it (`adopt`).
+        // so is its context until a view places it (`adopt`). What neither
+        // provides it reads from where its Rust element was built.
         if let Inner::Component(c) = &mut inner {
-            c.place(host, crate::element::Owner::current());
+            c.place(host, crate::element::Owner::current(), caller);
         }
         let instance = Instance::new(inner, spec, Vec::new(), app_style);
         self.components.instances.insert(host, Box::new(instance));
@@ -3329,7 +3474,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Node `id` goes: what the views' renders and the app's classes knew
     /// of it goes too.
-    fn forget_node_extras(&mut self, id: NodeId) {
+    pub(super) fn forget_node_extras(&mut self, id: NodeId) {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
         }
@@ -3715,15 +3860,31 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
-    /// The window the component that runs once under `owner` shows in (its
-    /// root node), the main window's when there is none.
-    fn window_of_owner(&self, owner: crate::element::Owner) -> NodeId {
-        if self.window_ids.is_empty() {
-            return crate::ROOT_ID;
+    /// The window component host `host` shows in (`None` while detached from
+    /// the live tree).
+    fn window_of_host(&self, host: NodeId) -> Option<NodeId> {
+        let key = self.key(host).ok()?;
+        if !self.in_tree(key) {
+            return None;
         }
-        self.host_of_owner(owner)
-            .and_then(|host| self.key(host).ok())
-            .map_or(crate::ROOT_ID, |key| self.key_window(key))
+        Some(if self.window_ids.is_empty() {
+            crate::ROOT_ID
+        } else {
+            self.key_window(key)
+        })
+    }
+
+    /// The component host (if any) and window of the component that runs once
+    /// under `owner` (the main window's when there is no component host).
+    fn host_and_window_of_owner(
+        &self,
+        owner: crate::element::Owner,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        if let Some(host) = self.host_of_owner(owner) {
+            (Some(host), self.window_of_host(host))
+        } else {
+            (None, Some(crate::ROOT_ID))
+        }
     }
 
     /// Makes `inst`'s view on `host` (once: a view made already takes its
@@ -3788,11 +3949,23 @@ impl<M: TextEngine> Core<M> {
                 let parent = self.list_component_owner(list);
                 let el = self.build_cell(parent, inst, build);
                 inst.row_index = made.take();
-                if let (Some(list), Some(index), Some(owner)) =
+                if let (Some(list), Some(index_sig), Some(owner)) =
                     (list, inst.row_index, inst.cell_owner)
                     && let Some(state) = self.components.virtual_lists.get(&list)
                 {
-                    state.rows.borrow_mut().insert(host, (index, owner));
+                    let key = state
+                        .key_at
+                        .as_ref()
+                        .filter(|_| index < state.count as usize)
+                        .map(|f| crate::element::untracked(|| f(index)));
+                    state.rows.borrow_mut().insert(
+                        host,
+                        CellRow {
+                            index: index_sig,
+                            owner,
+                            key: std::cell::Cell::new(key),
+                        },
+                    );
                 }
                 match el {
                     Ok(el) => el,
@@ -3821,6 +3994,7 @@ impl<M: TextEngine> Core<M> {
                         state.rows.clone(),
                         scope,
                         state.moves,
+                        state.key_at.clone(),
                     )
                 });
                 match state {
@@ -3835,7 +4009,7 @@ impl<M: TextEngine> Core<M> {
                         inst.row_index = None;
                         ElNode::empty_view()
                     }
-                    Some((count, row, separator, rows, scope, moves)) => {
+                    Some((count, row, separator, rows, scope, moves, key_at)) => {
                         let count_signal = Some(self.list_count(list, count));
                         let made = std::cell::Cell::new(None);
                         let build = || {
@@ -3862,8 +4036,19 @@ impl<M: TextEngine> Core<M> {
                         let parent = scope.unwrap_or_else(|| self.list_component_owner(Some(list)));
                         let el = self.build_cell(parent, inst, build);
                         inst.row_index = made.take();
-                        if let (Some(index), Some(owner)) = (inst.row_index, inst.cell_owner) {
-                            rows.borrow_mut().insert(host, (index, owner));
+                        if let (Some(index_sig), Some(owner)) = (inst.row_index, inst.cell_owner) {
+                            let key = key_at
+                                .as_ref()
+                                .filter(|_| index < count)
+                                .map(|f| crate::element::untracked(|| f(index)));
+                            rows.borrow_mut().insert(
+                                host,
+                                CellRow {
+                                    index: index_sig,
+                                    owner,
+                                    key: std::cell::Cell::new(key),
+                                },
+                            );
                         }
                         match el {
                             Ok(el) => el,
@@ -4010,7 +4195,9 @@ impl<M: TextEngine> Core<M> {
             self.bind_parts(host, host, bound, &mut el);
         });
         inst.handlers.clear();
+        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.clear();
+        self.sync_listened(inst, &heard);
         inst.responders.clear();
         let old = inst.root.take();
         let first = old.is_none();
@@ -4126,6 +4313,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         });
         self.children_placed(host, inst, old_place);
@@ -4142,7 +4330,9 @@ impl<M: TextEngine> Core<M> {
         };
         let part = Part::Component(c.name);
         inst.handlers.clear();
+        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.clear();
+        self.sync_listened(inst, &heard);
         inst.responders.clear();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         let prev = match inst.root.take() {
@@ -4442,12 +4632,14 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if nr.drawing != or.drawing
-                && let Some(drawing) = &nr.drawing
+            // The painter's drawing goes to the canvas as it is (no copy); a
+            // new recording of the same drawing is compared once, there.
+            if let Some(drawing) = &nr.drawing
+                && or.drawing.as_ref().is_none_or(|o| !Arc::ptr_eq(o, drawing))
             {
                 let _ = self.apply_op(Op::Draw {
                     id,
-                    drawing: Box::new((**drawing).clone()),
+                    drawing: drawing.clone(),
                 });
             }
             if nr.window != or.window
@@ -4652,7 +4844,7 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
-        let (out, placeholder) = self.match_children(parent, old, new, host, inst);
+        let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
         self.set_region_anchors(&out, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
@@ -4661,7 +4853,7 @@ impl<M: TextEngine> Core<M> {
                 let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
                 inst.children_at = Placement::Nested(parent, anchor);
             }
-            self.place_filled(&out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -4672,7 +4864,7 @@ impl<M: TextEngine> Core<M> {
             let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
             inst.children_at = Placement::At(parent, anchor);
         }
-        self.place_filled(&out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -5248,7 +5440,9 @@ impl<M: TextEngine> Core<M> {
                         .is_some_and(|o| o.part == Part::Slot && o.id == node)
                 });
                 let prev = at.and_then(|j| old[j].take());
-                out.push(self.reconcile_slot(prev, node, el, host, inst));
+                let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
+                out.push(e);
             }
             ElKind::Children => {
                 if placeholder.is_some() || inst.children_at != Placement::None {
@@ -5320,6 +5514,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.components.props = props;
                 let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
                 e.list = Some(Box::new(config));
                 let rows = self.rows_of_list(node);
                 self.components.lists.insert(node, (list.row.clone(), rows));
@@ -5573,7 +5768,7 @@ impl<M: TextEngine> Core<M> {
     /// content of the nested component hosted by `nested`: it leaves the
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
-    fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
+    pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
         if self.components.slot_names.remove(&child).is_some() {
             self.unslot(child);
             return;
@@ -5746,7 +5941,7 @@ impl<M: TextEngine> Core<M> {
     /// places what fills its slots: `place` of what follows each.
     pub(super) fn place_filled(
         &self,
-        out: &[Expanded],
+        out: &mut [Expanded],
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -5754,12 +5949,19 @@ impl<M: TextEngine> Core<M> {
         if inst.fills.is_empty() {
             return;
         }
-        for (i, e) in out.iter().enumerate() {
+        for i in 0..out.len() {
+            let at = match out[i].part {
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                _ => Placement::None,
+            };
+            let e = &mut out[i];
             let Part::Filled(name) = e.part else {
                 continue;
             };
-            let at = place(self.anchor_after(&out[i + 1..], inst, end));
             if let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) {
+                inst.fill_placements = inst.fill_placements.wrapping_add(1).max(1);
+                fill.placement_version = inst.fill_placements;
+                e.filled_placement = inst.fill_placements;
                 fill.at = at;
             }
         }
@@ -5773,9 +5975,19 @@ impl<M: TextEngine> Core<M> {
         }
         match e.part {
             Part::Filled(name) => {
+                if e.filled_placement == 0 {
+                    return;
+                }
                 let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) else {
                     return;
                 };
+                // Another part already placed this fill again. Its nodes
+                // are there, not here: taking them away now would undo the
+                // move (the order two sibling regions of one commit run in
+                // is not the order of the rows they render).
+                if fill.placement_version != e.filled_placement {
+                    return;
+                }
                 let at = std::mem::replace(&mut fill.at, Placement::None);
                 if at == Placement::None {
                     return;
@@ -5854,9 +6066,10 @@ impl<M: TextEngine> Core<M> {
         let old = std::mem::take(&mut target.fills);
         let mut joining = Vec::new();
         for (name, parts) in fills {
-            let (at, forwarded, same) = match old.iter().find(|f| f.name == name) {
-                Some(f) => (f.at, f.forwarded, f.parts == parts),
-                None => (Placement::None, None, false),
+            let (at, placement_version, forwarded, same) = match old.iter().find(|f| f.name == name)
+            {
+                Some(f) => (f.at, f.placement_version, f.forwarded, f.parts == parts),
+                None => (Placement::None, 0, None, false),
             };
             changed |= !same;
             if !same {
@@ -5867,6 +6080,7 @@ impl<M: TextEngine> Core<M> {
                 parts,
                 from: host,
                 at,
+                placement_version,
                 forwarded,
             });
         }
@@ -6159,8 +6373,23 @@ impl<M: TextEngine> Core<M> {
             events,
             list: None,
             part: Part::Slot,
+            filled_placement: 0,
             children: Vec::new(),
         }
+    }
+
+    /// Stamps the placement version of a `Part::Slot` node: a placeholder
+    /// leaving after a newer one placed the node must not take it away.
+    /// Wrappers `reconcile_wrapper` makes are not slots and stay out.
+    fn stamp_slot_placement(&mut self, node: NodeId, e: &mut Expanded) {
+        self.components.slot_placement_generation = self
+            .components
+            .slot_placement_generation
+            .wrapping_add(1)
+            .max(1);
+        let generation = self.components.slot_placement_generation;
+        self.components.slot_placements.insert(node, generation);
+        e.filled_placement = generation;
     }
 
     /// The node of `host`'s view element `el` wraps a slot's fill in (its
@@ -6315,6 +6544,7 @@ impl<M: TextEngine> Core<M> {
             // Made again, it hears this run's listeners only.
             if kept {
                 inst.event_handlers.retain(|(n, _)| *n != id);
+                self.sync_listened(inst, &[id]);
             }
             // The view's listeners of its node's events, after its root's.
             if self.is_host(id) {
@@ -6322,6 +6552,7 @@ impl<M: TextEngine> Core<M> {
             }
             inst.event_handlers
                 .extend(c.on_event.into_iter().map(|listener| (id, listener)));
+            self.sync_listened(inst, &[id]);
             // Its `ComponentRef`.
             let element_ref = el.attrs.take_element_ref();
             if old_attrs.element_ref() != element_ref.as_ref()
@@ -6411,6 +6642,7 @@ impl<M: TextEngine> Core<M> {
                 events: EventMask::default(),
                 list: None,
                 part,
+                filled_placement: 0,
                 children,
             };
         }
@@ -6463,6 +6695,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         }
     }
@@ -6541,6 +6774,7 @@ impl<M: TextEngine> Core<M> {
             events: EventMask::default(),
             list: None,
             part: Part::Raw,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -6585,6 +6819,7 @@ impl<M: TextEngine> Core<M> {
                 row: list.row.clone(),
                 count: 0,
                 keys: None,
+                key_at: None,
                 separator: None,
                 cells: Vec::new(),
                 rows: CellRows::default(),
@@ -6616,55 +6851,138 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let cells = state.rows.clone();
+        let key_at_state = match &list.keys {
+            Some(virtual_list::ListKeys::At(f)) => Some(f.clone()),
+            _ => None,
+        };
         let bound = matches!(list.count, Reactive::Bound(_)) || list.keys.is_some();
-        let (count, keys) = (list.count, list.keys);
-        let rows = move || (count.get(), keys.as_ref().map(|k| k()));
         let mut moves = None;
         let (count, keys) = if bound {
             let count_signal = self.list_count(id, 0);
             let patches = self.components.patches.clone();
             let first: Rc<RefCell<Option<Rows>>> = Rc::default();
             let slot = first.clone();
-            let last: RefCell<Option<Rc<[u64]>>> = RefCell::new(None);
-            let made = std::cell::Cell::new(false);
-            let memo = crate::element::computed(move || {
-                let (count, keys) = rows();
-                let from = last.borrow().clone();
-                let diff = match (&from, &keys) {
-                    (Some(old), Some(new)) => {
-                        ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new)
-                    }
-                    _ => None,
-                };
-                last.replace(keys.clone());
-                if made.replace(true) {
-                    move_rows(&cells, diff.as_deref(), count);
-                    count_signal.set(count as usize);
-                    patches.borrow_mut().push(super::views::Patch::Rows {
-                        list: id,
-                        binding: crate::element::Owner::current(),
-                        count,
-                        // The list's rows are the keys this memo read
-                        // last, unless another binding changed them.
-                        diff: from
-                            .filter(|_| keys.is_some())
-                            .map(|from| super::views::RowsDiff { from, diff }),
-                        keys,
-                    });
-                } else {
-                    count_signal.set(count as usize);
-                    *slot.borrow_mut() = Some((count, keys));
+            let memo = match list.keys {
+                Some(virtual_list::ListKeys::At(key_at)) => {
+                    let count_src = list.count;
+                    let last_count = std::cell::Cell::new(0u32);
+                    let last_keys: RefCell<Option<Rc<[u64]>>> = RefCell::new(None);
+                    let made = std::cell::Cell::new(false);
+                    crate::element::computed(move || {
+                        let count = count_src.get();
+                        // Read index 0 once tracked so reactive signals read
+                        // by `key_at` invalidate this memo even when `count`
+                        // is static (e.g. sorting a fixed-length list).
+                        let first_key = (count > 0).then(|| key_at(0));
+                        let collect_keys = |n: u32, first_key: Option<u64>| -> Rc<[u64]> {
+                            crate::element::untracked(|| {
+                                (0..n)
+                                    .map(|i| {
+                                        if i == 0
+                                            && let Some(k) = first_key
+                                        {
+                                            return k;
+                                        }
+                                        key_at(i as usize)
+                                    })
+                                    .collect()
+                            })
+                        };
+                        if !made.replace(true) {
+                            last_count.set(count);
+                            let keys = (count <= INDEXED_FULL_LIMIT)
+                                .then(|| collect_keys(count, first_key));
+                            last_keys.replace(keys.clone());
+                            count_signal.set(count as usize);
+                            *slot.borrow_mut() = Some((count, keys));
+                            return;
+                        }
+                        let old_count = last_count.replace(count);
+                        let from = last_keys.borrow().clone();
+                        let (new_keys, rows_diff) = if old_count <= INDEXED_FULL_LIMIT
+                            && count <= INDEXED_FULL_LIMIT
+                            && let Some(old) = from
+                        {
+                            let new = collect_keys(count, first_key);
+                            let diff = ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new);
+                            (
+                                Some(new),
+                                Some(super::views::RowsDiff {
+                                    from: Some(old),
+                                    diff,
+                                }),
+                            )
+                        } else {
+                            let diff =
+                                diff_indexed_live(&cells, old_count, count, first_key, &key_at);
+                            let new = (count <= INDEXED_FULL_LIMIT)
+                                .then(|| collect_keys(count, first_key));
+                            (new, Some(super::views::RowsDiff { from: None, diff }))
+                        };
+                        last_keys.replace(new_keys.clone());
+                        let diff_ref = rows_diff.as_ref().and_then(|d| d.diff.as_deref());
+                        move_rows(&cells, diff_ref, count, Some(&key_at));
+                        count_signal.set(count as usize);
+                        patches.borrow_mut().push(super::views::Patch::Rows {
+                            list: id,
+                            binding: crate::element::Owner::current(),
+                            count,
+                            diff: rows_diff,
+                            keys: new_keys,
+                        });
+                    })
                 }
-            });
+                keys_kind => {
+                    let count_src = list.count;
+                    let keys_fn = match keys_kind {
+                        Some(virtual_list::ListKeys::All(f)) => Some(f),
+                        _ => None,
+                    };
+                    let last: RefCell<Option<Rc<[u64]>>> = RefCell::new(None);
+                    let made = std::cell::Cell::new(false);
+                    crate::element::computed(move || {
+                        let (count, keys) = (count_src.get(), keys_fn.as_ref().map(|k| k()));
+                        let from = last.borrow().clone();
+                        let diff = match (&from, &keys) {
+                            (Some(old), Some(new)) => {
+                                ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new)
+                            }
+                            _ => None,
+                        };
+                        last.replace(keys.clone());
+                        if made.replace(true) {
+                            move_rows(&cells, diff.as_deref(), count, None);
+                            count_signal.set(count as usize);
+                            patches.borrow_mut().push(super::views::Patch::Rows {
+                                list: id,
+                                binding: crate::element::Owner::current(),
+                                count,
+                                // The list's rows are the keys this memo read
+                                // last, unless another binding changed them.
+                                diff: from.filter(|_| keys.is_some()).map(|from| {
+                                    super::views::RowsDiff {
+                                        from: Some(from),
+                                        diff,
+                                    }
+                                }),
+                                keys,
+                            });
+                        } else {
+                            count_signal.set(count as usize);
+                            *slot.borrow_mut() = Some((count, keys));
+                        }
+                    })
+                }
+            };
             moves = Some(memo.node());
             first.take().expect("a memo runs when it is made")
         } else {
-            let (count, keys) = crate::element::untracked(rows);
+            let count = crate::element::untracked(|| list.count.get());
             // What the cells of a view (or a view's wrappers) read.
             {
                 self.list_count(id, count as usize).set(count as usize);
             }
-            (count, keys)
+            (count, None)
         };
         self.send_list_rows(id, before.as_ref(), count, keys.as_ref(), None);
         if before.is_none()
@@ -6676,6 +6994,7 @@ impl<M: TextEngine> Core<M> {
         state.row = list.row;
         state.count = count;
         state.keys = keys;
+        state.key_at = key_at_state;
         state.moves = moves;
         state.separator = list.separator;
         state.min_view = list.min_view_time;
@@ -6692,18 +7011,24 @@ impl<M: TextEngine> Core<M> {
         keys: Option<&Rc<[u64]>>,
         made: Option<super::views::RowsDiff>,
     ) {
-        if let (Some((_, Some(old))), Some(new)) = (before, keys) {
-            // A diff the binding made from these same keys is the one to send.
-            let diff = match made {
-                Some(made) if Rc::ptr_eq(&made.from, old) => made.diff,
-                _ => ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new),
-            };
-            if let Some(diff) = diff {
-                let _ = self.apply_op(Op::SetProp {
-                    id,
-                    prop: Prop::ListDiff(diff),
-                });
-            }
+        let diff = match made {
+            Some(super::views::RowsDiff { from: None, diff }) => diff,
+            made => match (before, keys) {
+                (Some((_, Some(old))), Some(new)) => match made {
+                    Some(super::views::RowsDiff {
+                        from: Some(from),
+                        diff,
+                    }) if Rc::ptr_eq(&from, old) => diff,
+                    _ => ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new),
+                },
+                _ => None,
+            },
+        };
+        if let Some(diff) = diff {
+            let _ = self.apply_op(Op::SetProp {
+                id,
+                prop: Prop::ListDiff(diff),
+            });
         }
         if before.map(|(count, _)| *count) != Some(count) {
             let _ = self.apply_op(Op::SetProp {
@@ -6811,6 +7136,9 @@ impl<M: TextEngine> Core<M> {
         let cell = match state.cells.get(slot).copied().filter(|&c| c != 0) {
             Some(cell) => {
                 let content = state.contents.get(slot).copied().filter(|&c| c != 0);
+                let count = state.count as usize;
+                let key_at = state.key_at.clone();
+                let rows = state.rows.clone();
                 for part in [Some(cell), content].into_iter().flatten() {
                     if let Some(inst) = self.components.instances.get_mut(&part) {
                         match &mut inst.inner {
@@ -6824,6 +7152,14 @@ impl<M: TextEngine> Core<M> {
                             && inst.cell_owner.is_some_and(|o| o.is_live())
                         {
                             row.set(index);
+                            if let Some(key_at) = &key_at
+                                && index < count
+                                && let Some(cell_row) = rows.borrow().get(&part)
+                            {
+                                cell_row
+                                    .key
+                                    .set(Some(crate::element::untracked(|| key_at(index))));
+                            }
                             continue;
                         }
                     }
@@ -6973,8 +7309,18 @@ impl<M: TextEngine> Core<M> {
         self.components.release_generation = self.components.release_generation.wrapping_add(1);
         match e.part {
             Part::Slot => {
-                self.drop_slot_target(e.id);
-                self.detach_id(e.id);
+                // A newer placeholder placed this node since this one did:
+                // it is where that put it, not this one's to take away
+                // (the order two sibling regions of one commit run in is
+                // not the order of the rows they render).
+                let stale = e.filled_placement != 0
+                    && self.components.slot_placements.get(&e.id).copied()
+                        != Some(e.filled_placement);
+                if !stale {
+                    self.components.slot_placements.remove(&e.id);
+                    self.drop_slot_target(e.id);
+                    self.detach_id(e.id);
+                }
                 return;
             }
             // The JS children are placed (or detached) by the view, and
@@ -6987,9 +7333,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return;
             }
-            // A JS child leaves the wrapper being released.
+            // A JS child leaves the wrapper being released, unless it left
+            // the host before (detached then): JS may have put it in a
+            // view of its own since (#5306).
             Part::JsChild => {
-                self.detach_id(e.id);
+                if self.components.left_each.is_empty()
+                    || self.components.left_each.remove(&e.id).is_none()
+                {
+                    self.detach_id(e.id);
+                }
                 return;
             }
             Part::Raw => {
@@ -7089,6 +7441,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for (_, node) in inst.slots {
+            self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
@@ -7301,7 +7654,18 @@ impl<M: TextEngine> Core<M> {
         };
         // A native text input owns the keys that edit it: an ancestor's
         // capture never intercepts its typing, caret or editing commands.
-        if self.nodes[key as usize].kind == Kind::Input {
+        // Only the keys it does not use go on (a function key, Tab on a
+        // single-line field).
+        if self.nodes[key as usize].kind == Kind::Input
+            && !crate::keyboard::input_passes_key(
+                keystroke,
+                self.nodes[key as usize]
+                    .input
+                    .as_ref()
+                    .is_some_and(|i| i.config.multiline),
+                false,
+            )
+        {
             return false;
         }
         let window = self.key_window(key);
@@ -7425,6 +7789,7 @@ impl<M: TextEngine> Core<M> {
         if kind == EventKind::Touch && id == ROOT_ID {
             if let EventPayload::Touch(touch) = payload {
                 self.overlay_touches(touch);
+                self.drag_touches(touch);
                 self.touches(payload, touch);
             }
             return false;
@@ -7450,6 +7815,11 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // A list that follows its end tracks the scroll lifecycle for
+        // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
+        // hears the event when it subscribed to it, but it is never the
+        // event's only audience.
+        let scroll_owned = self.list_scroll_lifecycle(id, kind);
         if self.platform_event(id, kind, payload) {
             return true;
         }
@@ -7468,7 +7838,7 @@ impl<M: TextEngine> Core<M> {
             }
             let given = self.handle_given(base, kind, payload);
             // JS listening on the host hears it too.
-            return (own || given) && !self.js_listens(base, kind);
+            return (own || given || scroll_owned) && !self.js_listens(base, kind);
         }
         // A component's own list reports its viewable rows as they settle.
         if kind == EventKind::ViewableItemsChange && self.components.virtual_lists.contains_key(&id)
@@ -7496,8 +7866,36 @@ impl<M: TextEngine> Core<M> {
             self.handle(host, id, kind, payload);
         }
         // The core's nodes (odd ids) are the components': JS does not know
-        // them.
-        (slot_of.is_some() || owner.is_some()) && id % 2 == 1
+        // them. A lifecycle event a list watched internally goes on to JS
+        // only when JS subscribed to it.
+        let swallowed = scroll_owned
+            && self
+                .key(id)
+                .ok()
+                .is_some_and(|key| !self.nodes[key as usize].events.contains(kind));
+        (slot_of.is_some() || owner.is_some()) && id % 2 == 1 || swallowed
+    }
+
+    /// A scroll lifecycle event on a list that follows its end updates
+    /// who owns its scroll (`ListState::scroll_lifecycle`); returns
+    /// whether a watching list took it, so the caller keeps it from JS
+    /// when JS did not subscribe — the mask mounts these events for the
+    /// core, not for the app.
+    fn list_scroll_lifecycle(&mut self, id: NodeId, kind: EventKind) -> bool {
+        if !super::list::SCROLL_OWNERSHIP_EVENTS.contains(&kind) {
+            return false;
+        }
+        let Ok(key) = self.key(id) else {
+            return false;
+        };
+        let Some(list) = self.nodes[key as usize].list.as_mut() else {
+            return false;
+        };
+        if !list.watches_scroll_ownership() {
+            return false;
+        }
+        list.scroll_lifecycle(kind);
+        true
     }
 
     /// The JS name of the component whose view has node `id` (`Button`),
@@ -8093,6 +8491,13 @@ impl<M: TextEngine> Core<M> {
             }
             Action::ReportViewable(list) => self.report_viewable(list),
             Action::Hint(overlay) => self.hint_due(overlay),
+            Action::DragTick(session) => self.drag_tick(session),
+            Action::DropAnswer {
+                session,
+                target,
+                ask,
+                takes,
+            } => self.drop_answered(session, target, ask, takes),
             Action::SharedSettled(id) => self.settle_shared(id),
             Action::Frame(answer) => self.wait_frame(answer),
             Action::Appearance(appearance) => self.set_appearance(appearance),
@@ -8101,6 +8506,7 @@ impl<M: TextEngine> Core<M> {
             Action::AddTranslations(map) => self.add_translations(map),
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
+            Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
@@ -8119,7 +8525,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
-            Action::HoverAt(id, mouse) => self.components.hovers.push((id, mouse)),
+            Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
             Action::ImageInfo(uri, answer) => {
                 let id = self.components.next_image_info;
                 self.components.next_image_info += 1;
@@ -8371,6 +8777,13 @@ impl<M: TextEngine> Core<M> {
                     None => launches.next = Some(answer),
                 }
             }
+            Action::NextOpenText(answer) => {
+                let shares = &mut self.components.shared_texts;
+                match shares.pending.pop_front() {
+                    Some(share) => answer.borrow_mut().deliver(share),
+                    None => shares.next = Some(answer),
+                }
+            }
             Action::NextAppUrlChange(answer) => {
                 let links = &mut self.components.url_schemes;
                 links.hears_changes = true;
@@ -8425,16 +8838,35 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
             }
             Action::DownloadDecision {
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 node,
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 id,
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 decision,
                 answer,
             } => {
-                let effects = self
-                    .components
-                    .downloads
-                    .decide(node, &id, decision, answer);
-                self.apply_download_effects(effects);
+                #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+                answer.borrow_mut().deliver(Err(
+                    "web view downloads are not supported on this platform".into(),
+                ));
+                #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+                {
+                    let effects = self
+                        .components
+                        .downloads
+                        .decide(node, &id, decision, answer);
+                    self.apply_download_effects(effects);
+                }
             }
             Action::PickScreenColor(answer) => {
                 if !self.components.environment.screen_color {
@@ -8485,6 +8917,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies what the downloads ask of the core
     /// ([`crate::webview::downloads::Effect`]).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn apply_download_effects(&mut self, effects: Vec<crate::webview::downloads::Effect>) {
         use crate::webview::downloads::Effect;
         for effect in effects {
@@ -8519,6 +8952,7 @@ impl<M: TextEngine> Core<M> {
 
     /// A request id no outstanding download command uses (downloads and
     /// the app's platform replies share one id space per core).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn alloc_webview_request(&mut self) -> u64 {
         loop {
             let id = self.components.next_webview_request;
@@ -8534,6 +8968,10 @@ impl<M: TextEngine> Core<M> {
     /// sessions (and their staging files) stay until the platform confirms
     /// its writer stopped, even though the node is gone: the reply or end
     /// still reaches the core, and only then is cleanup allowed.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn webview_released(&mut self, _id: NodeId) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn webview_released(&mut self, id: NodeId) {
         let effects = self.components.downloads.teardown(id);
         // The node still exists but this commit's command queue was already
@@ -8573,6 +9011,15 @@ impl<M: TextEngine> Core<M> {
     /// A platform's report of a download ([`EventKind::DownloadOffer`],
     /// `DownloadProgress`, `DownloadEnd`): consumed here, so it never
     /// reaches a listener or JS.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    fn download_event(&mut self, _id: NodeId, kind: EventKind, _payload: &EventPayload) -> bool {
+        matches!(
+            kind,
+            EventKind::DownloadOffer | EventKind::DownloadProgress | EventKind::DownloadEnd
+        )
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn download_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
         match kind {
             EventKind::DownloadOffer => {
@@ -8637,6 +9084,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Applies the downloads' file work and deadlines (once per commit).
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn poll_downloads(&mut self) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn poll_downloads(&mut self) {
         let effects = self.components.downloads.poll(crate::time::now());
         if !effects.is_empty() {
@@ -8650,6 +9101,10 @@ impl<M: TextEngine> Core<M> {
     /// they are cancelled ([`crate::webview::CancelReason::NoListener`]).
     /// The view stays mounted, and a listener removed and added back in the
     /// same turn changes nothing: only the mask the turn ended with counts.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn sync_download_listeners(&mut self) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn sync_download_listeners(&mut self) {
         let nodes = self.components.downloads.unobserved_nodes(|node| {
             self.key(node).is_ok_and(|key| {
@@ -8665,7 +9120,14 @@ impl<M: TextEngine> Core<M> {
 
     /// When the downloads' next deadline is due (the engine wakes then).
     pub fn download_deadline(&self) -> Option<crate::time::Instant> {
-        self.components.downloads.deadline()
+        #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+        {
+            None
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+        {
+            self.components.downloads.deadline()
+        }
     }
 
     /// Native animations that ended: the components' resolve their
@@ -9078,8 +9540,13 @@ impl<M: TextEngine> Core<M> {
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
-                if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel(false);
+                // Escape in a window showing an overlay listening to
+                // `onCancel`: that window's top one hears it.
+                // A drag and drop going on there is cancelled first.
+                if let Some(window) = self.escape_window(binding) {
+                    if !self.cancel_drag_in(window) {
+                        self.overlay_cancel(window, false);
+                    }
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -9151,8 +9618,9 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening to it takes it first.
-                if self.overlay_cancel(true) {
+                // The main window's top overlay listening to it takes it
+                // first.
+                if self.overlay_cancel(crate::ROOT_ID, true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -9256,6 +9724,21 @@ impl<M: TextEngine> Core<M> {
                 self.notification_event(payload);
                 true
             }
+            EventKind::ShareText if id == crate::ROOT_ID => {
+                let Some(share) = crate::share_text::SharedText::from_payload(payload) else {
+                    return false;
+                };
+                let shares = &mut self.components.shared_texts;
+                if let Some(answer) = shares.next.take() {
+                    answer.borrow_mut().deliver(share);
+                } else {
+                    if shares.pending.len() == crate::share_text::MAX_PENDING {
+                        shares.pending.pop_front();
+                    }
+                    shares.pending.push_back(share);
+                }
+                true
+            }
             EventKind::SecondInstance if id == crate::ROOT_ID => {
                 let Some(launch) = crate::single_instance::SecondInstance::from_payload(payload)
                 else {
@@ -9309,7 +9792,7 @@ impl<M: TextEngine> Core<M> {
                 // resolves against.
                 if let Some(base) = entries.iter().find_map(|(k, v)| match v {
                     crate::PayloadValue::Str(s) if *k == crate::url_scheme::BASE => {
-                        url::Url::parse(s).ok()
+                        crate::url_host::ParsedUrl::parse(s).ok()
                     }
                     _ => None,
                 }) {
@@ -9389,6 +9872,11 @@ impl<M: TextEngine> Core<M> {
             // ([`crate::webview::WebViewRequest`]), on the node it was sent
             // to. A reply whose writer stopped is the only thing that
             // permits cleaning a staging file.
+            // `WebViewOperation` is currently download-only; narrow this if
+            // non-download web view operations are added later.
+            #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+            EventKind::WebViewReply => true,
+            #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             EventKind::WebViewReply => {
                 let EventPayload::Json(reply) = payload else {
                     return false;
@@ -9545,18 +10033,22 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.escape_to_focus = escape_to_focus;
             self.components.executor.keys.borrow_mut().changed = true;
         }
-        let rust = {
-            // The windows' refs read the graph.
-            let _entered = self.components.runtime.enter();
+        let needs_update = {
             let mut keys = self.components.executor.keys.borrow_mut();
+            let changed = std::mem::take(&mut keys.changed);
+            let tree_changed = std::mem::take(&mut keys.tree_changed);
             // A binding of a window that was not mounted yet is placed
-            // once it is.
-            if !std::mem::take(&mut keys.changed) && !keys.unplaced {
-                return;
-            }
-            !keys.list.is_empty()
+            // once it is; a tracked host detached/re-inserted updates its
+            // bindings without scanning component instances.
+            changed
+                || keys.unplaced
+                || (tree_changed && keys.hosts_changed(|host| self.window_of_host(host)))
         };
+        if !needs_update {
+            return;
+        }
         let keymap = self.keymap();
+        let has_keys = !keymap.is_empty();
         let _ = self.apply_op(Op::SetProp {
             id: crate::ROOT_ID,
             prop: Prop::Keymap(keymap),
@@ -9564,7 +10056,10 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust || self.components.js_keys || self.overlay_state.cancel,
+            enabled: has_keys
+                || self.components.js_keys
+                || !self.overlay_state.cancel.is_empty()
+                || self.drag.escape_window().is_some(),
         });
     }
 
@@ -9572,30 +10067,28 @@ impl<M: TextEngine> Core<M> {
     /// may fire wins, so a view's wins over JS's of the same keystroke).
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
-        let overlay = self.overlay_key_binding();
-        if keys.list.is_empty() && overlay.is_none() {
+        let overlay = self.overlay_key_bindings();
+        if keys.list.is_empty() && overlay.is_empty() {
             keys.unplaced = false;
+            keys.clear_host_windows();
             return self.components.js_keymap.clone();
         }
         let (views, typed) = {
             let _entered = self.components.runtime.enter();
-            // Bindings share a few owners (a component's effect binds many):
-            // each is looked up once.
-            let mut known: Vec<(crate::element::Owner, NodeId)> = Vec::new();
-            keys.bindings(|owner| {
-                if let Some(&(_, window)) = known.iter().find(|(o, _)| *o == owner) {
-                    return window;
-                }
-                let window = self.window_of_owner(owner);
-                known.push((owner, window));
-                window
-            })
+            keys.bindings(|owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
+        // The overlays' Escape ids, counting down from `u32::MAX` by window
+        // ([`super::overlay::escape_binding`]), stay above the views', which
+        // count up from 2^31.
+        debug_assert!({
+            let highest_view = views.iter().chain(&typed).map(|v| v.id).max();
+            overlay.iter().all(|o| highest_view < Some(o.id))
+        });
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // the overlay's Escape (a popup closing) stays last.
+        // the overlays' Escape (a popup closing) stays last.
         let js = self.components.js_keymap.bindings();
         let bindings = js
             .iter()
@@ -9770,6 +10263,17 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Records, for each of `ids`, whether `inst` still holds one of their
+    /// handlers — what [`Scope::has_listeners`](crate::element::Scope::has_listeners)
+    /// reads. Call after any mutation of `inst.event_handlers`, with the
+    /// ids it may have lost or gained, so no site can forget it.
+    pub(super) fn sync_listened(&self, inst: &Instance, ids: &[NodeId]) {
+        for id in ids {
+            let listened = inst.event_handlers.iter().any(|(n, _)| n == id);
+            self.components.runtime.set_listened(*id, listened);
+        }
+    }
+
     /// An event the component on `host` emitted: to the component whose
     /// view has it, if it handles it (a list row's handlers run with the
     /// component whose list it is), else to JS.
@@ -9821,10 +10325,158 @@ fn dispose_rows(rows: &std::rc::Weak<RefCell<CellRowMap>>) {
     let Some(rows) = rows.upgrade() else {
         return;
     };
-    let owners: Vec<_> = rows.borrow_mut().drain().map(|(_, (_, o))| o).collect();
+    let owners: Vec<_> = rows
+        .borrow_mut()
+        .drain()
+        .map(|(_, row)| row.owner)
+        .collect();
     for owner in owners {
         owner.dispose();
     }
+}
+
+/// Diffs a large [`crate::element::List::key_at`] list by matching only its
+/// live cells against a local window around them, avoiding cloning or hashing
+/// every row.
+fn diff_indexed_live(
+    cells: &CellRows,
+    old_count: u32,
+    new_count: u32,
+    first_key: Option<u64>,
+    key_at: &virtual_list::KeyAtFn,
+) -> Option<Rc<ListDiff>> {
+    if old_count == 0 && new_count == 0 {
+        return None;
+    }
+    if old_count == 0 {
+        return Some(Rc::new(ListDiff::splice(0, 0, 0, new_count)));
+    }
+    if new_count == 0 {
+        return Some(Rc::new(ListDiff::splice(old_count, 0, old_count, 0)));
+    }
+    let mut live: Vec<(u32, u64)> = cells
+        .borrow()
+        .values()
+        .filter(|row| row.owner.is_live())
+        .filter_map(|row| {
+            let idx = row.index.get_untracked() as u32;
+            (idx < old_count).then(|| Some((idx, row.key.get()?)))?
+        })
+        .collect();
+    live.sort_unstable_by_key(|&(idx, _)| idx);
+    live.dedup_by_key(|entry| entry.0);
+    if live.is_empty() {
+        return (old_count != new_count).then(|| {
+            let common = old_count.min(new_count);
+            Rc::new(ListDiff::splice(
+                old_count,
+                common,
+                old_count - common,
+                new_count - common,
+            ))
+        });
+    }
+    let key = |i: u32| -> u64 {
+        if i == 0
+            && let Some(k) = first_key
+        {
+            return k;
+        }
+        crate::element::untracked(|| key_at(i as usize))
+    };
+
+    // Fast path 1: every live row stayed at its exact index (e.g. tail append
+    // or truncate, or an update far outside the viewport).
+    if live.iter().all(|&(i, k)| i < new_count && key(i) == k) {
+        if old_count == new_count {
+            return None;
+        }
+        let common = old_count.min(new_count);
+        return Some(Rc::new(ListDiff::splice(
+            old_count,
+            common,
+            old_count - common,
+            new_count - common,
+        )));
+    }
+
+    // Fast path 2: every live row shifted uniformly by `new_count - old_count`
+    // (e.g. prepending or deleting rows above the viewport).
+    let delta = i64::from(new_count) - i64::from(old_count);
+    if delta != 0
+        && live.iter().all(|&(i, k)| {
+            let to = i64::from(i) + delta;
+            to >= 0 && (to as u32) < new_count && key(to as u32) == k
+        })
+    {
+        if live[0].0 == 0 && delta > 0 {
+            return Some(Rc::new(ListDiff::splice(old_count, 0, 0, delta as u32)));
+        }
+        let pairs = live
+            .iter()
+            .map(|&(i, _)| (i, (i64::from(i) + delta) as u32))
+            .collect();
+        return Some(Rc::new(ListDiff::from_sparse(old_count, new_count, pairs)));
+    }
+
+    // General path: probe a local window around the live cells' span (plus the
+    // shifted span when the length changed) and pair occurrences in order.
+    let (min_live, max_live) = (live[0].0, live[live.len() - 1].0);
+    let r1 = (
+        min_live.saturating_sub(INDEXED_WINDOW_PAD),
+        max_live
+            .saturating_add(INDEXED_WINDOW_PAD)
+            .saturating_add(1)
+            .min(new_count),
+    );
+    let mut ranges = Vec::with_capacity(2);
+    if r1.0 < r1.1 {
+        ranges.push(r1);
+    }
+    if delta != 0 {
+        let s_lo = (i64::from(min_live) + delta - i64::from(INDEXED_WINDOW_PAD))
+            .clamp(0, i64::from(new_count)) as u32;
+        let s_hi = (i64::from(max_live) + delta + i64::from(INDEXED_WINDOW_PAD) + 1)
+            .clamp(0, i64::from(new_count)) as u32;
+        if s_lo < s_hi {
+            ranges.push((s_lo, s_hi));
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+
+    let mut wanted: FxHashSet<u64> =
+        FxHashSet::with_capacity_and_hasher(live.len(), Default::default());
+    for &(_, k) in &live {
+        wanted.insert(k);
+    }
+    let mut new_by_key: FxHashMap<u64, std::collections::VecDeque<u32>> = FxHashMap::default();
+    for (lo, hi) in merged {
+        for j in lo..hi {
+            let k = key(j);
+            if wanted.contains(&k) {
+                new_by_key.entry(k).or_default().push_back(j);
+            }
+        }
+    }
+    let mut pairs = Vec::with_capacity(live.len());
+    for (old_i, old_k) in live {
+        if let Some(positions) = new_by_key.get_mut(&old_k)
+            && let Some(new_j) = positions.pop_front()
+        {
+            pairs.push((old_i, new_j));
+        }
+    }
+    Some(Rc::new(ListDiff::from_sparse(old_count, new_count, pairs)))
 }
 
 /// Moves the live cells of a view's list as its rows moved (`diff`, now
@@ -9834,11 +10486,16 @@ fn dispose_rows(rows: &std::rc::Weak<RefCell<CellRowMap>>) {
 /// disposed before its bindings could read there, so a row never shows in
 /// two cells (`ListState::adopt_orphans` in `core/list.rs`, by the same
 /// rule).
-fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
+fn move_rows(
+    cells: &CellRows,
+    diff: Option<&ListDiff>,
+    count: u32,
+    key_at: Option<&virtual_list::KeyAtFn>,
+) {
     let parts: Vec<_> = cells
         .borrow()
         .iter()
-        .map(|(&id, &(index, owner))| (id, index, owner))
+        .map(|(&id, row)| (id, row.index, row.owner))
         .collect();
     let mut gone = Vec::new();
     // The new index of each cell's row, `None` for a row that went.
@@ -9866,6 +10523,7 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
         .filter_map(|m| m.4)
         .collect();
     taken.sort_unstable();
+    let mut kept_indices: Vec<(NodeId, usize)> = Vec::new();
     for (id, index, owner, i, to) in moves {
         if !owner.is_live() {
             gone.push(id);
@@ -9878,7 +10536,12 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
             None => Some(i).filter(|i| taken.binary_search(i).is_err()),
         };
         match to {
-            Some(to) if to < count as usize => index.set(to),
+            Some(to) if to < count as usize => {
+                index.set(to);
+                if key_at.is_some() {
+                    kept_indices.push((id, to));
+                }
+            }
             _ => {
                 owner.dispose();
                 gone.push(id);
@@ -9888,6 +10551,13 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
     let mut cells = cells.borrow_mut();
     for id in gone {
         cells.remove(&id);
+    }
+    if let Some(key_at) = key_at {
+        for (id, to) in kept_indices {
+            if let Some(row) = cells.get(&id) {
+                row.key.set(Some(crate::element::untracked(|| key_at(to))));
+            }
+        }
     }
 }
 
@@ -9920,6 +10590,7 @@ fn pixels(n: f64) -> crate::geometry::DevicePixels {
 
 /// Whether `url` names content of the page itself (`data:`, `blob:`), which
 /// a download takes from the page rather than from a host.
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 fn page_content(url: &str) -> bool {
     let scheme = url.split(':').next().unwrap_or_default();
     url.contains(':')

@@ -21,7 +21,7 @@ use windows::{
         System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, PostQuitMessage},
         },
     },
     core::HSTRING,
@@ -572,6 +572,24 @@ impl AppView {
         crate::system::host_environment_changed(&self.surface);
     }
 
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
     /// The embedding app's theme overrides: a theme file of shadcn/ui's
     /// (`{ "cssVars": { "theme": { … }, "light": { … }, "dark": { … } } }`,
     /// values as CSS writes them, as `nsh.json`'s `"theme"`), whose tokens
@@ -700,6 +718,37 @@ pub(crate) fn request_restart() -> bool {
     }
 }
 
+/// Gives the standalone app's memory back to Windows once none of its windows
+/// can be seen ([`crate::gfx::trim`]): the process heaps release their free
+/// blocks, and the working set is emptied, so a minimized or hidden app holds
+/// little physical memory. What the app touches again comes back from the
+/// standby list without disk reads. A view embedded in another app leaves the
+/// process to that app.
+pub(crate) fn release_process_memory() {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
+            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        },
+    };
+    if !STANDALONE.get() {
+        return;
+    }
+    // SAFETY: the process's own heap handles, read into a buffer of the
+    // count asked for; `usize::MAX` for both sizes empties the working set.
+    unsafe {
+        let mut heaps = vec![HANDLE::default(); GetProcessHeaps(&mut []) as usize];
+        let count = GetProcessHeaps(&mut heaps) as usize;
+        for heap in &heaps[..count.min(heaps.len())] {
+            HeapCompact(*heap, HEAP_FLAGS(0));
+        }
+        if let Err(error) = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) {
+            log::debug!("could not empty the working set: {error}");
+        }
+    }
+}
+
 /// Waits, at most [`nsh_core::restart::WAIT_LIMIT`], for the process this
 /// one replaces when the app restarted ([`nsh_core::restart::WAIT_FOR_ENV`]),
 /// so that the two never run side by side.
@@ -802,7 +851,23 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::linking::launch(view.surface());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
-        AppSource::Bundle(bundle) => view.load(App::Js(bundle)),
+        AppSource::Bundle(bundle) => {
+            // A bundle that fails to load runs no JS, so nothing opens the
+            // app's windows: say so and quit, rather than leave a process
+            // with no window (a bundle that calls a runtime it was not
+            // built for: an export of `nsh:rt` this runner does not have).
+            let title = options.title.clone();
+            view.surface().set_load_failed(Box::new(move |message| {
+                fatal_error(&format!(
+                    "{title} could not start.
+
+{message}"
+                ));
+                // SAFETY: a plain call on this, the UI thread.
+                unsafe { PostQuitMessage(1) };
+            }));
+            view.load(App::Js(bundle))
+        }
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => crate::dev::start(&view, url),
     }

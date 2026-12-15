@@ -61,15 +61,15 @@ impl UiAnimation {
         );
     }
 
-    /// Writes every bound property's current value into its view.
+    /// Writes every dirty bound property's current value into its view.
     pub(crate) fn write(&mut self, mounter: &Mounter) {
-        self.0.write(
+        self.0.write_dirty(
             |id| mounter.views.get(&id),
             |view, values, canvas| {
                 let update = {
                     let mut s = view.state_mut();
-                    let update = Update::between(&s.anim, &values);
-                    s.anim = values;
+                    let update = Update::between(s.anim(), &values);
+                    s.set_anim(values);
                     update
                 };
                 match update {

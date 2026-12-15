@@ -434,20 +434,47 @@ pub(crate) fn resolved(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    if let (Component::Prefix(a), Component::Prefix(b)) = (left, right) {
+        use std::path::Prefix;
+        return match (a.kind(), b.kind()) {
+            (
+                Prefix::Disk(x) | Prefix::VerbatimDisk(x),
+                Prefix::Disk(y) | Prefix::VerbatimDisk(y),
+            ) => x.eq_ignore_ascii_case(&y),
+            (
+                Prefix::UNC(sx, shx) | Prefix::VerbatimUNC(sx, shx),
+                Prefix::UNC(sy, shy) | Prefix::VerbatimUNC(sy, shy),
+            ) => {
+                sx.to_string_lossy()
+                    .eq_ignore_ascii_case(&sy.to_string_lossy())
+                    && shx
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&shy.to_string_lossy())
+            }
+            _ => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        };
+    }
+    if cfg!(windows) {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
 /// The rest of `path` past `root`, when `path` is in it (component by
 /// component; ignoring ASCII case on Windows, as its file systems do).
 pub(crate) fn inside(path: &Path, root: &Path) -> Option<PathBuf> {
     let mut rest = path.components();
     for part in root.components() {
         let next = rest.next()?;
-        let same = if cfg!(windows) {
-            next.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&part.as_os_str().to_string_lossy())
-        } else {
-            next == part
-        };
-        if !same {
+        if !same_component(next, part) {
             return None;
         }
     }
@@ -536,31 +563,24 @@ impl MediaFiles {
         }
         let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not granted");
         let path = lexical(path);
-        if !self
+        // A host grant may contain the declared root or narrow it. Open
+        // through the inner root in either case, so a link cannot escape it.
+        let grants = self.granted.as_deref();
+        let covers = |roots: &[(PathBuf, PathBuf)], inner: &Path| {
+            roots
+                .iter()
+                .any(|root| in_root(&path, root).is_some() && inside(inner, &root.1).is_some())
+        };
+        let declared = self
             .declared
             .iter()
-            .any(|root| in_root(&path, root).is_some())
-        {
-            return Some(Err(refused()));
-        }
-        // Opened under the narrowest root that grants it: the host's grant
-        // when there is one (inside a declared root), so a link in it cannot
-        // reach the rest of a wider declared root.
-        let granted: Vec<&(PathBuf, PathBuf)> = match &self.granted {
-            Some(roots) => roots
-                .iter()
-                .filter(|(_, canonical)| {
-                    self.declared
-                        .iter()
-                        .any(|(_, declared)| inside(canonical, declared).is_some())
-                })
-                .collect(),
-            None => self.declared.iter().collect(),
-        };
-        // The innermost root holding it (a nested root may be reached
-        // through a link in its parent's).
-        let Some(((_, canonical), relative)) = granted
-            .into_iter()
+            .filter(|(_, root)| grants.is_none_or(|roots| covers(roots, root)));
+        let granted = grants
+            .unwrap_or_default()
+            .iter()
+            .filter(|(_, root)| covers(&self.declared, root));
+        let Some(((_, canonical), relative)) = declared
+            .chain(granted)
             .filter_map(|root| Some((root, in_root(&path, root)?)))
             .max_by_key(|((_, canonical), _)| canonical.components().count())
         else {
@@ -761,7 +781,8 @@ pub struct WindowsGrant {
     /// The kinds it may open; empty: every kind but `overlay`, which needs
     /// [`Self::overlay`] as well.
     pub kinds: Vec<crate::desktop::WindowKind>,
-    /// The levels its windows may float at; empty: every level.
+    /// The levels its windows may float at. An empty list grants every level
+    /// except [`crate::desktop::WindowLevel::ScreenSaver`].
     pub levels: Vec<crate::desktop::WindowLevel>,
     /// How many windows it may have open at once, its first window included;
     /// `None`: any number.
@@ -781,7 +802,8 @@ impl WindowsGrant {
     }
 
     fn allows_level(&self, level: crate::desktop::WindowLevel) -> bool {
-        self.levels.is_empty() || self.levels.contains(&level)
+        (level != crate::desktop::WindowLevel::ScreenSaver && self.levels.is_empty())
+            || self.levels.contains(&level)
     }
 }
 
@@ -862,7 +884,7 @@ pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     let unambiguous = !uri.contains('\\') && !uri.bytes().any(|b| b.is_ascii_control());
     if scheme_of(uri).is_none() && uri.starts_with("//") && unambiguous {
         let resolved = base
-            .and_then(|base| url::Url::parse(base).ok())
+            .and_then(|base| crate::url_host::ParsedUrl::parse(base).ok())
             .and_then(|base| base.join(uri).ok());
         return match resolved {
             Some(url) => grant_advice(url.as_str(), "network"),
@@ -1004,7 +1026,7 @@ fn path_as_sent(path: &str) -> Option<String> {
     if dots {
         return None;
     }
-    let url = url::Url::parse(&format!("http://h{path}")).ok()?;
+    let url = crate::url_host::ParsedUrl::parse(&format!("http://h{path}")).ok()?;
     Some(url.path().to_owned())
 }
 
@@ -1138,10 +1160,17 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     let (authority, path) = rest.split_at(end);
     // User info ends at the last `@`: `https://good.com@evil.com/` is evil.com.
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        format!("[{}]", v6.split_once(']').ok_or(Unread::NotUrl)?.0)
+    let (host, v6_tail) = if let Some(v6) = host_port.strip_prefix('[') {
+        let (inner, tail) = v6.split_once(']').ok_or(Unread::NotUrl)?;
+        if inner.is_empty() {
+            return Err(Unread::NotUrl);
+        }
+        (format!("[{inner}]"), Some(tail))
     } else {
-        host_port.split(':').next().unwrap_or_default().to_owned()
+        (
+            host_port.split(':').next().unwrap_or_default().to_owned(),
+            None,
+        )
     };
     if host.is_empty() {
         return Err(Unread::NotUrl);
@@ -1153,19 +1182,20 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     {
         return Err(Unread::Ambiguous(scheme));
     }
-    let port = if host_port.starts_with('[') {
-        host_port
-            .split_once(']')
-            .and_then(|(_, rest)| rest.strip_prefix(':'))
-            .map(str::parse::<u16>)
-            .transpose()
-    } else {
-        host_port
+    let port = match v6_tail {
+        Some("") => None,
+        Some(tail) => Some(
+            tail.strip_prefix(':')
+                .ok_or(Unread::NotUrl)?
+                .parse::<u16>()
+                .map_err(|_| Unread::NotUrl)?,
+        ),
+        None => host_port
             .split_once(':')
             .map(|(_, port)| port.parse::<u16>())
             .transpose()
-    }
-    .map_err(|_| Unread::NotUrl)?;
+            .map_err(|_| Unread::NotUrl)?,
+    };
     Ok(UrlParts {
         scheme,
         host: host.to_ascii_lowercase().trim_end_matches('.').to_owned(),
@@ -1347,11 +1377,129 @@ impl Capabilities {
             application: true,
             home_dir: true,
             open_url: Some(OpenUrlGrant::default()),
-            // Every kind and level, but no overlays or capture protection.
+            // Standard window kinds and levels. Overlays and ScreenSaver require opt-in.
             windows: Some(WindowsGrant::default()),
             // The host's functions are never granted without a declaration.
             ..Self::default()
         }
+    }
+
+    /// Whether everything `self` grants, `outer` grants too: `Err` names
+    /// the first capability that reaches further. Conservative: a grant
+    /// counts as within only when `outer` has the same one (a host pattern
+    /// is not matched against a wider one), so it may refuse what a closer
+    /// reading would admit, never the other way around. For code that runs
+    /// under another's access (an extension in its host app's VM), which
+    /// must not declare more than it gets.
+    pub fn within(&self, outer: &Capabilities) -> Result<(), String> {
+        fn each<T: PartialEq>(name: &str, inner: &[T], outer: &[T]) -> Result<(), String> {
+            match inner.iter().all(|x| outer.contains(x)) {
+                true => Ok(()),
+                false => Err(name.to_owned()),
+            }
+        }
+        fn flag(name: &str, inner: bool, outer: bool) -> Result<(), String> {
+            match !inner || outer {
+                true => Ok(()),
+                false => Err(name.to_owned()),
+            }
+        }
+        // Empty lists that grant everything: within only when `outer`'s is
+        // empty too, or `inner` names a part of it.
+        fn all_when_empty<T: PartialEq>(
+            name: &str,
+            inner: &[T],
+            outer: &[T],
+        ) -> Result<(), String> {
+            if outer.is_empty() || (!inner.is_empty() && inner.iter().all(|x| outer.contains(x))) {
+                Ok(())
+            } else {
+                Err(name.to_owned())
+            }
+        }
+        // Every field, so a new capability cannot be forgotten here.
+        let Capabilities {
+            process,
+            fs,
+            network,
+            webview,
+            webview_input,
+            webview_runtime_origin,
+            webview_media,
+            status_bar,
+            clipboard,
+            picker,
+            share,
+            speech,
+            notifications,
+            audio,
+            media_library,
+            application,
+            home_dir,
+            host,
+            open_url,
+            windows,
+        } = self;
+        each("process.execute", &process.execute, &outer.process.execute)?;
+        flag("process.exit", process.exit, outer.process.exit)?;
+        each("process.env", &process.env, &outer.process.env)?;
+        each("fs.read", &fs.read, &outer.fs.read)?;
+        each("fs.write", &fs.write, &outer.fs.write)?;
+        // `*` is every host.
+        let hosts = |name: &str, inner: &[HostPattern], outer: &[HostPattern]| {
+            if outer.iter().any(|p| p.0 == "*") {
+                Ok(())
+            } else {
+                each(name, inner, outer)
+            }
+        };
+        hosts("network.hosts", &network.hosts, &outer.network.hosts)?;
+        each("network.http", &network.http, &outer.network.http)?;
+        each("network.sockets", &network.sockets, &outer.network.sockets)?;
+        if let Some(webview) = webview {
+            hosts(
+                "webview",
+                webview,
+                outer.webview.as_deref().ok_or("webview")?,
+            )?;
+        }
+        flag("webview.input", *webview_input, outer.webview_input)?;
+        flag(
+            "webview.runtimeOrigin",
+            *webview_runtime_origin,
+            outer.webview_runtime_origin,
+        )?;
+        each("webview.media", webview_media, &outer.webview_media)?;
+        flag("statusBar", *status_bar, outer.status_bar)?;
+        flag("clipboard", *clipboard, outer.clipboard)?;
+        flag("picker", *picker, outer.picker)?;
+        flag("share", *share, outer.share)?;
+        flag("speech", *speech, outer.speech)?;
+        flag("notifications", *notifications, outer.notifications)?;
+        flag("audio", *audio, outer.audio)?;
+        flag("mediaLibrary", *media_library, outer.media_library)?;
+        flag("application", *application, outer.application)?;
+        flag("homeDir", *home_dir, outer.home_dir)?;
+        if !outer.host.iter().any(|h| h == "*") {
+            each("host", host, &outer.host)?;
+        }
+        if let Some(open_url) = open_url {
+            let theirs = outer.open_url.as_ref().ok_or("openUrl")?;
+            all_when_empty("openUrl", &open_url.schemes, &theirs.schemes)?;
+        }
+        if let Some(windows) = windows {
+            let theirs = outer.windows.as_ref().ok_or("windows")?;
+            all_when_empty("windows.kinds", &windows.kinds, &theirs.kinds)?;
+            all_when_empty("windows.levels", &windows.levels, &theirs.levels)?;
+            flag("windows.overlay", windows.overlay, theirs.overlay)?;
+            if theirs
+                .max
+                .is_some_and(|max| windows.max.is_none_or(|m| m > max))
+            {
+                return Err("windows.max".into());
+            }
+        }
+        Ok(())
     }
 
     /// Parses `capabilities` strictly: unknown keys are errors. What NSH
@@ -2027,9 +2175,9 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
             .iter()
             .any(|d| stem.eq_ignore_ascii_case(d))
             || (stem.len() == 4
-                && ["COM", "LPT"]
+                && [b"COM", b"LPT"]
                     .iter()
-                    .any(|d| stem[..3].eq_ignore_ascii_case(d))
+                    .any(|d| stem.as_bytes()[..3].eq_ignore_ascii_case(*d))
                 && matches!(stem.as_bytes()[3], b'1'..=b'9'))
     };
     let plain_component = |c: &str| {
@@ -2107,11 +2255,12 @@ const WINDOW_KINDS: [(&str, crate::desktop::WindowKind); 5] = [
     ("overlay", crate::desktop::WindowKind::Overlay),
 ];
 
-const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 4] = [
+const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 5] = [
     ("normal", crate::desktop::WindowLevel::Normal),
     ("floating", crate::desktop::WindowLevel::Floating),
     ("aboveDock", crate::desktop::WindowLevel::AboveDock),
     ("desktopIcon", crate::desktop::WindowLevel::DesktopIcon),
+    ("screenSaver", crate::desktop::WindowLevel::ScreenSaver),
 ];
 
 fn window_kind_name(kind: crate::desktop::WindowKind) -> &'static str {
@@ -2144,8 +2293,9 @@ fn windows_grant(grant: &Map<String, Value>) -> Result<WindowsGrant, String> {
     if let Some(levels) = grant.get("levels") {
         for name in strings(levels, "capabilities.windows.levels")? {
             let Some((_, level)) = WINDOW_LEVELS.iter().find(|(n, _)| *n == name) else {
+                let known = WINDOW_LEVELS.map(|(name, _)| name).join(", ");
                 return Err(format!(
-                    "capabilities.windows.levels: unknown level `{name}` (normal, floating, aboveDock or desktopIcon)"
+                    "capabilities.windows.levels: unknown level `{name}` (known: {known})"
                 ));
             };
             out.levels.push(*level);
@@ -2434,9 +2584,8 @@ impl Access {
         }
         match read_url(url) {
             // A URL WHATWG's parser cannot read is none the loaders load.
-            Ok(parts) => {
-                url::Url::parse(url).is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg))
-            }
+            Ok(parts) => crate::url_host::ParsedUrl::parse(url)
+                .is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg)),
             // Whatever host a parser reads, a grant of every host covers it.
             Err(Unread::Ambiguous(scheme)) => {
                 self.each(|c| c.allows_http_anywhere(method, &scheme))
@@ -2449,7 +2598,7 @@ impl Access {
     /// a rule's paths are matched against the path a server is sent, dot
     /// segments, percent-encoded ones too, resolved as that parser resolves
     /// them.
-    fn allows_parsed(&self, method: &str, url: &str, whatwg: &url::Url) -> bool {
+    fn allows_parsed(&self, method: &str, url: &str, whatwg: &crate::url_host::ParsedUrl) -> bool {
         match read_url(url) {
             Ok(parts) => self.allows_parts(method, parts, whatwg),
             Err(Unread::Ambiguous(scheme)) => {
@@ -2461,7 +2610,12 @@ impl Access {
 
     /// Whether the rules grant `parts` with the path WHATWG's parse of the
     /// URL, `whatwg`, sends.
-    fn allows_parts(&self, method: &str, parts: UrlParts<'_>, whatwg: &url::Url) -> bool {
+    fn allows_parts(
+        &self,
+        method: &str,
+        parts: UrlParts<'_>,
+        whatwg: &crate::url_host::ParsedUrl,
+    ) -> bool {
         let parts = UrlParts {
             path: whatwg.path(),
             ..parts
@@ -2476,7 +2630,7 @@ impl Access {
         if url.starts_with("asset:") {
             return Some(Cow::Borrowed(url));
         }
-        let whatwg = url::Url::parse(url).ok()?;
+        let whatwg = crate::url_host::ParsedUrl::parse(url).ok()?;
         self.allows_parsed(method, whatwg.as_str(), &whatwg)
             .then(|| written_or(url, whatwg.into()))
     }
@@ -2553,7 +2707,7 @@ impl Access {
             return (base.is_some() || uri.trim().is_empty()).then_some(Cow::Borrowed(uri));
         }
         // Only a source without a scheme takes the base's.
-        let base = || base.and_then(|b| url::Url::parse(b).ok());
+        let base = || base.and_then(|b| crate::url_host::ParsedUrl::parse(b).ok());
         // Spaces and C0 controls around it, which WHATWG's parser drops,
         // are dropped here too, and the loader gets the serialization, never
         // the source as written. What other parsers read another way (a
@@ -2574,7 +2728,7 @@ impl Access {
                 .then_some(Cow::Borrowed(uri));
         }
         let parsed = match scheme {
-            Some(_) => url::Url::parse(trimmed),
+            Some(_) => crate::url_host::ParsedUrl::parse(trimmed),
             None => base()?.join(trimmed),
         }
         .ok()?;
@@ -2664,6 +2818,11 @@ impl Access {
         self.each(|c| c.webview.is_some() && c.webview_media.contains(&media))
     }
 
+    /// Whether both the app and the host allow the requested window level.
+    pub(crate) fn allows_window_level(&self, level: crate::desktop::WindowLevel) -> bool {
+        self.each(|c| c.windows.as_ref().is_some_and(|w| w.allows_level(level)))
+    }
+
     /// Whether the app may open a window of `kind` with `attributes` (its
     /// own, before its kind's defaults) while `open` windows besides the
     /// main one are open; the message of the refusal otherwise (the call
@@ -2705,7 +2864,7 @@ impl Access {
             ));
         }
         if let Some(level) = level
-            && !self.each(|c| c.windows.as_ref().is_some_and(|w| w.allows_level(level)))
+            && !self.allows_window_level(level)
         {
             return Err(format!(
                 "the window level `{}` is not granted by capabilities.windows.levels",
@@ -2725,21 +2884,16 @@ impl Access {
         attributes: &mut crate::desktop::WindowAttributes,
     ) -> Vec<&'static str> {
         let mut denied = Vec::new();
-        let grant = |f: &dyn Fn(&WindowsGrant) -> bool| {
-            self.each(|c| match &c.windows {
-                Some(w) => f(w),
-                // Without windows the main window keeps the safe defaults.
-                None => false,
-            })
-        };
         if let Some(level) = attributes.level
             && level != crate::desktop::WindowLevel::Normal
-            && !grant(&|w| w.allows_level(level))
+            && !self.allows_window_level(level)
         {
             attributes.level = None;
             denied.push("level");
         }
-        if attributes.passes_pointer() && !grant(&|w| w.overlay) {
+        if attributes.passes_pointer()
+            && !self.each(|c| c.windows.as_ref().is_some_and(|w| w.overlay))
+        {
             attributes.pointer_events = None;
             denied.push("pointerEvents");
         }
@@ -2821,7 +2975,7 @@ impl Access {
 /// URL the next hop requests. A base that is no URL leaves the location as
 /// written, which no check grants.
 pub fn resolve_reference(base: &str, location: &str) -> String {
-    match url::Url::parse(base).and_then(|base| base.join(location)) {
+    match crate::url_host::ParsedUrl::parse(base).and_then(|base| base.join(location)) {
         Ok(url) => url.into(),
         Err(_) => location.to_owned(),
     }
@@ -2831,11 +2985,11 @@ pub fn resolve_reference(base: &str, location: &str) -> String {
 /// a scheme's default port included), as WHATWG's parser reads them. A URL
 /// it cannot read, or one with an opaque origin, shares none.
 pub fn is_same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => {
-            let origin = a.origin();
-            origin.is_tuple() && origin == b.origin()
-        }
+    match (
+        crate::url_host::ParsedUrl::parse(a),
+        crate::url_host::ParsedUrl::parse(b),
+    ) {
+        (Ok(a), Ok(b)) => a.same_origin(&b),
         _ => false,
     }
 }
@@ -2843,9 +2997,53 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn capabilities_within_others() {
+        let caps = |json: Value| Capabilities::from_json(&json).unwrap();
+        let app = caps(serde_json::json!({
+            "network": { "hosts": ["api.example.com", "cdn.example.com"] },
+            "clipboard": true,
+            "openUrl": { "schemes": ["https"] },
+            "windows": { "max": 3 },
+        }));
+        assert!(Capabilities::default().within(&app).is_ok());
+        assert!(app.within(&app).is_ok());
+        let fine = caps(serde_json::json!({
+            "network": { "hosts": ["api.example.com"] }, "clipboard": true,
+            "openUrl": { "schemes": ["https"] }, "windows": { "max": 2 },
+        }));
+        assert!(fine.within(&app).is_ok());
+        for (wider, name) in [
+            (
+                serde_json::json!({ "network": { "hosts": ["evil.example.com"] } }),
+                "network.hosts",
+            ),
+            (serde_json::json!({ "audio": true }), "audio"),
+            (serde_json::json!({ "openUrl": true }), "openUrl"),
+            (serde_json::json!({ "windows": {} }), "windows.max"),
+            (
+                serde_json::json!({ "windows": { "max": 4 } }),
+                "windows.max",
+            ),
+            (
+                serde_json::json!({ "webview": { "hosts": ["*"] } }),
+                "webview",
+            ),
+        ] {
+            assert_eq!(
+                caps(wider.clone()).within(&app),
+                Err(name.into()),
+                "{wider}"
+            );
+        }
+        // Everything an undeclared app gets.
+        assert!(app.within(&Capabilities::all()).is_ok());
+    }
+
+    #[test]
     fn slash_is_every_local_drive_on_windows() {
-        use super::{TrustedPaths, inside};
         use std::path::Path;
+
+        use super::{TrustedPaths, inside};
         let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
         let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
         if cfg!(windows) {
@@ -2868,10 +3066,71 @@ mod tests {
         assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inside_matches_plain_and_verbatim_windows_prefixes() {
+        use super::inside;
+        // Disk vs VerbatimDisk (case-insensitive drive letter).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\c:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"C:\Users\a\docs\note.txt"),
+                Path::new(r"\\?\C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\D:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            None,
+        );
+        // UNC vs VerbatimUNC (case-insensitive server and share).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\SERVER\Share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\server\share\root\docs\note.txt"),
+                Path::new(r"\\?\UNC\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\other\share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\server\other\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
         assert_eq!(plain(r"\\?\C:\Users\a").as_deref(), Some(r"C:\Users\a"));
+        assert_eq!(
+            plain(r"\\?\C:\Users\a李\data").as_deref(),
+            Some(r"C:\Users\a李\data")
+        );
         assert_eq!(plain(r"\\?\d:\").as_deref(), Some(r"d:\"));
         assert_eq!(plain(r"\\?\C:\app\").as_deref(), Some(r"C:\app\"));
         assert_eq!(
@@ -2999,6 +3258,51 @@ mod tests {
         assert_eq!(limited.deny_window_attributes(&mut asked), ["level"]);
         assert_eq!(asked.title.as_deref(), Some("Notes"));
         assert_eq!(asked.level, None);
+    }
+
+    #[test]
+    fn screen_saver_level_requires_an_explicit_grant() {
+        use crate::desktop::{WindowAttributes, WindowKind, WindowLevel};
+
+        let declared = caps(r#"{"windows":{"levels":["screenSaver"],"overlay":true}}"#);
+        assert_eq!(
+            declared.to_json()["windows"]["levels"],
+            serde_json::json!(["screenSaver"])
+        );
+        let asked = WindowAttributes {
+            level: Some(WindowLevel::ScreenSaver),
+            ..Default::default()
+        };
+        let above_dock = caps(r#"{"windows":{"levels":["aboveDock"],"overlay":true}}"#);
+        let all_levels = caps(r#"{"windows":{"overlay":true}}"#);
+        let mut access = Access {
+            declared: above_dock.clone(),
+            granted: None,
+        };
+        assert_eq!(
+            WindowAttributes::for_kind(WindowKind::Overlay).level,
+            Some(WindowLevel::AboveDock)
+        );
+        assert!(
+            access
+                .check_window(WindowKind::Overlay, &WindowAttributes::default(), 0)
+                .is_ok()
+        );
+        assert_eq!(
+            access
+                .check_window(WindowKind::Overlay, &asked, 0)
+                .unwrap_err(),
+            "the window level `screenSaver` is not granted by capabilities.windows.levels"
+        );
+        access.declared = all_levels;
+        assert!(access.check_window(WindowKind::Overlay, &asked, 0).is_err());
+        access.declared = declared;
+        assert!(access.check_window(WindowKind::Overlay, &asked, 0).is_ok());
+        access.granted = Some(above_dock);
+        assert!(access.check_window(WindowKind::Overlay, &asked, 0).is_err());
+        let mut changed = asked;
+        assert_eq!(access.deny_window_attributes(&mut changed), ["level"]);
+        assert_eq!(changed.level, None);
     }
 
     #[test]
@@ -3828,6 +4132,47 @@ mod tests {
         assert!(a.allows_http("GET", "https://user:pw@api.example.org:8443/"));
     }
 
+    #[test]
+    fn ipv6_hosts_end_at_their_closing_bracket() {
+        fn not_url(url: &str) -> bool {
+            matches!(read_url(url), Err(Unread::NotUrl)) && parse_url(url).is_none()
+        }
+        let wrongly_read: Vec<_> = [
+            "http://[::1]evil.com/a",
+            "https://[::1]evil.com/a",
+            "http://[]/a",
+            "http://[::1]80/a",
+            "http://[::1]:/a",
+            "http://[::1]:80:90/a",
+        ]
+        .into_iter()
+        .filter(|url| !not_url(url))
+        .collect();
+        assert!(wrongly_read.is_empty(), "{wrongly_read:?}");
+        for url in ["http://[::1]", "http://[::1]?q=1", "http://[::1]#frag"] {
+            assert!(read_url(url).is_ok(), "{url}");
+            assert!(parse_url(url).is_some(), "{url}");
+        }
+        for (url, scheme, host, path, port) in [
+            ("http://[::1]/a", "http", "[::1]", "/a", None),
+            ("http://[::1]:8080/a", "http", "[::1]", "/a", Some(8080)),
+            (
+                "https://[2001:db8::1]:443/path",
+                "https",
+                "[2001:db8::1]",
+                "/path",
+                Some(443),
+            ),
+        ] {
+            assert!(read_url(url).is_ok(), "{url}");
+            let parts = parse_url(url).unwrap();
+            assert_eq!(parts.scheme, scheme);
+            assert_eq!(parts.host, host);
+            assert_eq!(parts.path, path);
+            assert_eq!(parts.port, port);
+        }
+    }
+
     /// URLs that parsers read differently: WHATWG's (the web views') ends the
     /// host at a backslash, reads one in the path as `/` and drops tab, LF
     /// and CR, Foundation's `NSURL` keeps a backslash in the user info,
@@ -4592,6 +4937,22 @@ mod tests {
             Some(Err(_))
         ));
         assert!(matches!(files.open(&path), Some(Err(_))));
+        // A host grant broader than the declaration still confines opens
+        // to the declared subdirectory, even after a symlink swap.
+        let broader = Access {
+            declared: narrowed.granted.clone().unwrap(),
+            granted: Some(narrowed.declared.clone()),
+        };
+        let broad = MediaFiles::new(&broader, None, &TrustedPaths::default(), true);
+        assert!(matches!(
+            broad.open(&allowed.join("sub/ok.png")),
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            broad.open(&allowed.join("sub/link.png")),
+            Some(Err(_))
+        ));
+        assert!(matches!(broad.open(&path), Some(Err(_))));
         // `file://localhost/` names the same local file, and is refused the same.
         let localhost = format!("file://localhost{}", allowed.join("sub/link.png").display());
         assert_eq!(narrowed.media_url(&localhost, None, Some(&files)), None);

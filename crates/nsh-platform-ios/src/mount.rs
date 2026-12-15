@@ -47,6 +47,7 @@ use crate::{
     native_view::NshView,
     navigation::{ModalHost, ScreenHost, StackHost},
     press::{PressAt, PressRecognizer},
+    scroll_handoff::{DragHandoff, HandoffStep},
     target::EventTarget,
     text_view::TextView,
     video::VideoHost,
@@ -457,6 +458,7 @@ impl KeyboardMotion {
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
             layer.addAnimation_forKey(&copy, Some(&key));
         }
+        crate::native_view::sync_scroll_mask(view);
     }
 }
 
@@ -584,10 +586,23 @@ fn refresh_inset(s: &Slot) -> Points {
         .refresh_inset()
 }
 
+/// Last dynamic values written to a view's `UIView` / `CALayer` / `Decor`
+/// by [`apply_dynamic`], so idle animated views skip redundant Obj-C calls.
+#[derive(Default)]
+struct AppliedDynamic {
+    opacity: Option<u32>,
+    background: Option<Color>,
+    border_color: Option<Color>,
+    text_color: Option<Option<Color>>,
+    transform: Option<CATransform3D>,
+    shader_args: Vec<(u16, AnimationValue)>,
+}
+
 struct Slot {
     native: Native,
     style: ViewStyle,
     decor: Decor,
+    applied: AppliedDynamic,
     events: EventMask,
     /// The logical parent the core inserted this node in, for hardware-key
     /// ancestry even when the native view is hosted elsewhere (a screen, a
@@ -621,6 +636,8 @@ struct Slot {
     mirrored: bool,
     /// A cell of such a list: mirrored back.
     in_mirrored: bool,
+    /// Where a sticky cell is pinned in its scroll view's content coordinates.
+    sticky_shift: (f32, f32),
     scroll_value: Option<nsh_core::animation::NodeId>,
     /// `pullValue` (vertical scroll views), with the distance it was last
     /// fed.
@@ -699,6 +716,7 @@ impl Slot {
             long_press_delay: None,
             mirrored: false,
             in_mirrored: false,
+            sticky_shift: (0.0, 0.0),
             scroll_value: None,
             pull_value: None,
             pull: 0.0,
@@ -715,6 +733,7 @@ impl Slot {
             tracked: 0,
             states: 0,
             styled: false,
+            applied: AppliedDynamic::default(),
             edge_element: None,
             edge_named: None,
         }
@@ -744,8 +763,17 @@ pub(crate) struct Mounter {
     animated_backdrop: Option<(NodeId, Option<Color>)>,
     /// The current backdrop candidate waiting for a finite native animation.
     backdrop_waiting: Option<NodeId>,
-    /// Views with animated bindings, re-evaluated when values change.
-    animated: Vec<NodeId>,
+    /// Reverse index from animation node id to views that bind it.
+    anim_node_views: rustc_hash::FxHashMap<nsh_core::animation::NodeId, Vec<NodeId>>,
+    /// Views whose animated bindings need evaluation on the next [`Mounter::apply_animations`].
+    dirty_animated: rustc_hash::FxHashSet<NodeId>,
+    /// Reverse index from sticky offset animation node id to list views pinning it.
+    sticky_node_lists: rustc_hash::FxHashMap<nsh_core::animation::NodeId, Vec<NodeId>>,
+    /// List views whose animated sticky offset changed since the last [`Mounter::apply_animations`].
+    dirty_sticky_anim: rustc_hash::FxHashSet<NodeId>,
+    /// Reusable scratch buffers for [`Mounter::apply_animations`].
+    anim_scratch_nodes: Vec<nsh_core::animation::NodeId>,
+    anim_scratch_views: Vec<NodeId>,
     /// Image views waiting for their frame before loading.
     pending_images: Vec<NodeId>,
     /// The display scale images were last requested at.
@@ -781,6 +809,10 @@ pub(crate) struct Mounter {
     keyboard_pending: bool,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// The longest of the current batch's layout animations, in seconds
+    /// with its delay: a shared-element page change lasts as long as the
+    /// moves the core sent with it ([`StackHost::reconcile`]).
+    batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
     /// The inputs whose value from JS the current batch dropped as stale:
@@ -870,6 +902,9 @@ pub(crate) struct Mounter {
     rtl: bool,
     /// Sticky cells of lists, by list.
     sticky: rustc_hash::FxHashMap<NodeId, Vec<StickyCell>>,
+    /// Lists whose children or sticky cells changed in this batch and need
+    /// [`Mounter::front_sticky`] once the batch's items are applied.
+    dirty_sticky: rustc_hash::FxHashSet<NodeId>,
     /// The native components the app registered.
     components: crate::component::Components,
     /// The scroll views the embedding app watches, by `nativeID`
@@ -903,6 +938,12 @@ pub(crate) struct Mounter {
     /// The app's address given to the system ([`crate::SurfaceOptions::handoff`]):
     /// `None` while the app has not opted in.
     handoff: Option<nsh_platform_apple::handoff::Activity>,
+    /// The drag of a horizontal scroll view that the one around it takes
+    /// on at its edges ([`crate::scroll_handoff`]).
+    drag_handoff: Option<DragHandoff>,
+    /// The outer scroll view gliding to where a handed-on drag ends: its
+    /// animation's end ends its momentum.
+    handoff_glide: Option<NodeId>,
     mtm: MainThreadMarker,
 }
 
@@ -910,16 +951,18 @@ impl Mounter {
     pub(crate) fn new(
         mtm: MainThreadMarker,
         root: Retained<UIView>,
-        control: EngineControl,
+        engine: &nsh_engine::Engine,
         shared: SharedMounter,
         asset_base: Option<AssetBase>,
         access: std::sync::Arc<nsh_engine::Access>,
         components: crate::component::Components,
     ) -> Self {
+        let control = engine.control();
         let scrolls = crate::scroll_watch::SurfaceScrolls::default();
         let target = EventTarget::new(mtm, control.clone(), shared.clone(), scrolls.clone());
         let target_for_link = target.clone();
         let shaders = crate::shader::Shaders::new(&target_for_link, &shared);
+        let gpu = crate::gpu::SurfaceGpu::new(&target_for_link, &shared);
         let mut views = IdTable::new();
         root.setTag(nsh_core::ROOT_ID as isize);
         let mounted_viewport = viewport_size(root.bounds().size);
@@ -932,7 +975,12 @@ impl Mounter {
             mounted_viewport,
             animated_backdrop: None,
             backdrop_waiting: None,
-            animated: Vec::new(),
+            anim_node_views: rustc_hash::FxHashMap::default(),
+            dirty_animated: rustc_hash::FxHashSet::default(),
+            sticky_node_lists: rustc_hash::FxHashMap::default(),
+            dirty_sticky_anim: rustc_hash::FxHashSet::default(),
+            anim_scratch_nodes: Vec::new(),
+            anim_scratch_views: Vec::new(),
             pending_images: Vec::new(),
             image_scale: 0.0,
             animator: Animator::new(&target),
@@ -949,6 +997,8 @@ impl Mounter {
                     })
                 },
                 access.clone(),
+                engine.media_files(),
+                engine.image_cache(),
             ),
             offscreen: Default::default(),
             audio: Default::default(),
@@ -967,6 +1017,7 @@ impl Mounter {
             panned: None,
             keyboard_pending: false,
             layout_animation: None,
+            batch_motion: 0.0,
             created: Vec::new(),
             stale_values: Vec::new(),
             disappearing: Default::default(),
@@ -974,7 +1025,7 @@ impl Mounter {
             frame_link: crate::animation::frame_link(&target_for_link),
             frame_requested: Cell::new(false),
             shaders,
-            gpu: crate::gpu::SurfaceGpu::new(&target_for_link),
+            gpu,
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -997,6 +1048,7 @@ impl Mounter {
             closing_taken: Vec::new(),
             asset_base: asset_base.clone(),
             sticky: Default::default(),
+            dirty_sticky: Default::default(),
             touch_trackers: Vec::new(),
             touch_listeners: 0,
             blocked_gestures: Vec::new(),
@@ -1011,6 +1063,8 @@ impl Mounter {
             fps: None,
             splits: Default::default(),
             handoff: None,
+            drag_handoff: None,
+            handoff_glide: None,
             mtm,
         }
     }
@@ -1055,12 +1109,20 @@ impl Mounter {
             backdrop_changed = backdrop_changed || self.affects_backdrop(&item);
             animation_changed |= self.apply_item(item, &initial_inputs);
         }
+        if !self.dirty_sticky.is_empty() {
+            let mut dirty = std::mem::take(&mut self.dirty_sticky);
+            for id in dirty.drain() {
+                self.front_sticky(id);
+            }
+            self.dirty_sticky = dirty;
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation);
         }
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
+        self.batch_motion = 0.0;
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -1136,6 +1198,7 @@ impl Mounter {
                 (slot.parent == Some(nsh_core::ROOT_ID) && std::ptr::eq(slot.native.view(), &*view))
                     .then_some((id, slot))
             });
+        let mounted = candidate.is_some();
         let (color, waiting) = candidate.map_or((None, None), |(id, slot)| {
             let (color, pending) = backdrop_color(slot, viewport, &self.animator);
             (color, pending.then_some(id))
@@ -1153,6 +1216,12 @@ impl Mounter {
             })
             .map(|(id, _)| (id, color));
         self.wait_for_backdrop(waiting);
+        // Until the app's first view settles (none mounted yet, or one still
+        // animating in), the window keeps the launch screen's color: white
+        // in between would flash after a dark launch screen.
+        if color.is_none() && (waiting.is_some() || !mounted) && controller.shows_launch_color() {
+            return;
+        }
         controller.set_backdrop(&window, color);
     }
 
@@ -1458,7 +1527,7 @@ impl Mounter {
                         self.asset_base.clone(),
                     ))),
                     ViewKind::Scroll => {
-                        let scroll = UIScrollView::new(self.mtm);
+                        let scroll = crate::native_view::scroll_view(self.mtm);
                         // Layout already accounts for safe areas.
                         scroll.setContentInsetAdjustmentBehavior(
                             UIScrollViewContentInsetAdjustmentBehavior::Never,
@@ -1473,6 +1542,15 @@ impl Mounter {
                         // (`keyboardShouldPersistTaps`).
                         let tap = crate::target::keyboard_tap_recognizer(self.mtm, &self.target);
                         scroll.addGestureRecognizer(&tap);
+                        // Drags handed on to a scroll view around it
+                        // (`crate::scroll_handoff`), after UIKit's own move.
+                        // SAFETY: the target implements `scrollPanned:` and
+                        // outlives the scroll view, as for the delegate.
+                        unsafe {
+                            scroll
+                                .panGestureRecognizer()
+                                .addTarget_action(&self.target, sel!(scrollPanned:))
+                        };
                         Native::Scroll(scroll)
                     }
                 };
@@ -1505,11 +1583,13 @@ impl Mounter {
                     return false;
                 }
                 if self.disappearing.remove(&child)
-                    && let Some(c) = self.slot(child)
+                    && let Some(c) = self.views.get_mut(child as usize)
                 {
                     // Back before its removal finished animating.
-                    c.native.view().layer().removeAllAnimations();
-                    if apply_dynamic(c, &self.animator) {
+                    let view = c.native.view();
+                    view.layer().removeAllAnimations();
+                    crate::native_view::sync_scroll_mask(view);
+                    if apply_dynamic(c, &self.animator, true).1 {
                         self.untransformed.push(child);
                     }
                 }
@@ -1527,8 +1607,8 @@ impl Mounter {
                 let mirrored = self.slot(parent).is_some_and(|p| p.mirrored);
                 self.set_in_mirrored(child, mirrored);
                 if self.sticky.contains_key(&parent) {
-                    // New cells must not cover the pinned ones.
-                    self.front_sticky(parent);
+                    // New cells must not cover the pinned ones; raised once at the end of the batch.
+                    self.dirty_sticky.insert(parent);
                 }
             }
             MountItem::Remove { id } => {
@@ -1562,7 +1642,11 @@ impl Mounter {
                 });
                 self.remove_hosted(id);
                 self.tree_changed = true;
-                self.sticky.remove(&id);
+                if let Some(prev) = self.sticky.remove(&id) {
+                    self.unlink_sticky_anim_nodes(id, &prev);
+                }
+                self.dirty_sticky.remove(&id);
+                self.dirty_sticky_anim.remove(&id);
                 self.split_deleted(id);
                 // A removal animation it was running ends with it: its end
                 // must not find the id, which a new view may take.
@@ -1626,7 +1710,8 @@ impl Mounter {
                     for key in [&s.image_key, &s.placeholder_key].into_iter().flatten() {
                         self.images.cancel(id, key);
                     }
-                    self.animated.retain(|&v| v != id);
+                    self.unlink_anim_view_nodes(id, &s.bindings);
+                    self.dirty_animated.remove(&id);
                 }
                 let was_screen = self.shaders.draws_screen(id);
                 self.shaders.remove(id);
@@ -1714,6 +1799,12 @@ impl Mounter {
                             self.decorate(id);
                         }
                     }
+                }
+                // A non-center `transformOrigin` depends on the view's bounds size.
+                if let Some(s) = self.slot_mut(id)
+                    && s.style.transform_origin != nsh_core::TransformOrigin::CENTER
+                {
+                    s.applied.transform = None;
                 }
                 // A bounce jumps by a quarter of the height.
                 if let Some(s) = self.slot(id)
@@ -1829,8 +1920,8 @@ impl Mounter {
                         .iter()
                         .map(|v| v.tag() as NodeId)
                         .collect();
-                    if let Some(s) = self.slot(id)
-                        && apply_dynamic(s, &self.animator)
+                    if let Some(s) = self.views.get_mut(id as usize)
+                        && apply_dynamic(s, &self.animator, true).1
                     {
                         self.untransformed.push(id);
                     }
@@ -1893,17 +1984,21 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                let identity = CATransform3D::new_translation(0.0, 0.0, 0.0);
-                for old in self.sticky.remove(&id).unwrap_or_default() {
+                let prev = self.sticky.remove(&id).unwrap_or_default();
+                self.unlink_sticky_anim_nodes(id, &prev);
+                for old in prev {
                     if !cells.iter().any(|c| c.cell == old.cell)
-                        && let Some(s) = self.slot(old.cell)
+                        && let Some(s) = self.views.get_mut(old.cell as usize)
                     {
-                        s.native.view().layer().setTransform(identity);
+                        s.sticky_shift = (0.0, 0.0);
+                        write_dynamic_transform(s, &self.animator);
                     }
                 }
+                self.dirty_sticky_anim.remove(&id);
                 if !cells.is_empty() {
+                    self.link_sticky_anim_nodes(id, &cells);
                     self.sticky.insert(id, cells);
-                    self.front_sticky(id);
+                    self.dirty_sticky.insert(id);
                     self.pin_sticky(id);
                 }
             }
@@ -2073,20 +2168,27 @@ impl Mounter {
                 self.push_shader_args(id);
             }
             MountItem::AnimationBindings { id, bindings } => {
-                if let Some(s) = self.slot_mut(id) {
+                let old = self
+                    .slot_mut(id)
+                    .map(|s| std::mem::replace(&mut s.bindings, bindings));
+                if let Some(old) = old {
                     // Properties no longer animated fall back to the static style.
-                    s.bindings = bindings;
-                    let bound = !s.bindings.is_empty();
-                    self.animated.retain(|&v| v != id);
+                    self.unlink_anim_view_nodes(id, &old);
+                    if let Some(s) = self.views.get(id as usize) {
+                        for &(_, node) in &s.bindings {
+                            let views = self.anim_node_views.entry(node).or_default();
+                            if !views.contains(&id) {
+                                views.push(id);
+                            }
+                        }
+                    }
+                    self.dirty_animated.remove(&id);
                     // An animated background changes how the shadow is drawn.
                     self.decorate(id);
-                    if bound {
-                        self.animated.push(id);
-                    }
                     // Bound values apply now too (a canvas reads them when
                     // it draws next).
-                    if let Some(s) = self.slot(id)
-                        && apply_dynamic(s, &self.animator)
+                    if let Some(s) = self.views.get_mut(id as usize)
+                        && apply_dynamic(s, &self.animator, true).1
                     {
                         self.untransformed.push(id);
                     }
@@ -2114,7 +2216,15 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => self.set_view_props(id, *props),
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
-            MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
+            MountItem::LayoutAnimation(animation) => {
+                let longest = [animation.create, animation.update, animation.delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|t| (t.delay_ms.max(0.0) + t.run_ms()) as f64 / 1000.0)
+                    .fold(0.0, f64::max);
+                self.batch_motion = self.batch_motion.max(longest);
+                self.layout_animation = Some(animation);
+            }
             MountItem::ScreenConfig { id, config } => {
                 // Found before the screen is borrowed; it lives on a page
                 // below, already mounted.
@@ -2232,6 +2342,10 @@ impl Mounter {
                 {
                     host.bound.slots = names;
                     host.forget();
+                }
+                if self.slot(id).is_some_and(|s| !s.bindings.is_empty()) {
+                    self.dirty_animated.insert(id);
+                    return true;
                 }
             }
             MountItem::ComponentProps { id, props } if self.splits.contains_key(&id) => {
@@ -3168,13 +3282,11 @@ impl Mounter {
 
     /// Marks `id` as a cell of a mirrored list (or not), flipping it back.
     fn set_in_mirrored(&mut self, id: NodeId, mirrored: bool) {
-        if let Some(c) = self.slot_mut(id)
+        if let Some(c) = self.views.get_mut(id as usize)
             && c.in_mirrored != mirrored
         {
             c.in_mirrored = mirrored;
-            if let Some(c) = self.slot(id)
-                && apply_dynamic(c, &self.animator)
-            {
+            if apply_dynamic(c, &self.animator, true).1 {
                 self.untransformed.push(id);
             }
         }
@@ -3188,8 +3300,8 @@ impl Mounter {
     }
 
     /// A JS responder took the touches on `id`: with `block`, the scroll
-    /// views around it stop scrolling and the stacks around it take no
-    /// swipe back until it lets go, and the presses of the views around it
+    /// views and the pans (`pan_values`, a sheet's swipe to close) around it
+    /// stop and the stacks around it take no swipe back until it lets go, and the presses of the views around it
     /// end without a press (the finger is the responder's: a drag of a
     /// selection handle is no tap on the text).
     fn set_js_responder(&mut self, id: NodeId, block: bool) {
@@ -3217,7 +3329,14 @@ impl Mounter {
                 .and_then(|r| r.downcast::<UINavigationController>().ok())
                 .map(|nav| crate::navigation::back_swipes(&nav))
                 .unwrap_or_default();
-            for gesture in scroll.into_iter().chain(swipes) {
+            // The view's own pan: a drag on a list's index inside a sheet
+            // is no drag of the sheet.
+            let pan = self
+                .slot(v.tag() as NodeId)
+                .and_then(|s| s.gestures.pan.as_ref())
+                .filter(|pan| pan.view().is_some_and(|on| std::ptr::eq(&*on, &*v)))
+                .map(|pan| Retained::into_super(pan.clone()));
+            for gesture in scroll.into_iter().chain(pan).chain(swipes) {
                 if gesture.isEnabled() {
                     // Turning it off also cancels a gesture that began.
                     gesture.setEnabled(false);
@@ -3311,6 +3430,105 @@ impl Mounter {
         })
     }
 
+    /// The pan of scroll view `id` changed state (`scrollPanned:`): hands
+    /// its drag on at its edges to the horizontal scroll view around it
+    /// ([`crate::scroll_handoff`]). Returns the offsets to set and the
+    /// events to send.
+    pub(crate) fn scroll_panned(
+        &mut self,
+        id: NodeId,
+        pan: &UIPanGestureRecognizer,
+    ) -> Option<HandoffStep> {
+        let state = pan.state();
+        if state == UIGestureRecognizerState::Began {
+            self.drag_handoff = self.handoff_around(id).map(|(inner, outer_id, outer)| {
+                DragHandoff::begin(pan, (id, &inner), (outer_id, &outer))
+            });
+            return None;
+        }
+        let outer_id = self.drag_handoff.as_ref().filter(|h| h.inner == id)?.outer;
+        let (inner, outer) = (self.scroll_by_id(id)?, self.scroll_by_id(outer_id)?);
+        if state == UIGestureRecognizerState::Changed {
+            return self.drag_handoff.as_mut()?.moved(pan, &inner, &outer);
+        }
+        let cancelled = state != UIGestureRecognizerState::Ended;
+        if cancelled
+            && state != UIGestureRecognizerState::Cancelled
+            && state != UIGestureRecognizerState::Failed
+        {
+            return None;
+        }
+        let mut handoff = self.drag_handoff.take()?;
+        let default;
+        let behavior = match self.slot(outer_id)?.behavior.as_deref() {
+            Some(b) => b,
+            None => {
+                default = nsh_core::ScrollBehavior::default();
+                &default
+            }
+        };
+        let (step, glides) = handoff.released(pan, cancelled, (&inner, &outer), behavior)?;
+        if glides {
+            self.handoff_glide = Some(outer_id);
+        }
+        Some(step)
+    }
+
+    /// Where scroll view `id` stays when the finger lifts: at its edge
+    /// while the scroll view around holds its drag.
+    pub(crate) fn handoff_holds(&self, id: NodeId) -> Option<CGPoint> {
+        self.drag_handoff
+            .as_ref()
+            .filter(|h| h.inner == id && h.holds_outer())?;
+        let inner = self.scroll_by_id(id)?;
+        Some(DragHandoff::held_at(&inner))
+    }
+
+    /// Whether scroll view `id` was gliding to the end of a handed-on drag
+    /// (its momentum ends now).
+    pub(crate) fn take_handoff_glide(&mut self, id: NodeId) -> bool {
+        self.handoff_glide.take_if(|g| *g == id).is_some()
+    }
+
+    fn scroll_by_id(&self, id: NodeId) -> Option<Retained<UIScrollView>> {
+        match &self.slot(id)?.native {
+            Native::Scroll(scroll) => Some(scroll.clone()),
+            _ => None,
+        }
+    }
+
+    /// Scroll view `id` and the nearest scroll view around it that takes
+    /// its drags on: both horizontal and neither zoomable (UIKit hands
+    /// zoomable ones' drags over itself).
+    fn handoff_around(
+        &self,
+        id: NodeId,
+    ) -> Option<(Retained<UIScrollView>, NodeId, Retained<UIScrollView>)> {
+        let pans = |s: &Slot| s.horizontal && !s.behavior.as_ref().is_some_and(|b| b.zooms());
+        let s = self.slot(id).filter(|s| pans(s))?;
+        let Native::Scroll(inner) = &s.native else {
+            return None;
+        };
+        let mut view = inner.superview();
+        while let Some(v) = view {
+            let around = v.tag() as NodeId;
+            if let Some(
+                o @ Slot {
+                    native: Native::Scroll(outer),
+                    ..
+                },
+            ) = self.slot(around)
+                && std::ptr::eq::<UIView>(outer.as_ref(), &*v)
+                && pans(o)
+                && outer.isScrollEnabled()
+            {
+                return Some((inner.clone(), around, outer.clone()));
+            }
+            view = v.superview();
+        }
+        None
+    }
+
     fn scroll_around(&self, id: NodeId) -> Option<(NodeId, Retained<UIScrollView>)> {
         let mut view = self.slot(id)?.native.view().superview();
         while let Some(v) = view {
@@ -3373,8 +3591,8 @@ impl Mounter {
                     // the closure runs synchronously inside it.
                     let this = unsafe { &mut *this };
                     this.decorate_animated(id);
-                    if let Some(s) = this.slot(id)
-                        && apply_dynamic(s, &this.animator)
+                    if let Some(s) = this.views.get_mut(id as usize)
+                        && apply_dynamic(s, &this.animator, true).1
                     {
                         this.untransformed.push(id);
                     }
@@ -3382,8 +3600,8 @@ impl Mounter {
             }
             None => {
                 self.decorate(id);
-                if let Some(s) = self.slot(id)
-                    && apply_dynamic(s, &self.animator)
+                if let Some(s) = self.views.get_mut(id as usize)
+                    && apply_dynamic(s, &self.animator, true).1
                 {
                     self.untransformed.push(id);
                 }
@@ -3461,6 +3679,8 @@ impl Mounter {
         if bound.is_some() {
             apply_bound_decor(s, animator);
         }
+        s.applied.background = None;
+        s.applied.border_color = None;
     }
 
     /// The core asked for the states of `id` it reads (`active:`, ...).
@@ -3688,6 +3908,8 @@ impl Mounter {
         if bound.is_some() {
             apply_bound_decor(s, animator);
         }
+        s.applied.background = None;
+        s.applied.border_color = None;
     }
 
     fn set_image(
@@ -3701,11 +3923,17 @@ impl Mounter {
         if !matches!(s.native, Native::Image(_)) {
             return;
         }
-        // `center` shows the image at its own size: decoded so, where the
-        // other modes decode it at the view's.
-        let natural = |m: ResizeMode| m == ResizeMode::Center;
-        let same_decode = natural(s.decor.resize_mode()) == natural(resize_mode);
-        s.decor.set_fit(resize_mode, options.position);
+        // `center` shows the image at its own size and decodes it so,
+        // `cover` decodes it to fill the view, the other modes to fit it
+        // ([`crate::image::ImageLoader::request`]).
+        let decode_size = |m: ResizeMode| match m {
+            ResizeMode::Center => 0,
+            ResizeMode::Cover => 1,
+            _ => 2,
+        };
+        let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
+        s.decor
+            .set_fit(resize_mode, options.position, options.rendering);
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
         let same_look = s.image_options.placeholder == options.placeholder
@@ -3831,17 +4059,26 @@ impl Mounter {
                 continue;
             };
             let size = view.bounds().size;
+            let mode = s.decor.resize_mode();
+            let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+                crate::zoom::image_zoom(view).unwrap_or(1.0)
+            } else {
+                1.0
+            };
             // 0: the image's own size, which `center` shows.
-            let max_pixels = if s.decor.resize_mode() == ResizeMode::Center {
+            let max_pixels = if mode == ResizeMode::Center {
                 0
             } else {
-                let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
-                    crate::zoom::image_zoom(view).unwrap_or(1.0)
-                } else {
-                    1.0
-                };
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
+            // `cover` fills the view: an image of another shape decodes
+            // past its longer side.
+            let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+                (
+                    crate::image::display_pixels(size.width, scale, zoom),
+                    crate::image::display_pixels(size.height, scale, zoom),
+                )
+            });
             let first_load = !s.image_shown;
             let filters = s
                 .style
@@ -3866,7 +4103,7 @@ impl Mounter {
                 }
                 match self
                     .images
-                    .request(id, &uri, data.as_ref(), max_pixels, scale, look)
+                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, look)
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
@@ -3880,7 +4117,7 @@ impl Mounter {
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.image_key = Some(ImageLoader::key(&uri, max_pixels, look));
+                            s.image_key = Some(ImageLoader::key(&uri, max_pixels, cover, look));
                             if first_load && s.events.contains(EventKind::LoadStart) {
                                 self.control.dispatch_event(
                                     id,
@@ -3898,7 +4135,7 @@ impl Mounter {
                 let plain = crate::image::Look::default();
                 match self
                     .images
-                    .request(id, &uri, data.as_ref(), max_pixels, scale, plain)
+                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, plain)
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
@@ -3907,7 +4144,8 @@ impl Mounter {
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.placeholder_key = Some(ImageLoader::key(&uri, max_pixels, plain));
+                            s.placeholder_key =
+                                Some(ImageLoader::key(&uri, max_pixels, cover, plain));
                         }
                     }
                 }
@@ -3938,6 +4176,7 @@ impl Mounter {
                 &image.uri,
                 None,
                 0,
+                None,
                 scale,
                 crate::image::Look::default(),
             ) {
@@ -3948,14 +4187,15 @@ impl Mounter {
     }
 
     /// What the image loader reports.
-    /// The disk cache the images it loads go through.
     /// The scroll views the embedding app watches ([`crate::AppView::watch_scroll`]).
     pub(crate) fn watch_scrolls(&mut self, watchers: crate::ScrollWatchers) {
         self.scroll_watchers = watchers;
     }
 
-    pub(crate) fn set_image_cache(&mut self, cache: Option<nsh_core::image::DiskCache>) {
-        self.images.set_disk_cache(cache);
+    /// The images kept only to show them faster, for the surface to trim
+    /// when it goes to the background or the system runs short of memory.
+    pub(crate) fn image_caches(&self) -> crate::image::ImageCaches {
+        self.images.caches()
     }
 
     pub(crate) fn load_event(&mut self, event: crate::image::LoadEvent) {
@@ -4634,6 +4874,7 @@ impl Mounter {
                 )
             };
             let scale = self.display_scale();
+            let motion = self.batch_motion;
             let Some(Slot {
                 native: Native::Stack(stack),
                 ..
@@ -4643,7 +4884,7 @@ impl Mounter {
             };
             let overlays = &mut self.shaders;
             // Pictured before the change, which then happens at once.
-            stack.reconcile(&screens, leaving, shaders, |view, shader, pops| {
+            stack.reconcile(&screens, leaving, shaders, motion, |view, shader, pops| {
                 let Some(window) = view.window() else {
                     return false;
                 };
@@ -4691,6 +4932,7 @@ impl Mounter {
                     _ => None,
                 },
                 press,
+                self.target.state_words(),
             );
             follows.push((
                 id,
@@ -5285,6 +5527,7 @@ impl Mounter {
         };
         let controller = split.controller_for_columns(self.mtm, id, &self.shared);
         split.contain();
+        split.apply_widths();
         // The columns: each the navigation controller of its stack.
         let wanted = self.split_column_stacks(id, split.triple);
         for column in 0..3 {
@@ -5589,10 +5832,11 @@ impl Mounter {
             )
         };
         let scale = self.display_scale();
+        let motion = self.batch_motion;
         let overlays = &mut self.shaders;
         split
             .compact
-            .reconcile(&screens, leaving, shaders, |view, shader, pops| {
+            .reconcile(&screens, leaving, shaders, motion, |view, shader, pops| {
                 let Some(window) = view.window() else {
                     return false;
                 };
@@ -5752,10 +5996,17 @@ impl Mounter {
         };
         let scale = self.display_scale();
         let max_pixels = (size.width.max(size.height) * scale).ceil() as u32;
-        let key = crate::image::ImageLoader::key(uri, max_pixels, Default::default());
+        // A covering poster fills the video, as a covering image does.
+        let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+            (
+                crate::image::display_pixels(size.width, scale, 1.0),
+                crate::image::display_pixels(size.height, scale, 1.0),
+            )
+        });
+        let key = crate::image::ImageLoader::key(uri, max_pixels, cover, Default::default());
         match self
             .images
-            .request(id, uri, None, max_pixels, scale, Default::default())
+            .request(id, uri, None, max_pixels, cover, scale, Default::default())
         {
             crate::image::Request::Ready(decoded) => {
                 if let Some(s) = self.slot_mut(id)
@@ -5840,6 +6091,9 @@ impl Mounter {
                 // views below it (an editor's hidden input at its caret,
                 // over the selection's handles); it stays able to become
                 // the first responder and take typed text.
+                if let Native::Input(input) = &s.native {
+                    input.set_accessibility_value(mtm, props.accessibility.value.as_ref());
+                }
                 if matches!(s.native, Native::Input(_)) {
                     view.setUserInteractionEnabled(!matches!(
                         props.pointer_events,
@@ -6433,6 +6687,17 @@ impl Mounter {
         self.gpu.frame(&self.control);
     }
 
+    /// A GPU view woke from outside the display link ([`nsh_engine::gpu::GpuViews::on_ready`]).
+    pub(crate) fn gpu_ready(&mut self) {
+        self.gpu.ready(&self.control);
+    }
+
+    /// The app went to the background: the shaders let go of their
+    /// picture canvases ([`crate::shader::Shaders::trim`]).
+    pub(crate) fn trim_shaders(&mut self) {
+        self.shaders.trim();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -6485,10 +6750,13 @@ impl Mounter {
 
     /// The bound uniforms of shader view `id` onto its shader.
     fn push_shader_args(&mut self, id: NodeId) {
-        if let Some(s) = self.views.get(id as usize)
+        if let Some(s) = self.views.get_mut(id as usize)
             && self.shaders.has(id)
         {
-            self.shaders.set_args(id, shader_args(s, &self.animator));
+            s.applied.shader_args.clear();
+            update_shader_args(s, &self.animator);
+            self.shaders
+                .set_args(id, s.applied.shader_args.iter().copied());
         }
     }
 
@@ -6522,12 +6790,13 @@ impl Mounter {
     /// The removal animation of view `id` finished.
     pub(crate) fn disappeared(&mut self, id: NodeId) {
         if self.disappearing.remove(&id)
-            && let Some(s) = self.slot(id)
+            && let Some(s) = self.views.get_mut(id as usize)
         {
             let view = s.native.view();
             view.removeFromSuperview();
             view.layer().removeAllAnimations();
-            apply_dynamic(s, &self.animator);
+            crate::native_view::sync_scroll_mask(view);
+            apply_dynamic(s, &self.animator, true);
         }
     }
 
@@ -6653,26 +6922,32 @@ impl Mounter {
 
     /// Moves a list's sticky cells with its scroll offset: each one stays
     /// at the top of the viewport until the next pushes it out.
-    fn pin_sticky(&self, list: NodeId) {
-        let (Some(cells), Some(l)) = (self.sticky.get(&list), self.slot(list)) else {
+    fn pin_sticky(&mut self, list: NodeId) {
+        let (horizontal, at) = {
+            let Some(l) = self.views.get(list as usize) else {
+                return;
+            };
+            let Native::Scroll(scroll) = &l.native else {
+                return;
+            };
+            (l.horizontal, scroll.contentOffset())
+        };
+        let origin = nsh_core::geometry::point(Points(at.x as f32), Points(at.y as f32));
+        let Some(cells) = self.sticky.get(&list) else {
             return;
         };
-        let Native::Scroll(scroll) = &l.native else {
-            return;
-        };
-        let offset = scroll.contentOffset();
-        let offset = if l.horizontal { offset.x } else { offset.y } as f32;
         for c in cells {
-            let Some(s) = self.slot(c.cell) else { continue };
+            let Some(s) = self.views.get_mut(c.cell as usize) else {
+                continue;
+            };
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
-            let travel = c.end.0 - c.start.0;
-            let t = (offset + extra - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
-            let (x, y) = if l.horizontal { (t, 0.0) } else { (0.0, t) };
-            s.native
-                .view()
-                .layer()
-                .setTransform(CATransform3D::new_translation(x, y, 0.0));
+            let shift = c.shift(origin, horizontal, Points(extra));
+            let shift = (shift.x.0, shift.y.0);
+            if s.sticky_shift != shift {
+                s.sticky_shift = shift;
+                write_dynamic_transform(s, &self.animator);
+            }
         }
     }
 
@@ -6799,51 +7074,113 @@ impl Mounter {
         }
     }
 
-    fn apply_animations(&mut self) {
-        let animator = &self.animator;
-        for &id in &self.animated {
-            if let Some(s) = self.views.get(id as usize)
-                && apply_dynamic(s, animator)
+    fn unlink_anim_view_nodes(
+        &mut self,
+        id: NodeId,
+        old: &[(AnimationProp, nsh_core::animation::NodeId)],
+    ) {
+        for &(_, node) in old {
+            if let Some(views) = self.anim_node_views.get_mut(&node) {
+                if let Some(pos) = views.iter().position(|&v| v == id) {
+                    views.swap_remove(pos);
+                }
+                if views.is_empty() {
+                    self.anim_node_views.remove(&node);
+                }
+            }
+        }
+    }
+
+    fn unlink_sticky_anim_nodes(&mut self, list: NodeId, cells: &[StickyCell]) {
+        for cell in cells {
+            if let Some(node) = cell.offset
+                && let Some(lists) = self.sticky_node_lists.get_mut(&node)
             {
+                if let Some(pos) = lists.iter().position(|&l| l == list) {
+                    lists.swap_remove(pos);
+                }
+                if lists.is_empty() {
+                    self.sticky_node_lists.remove(&node);
+                }
+            }
+        }
+    }
+
+    fn link_sticky_anim_nodes(&mut self, list: NodeId, cells: &[StickyCell]) {
+        for cell in cells {
+            if let Some(node) = cell.offset {
+                let lists = self.sticky_node_lists.entry(node).or_default();
+                if !lists.contains(&list) {
+                    lists.push(list);
+                }
+            }
+        }
+    }
+
+    fn sync_dirty_animations(&mut self) {
+        self.anim_scratch_nodes.clear();
+        self.animator.drain_dirty(&mut self.anim_scratch_nodes);
+        for &node in &self.anim_scratch_nodes {
+            if let Some(views) = self.anim_node_views.get(&node) {
+                self.dirty_animated.extend(views.iter().copied());
+            }
+            if let Some(lists) = self.sticky_node_lists.get(&node) {
+                self.dirty_sticky_anim.extend(lists.iter().copied());
+            }
+        }
+        self.anim_scratch_nodes.clear();
+    }
+
+    fn apply_animations(&mut self) {
+        self.sync_dirty_animations();
+        if self.dirty_animated.is_empty() && self.dirty_sticky_anim.is_empty() {
+            return;
+        }
+        let pictured = self.shaders.pictured();
+        let backdrop_id = self.animated_backdrop.map(|(id, _)| id);
+        let mut backdrop_dirty = false;
+        self.anim_scratch_views.clear();
+        self.anim_scratch_views.extend(self.dirty_animated.drain());
+        for &id in &self.anim_scratch_views {
+            if Some(id) == backdrop_id {
+                backdrop_dirty = true;
+            }
+            let Some(s) = self.views.get_mut(id as usize) else {
+                continue;
+            };
+            let (mut changed, untransformed) = apply_dynamic(s, &self.animator, false);
+            if untransformed {
                 self.untransformed.push(id);
             }
-        }
-        // Shaders get their bound uniforms; those that picture the views
-        // take them again.
-        let pictured = self.shaders.pictured();
-        for &id in &self.animated {
-            if let Some(s) = self.views.get(id as usize) {
-                if self.shaders.has(id) {
-                    self.shaders.set_args(id, shader_args(s, animator));
-                }
-                if pictured {
-                    self.shaders.ui_changed(s.native.view());
-                }
+            // Shaders get their bound uniforms when any slot changed.
+            if self.shaders.has(id) && update_shader_args(s, &self.animator) {
+                self.shaders
+                    .set_args(id, s.applied.shader_args.iter().copied());
+                changed = true;
+            }
+            if changed && pictured {
+                self.shaders.ui_changed(s.native.view());
+            }
+            // GPU views' renderers get their bound props' changes.
+            self.gpu.animated(id, &s.bindings, &self.animator);
+            // Components get their bound props' changes (no view borrowed while
+            // they run but their own slot).
+            if let Native::Component(host) = &mut s.native {
+                host.push(&s.bindings, &self.animator);
             }
         }
-        // GPU views' renderers get their bound props' changes.
-        for &id in &self.animated {
-            if let Some(s) = self.views.get(id as usize) {
-                self.gpu.animated(id, &s.bindings, animator);
+        self.anim_scratch_views.clear();
+        // Sticky cells whose animated offset changed follow it.
+        if !self.dirty_sticky_anim.is_empty() {
+            self.anim_scratch_views
+                .extend(self.dirty_sticky_anim.drain());
+            for i in 0..self.anim_scratch_views.len() {
+                self.pin_sticky(self.anim_scratch_views[i]);
             }
-        }
-        // Components get their bound props' changes (no view borrowed while
-        // they run but their own slot).
-        for &id in &self.animated {
-            if let Some(s) = self.views.get_mut(id as usize)
-                && let Native::Component(host) = &mut s.native
-            {
-                host.push(&s.bindings, animator);
-            }
-        }
-        // Sticky cells that stick an animated value further in follow it.
-        for (&id, cells) in &self.sticky {
-            if cells.iter().any(|c| c.offset.is_some()) {
-                self.pin_sticky(id);
-            }
+            self.anim_scratch_views.clear();
         }
         self.lay_out_untransformed();
-        if let Some((id, previous)) = self.animated_backdrop {
+        if backdrop_dirty && let Some((id, previous)) = self.animated_backdrop {
             self.follow_animated_background(id, previous);
         }
     }
@@ -7085,6 +7422,24 @@ fn dynamic_transform(slot: &Slot, animator: &Animator) -> CATransform3D {
             *o = Some(animator.eval(node).number());
         }
     }
+    compute_transform(slot, &overrides)
+}
+
+/// Writes the view's current dynamic transform, sticky shift included,
+/// unless the layer already has it, and keeps `applied` in step.
+fn write_dynamic_transform(slot: &mut Slot, animator: &Animator) {
+    let transform = dynamic_transform(slot, animator);
+    let layer = slot.native.view().layer();
+    if !transform_eq(&layer.transform(), &transform) {
+        layer.setTransform(transform);
+    }
+    slot.applied.transform = Some(transform);
+}
+
+fn compute_transform(
+    slot: &Slot,
+    overrides: &[Option<f32>; nsh_core::MAX_TRANSFORMS],
+) -> CATransform3D {
     let mut m = slot.style.transform.matrix(|i| overrides[i]).0;
     // Mirrored lists flip first; their cells flip back last (row vectors).
     let mut flip = translation(0.0, 0.0, 0.0);
@@ -7110,6 +7465,12 @@ fn dynamic_transform(slot: &Slot, animator: &Animator) -> CATransform3D {
             &translation(dx, dy, dz),
         );
     }
+    // A sticky shift is in the parent's coordinates: last in row-vector
+    // order, so a mirrored cell's own `scaleX = -1` does not reverse it.
+    let (sx, sy) = slot.sticky_shift;
+    if sx != 0.0 || sy != 0.0 {
+        m = mat_mul(&m, &translation(sx as CGFloat, sy as CGFloat, 0.0));
+    }
     CATransform3D {
         m11: m[0],
         m12: m[1],
@@ -7128,6 +7489,64 @@ fn dynamic_transform(slot: &Slot, animator: &Animator) -> CATransform3D {
         m43: m[14],
         m44: m[15],
     }
+}
+
+fn transform_eq(a: &CATransform3D, b: &CATransform3D) -> bool {
+    let bits = |v: CGFloat| v.to_bits();
+    bits(a.m11) == bits(b.m11)
+        && bits(a.m12) == bits(b.m12)
+        && bits(a.m13) == bits(b.m13)
+        && bits(a.m14) == bits(b.m14)
+        && bits(a.m21) == bits(b.m21)
+        && bits(a.m22) == bits(b.m22)
+        && bits(a.m23) == bits(b.m23)
+        && bits(a.m24) == bits(b.m24)
+        && bits(a.m31) == bits(b.m31)
+        && bits(a.m32) == bits(b.m32)
+        && bits(a.m33) == bits(b.m33)
+        && bits(a.m34) == bits(b.m34)
+        && bits(a.m41) == bits(b.m41)
+        && bits(a.m42) == bits(b.m42)
+        && bits(a.m43) == bits(b.m43)
+        && bits(a.m44) == bits(b.m44)
+}
+
+fn anim_value_eq(a: AnimationValue, b: AnimationValue) -> bool {
+    match (a, b) {
+        (AnimationValue::Number(x), AnimationValue::Number(y)) => x.to_bits() == y.to_bits(),
+        (AnimationValue::Color(x), AnimationValue::Color(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Evaluates a shader view's `CanvasArg` bindings into `slot.applied.shader_args`
+/// and returns true if any slot differs from the previous evaluation.
+fn update_shader_args(slot: &mut Slot, animator: &Animator) -> bool {
+    let mut changed = false;
+    let mut count = 0usize;
+    for &(prop, node) in &slot.bindings {
+        let AnimationProp::CanvasArg(k) = prop else {
+            continue;
+        };
+        let value = animator.eval(node);
+        match slot.applied.shader_args.get_mut(count) {
+            Some((prev_k, prev_v)) if *prev_k == k && anim_value_eq(*prev_v, value) => {}
+            Some(entry) => {
+                *entry = (k, value);
+                changed = true;
+            }
+            None => {
+                slot.applied.shader_args.push((k, value));
+                changed = true;
+            }
+        }
+        count += 1;
+    }
+    if slot.applied.shader_args.len() != count {
+        slot.applied.shader_args.truncate(count);
+        changed = true;
+    }
+    changed
 }
 
 /// A translation matrix (row vectors, as Core Animation).
@@ -7194,47 +7613,118 @@ fn apply_bound_decor(slot: &Slot, animator: &Animator) {
     }
 }
 
-/// The values of a shader view's animated uniforms (its slots).
-fn shader_args<'a>(
-    slot: &'a Slot,
-    animator: &'a Animator,
-) -> impl Iterator<Item = (u16, AnimationValue)> + 'a {
-    slot.bindings.iter().filter_map(|&(prop, node)| match prop {
-        AnimationProp::CanvasArg(k) => Some((k, animator.eval(node))),
-        _ => None,
-    })
-}
-
-/// Opacity, background color and transform: static values overridden by
-/// animated bindings. True when the view's transform went back to the
+/// Opacity, background color, border color, text color, canvas slots and
+/// transform: static values overridden by animated bindings. Skips Obj-C
+/// setters whose values match `slot.applied` unless `force` is true (restyle,
+/// rebind, mirror change, or animation reset). Returns `(changed, untransformed)`,
+/// where `untransformed` is true when the view's transform went back to the
 /// identity, which UIKit lays nothing out for ([`Mounter::untransformed`]).
-fn apply_dynamic(slot: &Slot, animator: &Animator) -> bool {
-    if let Native::Canvas(canvas) = &slot.native {
-        canvas.set_values(slot.bindings.iter().filter_map(|&(prop, node)| match prop {
+fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bool) {
+    if force {
+        slot.applied = AppliedDynamic::default();
+    }
+    let mut changed = false;
+    let mut has_canvas = false;
+    let mut bound_opacity: Option<f32> = None;
+    let mut bound_background: Option<Color> = None;
+    let mut bound_border_color: Option<Color> = None;
+    let mut bound_text_color: Option<Color> = None;
+    let mut overrides = [None; nsh_core::MAX_TRANSFORMS];
+    let mut has_transform = false;
+    for &(prop, node) in &slot.bindings {
+        match prop {
+            AnimationProp::CanvasArg(_) => has_canvas = true,
+            AnimationProp::Opacity => {
+                bound_opacity = Some(animator.eval(node).number().clamp(0.0, 1.0));
+            }
+            AnimationProp::BackgroundColor => {
+                if let AnimationValue::Color(c) = animator.eval(node) {
+                    bound_background = Some(Color(c));
+                }
+            }
+            AnimationProp::BorderColor => {
+                if let AnimationValue::Color(c) = animator.eval(node) {
+                    bound_border_color = Some(Color(c));
+                }
+            }
+            AnimationProp::Color => {
+                if bound_text_color.is_none()
+                    && let AnimationValue::Color(c) = animator.eval(node)
+                {
+                    bound_text_color = Some(Color(c));
+                }
+            }
+            AnimationProp::Transform(i) => {
+                if let Some(o) = overrides.get_mut(i as usize) {
+                    *o = Some(animator.eval(node).number());
+                    has_transform = true;
+                }
+            }
+            AnimationProp::StickyTop
+            | AnimationProp::StickyLeft
+            | AnimationProp::ComponentSlot(_) => {}
+        }
+    }
+    if (has_canvas || force)
+        && let Native::Canvas(canvas) = &slot.native
+    {
+        changed |= canvas.set_values(slot.bindings.iter().filter_map(|&(prop, node)| match prop {
             AnimationProp::CanvasArg(k) => Some((k, animator.eval(node))),
             _ => None,
         }));
     }
     let view = slot.native.view();
-    view.setAlpha(dynamic_opacity(slot, animator) as CGFloat);
-    slot.decor
-        .set_background(view, dynamic_background(slot, animator));
-    let layer = view.layer();
-    let transform = dynamic_transform(slot, animator);
-    let untransformed = transform.is_identity() && !layer.transform().is_identity();
-    layer.setTransform(transform);
-    apply_bound_decor(slot, animator);
-    if let Native::Text(text) = &slot.native {
-        let color = slot.bindings.iter().find_map(|&(prop, node)| match prop {
-            AnimationProp::Color => match animator.eval(node) {
-                AnimationValue::Color(c) => Some(Color(c)),
-                _ => None,
-            },
-            _ => None,
-        });
-        text.set_color(color);
+    if force || bound_opacity.is_some() || slot.applied.opacity.is_none() {
+        let opacity = bound_opacity
+            .unwrap_or_else(|| slot.style.opacity * crate::visual::filter_opacity(&slot.style));
+        let bits = opacity.to_bits();
+        if force || slot.applied.opacity != Some(bits) {
+            slot.applied.opacity = Some(bits);
+            view.setAlpha(opacity as CGFloat);
+            changed = true;
+        }
     }
-    untransformed
+    if force || bound_background.is_some() || slot.applied.background.is_none() {
+        let bg = bound_background.unwrap_or(slot.style.background_color);
+        if force || slot.applied.background != Some(bg) {
+            slot.applied.background = Some(bg);
+            slot.decor.set_background(view, bg);
+            changed = true;
+        }
+    }
+    let mut untransformed = false;
+    if force || has_transform || slot.applied.transform.is_none() {
+        let transform = compute_transform(slot, &overrides);
+        if force
+            || slot
+                .applied
+                .transform
+                .is_none_or(|prev| !transform_eq(&prev, &transform))
+        {
+            let layer = view.layer();
+            untransformed = transform.is_identity() && !layer.transform().is_identity();
+            slot.applied.transform = Some(transform);
+            layer.setTransform(transform);
+            changed = true;
+        }
+    }
+    if let Some(color) = bound_border_color {
+        if force || slot.applied.border_color != Some(color) {
+            slot.applied.border_color = Some(color);
+            slot.decor.set_border_color(view, color);
+            changed = true;
+        }
+    } else {
+        slot.applied.border_color = None;
+    }
+    if let Native::Text(text) = &slot.native
+        && (force || slot.applied.text_color != Some(bound_text_color))
+    {
+        slot.applied.text_color = Some(bound_text_color);
+        text.set_color(bound_text_color);
+        changed = true;
+    }
+    (changed, untransformed)
 }
 
 /// Runs `f` in a UIKit animation of `view` following `t`; on the
@@ -7392,8 +7882,125 @@ pub(crate) fn reduce_motion() -> bool {
 #[cfg(test)]
 mod tests {
     use nsh_core::geometry::px;
+    use objc2::{AnyThread, DefinedClass};
 
     use super::*;
+
+    objc2::define_class!(
+        /// A layer that counts the transforms set on it.
+        #[unsafe(super(CALayer, objc2_foundation::NSObject))]
+        #[ivars = Cell<usize>]
+        #[name = "NshTestCountingLayer"]
+        struct CountingLayer;
+
+        impl CountingLayer {
+            #[unsafe(method(setTransform:))]
+            fn set_transform(&self, t: CATransform3D) {
+                self.ivars().set(self.ivars().get() + 1);
+                // SAFETY: CALayer's `setTransform:` with a transform.
+                let _: () = unsafe { objc2::msg_send![super(self), setTransform: t] };
+            }
+        }
+    );
+
+    impl CountingLayer {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Cell::new(0));
+            // SAFETY: CALayer's designated initializer.
+            unsafe { objc2::msg_send![super(this), init] }
+        }
+
+        fn sets(&self) -> usize {
+            self.ivars().get()
+        }
+    }
+
+    /// A layer reads back the exact transform a pin set: what lets
+    /// `pin_layer` skip a transform the layer already has.
+    #[test]
+    fn a_layer_reads_back_the_transform_it_was_given() {
+        let layer = CALayer::new();
+        for (x, y) in [(0.0, 33.3), (12.345_679, 0.0), (0.0, -0.1), (0.0, 1.0e7)] {
+            let t = CATransform3D::new_translation(x as f32 as CGFloat, y as f32 as CGFloat, 0.0);
+            layer.setTransform(t);
+            assert!(transform_eq(&layer.transform(), &t), "{x}, {y}");
+        }
+    }
+
+    /// Three section headers, each pushed out by the next: as the list
+    /// scrolls past them, the headers resting at either end of their
+    /// travel keep their transform, so a pin sets only the moving one's.
+    #[test]
+    fn sticky_cells_at_rest_keep_their_transform() {
+        let header = |start: f32, end: f32| {
+            let mut c = StickyCell::default();
+            c.start = Points(start);
+            c.end = Points(end);
+            c
+        };
+        let cells = [
+            header(0.0, 100.0),
+            header(100.0, 200.0),
+            header(200.0, f32::INFINITY),
+        ];
+        let layers = [
+            CountingLayer::new(),
+            CountingLayer::new(),
+            CountingLayer::new(),
+        ];
+        for step in 0..=30 {
+            let offset = Points(step as f32 * 10.0);
+            let origin = nsh_core::geometry::point(Points::ZERO, offset);
+            for (c, layer) in cells.iter().zip(&layers) {
+                let shift = c.shift(origin, false, Points::ZERO);
+                let pin =
+                    CATransform3D::new_translation(shift.x.0 as CGFloat, shift.y.0 as CGFloat, 0.0);
+                if !transform_eq(&layer.transform(), &pin) {
+                    layer.setTransform(pin);
+                }
+            }
+            // Each header sticks within its section.
+            for (c, layer) in cells.iter().zip(&layers) {
+                let travel = c.end.0 - c.start.0;
+                let t = (offset.0 - c.start.0).clamp(0.0, travel);
+                assert_eq!(layer.transform().m42, t as CGFloat);
+            }
+        }
+        // 93 pins, but one header moves at a time: 10 steps each for the
+        // first two, 10 for the last (from 210 on).
+        let sets: usize = layers.iter().map(|l| l.sets()).sum();
+        assert_eq!(sets, 30);
+    }
+
+    /// A mirrored cell's `scaleX = -1` comes before its sticky shift in
+    /// row-vector order: the shift is in its parent's coordinates and is
+    /// not reversed.
+    #[test]
+    fn a_mirrored_cells_sticky_shift_stays_in_parent_coordinates() {
+        let mut flip = translation(0.0, 0.0, 0.0);
+        flip[0] = -1.0;
+        let base = mat_mul(&translation(3.0, 5.0, 0.0), &flip);
+        let pinned = mat_mul(&base, &translation(12.0, 4.0, 0.0));
+        let t = CATransform3D {
+            m11: pinned[0],
+            m12: pinned[1],
+            m13: pinned[2],
+            m14: pinned[3],
+            m21: pinned[4],
+            m22: pinned[5],
+            m23: pinned[6],
+            m24: pinned[7],
+            m31: pinned[8],
+            m32: pinned[9],
+            m33: pinned[10],
+            m34: pinned[11],
+            m41: pinned[12],
+            m42: pinned[13],
+            m43: pinned[14],
+            m44: pinned[15],
+        };
+        assert_eq!((t.m11, t.m41, t.m42), (-1.0, 9.0, 9.0));
+    }
 
     #[test]
     fn only_an_opaque_view_covering_the_viewport_supplies_a_backdrop() {
@@ -7600,7 +8207,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             root,
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -7717,6 +8324,265 @@ mod tests {
         }
     }
 
+    /// A rich editor's sink answers accessibility clients from its
+    /// editor's text, selection and selection's rects
+    /// (`AccessibilityValue::text_selection`, nsh#5292): the value, the
+    /// selection UIKit's accessibility reads, the text box's frame, and a
+    /// range's text and bounds through `accessibilityTextInputResponder`,
+    /// while the sink's own text (the keyboard's context) is untouched.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_sink_answers_accessibility_from_its_editors_text() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            AccessibilityValue, InputConfig, MountBatch, ViewProps,
+            geometry::{Bounds, point, px, size},
+            prelude::*,
+        };
+        use objc2::{msg_send, runtime::AnyObject};
+        use objc2_foundation::{NSArray, NSRange, NSString};
+        use objc2_ui_kit::{UITextInput, UITextRange, UITextSelectionRect, UITextView};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the test above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        root.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(300.0, 120.0),
+        ));
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root.clone(),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        // The sink: multiline, no caret, transparent text, at the caret.
+        let id = 10;
+        let mut sink = InputConfig::default();
+        sink.multiline = true;
+        sink.caret_hidden = true;
+        sink.style.color = nsh_core::Color::TRANSPARENT;
+        let props = |value: Option<AccessibilityValue>| {
+            let mut props = ViewProps::default();
+            props.accessibility.value = value;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Input {
+                    id,
+                    config: Box::new(sink),
+                },
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(point(px(60.0), px(30.0)), size(px(1.0), px(16.0))),
+                },
+                props(None),
+            ],
+        });
+        let editor = || {
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            input.editor_view().retain()
+        };
+        let view = editor();
+        assert!(
+            view.downcast_ref::<UITextView>().is_some(),
+            "a multiline input hosts a text view"
+        );
+        let value = |v: &UIView| -> Option<String> {
+            // SAFETY: UIAccessibility's getter.
+            let s: Option<Retained<NSString>> = unsafe { msg_send![v, accessibilityValue] };
+            s.map(|s| s.to_string())
+        };
+        let selected = |v: &UIView| -> NSRange {
+            // SAFETY: the sink's override (UITextView's selection before
+            // UIKit's accessibility loads).
+            unsafe { msg_send![v, _accessibilitySelectedTextRange] }
+        };
+        let responder = |v: &UIView| -> Option<Retained<AnyObject>> {
+            // SAFETY: the sink's override (UIAccessibility, iOS 18.1).
+            unsafe { msg_send![v, accessibilityTextInputResponder] }
+        };
+
+        // Without the editor's model: the sink's own text and selection.
+        assert_eq!(value(&view).unwrap_or_default(), "");
+        assert_ne!(
+            selected(&view),
+            NSRange::new(3, 4),
+            "the sink's own selection"
+        );
+        assert!(responder(&view).is_none());
+
+        mounter.apply(MountBatch {
+            items: vec![props(Some(AccessibilityValue {
+                text: Some("Hello wörld".into()),
+                text_selection: Some((3, 7)),
+                text_selection_rects: vec![Bounds::new(
+                    point(px(-36.0), px(0.0)),
+                    size(px(40.0), px(16.0)),
+                )]
+                .into(),
+                ..Default::default()
+            }))],
+        });
+        assert_eq!(value(&view).as_deref(), Some("Hello wörld"));
+        assert_eq!(selected(&view), NSRange::new(3, 4));
+        // SAFETY: UIAccessibility's getter.
+        let frame: CGRect = unsafe { msg_send![&*view, accessibilityFrame] };
+        assert_eq!(
+            frame.size,
+            CGSize::new(300.0, 120.0),
+            "the text box's frame"
+        );
+        let mirror = responder(&view).expect("a text input responder");
+        let mirror: Retained<UITextView> = mirror.downcast().expect("a text view");
+        let range = |from: isize, len: isize| -> Retained<UITextRange> {
+            let start = mirror
+                .positionFromPosition_offset(&mirror.beginningOfDocument(), from)
+                .unwrap();
+            let end = mirror.positionFromPosition_offset(&start, len).unwrap();
+            mirror
+                .textRangeFromPosition_toPosition(&start, &end)
+                .unwrap()
+        };
+        assert_eq!(
+            mirror
+                .textInRange(&range(6, 5))
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("wörld")
+        );
+        let rects: Retained<NSArray<UITextSelectionRect>> =
+            mirror.selectionRectsForRange(&range(3, 4));
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            rects.objectAtIndex(0).rect(),
+            CGRect::new(CGPoint::new(-36.0, 0.0), CGSize::new(40.0, 16.0)),
+            "relative to the sink, which textInputView is"
+        );
+        assert!(std::ptr::eq(
+            &*mirror.textInputView(),
+            mounter.slot(id).unwrap().native.view()
+        ));
+        assert_eq!(
+            mirror.selectionRectsForRange(&range(0, 2)).len(),
+            0,
+            "no rects off the selection"
+        );
+        // The keyboard's text is the sink's own.
+        // SAFETY: UITextView's getter.
+        let own: Retained<NSString> = unsafe { msg_send![&*view, text] };
+        assert_eq!(own.to_string(), "");
+
+        // The model gone: the sink answers for itself again.
+        mounter.apply(MountBatch {
+            items: vec![props(None)],
+        });
+        assert_eq!(value(&view).unwrap_or_default(), "");
+        assert_ne!(
+            selected(&view),
+            NSRange::new(3, 4),
+            "the sink's own selection"
+        );
+        assert!(responder(&view).is_none());
+
+        // nsh-core sends a new view's props before its input's
+        // configuration, which swaps the single-line field for a text view:
+        // the editor's text carries over to it.
+        let model = || AccessibilityValue {
+            text: Some("Hello wörld".into()),
+            text_selection: Some((7, 3)),
+            ..Default::default()
+        };
+        let fresh = 11;
+        let mut fresh_props = ViewProps::default();
+        fresh_props.accessibility.value = Some(model());
+        let mut sink = InputConfig::default();
+        sink.multiline = true;
+        sink.caret_hidden = true;
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: fresh,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: fresh,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id: fresh,
+                    props: Box::new(fresh_props),
+                },
+                MountItem::Input {
+                    id: fresh,
+                    config: Box::new(sink),
+                },
+            ],
+        });
+        let Some(super::Slot {
+            native: Native::Input(input),
+            ..
+        }) = mounter.slot(fresh)
+        else {
+            panic!("expected Native::Input");
+        };
+        let fresh_view = input.editor_view().retain();
+        assert!(fresh_view.downcast_ref::<UITextView>().is_some());
+        assert_eq!(value(&fresh_view).as_deref(), Some("Hello wörld"));
+        // A backward selection, as a range.
+        assert_eq!(selected(&fresh_view), NSRange::new(3, 4));
+        assert!(responder(&fresh_view).is_some());
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
     /// Node ids only grow, so the views a screen replaces take ever higher
     /// ids. The table keeps about the views alive, not a slot for every id
     /// up to the highest one made.
@@ -7750,7 +8616,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -7802,5 +8668,77 @@ mod tests {
         assert_eq!(held, 1 + ROW as usize);
         assert!(pages <= 3, "{pages} pages hold {held} views");
         assert!(found, "a view shown or the root is missing");
+    }
+
+    /// The background trim reaches the shaders of a mounter registered as
+    /// its app starts, which let go of their canvases; a mounter borrowed
+    /// then (mounting while UIKit posts) keeps them, without a panic.
+    #[test]
+    fn the_background_trim_reaches_the_registered_mounters_shaders() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and views are made, used and dropped on
+        // this test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        crate::system::observe_shaders(&shared);
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let host = UIView::new(mtm);
+        mounter.shaders.hold_canvases_for_tests(10, &host);
+        *shared.get(mtm).borrow_mut() = Some(mounter);
+        let held = || {
+            shared
+                .get(mtm)
+                .borrow()
+                .as_ref()
+                .map(|m| m.shaders.canvases_for_tests())
+        };
+
+        let before = held();
+        let borrowed = shared.get(mtm).borrow_mut();
+        crate::system::trim_shaders(mtm);
+        drop(borrowed);
+        let mounting = held();
+        crate::system::trim_shaders(mtm);
+        let after = held();
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(shared.get(mtm).borrow_mut().take());
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(before, Some(3), "the shared canvas and the view's two");
+        assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
+        assert_eq!(after, Some(0));
     }
 }

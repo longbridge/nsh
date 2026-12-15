@@ -47,7 +47,7 @@ WORKFLOWS = {
         "packages": [
             "nsh-core", "nsh-macros", "nsh-js", "nsh-engine",
             "nsh-bundler", "nsh-package", "nsh-updater", "nsh-base", "nsh-testing",
-            "compat-app-dirs",
+            "compat-app-dirs", "compat-tagged-enum",
         ],
         # The fonts nsh-core's, nsh-macros', nsh-bundler's and nsh-engine's
         # tests read.
@@ -102,7 +102,10 @@ WORKFLOWS = {
     # out.
     "ios.yml": {
         "packages": ["nsh-platform-ios", "nsh-ios-host", "nsh-ios-app", "nsh-extra"],
-        "files": ["examples/gallery/fonts/**"],
+        "files": [
+            "examples/gallery/fonts/**",
+            "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+        ],
         "target_os": "ios",
     },
     "android.yml": {
@@ -118,11 +121,12 @@ WORKFLOWS = {
             "nsh-cli", "nsh-platform-web", "nsh-platform-apple", "nsh-platform-ios",
             "nsh-extra",
         ],
-        # `nsh test` runs the examples' tests.
+        # `nsh test` runs the examples' tests; the web runtime's unit tests run
+        # under Node's WASI.
         "files": [
             "examples/counter/**", "examples/gallery/**", "examples/gallery-rs/**",
             "examples/rust-exports/**", "examples/post-editor/**", "examples/tasks-rs/**",
-            "examples/extra/**",
+            "examples/extra/**", "tests/compat/rust/tagged-enum/**", ".github/ci/wasi-test.mjs",
         ],
     },
 }

@@ -120,6 +120,13 @@ char *_Nullable nsh_app_set_locale(NshApp *app, const char *_Nullable tag);
 /// for Dynamic Type's; 0 follows the system's again.
 void nsh_app_set_font_scale(NshApp *app, float scale);
 
+/// Draws the app `scale` times as large as the platform's points (1.0, the
+/// default), as an app's interface zoom does: lengths and text grow together
+/// and the app lays out in a window `scale` times smaller. Held to 0.5–3; a
+/// value that is not finite and positive is 1.0. Applies at once and to every
+/// app loaded later.
+void nsh_app_set_ui_scale(NshApp *app, float scale);
+
 /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships,
 /// so every app `app` loads can name its family without bundling the file.
 /// A font registered before a load is in that app's first frame; one

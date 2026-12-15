@@ -1253,7 +1253,10 @@ unsafe extern "C" fn path_2d(
         let source = rc_str(cx, from);
         if let Some(r) = recording(cx, path) {
             r.out.push(Rec::Num(CV_SVG_PATH as f64));
-            r.out.push(Rec::Svg(Rc::new(SvgPath { source, parsed: OnceCell::new() })));
+            r.out.push(Rec::Svg(Rc::new(SvgPath {
+                source,
+                parsed: OnceCell::new(),
+            })));
         }
     } else if is_path(cx, from) {
         append_path(cx, path, from);
@@ -1496,7 +1499,7 @@ fn send(cx: *mut JsContext, node: JsValue, out: Rc<Vec<Rec>>, mut used: Vec<JsVa
     let id = dom::node_id(cx, node).unwrap_or(0);
     let op = Op::Draw {
         id,
-        drawing: Box::new(drawing),
+        drawing: std::sync::Arc::new(drawing),
     };
     match dom::push_op(cx, op) {
         Ok(()) => UNDEFINED,

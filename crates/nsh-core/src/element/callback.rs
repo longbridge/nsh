@@ -224,6 +224,11 @@ impl<A: CallbackArgs + 'static, R: CallbackRet + 'static> Callback<A, R> {
         }
     }
 
+    /// The function `handle` keeps (a host prop's: `canDrop`).
+    pub(crate) fn from_handle(handle: Rc<dyn CallbackHandle>) -> Self {
+        Self::of(handle)
+    }
+
     /// Calls the function now, inside a synchronous call from JS (a
     /// method, a function, the constructor), as `Array.prototype.sort`
     /// calls its comparison: its result, or what it threw (its message).
@@ -520,6 +525,10 @@ impl<'a> Tracer<'a> {
     #[doc(hidden)]
     pub fn new(mark: &'a mut dyn FnMut(&dyn CallbackHandle)) -> Self {
         Self { mark }
+    }
+
+    pub(crate) fn mark(&mut self, handle: &dyn CallbackHandle) {
+        (self.mark)(handle);
     }
 }
 

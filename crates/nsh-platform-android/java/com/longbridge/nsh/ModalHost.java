@@ -37,8 +37,9 @@ final class ModalHost {
     private boolean closing;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
-     * waits for its layout to start) at once: the dialog settles where it
-     * ends and its event goes out. Null while none does.
+     * waits for its layout to start), or the entrance waiting for the
+     * window's first frame, at once: the dialog settles where it ends and
+     * its event goes out. Null while none does.
      */
     private Runnable ending;
 
@@ -103,6 +104,24 @@ final class ModalHost {
         return v instanceof Container;
     }
 
+    /**
+     * What shows under the dialog window that `chain` (views from a window's
+     * root down) starts at, bottom to top: the app's view, then the windows
+     * of the dialogs shown under it ({@link Mounter#under}). Empty when the
+     * chain is in no modal's window. A dialog's window holds none of them,
+     * so a backdrop in it draws them itself ({@link Backdrop}).
+     */
+    static java.util.List<View> under(java.util.List<View> chain) {
+        for (int i = 0; i < chain.size(); i++) {
+            View v = chain.get(i);
+            if (v instanceof Container) {
+                ModalHost modal = ((Container) v).modal();
+                return modal.mounter.under(modal);
+            }
+        }
+        return java.util.Collections.emptyList();
+    }
+
     void show() {
         if (dialog != null && !closing) return;
         // A dismissal through the shader still running ends first: its
@@ -130,7 +149,34 @@ final class ModalHost {
         };
         if (shaderIn(dialog, animateIn)) return;
         container.setAlpha(animation == 1 ? 0 : 1);
-        container.post(animateIn);
+        enterOnFirstFrame(dialog, animateIn);
+    }
+
+    /**
+     * Starts the entrance as the new dialog window's first frame is about to draw: laid out by then, so a slide
+     * starts its height down, and the frame draws where the entrance starts. Posted, it ran after that frame, which
+     * showed the dialog at rest first (#5263). Ended before that frame (dismissed, or the activity going), the
+     * dialog shows at once and `onShow` goes out.
+     */
+    private void enterOnFirstFrame(Dialog d, Runnable animateIn) {
+        android.view.ViewTreeObserver.OnPreDrawListener[] pending = new android.view.ViewTreeObserver.OnPreDrawListener[1];
+        Runnable[] end = new Runnable[1];
+        pending[0] = () -> {
+            container.getViewTreeObserver().removeOnPreDrawListener(pending[0]);
+            if (ending != end[0] || dialog != d || closing) return true;
+            ending = null;
+            animateIn.run();
+            return true;
+        };
+        end[0] = () -> {
+            container.getViewTreeObserver().removeOnPreDrawListener(pending[0]);
+            container.setAlpha(1);
+            container.setTranslationY(0);
+            mounter.event(id, Native.SHOW);
+        };
+        ending = end[0];
+        // Not drawn yet, the window hands out a floating observer, merged into its own as it is attached.
+        container.getViewTreeObserver().addOnPreDrawListener(pending[0]);
     }
 
     /** Makes the dialog window and shows the content in it, without an animation. */
@@ -265,9 +311,10 @@ final class ModalHost {
         if (!throughShader()) return false;
         // Its first frame shows the dialog; until then the app shows alone.
         container.setAlpha(0);
+        // Laid out by then: started at once, the next frame draws where the entrance starts (#5263).
         Runnable own = () -> {
             container.setAlpha(animation == 1 ? 0 : 1);
-            container.post(animateIn);
+            animateIn.run();
         };
         Runnable presented = () -> {
             container.setAlpha(1);
@@ -370,6 +417,8 @@ final class ModalHost {
     void backPressed() {
         backKeyDown = false;
         if (closing) return;
+        // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
+        if (mounter.leaveWebFullScreen()) return;
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();
@@ -441,6 +490,10 @@ final class ModalHost {
         private int[] reported = {0, 0, 0, 0, 0, 0};
 
         private final TouchTracker touches;
+
+        ModalHost modal() {
+            return ModalHost.this;
+        }
 
         Container(Context context) {
             super(context);

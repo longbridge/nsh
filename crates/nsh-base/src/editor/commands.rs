@@ -300,6 +300,22 @@ fn normalize(text: &str) -> String {
     }
 }
 
+/// Where a vertical move starts and the column goal it keeps. Extending
+/// keeps the head and goal; otherwise a selection collapses to its edge
+/// in the direction of travel and drops an old goal.
+fn vertical_origin(selection: Selection, select: bool, rows: isize) -> Selection {
+    if select || selection.is_empty() {
+        selection
+    } else {
+        let offset = if rows < 0 {
+            selection.start()
+        } else {
+            selection.end()
+        };
+        Selection::caret(offset)
+    }
+}
+
 impl Editing<'_> {
     /// Runs `command` at every selection.
     pub(crate) fn run(&mut self, command: Command) -> Outcome {
@@ -340,8 +356,18 @@ impl Editing<'_> {
             MatchingBracket => self.move_each(false, |cx, s| {
                 match movement::matching_bracket(cx.buffer, s.head, cx.language.brackets) {
                     // Near the opening bracket: to the closing one, and back.
-                    Some((open, close)) if s.head <= open + 1 => close,
-                    Some((open, _)) => open,
+                    // `s.head < close` ensures an empty pair (`()`) at `close` jumps back to `open`.
+                    Some((open, close)) => {
+                        let open_end = cx
+                            .buffer
+                            .char_at(open)
+                            .map_or(open, |c| open + c.len_utf8());
+                        if s.head < close && s.head <= open_end {
+                            close
+                        } else {
+                            open
+                        }
+                    }
                     None => s.head,
                 }
             }),
@@ -613,24 +639,23 @@ impl Editing<'_> {
                     starts[m] + before + rel
                 }
                 Place::Old(offset, bias) => {
-                    let mut shift = 0isize;
-                    for (k, (range, text)) in merged.iter().enumerate() {
-                        let before = range.end < offset
-                            || (range.end == offset
-                                && (range.start < offset || bias == Bias::Right));
-                        if before {
-                            shift = (starts[k] + text.len()) as isize - range.end as isize;
-                            continue;
+                    // Merged edits are disjoint and in order. Only the last
+                    // edit starting before this endpoint can still cover it.
+                    // At the endpoint itself only a right-biased insertion counts.
+                    let past = merged.partition_point(|(range, _)| {
+                        range.start < offset
+                            || (range.start == offset && range.is_empty() && bias == Bias::Right)
+                    });
+                    if let Some(i) = past.checked_sub(1) {
+                        let (range, text) = &merged[i];
+                        if offset < range.end && bias == Bias::Left {
+                            starts[i]
+                        } else {
+                            starts[i] + text.len() + offset.saturating_sub(range.end)
                         }
-                        if range.start < offset {
-                            return match bias {
-                                Bias::Left => starts[k],
-                                Bias::Right => starts[k] + text.len(),
-                            };
-                        }
-                        break;
+                    } else {
+                        offset
                     }
-                    offset.wrapping_add_signed(shift)
                 }
             };
             offset.min(new_len)
@@ -703,8 +728,9 @@ impl Editing<'_> {
             .all()
             .iter()
             .map(|&s| {
+                let origin = vertical_origin(s, select, rows);
                 let (head, goal) =
-                    movement::vertical(self.buffer, self.layout, s.head, s.goal, rows);
+                    movement::vertical(self.buffer, self.layout, origin.head, origin.goal, rows);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -724,9 +750,11 @@ impl Editing<'_> {
             .all()
             .iter()
             .map(|&s| {
-                let (row, _) = self.layout.locate(self.buffer.clip(s.head));
+                let origin = vertical_origin(s, select, rows);
+                let (row, _) = self.layout.locate(self.buffer.clip(origin.head));
                 let by = self.layout.paged(row, rows) - row as isize;
-                let (head, goal) = movement::vertical(self.buffer, self.layout, s.head, s.goal, by);
+                let (head, goal) =
+                    movement::vertical(self.buffer, self.layout, origin.head, origin.goal, by);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -2079,6 +2107,427 @@ mod tests {
         t.assert("(aˇ)");
         t.run(Command::MatchingBracket);
         t.assert("ˇ(a)");
+    }
+
+    #[test]
+    fn vertical_moves_collapse_multiline_selections_in_travel_direction() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff";
+        let forward = Selection::new(6, 23);
+        let backward = Selection::new(23, 6);
+
+        for selection in [forward, backward] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Up { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 1,
+                    head: 1,
+                    goal: Some(px(10.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Down { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 28,
+                    head: 28,
+                    goal: Some(px(30.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_moves_discard_stale_goal_on_same_line_selections() {
+        let text = "0123456789\nabcdefghij\nABCDEFGHIJ";
+        let stale_goal = Some(px(80.0));
+
+        for selection in [
+            Selection {
+                anchor: 13,
+                head: 16,
+                goal: stale_goal,
+            },
+            Selection {
+                anchor: 16,
+                head: 13,
+                goal: stale_goal,
+            },
+        ] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Up { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 2,
+                    head: 2,
+                    goal: Some(px(20.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Down { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 27,
+                    head: 27,
+                    goal: Some(px(50.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_moves_clamp_selections_at_document_boundaries() {
+        let text = "abcd\nefgh\nijkl";
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::single(Selection::new(1, 7));
+        t.run(Command::Up { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[Selection {
+                anchor: 0,
+                head: 0,
+                goal: Some(px(10.0)),
+            }]
+        );
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::single(Selection::new(13, 7));
+        t.run(Command::Down { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[Selection {
+                anchor: 14,
+                head: 14,
+                goal: Some(px(30.0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn page_moves_collapse_selections_from_travel_direction() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh";
+        let forward = Selection::new(6, 28);
+        let backward = Selection::new(28, 6);
+
+        for selection in [forward, backward] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::PageUp { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 0,
+                    head: 0,
+                    goal: Some(px(10.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::PageDown { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 39,
+                    head: 39,
+                    goal: Some(px(30.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn shift_vertical_moves_extend_from_head_and_keep_goal() {
+        let text = "0123456789\n1234567890\nabcdefghij\nABCDEFGHIJ\nklmnopqrst\nuvwxyzABCD\nEFGHIJKLMN\nOPQRSTUVWX";
+        let goal = Some(px(60.0));
+        let forward = Selection {
+            anchor: 13,
+            head: 37,
+            goal,
+        };
+        let backward = Selection {
+            anchor: 37,
+            head: 13,
+            goal,
+        };
+
+        for (selection, command, expected) in [
+            (
+                forward,
+                Command::Up { select: true },
+                Selection {
+                    anchor: 13,
+                    head: 28,
+                    goal,
+                },
+            ),
+            (
+                forward,
+                Command::PageUp { select: true },
+                Selection {
+                    anchor: 13,
+                    head: 6,
+                    goal,
+                },
+            ),
+            (
+                backward,
+                Command::Down { select: true },
+                Selection {
+                    anchor: 37,
+                    head: 28,
+                    goal,
+                },
+            ),
+            (
+                backward,
+                Command::PageDown { select: true },
+                Selection {
+                    anchor: 37,
+                    head: 50,
+                    goal,
+                },
+            ),
+        ] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(command);
+            assert_eq!(t.selections.all(), &[expected]);
+        }
+    }
+
+    #[test]
+    fn vertical_moves_collapse_each_selection_and_merge_carets() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh";
+        let selections = vec![Selection::new(1, 17), Selection::new(36, 22)];
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(selections.clone(), 0);
+        t.run(Command::Up { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[
+                Selection {
+                    anchor: 0,
+                    head: 0,
+                    goal: Some(px(10.0)),
+                },
+                Selection {
+                    anchor: 17,
+                    head: 17,
+                    goal: Some(px(20.0)),
+                },
+            ]
+        );
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(selections, 0);
+        t.run(Command::Down { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[
+                Selection {
+                    anchor: 22,
+                    head: 22,
+                    goal: Some(px(20.0)),
+                },
+                Selection {
+                    anchor: 39,
+                    head: 39,
+                    goal: Some(px(10.0)),
+                },
+            ]
+        );
+
+        let text = "abcd\nefgh\nij\nkl";
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(vec![Selection::new(0, 2), Selection::new(5, 11)], 0);
+        t.run(Command::Up { select: false });
+        assert_eq!(t.selections.all(), &[Selection::caret(0)]);
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(vec![Selection::new(15, 13), Selection::new(13, 1)], 0);
+        t.run(Command::Down { select: false });
+        assert_eq!(t.selections.all(), &[Selection::caret(15)]);
+    }
+
+    #[test]
+    fn matching_bracket_toggles_on_empty_pairs() {
+        static WIDE_BRACKETS: LanguageConfig = LanguageConfig {
+            name: "Wide",
+            syntax_hint: "",
+            aliases: &[],
+            extensions: &[],
+            file_names: &[],
+            line_comment: None,
+            block_comment: None,
+            brackets: &[('（', '）')],
+            auto_close: &[],
+            word_chars: "",
+            hard_tabs: false,
+            tab_size: 4,
+            string_quotes: "",
+            indent_rule: None,
+            outdent_rule: None,
+        };
+
+        for (at_open, at_close, after_close) in [
+            ("ˇ()", "(ˇ)", "()ˇ"),
+            ("ˇ{}", "{ˇ}", "{}ˇ"),
+            ("ˇ[]", "[ˇ]", "[]ˇ"),
+        ] {
+            let mut t = Test::rust(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+
+            let mut t = Test::rust(after_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+        }
+
+        // Adjacent empty pairs: between them prefers the second opening bracket.
+        let mut t = Test::rust("ˇ()()");
+        t.run(Command::MatchingBracket);
+        t.assert("(ˇ)()");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ()()");
+
+        let mut t = Test::rust("()ˇ()");
+        t.run(Command::MatchingBracket);
+        t.assert("()(ˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("()ˇ()");
+
+        let mut t = Test::rust("()()ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("()ˇ()");
+        t.run(Command::MatchingBracket);
+        t.assert("()(ˇ)");
+
+        // Nested empty pairs: outer and inner pairs toggle independently.
+        let mut t = Test::rust("ˇ(())");
+        t.run(Command::MatchingBracket);
+        t.assert("(()ˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(())");
+
+        let mut t = Test::rust("(ˇ())");
+        t.run(Command::MatchingBracket);
+        t.assert("((ˇ))");
+        t.run(Command::MatchingBracket);
+        t.assert("(ˇ())");
+        t.run(Command::MatchingBracket);
+        t.assert("((ˇ))");
+
+        let mut t = Test::rust("(())ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(())");
+
+        // Non-empty pair regression checks across all cursor positions.
+        let mut t = Test::rust("ˇ(foo)");
+        t.run(Command::MatchingBracket);
+        t.assert("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(ˇfoo)");
+        t.run(Command::MatchingBracket);
+        t.assert("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(foo)ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(fˇoo)");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Nothing);
+        t.assert("(fˇoo)");
+
+        // Multi-byte bracket pairs: both empty and non-empty jump cleanly.
+        let mut t = Test::with(&WIDE_BRACKETS, "ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（）ˇ");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（ˇ中）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（中ˇ）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（中）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（中ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（中）ˇ");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（中）");
+    }
+
+    #[test]
+    fn selections_follow_adjacent_edits_and_insertions_at_their_edges() {
+        let mut t = Test::plain("a«bc»dˇef«gh»i");
+        t.edit(|cx| {
+            cx.replace(vec![
+                (0..1, "α".into()),
+                (1..1, "(".into()),
+                (3..3, ")".into()),
+                (4..4, "!".into()),
+                (5..7, "x".into()),
+                (7..8, "yz".into()),
+            ])
+        });
+        t.assert("α«(bc)»d!ˇe«xyz»i");
+        t.run(Command::Undo);
+        t.assert("a«bc»dˇef«gh»i");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_replace_at_many_selections() {
+        let count = 10_000;
+        let mut t = Test::plain(&"«a» ".repeat(count));
+        let edits = (0..count)
+            .map(|i| (2 * i..2 * i + 1, "abc".to_owned()))
+            .collect();
+        let start = std::time::Instant::now();
+        t.edit(|cx| cx.replace(edits));
+        eprintln!("replace {count}: {:?}", start.elapsed());
+        assert_eq!(t.selections.len(), count);
+        assert_eq!(t.selections.primary().range(), 4 * count - 4..4 * count - 1);
     }
 
     #[test]

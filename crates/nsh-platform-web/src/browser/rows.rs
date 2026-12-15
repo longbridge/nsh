@@ -54,10 +54,17 @@ struct Row {
     key: Key,
     _key_value: Value,
     value: Value,
+    output: Value,
+    item_set: Option<Value>,
+    index_set: Option<Value>,
+    index: Option<usize>,
 }
 enum RowState {
     Vacant,
-    Active(Vec<Row>),
+    Active {
+        rows: Vec<Row>,
+        outputs: Option<Value>,
+    },
     Updating,
 }
 struct RowSlot {
@@ -91,7 +98,10 @@ impl RowTable {
     fn alloc(&mut self) -> Result<f64, PropError> {
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
-            slot.state = RowState::Active(Vec::new());
+            slot.state = RowState::Active {
+                rows: Vec::new(),
+                outputs: None,
+            };
             return Ok(Self::pack(index, slot.generation));
         }
         let index = self.slots.len();
@@ -100,7 +110,10 @@ impl RowTable {
         }
         self.slots.push(RowSlot {
             generation: 1,
-            state: RowState::Active(Vec::new()),
+            state: RowState::Active {
+                rows: Vec::new(),
+                outputs: None,
+            },
         });
         Ok(Self::pack(index as u32, 1))
     }
@@ -114,7 +127,7 @@ impl RowTable {
         }
     }
 
-    fn remove(&mut self, index: usize, generation: u32) -> Option<Vec<Row>> {
+    fn remove(&mut self, index: usize, generation: u32) -> Option<(Vec<Row>, Option<Value>)> {
         let slot = self.get_mut(index, generation)?;
         let prev = std::mem::replace(&mut slot.state, RowState::Vacant);
         if let Some(next_gen) = slot.generation.checked_add(1).filter(|&g| g < MAX_GEN) {
@@ -126,7 +139,7 @@ impl RowTable {
             slot.generation = MAX_GEN;
         }
         match prev {
-            RowState::Active(rows) => Some(rows),
+            RowState::Active { rows, outputs } => Some((rows, outputs)),
             RowState::Updating | RowState::Vacant => None,
         }
     }
@@ -136,10 +149,13 @@ pub(super) struct Rows {
     lists: RefCell<RowTable>,
 }
 impl Rows {
-    fn dispose(row: Row) {
-        if let Ok(dispose) = row.value.get("dispose") {
+    fn dispose_value(value: &Value) {
+        if let Ok(dispose) = value.get("dispose") {
             let _ = Value::array([]).and_then(|args| dispose.call(&Value(0), &args));
         }
+    }
+    fn dispose(row: Row) {
+        Self::dispose_value(&row.value);
     }
     pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
         if op == 310 {
@@ -152,9 +168,10 @@ impl Rows {
             .ok_or_else(|| PropError("invalid row list".into()))?;
         let handle = RowTable::unpack(raw_id);
         if op == 312 {
-            let old = handle
+            let (old, outputs) = handle
                 .and_then(|(index, generation)| self.lists.borrow_mut().remove(index, generation))
                 .unwrap_or_default();
+            drop(outputs);
             for row in old {
                 Self::dispose(row);
             }
@@ -163,18 +180,19 @@ impl Rows {
         let Some((index, generation)) = handle else {
             return Err(PropError("row list disposed".into()));
         };
-        let old = {
+        let (old, cached_outputs) = {
             let mut lists = self.lists.borrow_mut();
             let Some(slot) = lists.get_mut(index, generation) else {
                 return Err(PropError("row list disposed".into()));
             };
             match std::mem::replace(&mut slot.state, RowState::Updating) {
-                RowState::Active(rows) => rows,
+                RowState::Active { rows, outputs } => (rows, outputs),
                 RowState::Updating | RowState::Vacant => {
                     return Err(PropError("row list disposed or updating".into()));
                 }
             }
         };
+        let old_len = old.len();
         let mut old: Vec<_> = old.into_iter().map(Some).collect();
         let mut keys: HashMap<Key, Vec<usize>> = HashMap::new();
         // Key values remain retained, so object identities cannot disappear.
@@ -183,6 +201,7 @@ impl Rows {
             keys.entry(row.key.clone()).or_default().push(index);
         }
         let mut next = Vec::new();
+        let mut same_order = true;
         let result = (|| {
             let items = args.index(1)?;
             let factory = args.index(2)?;
@@ -191,60 +210,110 @@ impl Rows {
             if length > 1_000_000 {
                 return Err(PropError("row count exceeds traversal limit".into()));
             }
+            if length != old_len {
+                same_order = false;
+            }
+            let key_is_fn = key_fn.kind() == 6;
+            let key_is_index = !key_is_fn && key_fn.as_string().as_deref() == Some("index");
             for index in 0..length {
                 let item = items.index(index)?;
-                let position = Value::number(index as f64);
-                let key_value = if key_fn.kind() == 6 {
-                    key_fn.call(&Value(0), &Value::array([item.clone(), position.clone()])?)?
-                } else if key_fn.as_string().as_deref() == Some("index") {
-                    position.clone()
+                let mut position = None;
+                let key_value = if key_is_fn {
+                    let pos = Value::number(index as f64);
+                    let kv = key_fn.call(&Value(0), &Value::array([item.clone(), pos.clone()])?)?;
+                    position = Some(pos);
+                    kv
+                } else if key_is_index {
+                    let pos = Value::number(index as f64);
+                    let kv = pos.clone();
+                    position = Some(pos);
+                    kv
                 } else {
                     item.clone()
                 };
                 let key = Key::of(&key_value)?;
-                if let Some(row) = keys
+                if let Some((old_index, mut row)) = keys
                     .get_mut(&key)
                     .and_then(Vec::pop)
-                    .and_then(|index| old[index].take())
+                    .and_then(|old_index| old[old_index].take().map(|r| (old_index, r)))
                 {
+                    if old_index != index {
+                        same_order = false;
+                    }
                     let result = (|| {
-                        for (name, value) in [("item", item), ("index", position)] {
-                            let signal = row.value.get(name)?;
-                            signal
-                                .get("set")?
-                                .call(&Value(0), &Value::array([value])?)?;
+                        let item_set = match &row.item_set {
+                            Some(set) => set,
+                            None => {
+                                let set = row.value.get("item")?.get("set")?;
+                                row.item_set.insert(set)
+                            }
+                        };
+                        item_set.call(&Value(0), &Value::array([item])?)?;
+                        if row.index != Some(index) {
+                            let pos = position.unwrap_or_else(|| Value::number(index as f64));
+                            let index_set = match &row.index_set {
+                                Some(set) => set,
+                                None => {
+                                    let set = row.value.get("index")?.get("set")?;
+                                    row.index_set.insert(set)
+                                }
+                            };
+                            row.index = None;
+                            index_set.call(&Value(0), &Value::array([pos])?)?;
+                            row.index = Some(index);
                         }
                         Ok::<_, PropError>(())
                     })();
                     next.push(row);
                     result?;
                 } else {
-                    let value = factory.call(&Value(0), &Value::array([item, position])?)?;
+                    same_order = false;
+                    let pos = position.unwrap_or_else(|| Value::number(index as f64));
+                    let value = factory.call(&Value(0), &Value::array([item, pos])?)?;
+                    let output = match value.get("output") {
+                        Ok(output) => output,
+                        Err(err) => {
+                            Self::dispose_value(&value);
+                            return Err(err);
+                        }
+                    };
                     next.push(Row {
                         key,
                         _key_value: key_value,
                         value,
+                        output,
+                        item_set: None,
+                        index_set: None,
+                        index: Some(index),
                     });
                 }
             }
+            if same_order && let Some(outputs) = cached_outputs.as_ref() {
+                return Ok(outputs.clone());
+            }
             Value::array(
                 next.iter()
-                    .map(|row| row.value.get("output"))
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .map(|row| row.output.clone())
+                    .collect::<Vec<_>>(),
             )
         })();
         for row in old.into_iter().flatten() {
             Self::dispose(row);
         }
+        let next_outputs = result.as_ref().ok().cloned();
         let mut lists = self.lists.borrow_mut();
         let Some(slot) = lists.get_mut(index, generation) else {
             drop(lists);
+            drop(next_outputs);
             for row in next {
                 Self::dispose(row);
             }
             return result.and_then(|_| Value::array([]));
         };
-        slot.state = RowState::Active(next);
+        slot.state = RowState::Active {
+            rows: next,
+            outputs: next_outputs,
+        };
         drop(lists);
         result
     }

@@ -17,11 +17,15 @@
   `--profile` per bundle, chosen by bundle identifier (`crates/nsh-cli/src/provisioning.rs`). `nsh run --target ios`
   copies them into the simulator's development host as well (`run.rs` `dev_host_extensions`), each identifier's app
   prefix replaced by the host's, since iOS installs an extension only under its containing bundle's. NSH builds no Swift.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
-  the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<name>/` with the release runner (`crates/nsh-linux-app`) as
+  Android's package, the web's site directory and the Linux, Windows and terminal directories, archives and installer
+  are named `<stem>`, the app's name without what Windows forbids in file names (trailing dots and spaces dropped, a
+  device name such as `NUL` prefixed with `_`), since they are written wherever `nsh package` runs and copied anywhere
+  (`package.rs` `output_stem`); display metadata keeps the name as written.
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles unless `android.extractNativeLibs` overrides it — in App Bundles, `true` also disables `uncompress_native_libraries` in `BundleConfig.pb`, `apksigner`;
+  the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<stem>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`
-  is the id, which GTK makes the window's app id) and `<id>.png`, plus the same as `<name>.tar.gz`; GTK 4, Pango and
+  is the id, which GTK makes the window's app id) and `<id>.png`, plus the same as `<stem>.tar.gz`; GTK 4, Pango and
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
@@ -34,13 +38,13 @@
   cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
-  Windows: a directory `<name>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
-  as `<name>.exe` (characters Windows forbids in file names dropped), the icon embedded as its icon group 1 (which the
-  window class loads, and Explorer and the taskbar show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`:
-  16 to 64 pixels as DIBs plus a 256-pixel PNG; packaging off Windows keeps the runner's icon, with a warning), and
-  `nsh\bundle.nshc`, `nsh\assets\` and `nsh\app.json` (the window title, the app id, which groups the app's windows in
-  the taskbar, the version, the appearance, which the window opens in, and nsh.json `window`, the main window's
-  options); plus the same as `<name>.zip`. No tools are needed; `--run` launches the executable.
+  Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
+  as `<stem>.exe`, the icon embedded as its icon group 1 (which the window class loads, and Explorer and the taskbar
+  show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`: 16 to 64 pixels as DIBs plus a 256-pixel
+  PNG; packaging off Windows keeps the runner's icon, with a warning), and `nsh\bundle.nshc`, `nsh\assets\` and
+  `nsh\app.json` (the window title, the app id, which groups the app's windows in the taskbar, the version, the
+  appearance, which the window opens in, and nsh.json `window`, the main window's options); plus the same as
+  `<stem>.zip`. No tools are needed; `--run` launches the executable.
   GPUI is the backend for embedding in GPUI and GPUI Kit apps (below), which ship it in their own executable: `nsh
   package` refuses `--target gpui` and names this OS's target, the one backend each desktop packages apps with.
 - iOS device packages check that the runner contains an `arm64` slice and default
@@ -63,10 +67,14 @@
   `NSUserActivity` (`nsh_platform_apple::handoff::Activity`) and hand an activity the system continues to the app as a
   link (`continued_url`, the root's `UrlScheme` event); web pages go to the other device's browser, since the core
   takes no web links. The other native platforms ignore the command.
-- Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, set by `nsh-platform-android/build.rs` and
+- For `android.libraries`, the CLI checks `d8 --help` on the first jar cache miss. When both `--globals-output` and
+  `--globals` are available, it caches each jar's optional `classes.globals` alongside its intermediate dex files.
+  The merge reads each such file once, including on cache hits, so Java records keep their shared support class.
+- Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
+  (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
   the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
-  with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and `cargo xtask android-embed`
-  use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
+  and packed relocation table with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and
+  `cargo xtask android-embed` use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
   `dist/nsh/embed/android/{nsh,nsh-dev}.aar` (`--no-dev` leaves out `nsh-dev.aar`; `--abi` repeats to build fewer than
   `arm64-v8a`, `armeabi-v7a` and `x86_64`). APK ZIP alignment is checked separately by `zipalign -c -P 16 -v 4 <app.apk>`.
 - Release runtimes' `lib/<abi>/libnsh.so` is stripped with the NDK's `llvm-strip --strip-unneeded` (a quarter of each
@@ -303,7 +311,43 @@
   are in the first frame of every app loaded later; the platform's own drawing that reads the environment (alerts)
   follows too. `None` / `nil` / `null` / 0 follows the system's again (its settings are read again). The text
   size scales what allows font scaling (`Core::set_font_scale`): texts, inputs, the components' labels; lengths, `rem`
-  in classes included, stay as they are. The layout direction stays the system's language's.
+  in classes included, stay as they are. The layout direction stays the system's language's. The app's own language
+  and text size (`setLocale`, `setFontScale`; Rust `set_locale`, `set_font_scale`) win over the host's while the app
+  sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
+  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
+  hold through later reports until the app clears them.
+- **The host's UI scale** (`HostEnvironment::ui_scale`, `Environment::ui_scale`): a desktop host with an interface
+  zoom setting (as a code editor's or a browser's zoom) draws the app larger or smaller as a whole: Rust
+  `AppView::set_ui_scale(f32)` (GPUI, AppKit, GTK, Win32; GPUI's takes `cx`), Swift `NshAppView.uiScale` (C
+  `nsh_app_set_ui_scale`), Java `NshView.setUiScale`, the web player's `uiScale` option and `setUiScale`. It goes
+  where the text size goes (over the system's environment), held to `UI_SCALE_RANGE` (0.5–3) by `clamp_ui_scale`, a
+  value that is not finite and positive counting as 1. The text size and the UI scale are two conventions: the text
+  size is a phone's system setting, which grows text and what text sizes and keeps every other length; the UI scale
+  is a desktop app's zoom, which grows every length together. They multiply: text is drawn at font size × text size ×
+  UI scale.
+
+  It is done once, in the core, at its border with the platform (`core/ui_scale.rs`, `text/ui_scale.rs`), so every
+  backend gets it without code of its own. The app, its components and the core lay out in the app's points, in a
+  viewport the scale times smaller; the engine converts what comes in (`Environment::at_ui_scale` for the window,
+  safe area, keyboard and title bar, the pixel ratio times the scale; `to_app_points` for the messages: events'
+  positions, scroll offsets, sizes the platform reports, overlay areas), and `Core::scale_mount` converts each batch
+  as it leaves (frames with their edges on device pixels, borders and outlines on whole device pixels and never under
+  one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, headers and
+  sheet heights, inputs' text styles, scroll commands). Text is typeset by the platform's engine at the size it is
+  drawn at (`UiScaled` wraps the engine: lengths go in times the scale, measurements come back divided), so glyphs
+  are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound through a node of
+  the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the values the
+  platform feeds (scroll, pull, pan) are divided by it (`AnimationOp::SetInputScale`, `Graph::input_points`). At 1.0
+  nothing is converted: the batches are byte for byte the ones without a scale (`core/ui_scale_tests.rs`).
+
+  A change lays the surface out again as `Core::remount` does (views, their state and focus stay) and scrolls each
+  scroll view to the offset it had in the app's points, so the content at its start stays there. The app reads its
+  own points everywhere: `windowSize()` is the window divided by the scale (a wide window zoomed in reaches a narrower
+  breakpoint, as a browser's does), `pixelRatio()` is the display's times the scale. The desktop's window API
+  (`nsh/desktop`'s windows, displays) stays in the screen's points. What the system draws keeps the system's size:
+  menus and context menus, alerts, pickers, the edit menu, scroll bars of the platform, title bars, carets and
+  selection handles, pull-to-refresh spinners; the content of web views keeps its page zoom (the view's frame grows)
+  and a shader's uniforms are the app's numbers.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's

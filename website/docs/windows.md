@@ -75,6 +75,9 @@ nsh package App.tsx --target windows [--run]   # a TSX app
 
 Writes a directory, the same as an archive, and an installer:
 
+File and directory names use the app's name without the characters Windows forbids in file names, trailing dots
+and spaces dropped, a device name such as `NUL` prefixed with `_`; display metadata keeps the name as written.
+
 ```text
 .nsh\out\<Name>\
   <Name>.exe             the executable, with the app's icon: a Rust app's own runner, built with its crate; nsh's release runner for TSX
@@ -177,6 +180,10 @@ top-level window and follow it.
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode

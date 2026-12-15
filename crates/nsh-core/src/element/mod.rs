@@ -130,9 +130,9 @@ pub(crate) use self::{
 pub use self::{
     ambient::*,
     animated::{
-        Animated, AnimatedNode, AnimatedValue, Animation, AnimationEnd, AnimationOperand,
-        DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay, sample_decay_within,
-        sample_spring,
+        Animated, AnimatedNode, AnimatedRef, AnimatedValue, Animation, AnimationEnd,
+        AnimationOperand, DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay,
+        sample_decay_within, sample_spring,
     },
     asset::{AssetFile, AssetKind, FileAsset, FontAsset, ImageAsset, ImageSrc},
     audio::{
@@ -183,8 +183,8 @@ pub use self::{
         native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
         shader_transition, svg, video, web_view, web_view_html,
     },
-    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
-    json_host::from_json,
+    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw, RowField},
+    json_host::{from_json, to_json},
     keyboard::Keyboard,
     module::{
         Constant, ConstantValue, Function, FunctionCall, FunctionKind, FunctionSpec, Module,
@@ -233,19 +233,19 @@ pub use crate::geometry::{
 };
 pub use crate::{
     AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
-    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
-    DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
-    EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
-    HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
-    KeyboardType, KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty,
-    LayoutTransition, ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop,
-    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Measurement, ModalAnimation,
-    ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
-    PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
-    PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
-    ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
-    SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin, Viewability,
-    WheelDelta, WheelEvent,
+    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, CanDrop, ColorStop,
+    ContextMenuEvent, Cursor, DialogButton, DialogButtonStyle, DialogInput, DragEvent, DragValue,
+    EdgeInsets, EllipsizeMode, EventKind, EventPayload, FpsMode, Haptic, HapticImpact,
+    HapticNotification, HeaderSystemItem, HeaderTitleAlign, KeyCapture, KeyEvent,
+    KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, KeyframeAnimation,
+    Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, ListAlignment,
+    ListScrollPosition, ListViewport, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial,
+    MacOsBackdropState, Measurement, ModalAnimation, ModalPresentation, MouseButton, MouseEvent,
+    PanActivation, PanDirection, PanEdge, PasteBehavior, PasteEvent, PastedFile, PinchEvent,
+    PinchPhase, PointerEvents, PointerType, PressEvent, ResizeMode, ReturnKeyType, RevealOptions,
+    ScreenAnimation, ScrollAlignment, ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig,
+    StatusBarSetting, StatusBarStyle, SubmitBehavior, TextShadow, TouchEvent, TransformKind,
+    TransformOrigin, Viewability, WheelDelta, WheelEvent,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,
@@ -271,7 +271,7 @@ pub use crate::{
 pub mod __private {
     pub use serde_json::Map as JsonMap;
 
-    pub use super::component::BY_NAME_MARKER;
+    pub use super::component::{MAKE_MARKER, TYPE_ID_MARKER};
     pub use crate::shader::USE_MARKER as SHADER_USE_MARKER;
 
     /// The type of a props struct's field `I` as its setter takes it (the

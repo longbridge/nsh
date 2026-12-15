@@ -156,6 +156,17 @@ prop(view,'style',{position:'absolute',left:20,top:20,width:100,height:40,backgr
 prop(view,'hoverStyle',{backgroundColor:'#ffff00'});prop(view,'activeStyle',{backgroundColor:'#00ff00'});
 append(root,view);return root;});
 ''')
+        (root / "slop.js").write_text('''import {mount} from 'nsh';
+import {element,prop,append} from 'nsh:rt';
+parent.slopEvents=[];
+mount(()=>{const root=element('view');const view=element('view');
+prop(view,'testID','slop');prop(view,'onPress',()=>{});prop(view,'hitSlop',8);
+prop(view,'style',{position:'absolute',left:40,top:40,width:100,height:40,padding:10,backgroundColor:'#0000ff'});
+prop(view,'hoverStyle',{backgroundColor:'#ffff00'});
+prop(view,'onMouseEnter',()=>parent.slopEvents.push('enter'));prop(view,'onMouseLeave',()=>parent.slopEvents.push('leave'));
+const icon=element('view');prop(icon,'testID','slop-icon');prop(icon,'style',{width:20,height:20,backgroundColor:'#ffffff'});
+append(view,icon);append(root,view);return root;});
+''')
         (root / "states.js").write_text('''import {mount,List} from 'nsh';
 import {element,prop,append} from 'nsh:rt';
 const box=(id,props)=>{const v=element('view');prop(v,'testID',id);
@@ -214,6 +225,24 @@ mount(()=>{
   prop(view,'style',{width:240,height:120});
   prop(view,'onTouchMove',e=>parent.touchMoves.push([fields(e),e.touches.map(fields),e.changedTouches.map(fields)]));
   return view;
+});
+''')
+        (root / "context-menu.js").write_text('''import {mount} from 'nsh';
+import {element,prop,append} from 'nsh:rt';
+parent.menuEvents={};
+mount(()=>{
+  const root=element('view'), wrapper=element('view'), view=element('view');
+  prop(root,'style',{padding:160});
+  prop(wrapper,'style',{width:200,height:200,transform:parent.wrapperTransform});
+  prop(view,'testID','context-menu-area');
+  prop(view,'focusable',true);
+  prop(view,'style',{width:200,height:200,transform:parent.menuTransform});
+  for(const name of ['onMouseMove','onMouseUp','onContextMenu']){
+    prop(view,name,({position,pagePosition,pointerType})=>{
+      parent.menuEvents[name]={position,pagePosition,pointerType};
+    });
+  }
+  append(wrapper,view);append(root,wrapper);return root;
 });
 ''')
         (root / "file-drop.js").write_text('''import {mount} from 'nsh';
@@ -321,6 +350,62 @@ async def check_state_styles(page):
         "leave": "rgb(0, 0, 255)",
     }, seen
     assert not [w for w in warnings if "unsupported prop" in w], warnings
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
+async def check_slop_hover(page):
+    """A view with hitSlop stays hovered as the pointer moves from its slop onto a child, and hears one enter and one
+    leave, on a page that listens to boundary events in the capture phase."""
+    # Such a listener (a site's link prefetching has one on its app's container) has Chromium send the slop's
+    # `::before` boundary events of its own, as to a child of the view.
+    await page.evaluate("""errors.length=0; player.options.onError=e=>errors.push(e);
+for (const type of ['pointerenter','pointerleave']) document.querySelector('#app').addEventListener(type,()=>{},true);
+player.runModule('./slop.js')""")
+    view = page.locator("[data-testid=slop]")
+    await view.wait_for()
+    handle = await view.element_handle()
+    color = lambda: view.evaluate("el => getComputedStyle(el).backgroundColor")
+
+    async def settle(expected):
+        try:
+            await page.wait_for_function(
+                "([el, c]) => getComputedStyle(el).backgroundColor === c", arg=[handle, expected], timeout=2000)
+        except TimeoutError:
+            pass
+        return await color()
+
+    async def holds(expected):
+        # Without the fix the hover goes on a later frame: the assertion below says what it read.
+        try:
+            await page.wait_for_function(
+                "([el, c]) => getComputedStyle(el).backgroundColor !== c", arg=[handle, expected], timeout=500)
+        except TimeoutError:
+            pass
+        return await color()
+
+    box = await view.bounding_box()
+    icon = await page.locator("[data-testid=slop-icon]").bounding_box()
+    await page.mouse.move(box["x"] - 4, box["y"] + box["height"] / 2)
+    seen = {"slop": await settle("rgb(255, 255, 0)")}
+    await page.mouse.move(icon["x"] + icon["width"] / 2, icon["y"] + icon["height"] / 2)
+    seen["child"] = await holds("rgb(255, 255, 0)")
+    await page.mouse.move(box["x"] + 4, box["y"] + 4)
+    seen["padding"] = await holds("rgb(255, 255, 0)")
+    await page.mouse.move(0, 0)
+    seen["out"] = await settle("rgb(0, 0, 255)")
+    try:
+        await page.wait_for_function("slopEvents.at(-1) === 'leave'", timeout=2000)
+    except TimeoutError:
+        pass
+    seen["events"] = await page.evaluate("slopEvents")
+    assert seen == {
+        "slop": "rgb(255, 255, 0)",
+        "child": "rgb(255, 255, 0)",
+        "padding": "rgb(255, 255, 0)",
+        "out": "rgb(0, 0, 255)",
+        "events": ["enter", "leave"],
+    }, seen
     assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
     await page.evaluate("player.stop()")
 
@@ -516,6 +601,55 @@ async def check_touch_pointer_fields(page):
                              (touch, ["touch", 0.75, 0, 0])]:
         assert actual == [expected, [expected], [expected]], (expected, actual)
     await page.evaluate("player.stop()")
+
+
+async def check_context_menu_coordinates(page):
+    """A right click and a mouse move at the same point use the same local coordinates."""
+    await page.evaluate("document.querySelector('#app').style.margin = '20px 0 0 40px'")
+    seen, expected = {}, {}
+    names = ("onMouseMove", "onMouseUp", "onContextMenu")
+    for name, scale, rotate, parent_scale, zoom, local in [
+        ("half scale", 0.5, "0deg", 1, 1, (50, 50)),
+        ("identity", 1, "0deg", 1, 1, (50, 50)),
+        ("double scale", 2, "0deg", 1, 1, (50, 50)),
+        ("rotated with nested scale and CSS zoom", 1, "90deg", 2, 1.25, (50, 150)),
+    ]:
+        await page.evaluate('''async ([scale,rotate,parentScale,zoom]) => {
+          window.menuTransform=[{scale},{rotate}];
+          window.wrapperTransform=[{scale:parentScale}];
+          document.querySelector('#app').style.zoom=zoom;
+          await player.runModule('./context-menu.js');
+        }''', [scale, rotate, parent_scale, zoom])
+        target = page.locator("[data-testid=context-menu-area]")
+        await target.wait_for()
+        box = await target.bounding_box()
+        x, y = box["x"] + box["width"] / 4, box["y"] + box["height"] / 4
+        root = await page.locator("#app").bounding_box()
+        page_position = {"x": (x - root["x"]) / zoom, "y": (y - root["y"]) / zoom}
+        await page.mouse.move(0, 0)
+        await page.mouse.move(x, y)
+        await page.mouse.click(x, y, button="right")
+        await page.wait_for_function("names => names.every(name => menuEvents[name])", arg=names)
+        events = await page.evaluate("menuEvents")
+        for event in events.values():
+            assert event["pagePosition"] == page_position, (name, event)
+        assert events["onContextMenu"]["pointerType"] == "mouse", events
+        seen[name] = {key: (event["position"]["x"], event["position"]["y"]) for key, event in events.items()}
+        expected[name] = dict.fromkeys(names, local)
+
+    await target.focus()
+    for direction, key, anchor_x in [("ltr", "Shift+F10", box["x"]),
+                                     ("rtl", "ContextMenu", box["x"] + box["width"])]:
+        await target.evaluate("(view, dir) => { view.dir = dir; delete menuEvents.onContextMenu; }", direction)
+        await page.keyboard.press(key)
+        await page.wait_for_function("menuEvents.onContextMenu")
+        event = await page.evaluate("menuEvents.onContextMenu")
+        assert event == {
+            "position": {"x": (anchor_x - box["x"]) / zoom, "y": box["height"] / zoom},
+            "pagePosition": {"x": (anchor_x - root["x"]) / zoom, "y": (box["y"] + box["height"] - root["y"]) / zoom},
+            "pointerType": None,
+        }, (direction, event)
+    assert seen == expected, seen
 
 
 async def check_file_drop(page):
@@ -1034,7 +1168,9 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                         cases += [(name, test, ()) for name, test in [
                             ("platform-props", check_platform_props),
                             ("pointer-styles", check_state_styles),
+                            ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),
+                            ("context-menu-coordinates", check_context_menu_coordinates),
                             ("file-drop", check_file_drop),
                             ("state-styles", check_other_states),
                             ("tooltip", check_tooltip_function),

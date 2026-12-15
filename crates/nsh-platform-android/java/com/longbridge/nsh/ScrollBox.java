@@ -108,6 +108,13 @@ final class ScrollBox extends FrameLayout implements Node {
     private float tapX, tapY;
     private boolean tapMoved;
     /**
+     * The box a touch on the scroll view itself presses: its content box, which has its id, when it listens to
+     * presses, else the nearest box around it that does ({@link #pressTarget}). A UIKit press recognizer on a scroll
+     * view or around it sees the touches that land on the scroll view; a platform scroll view takes them all here,
+     * so this view hands that box the touch until it turns into a scroll. Null: no box, or a view inside took it.
+     */
+    private Box pressBox;
+    /**
      * This view is dispatching a touch. The user's drag scrolls the content
      * synchronously inside that call (a nested scroll view hands it the rest
      * there too); commands, their glides, layout catching up (`payOwed`) and
@@ -131,6 +138,8 @@ final class ScrollBox extends FrameLayout implements Node {
     boolean unmounted;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
+    java.util.function.IntConsumer headerScrollListener;
     /** A smooth scroll of the host's may still be running. */
     private boolean hostAnimating;
 
@@ -199,6 +208,7 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
         scroller.setClipToPadding(false);
+        scroller.setClipChildren(false);
         // A scroll view inside another one scrolls first, then hands the
         // rest to its parent (else the parent takes every drag along its axis).
         scroller.setNestedScrollingEnabled(true);
@@ -226,6 +236,7 @@ final class ScrollBox extends FrameLayout implements Node {
             removeCallbacks(settled);
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
+            if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Built again after this view was placed (its axis changed): Box.place
@@ -245,6 +256,7 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setVerticalScrollBarEnabled(indicator && !horizontal);
         scroller.setHorizontalScrollBarEnabled(indicator && horizontal);
         this.dismissMode = dismissMode;
+        if (stickyCells.length > 0) pinSticky();
     }
 
     void setContentSize(int width, int height) {
@@ -274,14 +286,18 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Sticky cells: node ids and their travel (px), from `StickyCells`. */
     private int[] stickyCells = new int[0];
     private float[] stickyStart = new float[0], stickyEnd = new float[0];
+    private boolean[] stickyPinned = new boolean[0];
+    /** Marked by {@link Mounter} during a batch so {@link #frontSticky} runs once at its end. */
+    boolean stickyDirty;
 
-    void setSticky(int[] cells, float[] start, float[] end) {
+    void setSticky(int[] cells, float[] start, float[] end, boolean[] pinned) {
         for (int old : stickyCells) {
             boolean kept = false;
             for (int c : cells) kept |= c == old;
             View v = mounter.view(old);
             if (!kept && v != null) {
-                if (horizontal) v.setTranslationX(0); else v.setTranslationY(0);
+                v.setTranslationX(0);
+                v.setTranslationY(0);
             }
             if (!kept && mounter.stickyHosts.get(old) == this) mounter.stickyHosts.remove(old);
             mounter.forgetStickyOffset(old);
@@ -297,17 +313,49 @@ final class ScrollBox extends FrameLayout implements Node {
         stickyCells = cells;
         stickyStart = start;
         stickyEnd = end;
-        frontSticky();
+        stickyPinned = pinned;
         pinSticky();
+    }
+
+    /**
+     * This scroll view is deleted: its sticky cells stop pointing at it, so the mounter's maps no
+     * longer keep it (and its scroller, content and spinner) alive (#6028). A cell another scroll
+     * view took over keeps its entries.
+     */
+    void forgetSticky() {
+        for (int c : stickyCells) {
+            if (mounter.stickyHosts.get(c) != this) continue;
+            mounter.stickyHosts.remove(c);
+            mounter.forgetStickyOffset(c);
+        }
+        stickyCells = new int[0];
+        stickyStart = new float[0];
+        stickyEnd = new float[0];
+        stickyPinned = new boolean[0];
     }
 
     /** Keeps sticky cells above the others (also after new cells arrive). */
     void frontSticky() {
+        stickyDirty = false;
+        int n = stickyCells.length;
+        if (n == 0) return;
+        int count = content.getChildCount();
+        if (count <= 1) return;
+        View[] direct = new View[n];
+        int directCount = 0;
         for (int c : stickyCells) {
             View v = mounter.view(c);
-            if (v != null && v.getParent() == content && content.indexOfChild(v) != content.getChildCount() - 1) {
-                v.bringToFront();
-            }
+            if (v != null && v.getParent() == content) direct[directCount++] = v;
+        }
+        if (directCount == 0) return;
+        int start = count - directCount;
+        boolean alreadyAtEnd = start >= 0;
+        for (int i = 0; alreadyAtEnd && i < directCount; i++) {
+            if (content.getChildAt(start + i) != direct[i]) alreadyAtEnd = false;
+        }
+        if (alreadyAtEnd) return;
+        for (int i = 0; i < directCount; i++) {
+            direct[i].bringToFront();
         }
     }
 
@@ -321,6 +369,11 @@ final class ScrollBox extends FrameLayout implements Node {
         for (int i = 0; i < stickyCells.length; i++) {
             View v = mounter.view(stickyCells[i]);
             if (v == null) continue;
+            if (stickyPinned[i]) {
+                v.setTranslationX(scroller.getScrollX() - insetLeft);
+                v.setTranslationY(scroller.getScrollY() - insetTop - scroller.getTranslationY());
+                continue;
+            }
             float extra = mounter.stickyOffset(stickyCells[i]);
             float travel = stickyEnd[i] - stickyStart[i];
             float t = Math.max(Math.min(travel, 0), Math.min(Math.max(travel, 0), offset + extra - stickyStart[i]));
@@ -354,6 +407,7 @@ final class ScrollBox extends FrameLayout implements Node {
         insetLeft = Math.round(left * d);
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
+        if (stickyCells.length > 0) pinSticky();
     }
 
     /** `scrollbarInset` (dp). */
@@ -674,6 +728,16 @@ final class ScrollBox extends FrameLayout implements Node {
             }
         }
 
+        @Override
+        protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
+                int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
+            // The platform fling moves the content past the end by the overfling distance and springs it back, on top
+            // of the edge effect: a bump, and a drag starting during it jumps by the overshoot. At the end only the
+            // edge effect shows, as in NestedScrollView: computeScroll still absorbs into it, from the scroller's
+            // position, and the clamp ends the fling
+            return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, 0, 0, isTouchEvent);
+        }
+
         void stop() {
             glide.stop();
             // Bypass snapping: a zero-velocity native fling replaces the
@@ -763,6 +827,13 @@ final class ScrollBox extends FrameLayout implements Node {
                 int left = glide.absorb(getScrollX());
                 if (left != 0) super.fling(left);
             }
+        }
+
+        @Override
+        protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
+                int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
+            // As VScroll.overScrollBy: the edge effect alone at the end, no overfling
+            return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, 0, 0, isTouchEvent);
         }
 
         void stop() {
@@ -1845,6 +1916,8 @@ final class ScrollBox extends FrameLayout implements Node {
         }
         if (action == MotionEvent.ACTION_DOWN) startY = e.getY();
         boolean handled;
+        // Before the touch stops it (`Glide.stop`, `ZScroll.stop`).
+        boolean gliding = action == MotionEvent.ACTION_DOWN && gliding();
         dispatching = true;
         try {
             handled = super.dispatchTouchEvent(e);
@@ -1854,6 +1927,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // For a pan around this view (Box.scrollTakes): a touch that a view
         // above took never comes here, and leaves the time of an older one.
         if (action == MotionEvent.ACTION_DOWN) downTime = handled ? e.getDownTime() : -1;
+        forwardPress(e, handled, gliding);
         if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved
                 && !handlesTap(this, e.getDownTime(), e.getX(), e.getY())) {
             hideKeyboard();
@@ -1863,6 +1937,91 @@ final class ScrollBox extends FrameLayout implements Node {
             tapMode = -1;
         }
         return handled;
+    }
+
+    /**
+     * Hands a touch the scroll view itself took (none of the views inside it) to {@link #pressBox}: the down, then the
+     * up of a tap, or a cancel once the touch scrolls, zooms or moves past the slop. Moves are not handed on, so the
+     * box never pans for a drag the scroll view takes. {@code gliding}: the touch went down while the content glided.
+     */
+    private void forwardPress(MotionEvent e, boolean handled, boolean gliding) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            // A touch that catches a glide only stops it, as on iOS.
+            pressBox = handled && !gliding && !content.took(e.getDownTime()) ? pressTarget() : null;
+            if (pressBox != null) sendPress(e, MotionEvent.ACTION_DOWN);
+            return;
+        }
+        if (pressBox == null) return;
+        // A pan of that box intercepted the drag (this view got the cancel): it handles the touch itself now.
+        if (action == MotionEvent.ACTION_CANCEL && pressBox.panning()) {
+            pressBox = null;
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE) moved(e);
+        boolean ends = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+        boolean scrolled = dragging || tapMoved || action == MotionEvent.ACTION_POINTER_DOWN;
+        if (!ends && !scrolled) return;
+        if (action == MotionEvent.ACTION_UP) moved(e);
+        boolean tap = action == MotionEvent.ACTION_UP && !dragging && !tapMoved;
+        sendPress(e, tap ? MotionEvent.ACTION_UP : MotionEvent.ACTION_CANCEL);
+        pressBox = null;
+    }
+
+    /** The content moves on its own: a fling, a snap, an animated scroll or a zoom settling. */
+    private boolean gliding() {
+        if (momentum || hostAnimating) return true;
+        if (scroller instanceof VScroll) return ((VScroll) scroller).glide.running();
+        if (scroller instanceof HScroll) return ((HScroll) scroller).glide.running();
+        if (scroller instanceof ZScroll) {
+            ZScroll z = (ZScroll) scroller;
+            return !z.glide.isFinished() || (z.zoomAnimation != null && z.zoomAnimation.isRunning());
+        }
+        return false;
+    }
+
+    /** The box a touch on this scroll view presses: see {@link #pressBox}. */
+    private Box pressTarget() {
+        if (mounter.handlesPress(id)) return content;
+        for (ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof Box && mounter.handlesPress(((Box) p).id)) return (Box) p;
+        }
+        return null;
+    }
+
+    /** {@code e} as {@code action} to {@link #pressBox}, in its coordinates. */
+    private void sendPress(MotionEvent e, int action) {
+        Box to = pressBox;
+        MotionEvent local = MotionEvent.obtain(e);
+        local.setAction(action);
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        if (to == content) {
+            // Inward: from this view down to its content, through the scroll and any zoom.
+            for (View v = content; v != this; ) {
+                View p = (View) v.getParent();
+                if (!v.getMatrix().isIdentity()) m.postConcat(v.getMatrix());
+                m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
+                v = p;
+            }
+            android.graphics.Matrix inverse = new android.graphics.Matrix();
+            if (m.invert(inverse)) m = inverse;
+        } else {
+            for (View v = this; v != to; ) {
+                View p = (View) v.getParent();
+                if (!v.getMatrix().isIdentity()) m.postConcat(v.getMatrix());
+                m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
+                v = p;
+            }
+        }
+        local.transform(m);
+        // Pressed in after the tap timeout, as inside a platform scroll view: a drag that scrolls shows no press.
+        to.fromScroll = true;
+        try {
+            to.onTouchEvent(local);
+        } finally {
+            to.fromScroll = false;
+        }
+        local.recycle();
     }
 
     private void moved(MotionEvent e) {
@@ -2038,6 +2197,7 @@ final class ScrollBox extends FrameLayout implements Node {
         } else {
             scroller.setTranslationY(pull);
         }
+        if (stickyCells.length > 0) pinSticky();
     }
 
     /** How far (px) a pull takes the platform's disc down: a little past where it rests. */

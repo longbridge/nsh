@@ -11,7 +11,7 @@ Toast 是在应用上方显示一段时间的简短消息："已复制"、"草�
 
 - **`ToastManager`** 按顺序保存 toast 及其生命周期：每个 toast 先是 `"starting"`，经过动效时长后变为 `"present"`，在 present 且未暂停时倒计时，结束后以 `"ending"` 保留退出时长，然后被移除。
 - **`ToastStack`** 测量其中的 toast，并从一侧边缘排列它们，最新的离边缘最近：收起时是重叠的层，展开时（指针停在上面，或手指按在上面）是列表，用弹簧动画移动。
-- **`Toast`** 是每个 toast 的根：`alert` 角色、供应用设置样式的 `transitionStatus`、请求关闭它的滑动手势，以及在它出现时由读屏软件朗读的标签。
+- **`Toast`** 是每个 toast 的根：默认采用 `alert` 角色（可通过 `role` 覆盖）、供应用设置样式的 `transitionStatus`、请求关闭它的滑动手势，以及在它出现时由读屏软件朗读的标签。
 
 外观和内容属于应用，在任意位置显示 toast 的便捷函数也属于应用：应用在这些部分之上构建自己的 `toast(...)`，就像 gallery（`examples/gallery/toast.tsx`）那样，也像 GPUI Kit 的通知构建在 `gpui-base` 的 toast 之上。
 
@@ -135,6 +135,7 @@ fn toasts() -> impl IntoElement {
 Manager 没有界面：它不渲染任何东西，也不运行计时器。应用 push toast，用 `visible(limit)` 返回的 toast 及其状态进行渲染，并在有 toast 挂载期间用计时器调用 `advance`，在栈展开时传入 `paused`。在 Rust 中它是基于应用自己的 id 和值的 `ToastManager<I, T>`，每次调用传入一个 `Instant`；在 TS 中它是基于字符串 id 和任意 JSON 值的类，使用引擎的时钟（包括测试的手动时钟）。
 
 - `push(id, value, options)` 添加最新的 toast，替换 id 相同的 toast（并返回其值）；`options.timeout` 是它以毫秒计的显示时长（不设置时一直保留到被关闭）。
+  `value` 传入 JSON 数据，转换遵循 `JSON.stringify` 的规则：`Infinity` 变为 `null`，函数类型的属性会被省略。回调和 JSX 可以由应用以 toast id 为键保存在自己的状态中。
 - `dismiss(id)` 开始一个 toast 的退出；`dismissAll()` 开始所有 toast 的退出，并返回它们的 id。
 - `advance(paused)` 推进生命周期并报告变化：`presented`、`ending`（计时结束）、`removed`（带其值）以及 `changed`。
 - `visible(limit)` 是最新的 `limit` 个未处于 ending 的 toast 加上所有 ending 的 toast，从旧到新；`entries()`（Rust 的 `iter()`）是全部 toast；还有 `get(id)`、`len()`、`isEmpty()`。
@@ -153,7 +154,7 @@ Manager 没有界面：它不渲染任何东西，也不运行计时器。应用
 
 ## Toast
 
-Toast 是包裹应用内容的 `alert` 角色。它的 `transitionStatus` 来自 manager，状态类随之叠加在它的 `class` 之上：`startingClass` 在 `"starting"` 时只作用于它的第一帧，它的 `transition` 类从这里开始动画（Tailwind 的 `starting:`、CSS 的 `@starting-style`）；`endingClass` 在 `"ending"` 期间、退出时长内生效；`swipingClass` 在指针滑动它时生效（`transition-none` 让它紧跟手指）。
+Toast 默认以 `alert` 角色包裹应用内容；非紧急的提示消息可设为 `role="status"`。它的 `transitionStatus` 来自 manager，状态类随之叠加在它的 `class` 之上：`startingClass` 在 `"starting"` 时只作用于它的第一帧，它的 `transition` 类从这里开始动画（Tailwind 的 `starting:`、CSS 的 `@starting-style`）；`endingClass` 在 `"ending"` 期间、退出时长内生效；`swipingClass` 在指针滑动它时生效（`transition-none` 让它紧跟手指）。
 
 手指或鼠标朝 `swipeDirection`（默认 `"right"`；`null` 关闭滑动）拖动时，它会在指针移动之后跟随，因此它的按钮仍是按钮；松开时超过 `swipeThreshold` 点（50）或快速甩动，它会继续移出并请求关闭（`onDismissRequest`），不足则回到原位。读屏软件会在它出现时朗读它的 `accessibilityLabel`，只读一次：应用把 toast 移到另一个父节点下（在那里重建，例如有模态打开时把栈画进最上层的模态）不会再读一遍。在拿掉一个同标签 toast 的同一次更新里挂上的 toast，就是被移过去的那一条；其余的 toast 都会读，不论它的 `transitionStatus` 是什么。
 
@@ -168,6 +169,7 @@ Toast 是包裹应用内容的 `alert` 角色。它的 `transitionStatus` 来自
 | `swipeDirection` | `.swipe_direction(..)` | `"right" \| "left" \| "up" \| "down" \| null` | `"right"` | 滑走它的方向。 |
 | `swipeThreshold` | `.swipe_threshold(..)` | `number` | `50` | 松开时请求关闭所需的滑动距离。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 它出现时读屏软件朗读的内容。 |
+| `role` | `.role(..)` | `AccessibilityRole` | `"alert"` | 对屏幕阅读器而言它是什么；非紧急消息可用 `"status"`。 |
 | `onDismissRequest` | `.on_dismiss_request(..)` | `() => void` | 无 | 用户把它滑走了。 |
 
 <a id="toaststack-props"></a>

@@ -22,6 +22,7 @@ import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
 import { type DemoEntry, nav, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
+import { Kbd } from "../nsh-gallery-ui/command";
 import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
 
 // Loaded once, ahead of the first press: a sound plays within a frame then.
@@ -48,6 +49,7 @@ const primitives: DemoEntry[] = [
   { name: "Shader", detail: "WGSL shaders on the GPU: noise, gradients, animated uniforms", icon: "spark", screen: lazy(() => import("./demos/Shaders").then((m) => m.Shaders)) },
   { name: "WebView", detail: "Inline HTML with messages both ways, a web site and its navigation", icon: "media", screen: lazy(() => import("./demos/Media").then((m) => m.WebViewDemo)) },
   { name: "Video", detail: "A player: play, seek, volume and what it reports", icon: "media", screen: lazy(() => import("./demos/Media").then((m) => m.VideoDemo)) },
+  { name: "Drag and drop", detail: "Bots dragged into categories, categories reordered with an insertion line", icon: "controls", screen: lazy(() => import("./demos/DragAndDropDemo").then((m) => m.DragAndDropDemo)) },
 ];
 
 /** `nsh/base`'s components, by name, as the website lists them
@@ -432,7 +434,7 @@ function Search() {
         const demo = demos.find((d) => d.name.toLowerCase() === q) ?? demos[0];
         if (demo) select(demo);
       }}
-      placeholder={`Search demos  ${keymap.label("mod+k")}`}
+      placeholder={terminal ? `Search demos  ${keymap.label("mod+k")}` : "Search demos"}
       accessibilityLabel="Search demos"
     />
   );
@@ -445,6 +447,9 @@ function Search() {
           <Icon name="search" size={14} tint={colors.faint} />
         </View>
         {box}
+        <View style={{ paddingEnd: 6, pointerEvents: "none" }}>
+          <Kbd label={keymap.label("mod+k")} />
+        </View>
       </View>
     </View>
   );
