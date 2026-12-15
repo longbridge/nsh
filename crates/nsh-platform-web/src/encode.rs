@@ -1222,11 +1222,24 @@ fn input_json(c: &InputConfig) -> String {
 /// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
     let mut css = text_css(&c.style, None, false);
-    match c.align {
-        nsh_core::TextAlign::Center => css.push_str("text-align:center;"),
-        nsh_core::TextAlign::Right => css.push_str("text-align:right;"),
-        _ => css.push_str("text-align:left;"),
-    }
+    // `Left` and `Right` come already flipped for the node's direction;
+    // `Auto` is the direction's start, as on the other platforms: right in
+    // a right-to-left layout (`Justify`, never spread in a field, too). The
+    // field's own direction follows the node's, not the page's, so a
+    // left-to-right field in a right-to-left app types as written. The
+    // placeholder takes both.
+    css.push_str(match c.align {
+        nsh_core::TextAlign::Center => "text-align:center;",
+        nsh_core::TextAlign::Right => "text-align:right;",
+        nsh_core::TextAlign::Left => "text-align:left;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify if c.rtl => "text-align:right;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify => "text-align:left;",
+    });
+    css.push_str(if c.rtl {
+        "direction:rtl;"
+    } else {
+        "direction:ltr;"
+    });
     if c.style.line_height.0 > 0.0 {
         let _ = write!(css, "line-height:{}px;", c.style.line_height.0);
     }
@@ -2400,6 +2413,30 @@ mod tests {
             "{}",
             field_css(&config)
         );
+    }
+
+    /// A field without an alignment starts at the writing direction's
+    /// start: right in a right-to-left layout, as GTK's `xalign` and the
+    /// Apple platforms' natural alignment do; explicit sides stay.
+    #[test]
+    fn an_input_auto_alignment_follows_rtl() {
+        use nsh_core::TextAlign;
+        let css = |align, rtl| {
+            field_css(&InputConfig {
+                align,
+                rtl,
+                ..Default::default()
+            })
+        };
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;"));
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;direction:ltr;"));
+        assert!(css(TextAlign::Auto, true).contains("text-align:right;direction:rtl;"));
+        assert!(css(TextAlign::Justify, true).contains("text-align:right;"));
+        assert!(css(TextAlign::Justify, false).contains("text-align:left;"));
+        // Explicit sides arrive already flipped for the node's direction.
+        assert!(css(TextAlign::Left, true).contains("text-align:left;"));
+        assert!(css(TextAlign::Right, false).contains("text-align:right;"));
+        assert!(css(TextAlign::Center, true).contains("text-align:center;"));
     }
 
     #[test]
