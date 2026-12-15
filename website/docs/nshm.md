@@ -654,7 +654,7 @@ function toggle() {
 - `start` returns the session at once. It reports, in this order: `start` when the microphone is on and the recognizer
   listens, `result` each time the transcript changes (`text` is always the whole transcript so far, so the app shows
   it as it is), and one `end`, after which nothing comes. `stop()` stops listening and lets the recognizer finish
-  what it heard: a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
+  what it heard: on success, a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
   error. One session runs at a time, as there is one microphone: starting another ends the one running. A new
   session of the same app in the same view ends it as `abort()` does, without an error; one that another app or
   view of the process starts (an embedding app's other `AppView`) ends it with `"audio-capture"`, as the microphone
@@ -669,6 +669,11 @@ function toggle() {
   dictation language and a microphone, in browsers with the Web Speech API (Chromium-based browsers such as Chrome
   and Edge, and Safari), and wherever the app gave the module a recognizer of its own. It is `false` on Linux and in
   terminal apps.
+- The built-in iOS recognizer runs only on device. `available()` checks for the framework, not the language.
+  If the device can't recognize the requested language locally, the session ends with `"language-not-supported"`
+  before asking for the microphone. An interruption or a change of audio device ends capture with `"audio-capture"`.
+  If recognition fails or `stop()` times out, check `end.error`: `end.text` can still contain interim text.
+  Only a `result` with `isFinal: true` confirms the transcript.
 - On the web the page needs a secure context (HTTPS, or `localhost` while developing) for the microphone, and a page
   that embeds the app in an iframe allows it (`allow="microphone"`). Chrome recognizes with its online service, so
   `"network"` reports a lost connection.
@@ -687,6 +692,12 @@ Rust code uses `nsh_extra::speech`: `available().await`, and `recognize(SpeechRe
 own way (its own engine or service, an embedding app's) gives the module a `SpeechBackend` with `set_backend`: every
 session then reaches it instead of the system's recognizer.
 
+On iOS, a custom backend can call `AudioSession::record()?` on the main thread after obtaining microphone
+permission. Keep the session and the `Observers` returned by `session.observe(&engine, interrupted)` while recording.
+The callback runs on the posting thread. Schedule cleanup on the main queue and check that the recording is still
+current. Stop the engine and drop the observers before dropping the session. This restores the previous audio
+category, mode and options.
+
 ```rust
 use nsh_extra::speech::{self, SpeechEvent, SpeechRequest};
 
@@ -695,7 +706,7 @@ async fn dictate() -> String {
     let mut text = String::new();
     while let Some(event) = recognition.next().await {
         match event {
-            SpeechEvent::Result { text: heard, .. } => text = heard,
+            SpeechEvent::Result { text: heard, is_final: true } => text = heard,
             SpeechEvent::End { .. } => break,
             _ => {}
         }
