@@ -315,15 +315,15 @@ fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture>
         let previous = dc.GetTarget().ok();
         dc.SetTarget(&list);
         let drawn = draw(&Matrix3x2::identity(), false);
-        let raster = if drawn && rasterize {
-            list.Close()
-                .ok()
-                .and_then(|()| raster(&gfx, &list, scale, &draw))
+        dc.SetTarget(None);
+        let closed = drawn && list.Close().is_ok();
+        let raster = if closed && rasterize {
+            raster(&gfx, &list, scale, &draw)
         } else {
             None
         };
         dc.SetTarget(previous.as_ref());
-        drawn.then(|| Picture {
+        closed.then(|| Picture {
             list,
             raster,
             generation: crate::gfx::generation(),
@@ -2305,5 +2305,74 @@ mod tests {
             1.0,
             "sliding modal must not stay invisible after late ModalConfig"
         );
+    }
+
+    #[test]
+    fn record_closes_the_command_list_without_rasterizing() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let view = child(&surface.root, 50, ViewKind::View);
+        view.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        view.state_mut().style.background_color = Color::rgba(200, 40, 40, 255);
+
+        let picture = record(&surface, &view, false).expect("recorded picture");
+        assert!(picture.raster.is_none());
+
+        // An unclosed `ID2D1CommandList` rejects `GetImageLocalBounds` and
+        // `DrawImage` with `D2DERR_WRONG_STATE` (as `shader::NavItem` reads it).
+        // SAFETY: `gfx.dc` is live on this thread; `picture.list` belongs to
+        // the same device.
+        let bounds = unsafe {
+            gfx.dc.SetDpi(96.0, 96.0);
+            gfx.dc.SetTransform(&Matrix3x2::identity());
+            gfx.dc.GetImageLocalBounds(&picture.list)
+        }
+        .expect("closed command list reports its bounds");
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (0.0, 0.0, 24.0, 16.0)
+        );
+
+        let target = crate::render::target_bitmap(&gfx.dc, (24, 16), 1.0).unwrap();
+        // SAFETY: offscreen replay on this thread's live context; previous
+        // target is restored before returning.
+        let replayed = unsafe {
+            let previous = gfx.dc.GetTarget().ok();
+            gfx.dc.SetTarget(&target);
+            gfx.dc.SetDpi(96.0, 96.0);
+            gfx.dc.BeginDraw();
+            gfx.dc.SetTransform(&Matrix3x2::identity());
+            gfx.dc.Clear(None);
+            gfx.dc.DrawImage(
+                &picture.list,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            let ended = gfx.dc.EndDraw(None, None);
+            gfx.dc.SetTarget(previous.as_ref());
+            ended
+        };
+        replayed.expect("closed command list replays onto a target bitmap");
+
+        let pixels = crate::render::read_back(
+            &gfx.dc,
+            &target,
+            windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                left: 0,
+                top: 0,
+                right: 24,
+                bottom: 16,
+            },
+        )
+        .unwrap();
+        let center = (8 * 24 + 12) * 4;
+        assert_eq!(&pixels.data[center..center + 4], &[40, 40, 200, 255]);
+
+        let rasterized = record(&surface, &view, true).expect("rasterized picture");
+        assert!(rasterized.raster.is_some());
     }
 }
