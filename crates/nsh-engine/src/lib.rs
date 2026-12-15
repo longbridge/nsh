@@ -4139,6 +4139,33 @@ impl ScrollEvent {
     fn due(&self) -> Option<Instant> {
         self.last?.checked_add(self.throttle?)
     }
+
+    fn dispatch<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        id: NodeId,
+        now: Instant,
+    ) {
+        self.pending = false;
+        self.last = Some(now);
+        let n = |v: f32| PayloadValue::Number(v as f64);
+        let payload = EventPayload::Map(vec![
+            (
+                "offset",
+                PayloadValue::Point(geometry::point(Points(self.x), Points(self.y))),
+            ),
+            ("contentSize", PayloadValue::Size(self.content)),
+            ("size", PayloadValue::Size(self.viewport)),
+            ("zoomScale", n(self.zoom)),
+        ]);
+        // A Rust component's scroll view is the component's.
+        if !core.component_event(id, EventKind::Scroll, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Scroll, &payload);
+        }
+    }
 }
 
 /// A scroll event throttle in milliseconds as a duration. Non-positive and
@@ -4252,8 +4279,7 @@ struct State<M: TextEngine> {
     net: Net,
     /// Development updates to apply.
     hot: Vec<HotUpdate>,
-    /// `onScroll` events: the latest offset per scroll view, sent once per
-    /// frame at most (and not more often than the view's throttle).
+    /// Latest offset per scroll view, coalesced within a scroll phase.
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
@@ -4901,24 +4927,7 @@ impl<M: TextEngine> State<M> {
             if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
-            e.pending = false;
-            e.last = Some(now);
-            let n = |v: f32| PayloadValue::Number(v as f64);
-            let payload = EventPayload::Map(vec![
-                (
-                    "offset",
-                    PayloadValue::Point(geometry::point(Points(e.x), Points(e.y))),
-                ),
-                ("contentSize", PayloadValue::Size(e.content)),
-                ("size", PayloadValue::Size(e.viewport)),
-                ("zoomScale", n(e.zoom)),
-            ]);
-            // A Rust component's scroll view is the component's.
-            if !self.core.component_event(id, EventKind::Scroll, &payload)
-                && let Some(script) = script
-            {
-                script.dispatch_event(id, EventKind::Scroll, &payload);
-            }
+            e.dispatch(script, &mut self.core, id, now);
         }
     }
 
@@ -5594,6 +5603,22 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
+            }
+            // A listener must see the old phase's last offset before it changes phase,
+            // even if the throttle would hold that offset until a later turn.
+            if matches!(
+                event,
+                EventKind::ScrollDragStart
+                    | EventKind::ScrollDragEnd
+                    | EventKind::MomentumStart
+                    | EventKind::MomentumEnd
+                    | EventKind::ScrollEnd
+            ) && let Some(scroll) = state.scroll_events.get_mut(&id)
+                && scroll.pending
+                && state.core.listens(id, event)
+                && state.core.listens(id, EventKind::Scroll)
+            {
+                scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
