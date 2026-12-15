@@ -3732,6 +3732,8 @@ const screenReaderEnabled: Accessor<boolean>;
 
 Whether a screen reader (VoiceOver, TalkBack) is running. Reactive: what reads it updates when the user turns the screen reader on or off. Rust: `screen_reader() -> bool`, reactive in the same way.
 
+On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set. An assistive tool that only reads UI Automation without setting that flag is not counted: whether any UI Automation client listens is not a sign of a screen reader, since input methods, the touch keyboard and automation tools listen too.
+
 ```tsx tabs
 <If when={!screenReaderEnabled()} else={<Text onPress={next}>Next photo</Text>}>
   <Text>Swipe for the next photo</Text>
