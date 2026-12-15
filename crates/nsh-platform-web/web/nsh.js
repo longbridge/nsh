@@ -5423,7 +5423,7 @@ class Player {
   /**
    * A GPU view (`gpu`): while the app's runtime runs its renderer (`drawn`),
    * a WebGPU canvas first among its children, inheriting its corners, which
-   * the renderer draws into (`nsh-gpu`, `globalThis.__nshGpuCanvases`). Its
+   * the renderer draws into (`nsh-gpu`, `memory.__nshGpuCanvases`). Its
    * size in device pixels (`devicePixelContentBoxSize` where there is one,
    * times zoom) and whether it is in sight go back to the runtime, which
    * renders on its own animation frames.
@@ -5441,7 +5441,9 @@ class Player {
     canvas.dataset.nshGpu = String(id);
     el.insertBefore(canvas, el.firstChild);
     el._gpuCanvas = canvas;
-    (globalThis.__nshGpuCanvases ??= new Map()).set(id, canvas);
+    // Node ids are local to a player. Its WebAssembly.Memory is shared
+    // with its renderer and stays the same object when its buffer grows.
+    (this.wasm.memory.__nshGpuCanvases ??= new Map()).set(id, canvas);
     const report = (width, height) => {
       if (el._gpuCanvas !== canvas) return;
       const zoom = Math.min(4, this.zoomOf(el));
@@ -5482,7 +5484,8 @@ class Player {
   /** Takes a GPU view's canvas and watchers away. */
   dropGpu(el, id) {
     if (!el._gpuCanvas) return;
-    if (globalThis.__nshGpuCanvases?.get(id) === el._gpuCanvas) globalThis.__nshGpuCanvases.delete(id);
+    const canvases = this.wasm.memory.__nshGpuCanvases;
+    if (canvases?.get(id) === el._gpuCanvas) canvases.delete(id);
     el._gpuCanvas.remove();
     el._gpuCanvas = null;
     el._gpuResize?.disconnect();
