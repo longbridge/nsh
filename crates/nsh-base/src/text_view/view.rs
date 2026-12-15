@@ -2919,6 +2919,9 @@ impl Cx {
                 Some(press) => view()
                     .role(role)
                     .label(SharedString::from(image.alt.clone()))
+                    // Outside a link, grouping under the alt text hides
+                    // the renderer's controls from screen readers.
+                    .when(!is_link, |v| v.accessible(false))
                     .on_press(press)
                     .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                     // On its own, as wide as the text: the app's image

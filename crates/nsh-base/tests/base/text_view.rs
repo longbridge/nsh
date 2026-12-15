@@ -845,6 +845,32 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
 }
 
 #[test]
+fn custom_image_labels_do_not_group_the_renderers_controls() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<WideCustomImages>());
+    let batch = core.commit().expect("initial batch");
+    let wrapper = |label: &str| {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { props, .. }
+                    if props.accessibility.label.as_deref() == Some(label) =>
+                {
+                    Some(&props.accessibility)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing image label: {label}"))
+    };
+    for label in ["Alone", "Inline"] {
+        assert_eq!(wrapper(label).accessible, Some(false), "{label}");
+    }
+    assert_eq!(wrapper("Linked").role, AccessibilityRole::Link);
+    assert_ne!(wrapper("Linked").accessible, Some(false));
+}
+
+#[test]
 fn a_wide_image_on_its_own_is_at_most_as_wide_as_the_text() {
     let mut app =
         Headless::start(EngineConfig::new(nsh_testing::windowed_root::<WideImage>())).unwrap();
