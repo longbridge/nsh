@@ -280,6 +280,13 @@ pub struct Graph<H: Host> {
     /// Roots disposed with an owner other than the one they were made
     /// under, by that owner, each with its generation ([`dispose_with`]).
     companions: rustc_hash::FxHashMap<u32, Vec<(u32, u32)>>,
+    /// Debug builds: the owners of the component bodies running (innermost
+    /// last), for [`warn_write`].
+    #[cfg(debug_assertions)]
+    bodies: Vec<u32>,
+    /// Debug builds: signals already warned about ([`warn_write`]).
+    #[cfg(debug_assertions)]
+    warned: rustc_hash::FxHashSet<(u32, u32)>,
     /// The host's own state.
     pub data: H::Data,
 }
@@ -295,6 +302,10 @@ impl<H: Host> Graph<H> {
             running: NONE,
             updates: None,
             effects: None,
+            #[cfg(debug_assertions)]
+            bodies: Vec::new(),
+            #[cfg(debug_assertions)]
+            warned: Default::default(),
             spare: Vec::new(),
             exec: 0,
             runs: 0,
@@ -1337,6 +1348,8 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 
 /// Solid's `writeSignal`: takes `next` (owned).
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
+    #[cfg(debug_assertions)]
+    warn_write(h, id);
     if !changed(h, id, &next) {
         h.free(next);
         return;
@@ -1566,6 +1579,62 @@ pub(crate) fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
 #[inline(never)]
 pub(crate) fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
     g(h).leave_listener(saved)
+}
+
+/// Runs `f` as a component's body (its view function): in debug builds a
+/// write there to a signal made outside the body is reported
+/// ([`warn_write`]). Release builds run `f` as is.
+pub fn component_body<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    #[cfg(debug_assertions)]
+    {
+        let owner = g(h).owner;
+        g(h).bodies.push(owner);
+        let r = f();
+        g(h).bodies.pop();
+        r
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = h;
+        f()
+    }
+}
+
+/// Debug builds: reports, once per signal, a write made while a tracked
+/// effect runs or in a component body (to a signal the body did not make).
+/// Such a write runs the graph again from inside a run: a value that
+/// follows another is a `computed` or a `linked_signal`; a reaction to an
+/// event belongs in its listener. Writes in `untracked` code are not
+/// reported (a deliberate step, as a resource's load).
+#[cfg(debug_assertions)]
+#[inline(never)]
+fn warn_write<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    let listener = graph.listener;
+    let in_effect = is_node(listener)
+        && matches!(
+            graph.nodes[listener as usize].kind,
+            Kind::Effect | Kind::UserEffect
+        );
+    let in_body = graph.listener == NONE
+        && graph
+            .bodies
+            .last()
+            .is_some_and(|&body| body == graph.owner && graph.nodes[id as usize].owner != body);
+    if !in_effect && !in_body {
+        return;
+    }
+    let generation = graph.nodes[id as usize].generation;
+    if !graph.warned.insert((id, generation)) {
+        return;
+    }
+    let place = if in_effect { "an effect" } else { "a component body" };
+    log::warn!(
+        "a signal was written in {place}: it makes the graph run again from inside a run. \
+         For a value that follows another use `computed` or `linked_signal` (TS: \
+         `linkedSignal`); for a reaction to an event write it in the listener \
+         (reported in debug builds only)"
+    );
 }
 
 /// Runs `f` as one batch: its writes apply together at the end.
