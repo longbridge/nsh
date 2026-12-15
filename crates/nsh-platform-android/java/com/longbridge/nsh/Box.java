@@ -1849,6 +1849,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** The touch, for the press events' payload. */
     private final Mounter.PressAt at = new Mounter.PressAt();
     private boolean panning, tracking, pressedIn, longPressed;
+    /** A scroll view hands this box the touch it took itself (`ScrollBox.forwardPress`). */
+    boolean fromScroll;
+
+    /** Its pan is in progress. */
+    boolean panning() {
+        return panning;
+    }
     /**
      * A JS responder inside kept this touch (`onResponderGrant` returned true): this view's pan does not start until
      * the next touch, even if the responder lets go first (it would start with the whole drag so far, jumping).
@@ -2103,7 +2110,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 pressX = e.getX();
                 pressY = e.getY();
                 if (pressable) {
-                    if (insideScrollView()) postDelayed(pressIn, ViewConfiguration.getTapTimeout());
+                    if (fromScroll || insideScrollView()) postDelayed(pressIn, ViewConfiguration.getTapTimeout());
                     else onPressIn();
                     if (wants(Native.LONG_PRESS)) postDelayed(longPress, mounter.longPressDelay(id));
                 }

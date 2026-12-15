@@ -1003,7 +1003,7 @@ pub(crate) fn in_nested_checkout(root: &Path, path: &Path) -> bool {
 /// also `eth*` and Wi-Fi's `wl*`), where devices on the same Wi-Fi or
 /// Ethernet can reach this machine. VPN and proxy tunnels are skipped.
 #[cfg(unix)]
-fn lan_ips() -> Vec<Ipv4Addr> {
+pub(crate) fn lan_ips() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a linked list that we walk read-only and free
@@ -1037,7 +1037,7 @@ fn lan_ips() -> Vec<Ipv4Addr> {
 /// (by Windows' interface types: VPN, Hyper-V and WSL adapters are of
 /// other types).
 #[cfg(windows)]
-fn lan_ips() -> Vec<Ipv4Addr> {
+pub(crate) fn lan_ips() -> Vec<Ipv4Addr> {
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{

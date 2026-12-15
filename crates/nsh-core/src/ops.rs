@@ -218,7 +218,7 @@ events! {
     Buffer = "onBuffer": "A video started or stopped buffering (payload: `isBuffering`).",
     ViewableItemsChange = "onViewableItemsChange": "The range of visible list items changed (payload: `first`, `last`).",
     BackPress = "onBackPress" as "": "The Android back button was pressed and nothing native handled it (root only).",
-    Scroll = "onScroll": "A scroll view moved, at most once per frame (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
+    Scroll = "onScroll": "A scroll view moved, coalesced within a scroll phase (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
     ScrollDragStart = "onScrollDragStart": "The user started dragging a scroll view (payload: [`EventPayload::Scroll`]).",
     ScrollDragEnd = "onScrollDragEnd": "The user let go of a scroll view (payload: [`EventPayload::Scroll`]).",
     MomentumStart = "onMomentumStart": "A scroll view started gliding after a fling (payload: [`EventPayload::Scroll`]).",
@@ -292,6 +292,7 @@ events! {
     DragOver = "onDragOver": "A drag the drop destination takes moved over it, and as it came (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core).",
     DragLeave = "onDragLeave": "A drag left the drop destination without dropping on it: it moved away, ended elsewhere or was cancelled (payload: [`EventPayload::Drag`]; raised by the core).",
     Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
+    ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -1935,6 +1936,9 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Keeps JS menu handlers alive through presentation and event delivery.
+    #[doc(hidden)]
+    pub menu_lifetime: Option<Arc<crate::element::header::MenuLifetime>>,
     /// Whether the button shares its background with the bar buttons next
     /// to it (default true). iOS 26 and later draw neighboring buttons in
     /// one glass capsule; false gives this one a capsule of its own
@@ -1971,6 +1975,7 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            menu_lifetime: None,
             shares_background: true,
             badge: None,
         }
@@ -2214,8 +2219,8 @@ pub enum ScrollProp {
     /// `"handled"` (unless something handles the tap).
     #[prop(js = "keyboardShouldPersistTaps", with = crate::js::host_values::keyboard_taps, reset = ScrollProp::KeyboardTaps(KeyboardTaps::Never), ts = "\"never\" | \"always\" | \"handled\" | boolean", on = SCROLLING)]
     KeyboardTaps(KeyboardTaps),
-    /// `scrollEventThrottle`: minimum milliseconds between `onScroll` events (at
-    /// most one per frame anyway).
+    /// `scrollEventThrottle`: minimum milliseconds between `onScroll` events
+    /// within a phase. Subscribed drag, momentum and scroll-end events flush pending motion.
     #[prop(js = "scrollEventThrottle", on = SCROLLING)]
     EventThrottle(f32),
     /// `disableIntervalMomentum`: a fling moves one snap point at most.
@@ -2786,11 +2791,11 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::PassSecondaryPress(false))]
     PassSecondaryPress(bool),
-    /// Internal (components): it is on its way out (`nsh-base`'s popups
-    /// while their exit transitions run), so it takes no Escape, back or
-    /// presses outside: they go to what is under it.
-    #[doc(hidden)]
-    #[prop(reset = OverlayProp::Closing(false))]
+    /// `closing`: it is on its way out (kept mounted while its exit
+    /// animation runs, as `nsh-base`'s popups do), so it takes no Escape,
+    /// back or presses outside: they go to what is under it, as if it were
+    /// gone (default `false`).
+    #[prop(js = "closing", reset = OverlayProp::Closing(false), on = OVERLAY)]
     Closing(bool),
     /// Internal (components): it hears Escape but not the back button or
     /// VoiceOver's escape gesture (`nsh-base`'s toast stack, which the app

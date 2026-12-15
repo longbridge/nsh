@@ -250,7 +250,7 @@ impl Host for Runtime {
             "localeSettings":{
                 "languages":e.locale_settings.languages.iter().map(|l| l.as_str().to_owned()).collect::<Vec<_>>(),
                 "timeZone":e.locale_settings.time_zone.as_str(),
-                "hourCycle":e.locale_settings.hour_cycle.name(),"firstDayOfWeek":e.locale_settings.first_day_of_week.number(),
+                "hourCycle":e.locale_settings.hour_cycle.name(),"shortDatePattern":e.locale_settings.short_date_pattern.as_str(),"firstDayOfWeek":e.locale_settings.first_day_of_week.number(),
                 "measurementSystem":e.locale_settings.measurement_system.name(),"temperatureUnit":e.locale_settings.temperature_unit.name()
             },
             "platform":{"name":e.platform_name(),"os":"web","version":e.os_version.0,"idiom":format!("{:?}",e.reported_idiom()).to_lowercase(),"desktop":e.desktop(),"appleKeyboard":e.apple_keyboard}

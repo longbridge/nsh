@@ -153,6 +153,12 @@ go elsewhere under these rules rather than into them.
   `img`, `video` and `iframe`), any other address is a `url` (`ImageAsset.url`, `WebViewNavigation.url`); never
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
+- **Picked folders**: picking a folder is a function of its own, `Picker.pickFolder` (as the web's
+  `showDirectoryPicker` beside `showOpenFilePicker`, and `OpenDialog::folders()` beside `files()`), not an option of
+  `pickFiles`: a mode is never a boolean (`folder: true`), and `multiple` and `filters` mean nothing for one folder.
+  Rust keeps one call, `pick_files(FilePickRequest::folder(limit))`. A file's path in the folder is `relativePath`
+  (`PickedFile`, Rust `relative_path`): the DOM's `File.webkitRelativePath` without the vendor prefix, with the same
+  value (from the folder's own name, `/`-separated; `""` when no folder was picked).
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
@@ -1101,3 +1107,10 @@ point reaches a part of the view nothing covers, as a dialog's backdrop around i
 keeps its released signature; `Headless::press_with` is the crate's path for a point, and `TestStep::PressAt`
 carries it to a real host, as `TestStep::Press` keeps the middle. A test-driver extension without a corresponding
 GPUI control API.
+
+`PressOptions.button` is Playwright's `click(selector, { button })` with the DOM's names for the buttons NSH's
+`onMouseUp` already reports: `"primary"` (Playwright's `"left"`; the press a finger makes too), `"middle"`, `"back"`
+and `"forward"`. The secondary button stays `rightClick`'s, which opens a context menu. A non-primary button is a
+mouse button's release (`onMouseUp` with that `button`) and no `onPress`, as the hosts report it; there is no
+separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless only for now (`Driver::press_button`
+rejects on a `--target` host).

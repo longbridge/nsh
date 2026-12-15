@@ -5652,6 +5652,7 @@
 				languages: ["en-US"],
 				timeZone: "UTC",
 				hourCycle: "h12",
+				shortDatePattern: "M/d/yy",
 				firstDayOfWeek: 7,
 				measurementSystem: "us",
 				temperatureUnit: "fahrenheit"

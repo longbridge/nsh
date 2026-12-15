@@ -48,6 +48,14 @@ pub(crate) fn set(id: NodeId, source: Option<&GpuSource>) -> bool {
     source.is_some()
 }
 
+/// A stopped app sends no per-view deletions.
+pub(crate) fn clear() {
+    if let Some(runtime) = nsh_core::gpu::web::runtime() {
+        SLOTS.with(|s| s.borrow_mut().clear());
+        runtime.clear();
+    }
+}
+
 /// View `id` was deleted: its renderer, surface and animated props go.
 pub(crate) fn forget(id: NodeId) {
     if let Some(runtime) = nsh_core::gpu::web::runtime() {

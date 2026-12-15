@@ -185,6 +185,7 @@ options as the test gives them: one the target's platform cannot honor makes `op
 | `localeSettings` | the locale's, in UTC | The user's locale settings (`localeSettings()`), the ones it names over the locale's: `languages` (BCP 47 tags, most preferred first; `[locale]`), `timeZone` (an IANA name; `"UTC"`), `hourCycle` (`"h12"`, `"h23"`, `"h11"` or `"h24"`), `firstDayOfWeek` (1 for Monday to 7 for Sunday), `measurementSystem` (`"metric"`, `"us"` or `"uk"`) and `temperatureUnit` (`"celsius"` or `"fahrenheit"`), the last four the locale's region's. A time zone names the zone: local times, `Date`'s and `Intl`'s, stay the machine's, and so does the zone `Intl` names. |
 | `reducedMotion` | `false` | The user asked for less motion (`reduceMotion()`). |
 | `fontScale` | `1` | The user's text size relative to the default (`fontScale()`). With `--target` it holds at 1 unless the test gives one, so the system's text size setting (Windows' Text size, for one) does not change the test's layout or screenshots. |
+| `uiScale` | `1` | An embedding app's [interface zoom](./device-and-environment.md#interface-zoom) (0.5 to 3): the app is drawn that many times as large and lays out in a window that many times smaller, headless and with `--target` alike. |
 | `platform` | `"ios"` | The platform the app runs as headless: `"ios"`, `"android"`, or a desktop's, `"macos"`, `"windows"`, `"linux"`, or `"web"` in the desktop idiom (`platform.os`, `ios={{…}}` / `android={{…}}` / `desktop={{…}}` props, keyboard shortcuts, a page's `header` at its top as wide as the window on the desktops and the web, the header bar the system's on iOS and Android, its leading item at its start, its trailing item at its end and the title view between them). With `--target`, the app runs as the target's platform: a desktop's `platform` on any desktop and the web, always as a desktop (in the browser in the desktop idiom at any width, `platform.os` staying `"web"`), `"ios"` and `"android"` on their own. |
 | `clock` | the system's | A manual clock, whose time moves only as the test moves it: `{}`, or `{ time }` to start at a `Date` (or milliseconds since the Unix epoch). See [Controlling time](#controlling-time). |
 | `host` | none | The embedding app's part, which the test plays: `{ params, handlers }`. See [Playing the host app](#playing-the-host-app). |
@@ -449,7 +450,7 @@ one: a selector matching several fails the step, and the error says how to narro
 
 | Step | Description |
 |---|---|
-| `await app.press(selector, options?)` | Presses the view, or the nearest view around it that hears presses (the button around a text): `onPressDown`, `onPressUp`, `onPress`, inside a finger going down and lifting, which the views around it that listen to touches hear (an overlay's `onPressOutside`). `options.position` presses at that point in the view, in points from its top left corner, instead of its middle: a part another view does not cover, as a sheet's backdrop around its panel is. What draws over that point still fails the step (`ERR_NSH_TEST_COVERED`), as a press at the middle does. A span of a text is pressed on its characters (`await app.press("Privacy policy")`), headless and on iOS, Android and the desktops. A second press of the same view within 500 ms is its second click (`clicks: 2`, a double press), as the platforms count them. On iOS, a header button of `ios.headerLeftItems` or `ios.headerRightItems` (which UIKit draws) is pressed by `id:<key>` or its label: it presses, or opens its menu. Rejects when it is disabled. |
+| `await app.press(selector, options?)` | Presses the view, or the nearest view around it that hears presses (the button around a text): `onPressDown`, `onPressUp`, `onPress`, inside a finger going down and lifting, which the views around it that listen to touches hear (an overlay's `onPressOutside`). `options.position` presses at that point in the view, in points from its top left corner, instead of its middle: a part another view does not cover, as a sheet's backdrop around its panel is. What draws over that point still fails the step (`ERR_NSH_TEST_COVERED`), as a press at the middle does. A span of a text is pressed on its characters (`await app.press("Privacy policy")`), headless and on iOS, Android and the desktops. A second press of the same view within 500 ms is its second click (`clicks: 2`, a double press), as the platforms count them. On iOS, a header button of `ios.headerLeftItems` or `ios.headerRightItems` (which UIKit draws) is pressed by `id:<key>` or its label: it presses, or opens its menu. Rejects when it is disabled. `options.button` presses with the mouse's `"middle"`, `"back"` or `"forward"` button instead of the primary one (`"primary"`, the default): the view and the views around it listening hear `onMouseUp` with that `button`, and nothing hears a press; the back button goes back as well, as in browsers (on the web, the page's history when it has one). The desktops and the web (headless: a desktop `platform`), headless only for now: with `--target` it rejects (`ERR_NSH_TEST_UNSUPPORTED`); a phone has no mouse. |
 | `await app.longPress(selector)` | Holds a finger on it (or the nearest view around it that hears presses or touches) for its `delayLongPress` (500 ms): `onPressDown`, `onLongPress`, `onPressUp`; no `onPress` follows. The touches' handlers hear the finger (a `ContextMenu` or `Tooltip` opens), lifting that long after it went down in their `timestamp`. |
 | `await app.clear(selector)` | Empties the input, as selecting all and deleting does. |
 | `await app.type(selector, text)` | Types into the input (or the first input inside the view; `text:` also matches an input's text or placeholder) key by key, as the user's typing does: an input that does not have the focus is pressed to take it (on a device, where the press lands puts the caret; headless, the caret is at the end of what it holds), one that has it is not, so the text goes in at its caret and replaces its selection (after `keyboard.press("mod+a")`, say; headless, only a view that keeps its own selection, such as `Editor`, has one). Each character is an `onKeyPress` and an `onChange`, within `maxLength`. A `\n` in a single-line input is the return key. |
@@ -487,7 +488,7 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.forward()` | Goes forward in the browser's history, as its forward button does. With `--target web` only; elsewhere it rejects with `ERR_NSH_TEST_UNSUPPORTED`. |
 | `app.onDialog(handler)` | Answers the dialogs the app shows from now on (`Alert.alert`, action sheets): `handler` gets the dialog (`title`, `message`, `buttons`, `cancelable`, `sheet`) and returns the text of the button to press, or `null` to close it without one. |
 | `app.dialogs()` | The dialogs the app showed, in order. |
-| `app.onPick(handler)` | Answers the picks the app asks for from now on (`Picker.pickImages`, `Picker.pickFiles`): `handler` gets what the pick asks (`kind`: `"images"` or `"files"`, `multiple`, `limit`, `maxDimension`, `quality`, `format`, `filters`, `maxSize`) and returns the files the user picks (`{ name, type?, data: Uint8Array }`, given to the app as they are; one larger than `maxSize` reaches the app unread, `status` `"tooLarge"`), or `null` to cancel. Without a handler, picks are cancelled. Headless runs. |
+| `app.onPick(handler)` | Answers the picks the app asks for from now on (`Picker.pickImages`, `Picker.pickFiles`, `Picker.pickFolder`): `handler` gets what the pick asks (`kind`: `"images"`, `"files"` or `"folder"`, `multiple`, `limit`, `maxDimension`, `quality`, `format`, `filters`, `maxSize`) and returns the files the user picks (`{ name, type?, data: Uint8Array, relativePath? }`, given to the app as they are; `relativePath` is a folder's file's path in it, `"skills/review/SKILL.md"`; one larger than `maxSize` reaches the app unread, `status` `"tooLarge"`), or `null` to cancel. `pickFolder` rejects on iOS and Android, the headless default: open with `platform: "macos"` or `"web"` to answer it. Without a handler, picks are cancelled. Headless runs. |
 | `app.picks()` | The picks the app asked for, in order. |
 | `await app.fake(name, method, args?)` | Calls the fake a native module gives headless runs in place of a device, by its name, with `args` (an array), and resolves with its JSON answer once the app is quiet. The module documents its fake's methods: `nsh-extra`'s speech recognizer is `"nsh-extra/speech"` ([`Speech`](./nshm.md#speech): `app.fake("nsh-extra/speech", "hear", ["hello"])` speaks for the user), its share sheet `"nsh-extra/share"` ([`Share`](./nshm.md#share): `app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` answers for the user). Headless runs. |
 | `app.audio()` | What the app asked of the speaker (`Sound`, `AudioPlayer`), in order: `command` (`"load"`, `"play"`, `"stop"`, `"unload"`, `"open"`, `"preload"`, `"resume"`, `"pause"`, `"seek"`, `"set"`, `"close"`), `src`, and `volume`, `rate`, `position` where they apply. Headless runs. |
@@ -587,12 +588,19 @@ test checks the family it set, and a screenshot checks what the platform drew:
 expect(app.spanStyle("id:title")).toMatchObject({ fontSize: 20, lineHeight: 28, fontFamily: "Inter" });
 ```
 
-The optional second argument of `press` is `PressOptions`: `{ position?: { x: number; y: number } }`. `position` is
+The optional second argument of `press` is `PressOptions`: `{ position?: { x: number; y: number }; button?: "primary" | "middle" | "back" | "forward" }`. `position` is
 where in the view the press lands, in points from its top left corner; omitting it presses the middle, as before.
 It reaches a part of a view another view does not cover, such as a dialog's backdrop around its panel:
 
 ```tsx
 await app.press("id:backdrop", { position: { x: 12, y: 12 } });
+```
+
+`button` presses with another mouse button, as a middle click closing a tab does:
+
+```tsx
+await app.press("id:tab-2", { button: "middle" });
+expect(app.shows("Tab 2")).toBe(false);
 ```
 
 The point is in the view the selector names (a text view, for a span). A press at a point something else draws over
@@ -617,7 +625,7 @@ that only a real platform can do:
 - **The app runs under its capabilities**: what its `nsh.json` declares in `capabilities` is enforced as on a device,
   so what it does not declare is refused.
 - **URLs are recorded**: what the app opens is reported opened unless the test fails it (`app.failOpenUrls`), and `app.openedUrls()` lists it.
-- **Picks are answered**: with the test's files (`onPick`), else cancelled, so `Picker.pickImages` and `Picker.pickFiles` resolve `[]`.
+- **Picks are answered**: with the test's files (`onPick`), else cancelled, so `Picker.pickImages`, `Picker.pickFiles` and `Picker.pickFolder` resolve `[]`.
 - **Native modules run on their fakes**: a module that reaches a device gives headless runs a fake in its place, which
   the test drives (`app.fake`). With `nsh-extra`'s `speech`, `Speech.available()` resolves `true`, a session starts
   at once and hears what the fake's `hear` says. With its `share`, a run has a share sheet once the fake's `answer`
@@ -734,7 +742,7 @@ until `runFor` moves it and go on from where they stood after `resume()`; the ot
 `ERR_NSH_TEST_UNSUPPORTED`. The app's requests come to the test as they do headless: `network` routes answer them,
 a request no route matches fails, and `"live"` lets them through to the host's network; `app.requests()` lists them
 all. Sockets and WebSockets connect on the host's network with `"live"`, and are refused as headless otherwise. `storage` is in the app's storage when it starts, and `app.storage()` reads it from the app. `locale`,
-the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), and `fontScale` (1 unless it gives one) hold whatever the platform reports,
+the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), `fontScale` (1 unless it gives one) and `uiScale` hold whatever the platform reports,
 and a `colorScheme` it gives switches the system's appearance (`"light"` too); what it leaves out is the platform's, and the app's clipboard calls are served from the
 test's own clipboard (`clipboard` is its text at first, `app.clipboard()` reads it), so the machine's clipboard stays
 as it was; a text input's own copy and paste use the system's. `host.params` reaches the app, `app.host.send` sends

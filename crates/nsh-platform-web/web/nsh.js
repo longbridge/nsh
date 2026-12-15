@@ -1713,6 +1713,7 @@ class Player {
 
   constructor(container, options) {
     this.options = options;
+    this.uiScale = options.uiScale ?? 1;
     // The page's URL as the player starts: the runtime's files and the
     // app's relative URLs resolve against it once, so they still load
     // after the address moves to another directory (`history.pushState`
@@ -3007,6 +3008,8 @@ class Player {
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
     this.fileOperations.clear();
+    // Replacing an app skips the individual view deletions.
+    for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
@@ -3313,6 +3316,8 @@ class Player {
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,
+      // The page's interface zoom over the app (`uiScale`, `setUiScale`).
+      uiScale: this.uiScale,
       pixelRatio: devicePixelRatio || 1,
       safeArea: this.safeArea(),
       keyboard: this.keyboardHeight(),
@@ -3339,6 +3344,14 @@ class Player {
     if (json === this.reported) return;
     this.reported = json;
     this.call(() => this.withStrings([json], (p, l) => this.wasm.nsh_environment(p, l)));
+  }
+
+  /** Draws the app `scale` times as large (1, the default), as an
+   * interface zoom does; the app lays out in a container that many times
+   * smaller. */
+  setUiScale(scale) {
+    this.uiScale = scale;
+    this.environmentChanged();
   }
 
   setDark(dark) {
@@ -5423,7 +5436,7 @@ class Player {
   /**
    * A GPU view (`gpu`): while the app's runtime runs its renderer (`drawn`),
    * a WebGPU canvas first among its children, inheriting its corners, which
-   * the renderer draws into (`nsh-gpu`, `globalThis.__nshGpuCanvases`). Its
+   * the renderer draws into (`nsh-gpu`, `memory.__nshGpuCanvases`). Its
    * size in device pixels (`devicePixelContentBoxSize` where there is one,
    * times zoom) and whether it is in sight go back to the runtime, which
    * renders on its own animation frames.
@@ -5440,8 +5453,11 @@ class Player {
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
     canvas.dataset.nshGpu = String(id);
     el.insertBefore(canvas, el.firstChild);
+    (this.gpuViews ??= new Set()).add(el);
     el._gpuCanvas = canvas;
-    (globalThis.__nshGpuCanvases ??= new Map()).set(id, canvas);
+    // Node ids are local to a player. Its WebAssembly.Memory is shared
+    // with its renderer and stays the same object when its buffer grows.
+    (this.wasm.memory.__nshGpuCanvases ??= new Map()).set(id, canvas);
     const report = (width, height) => {
       if (el._gpuCanvas !== canvas) return;
       const zoom = Math.min(4, this.zoomOf(el));
@@ -5482,8 +5498,10 @@ class Player {
   /** Takes a GPU view's canvas and watchers away. */
   dropGpu(el, id) {
     if (!el._gpuCanvas) return;
-    if (globalThis.__nshGpuCanvases?.get(id) === el._gpuCanvas) globalThis.__nshGpuCanvases.delete(id);
+    const canvases = this.wasm.memory.__nshGpuCanvases;
+    if (canvases?.get(id) === el._gpuCanvas) canvases.delete(id);
     el._gpuCanvas.remove();
+    this.gpuViews.delete(el);
     el._gpuCanvas = null;
     el._gpuResize?.disconnect();
     el._gpuResize = null;
@@ -10148,7 +10166,7 @@ class Player {
       case "pickScreenColor": this.pickScreenColor(args[0]); break;
       case "renderCanvas": this.renderCanvas(...args); break;
       case "pickImages": this.pickImages(args[0], args[1], args[2], args[3], args[4]); break;
-      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3]); break;
+      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3], args[4]); break;
       case "hostCall": this.hostCall(args[0], args[1], args[2]); break;
       case "hostPost": this.hostPost(args[0], args[1]); break;
       // `ref.command(name, args)` of a registered native component.
@@ -10898,14 +10916,17 @@ class Player {
    * `Picker.pickFiles`: a file input offering `accept` (empty: any file). The
    * bytes and names stay as they are; a file larger than `maxBytes` is not
    * read (its `size` tells first): it answers with its name and size only.
-   * A cancelled input sends none.
+   * With `folder` (`Picker.pickFolder`) the input picks a folder
+   * (`webkitdirectory`) and each file keeps its path in it
+   * (`webkitRelativePath`). A cancelled input sends none.
    */
-  pickFiles(request, limit, accept, maxBytes) {
+  pickFiles(request, limit, accept, maxBytes, folder) {
     const app = this.app;
     const input = document.createElement("input");
     input.type = "file";
     if (accept) input.accept = accept;
     input.multiple = limit > 1;
+    input.webkitdirectory = !!folder;
     input.style.display = "none";
     let answered = false;
     const answer = async (files) => {
@@ -10913,10 +10934,14 @@ class Player {
       answered = true;
       input.remove();
       const picked = [];
+      if (folder && files.length > limit) {
+        console.warn(`nsh: the picked folder holds more than ${limit} files: the others are left out`);
+      }
       for (const file of files.slice(0, limit)) {
+        const relativePath = file.webkitRelativePath ?? "";
         if (file.size > maxBytes) {
           console.warn(`nsh: the picked ${file.name} is not read: larger than ${maxBytes} bytes`);
-          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified });
+          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified, relativePath });
           continue;
         }
         try {
@@ -10925,6 +10950,7 @@ class Player {
             type: file.type,
             bytes: new Uint8Array(await file.arrayBuffer()),
             lastModified: file.lastModified,
+            relativePath,
           });
         } catch {
           // Unreadable: left out.
@@ -10936,10 +10962,13 @@ class Player {
           if (p.bytes === null) {
             this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
               w.nsh_picked_too_large(np, nl, tp, tl, p.size, p.lastModified));
-            continue;
+          } else {
+            this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+              w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
           }
-          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
-            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
+          if (p.relativePath) {
+            this.withStrings([p.relativePath], (rp, rl) => w.nsh_picked_relative_path(rp, rl));
+          }
         }
         return w.nsh_picked(request);
       });

@@ -1504,11 +1504,10 @@ impl Overlay {
         self.bind_prop(pass, |p| Prop::Overlay(OverlayProp::PassSecondaryPress(p)))
     }
 
-    /// Internal (components): while `closing` (a popup on its way out),
+    /// While `closing` (kept mounted while its exit animation runs),
     /// [`Self::on_cancel`] hears no Escape or back and
     /// [`Self::on_press_outside`] hears no presses outside: they go to
-    /// what is under it, as if it were gone.
-    #[doc(hidden)]
+    /// what is under it, as if it were gone. Default `false`.
     pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
         self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
     }

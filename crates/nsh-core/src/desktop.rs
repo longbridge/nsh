@@ -165,6 +165,21 @@ pub enum TitleBarStyle {
     Hidden,
 }
 
+/// Who draws a window's buttons ([`TitleBarOptions::controls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum TitleBarControls {
+    /// The system's: macOS's traffic lights, Windows' caption buttons,
+    /// GTK's window buttons.
+    #[default]
+    System,
+    /// The app's own, drawn with `windowControl` views: the platform draws
+    /// none and the environment's `title_bar` reports zero `left` and
+    /// `right` widths. `closable`, `minimizable` and `maximizable` keep
+    /// their meaning, and on Linux the client-side frame keeps its shadow,
+    /// rounded corners and resize edges.
+    App,
+}
+
 /// When the window's menu bar shows (`Menu.setMenuBar`), where the app's
 /// window draws one (the GPUI backend on Windows and Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -1470,6 +1485,10 @@ pub enum DesktopCommand {
     /// Windows and Linux; not shown there while the title bar is hidden,
     /// its shortcuts still work); `None` restores the platform's default.
     SetMenu(Option<Arc<[MenuItem]>>),
+    /// The menu of the app's Dock icon on macOS, shown above the items
+    /// the system adds (Options, Show All Windows, Hide, Quit); `None`
+    /// removes it. Other platforms ignore this command.
+    SetDockMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
     /// Performs a menu role as the application menu's item of that role

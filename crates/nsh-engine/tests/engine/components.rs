@@ -2062,6 +2062,100 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
+const FOLDER_PICKER: &str = r#"import { mount, signal, Text } from "nsh";
+import { Picker } from "nsh";
+
+const shown = signal("");
+setTimeout(async () => {
+  const refused = await Picker.pickFolder({ limit: 0 }).catch((e) => e.name);
+  const over = await Picker.pickFolder({ limit: 2 }).then(() => "answered", (e) => e.name);
+  const files = await Picker.pickFolder({ limit: 3 }).catch((e) => e.code);
+  shown.set(
+    `${refused} ${over} ` +
+      (typeof files === "string"
+        ? files
+        : files.map((f) => `${f.relativePath}:${f.name}:${f.file === null ? "none" : f.file.size}`).join(" ")),
+  );
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+const FOLDER_PICKED: &str = "RangeError RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5 skills/review/refs.md:refs.md:5";
+
+/// `Picker.pickFolder` on a desktop: one folder asked for, its files
+/// reaching JS with their paths in it; one more than `limit` is asked for,
+/// and a folder holding more than `limit` rejects instead of answering a
+/// part of it.
+#[test]
+fn picked_folders_reach_js_with_their_relative_paths() {
+    let (engine, rx) = start_in(
+        FOLDER_PICKER,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let control = engine.control();
+    let mut asked = Vec::new();
+    let batches = until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::PickFiles { id, request },
+            } = item
+            {
+                asked.push((request.folder, request.multiple(), request.limit));
+                let file = |path: &str| {
+                    let mut file = nsh_core::picker::PickedFile::default();
+                    file.name = path.rsplit('/').next().unwrap().into();
+                    file.relative_path = path.into();
+                    file.data = nsh_core::ImageData::new(b"skill".to_vec());
+                    file
+                };
+                let files = vec![
+                    file("skills/README.md"),
+                    file("skills/review/SKILL.md"),
+                    file("skills/review/refs.md"),
+                ];
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::Pick,
+                    EventPayload::Picked { id: *id, files },
+                );
+            }
+        }
+        shows(batch, FOLDER_PICKED)
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, FOLDER_PICKED)),
+        "{batches:?}"
+    );
+    assert_eq!(asked, [(true, false, 3), (true, false, 4)]);
+}
+
+/// iOS and Android pick no folder: `pickFolder` rejects at once, and no
+/// picker is shown.
+#[test]
+fn picked_folders_are_unavailable_on_mobile() {
+    let (_engine, rx) = start(FOLDER_PICKER);
+    let unavailable = "RangeError Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    let batches = until(&rx, |batch| {
+        assert!(
+            !batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::Command {
+                    command: Command::PickFiles { .. },
+                    ..
+                }
+            )),
+            "no picker shown"
+        );
+        shows(batch, unavailable)
+    });
+    assert!(batches.iter().any(|b| shows(b, unavailable)), "{batches:?}");
+}
+
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
@@ -3039,6 +3133,103 @@ fn menus_reach_the_platform_and_call_back() {
     )));
 }
 
+const DOCK_MENU: &str = r#"import { mount, signal, Text } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const chosen = signal("none");
+Menu.setDockMenu([
+  { label: "New Window", onSelect: () => chosen.set("new window") },
+  false,
+  { label: "Clear", onSelect: () => (Menu.setDockMenu(null), chosen.set("cleared")) },
+]);
+
+mount(() => <Window id="main"><Text>{chosen()}</Text></Window>);
+"#;
+
+/// `Menu.setDockMenu` reaches macOS as items with ids, whose choice calls
+/// their function; `null` removes it; the other platforms get nothing.
+#[test]
+fn dock_menu_reaches_macos_and_calls_back() {
+    use nsh_core::desktop::{DesktopCommand, MenuItem};
+
+    let (engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let mut menu = None;
+    until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(command),
+            } = item
+                && let DesktopCommand::SetDockMenu(Some(items)) = &**command
+            {
+                menu = Some(items.clone());
+            }
+        }
+        shows(batch, "none")
+    });
+    let menu = menu.expect("the Dock menu");
+    let ids: Vec<(String, u32)> = menu
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action(a) => Some((a.label.clone(), a.id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+        ["New Window", "Clear"],
+        "{menu:?}"
+    );
+    assert!(ids.iter().all(|(_, id)| *id != 0));
+    let control = engine.control();
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[0].1 as f64))]),
+    );
+    assert!(
+        until(&rx, |batch| shows(batch, "new window"))
+            .iter()
+            .any(|b| shows(b, "new window"))
+    );
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[1].1 as f64))]),
+    );
+    let batches = until(&rx, |batch| shows(batch, "cleared"));
+    assert!(batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(None))
+    )));
+
+    // Windows has no Dock menu: nothing is sent.
+    let (_engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| shows(batch, "none"));
+    assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(_))
+    )));
+}
+
 const TRAY: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 
@@ -3581,6 +3772,7 @@ fn locale_and_font_scale_follow_the_environment() {
     nsh_engine::HostEnvironment {
         locale: nsh_engine::Locale::parse("de-DE"),
         font_scale: Some(1.5),
+        ui_scale: None,
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);
@@ -3653,6 +3845,7 @@ fn persian_data_writes_its_own_digits() {
     nsh_engine::HostEnvironment {
         locale: nsh_engine::Locale::parse("fa-IR"),
         font_scale: None,
+        ui_scale: None,
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);

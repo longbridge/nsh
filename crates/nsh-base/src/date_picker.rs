@@ -38,6 +38,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use nsh_core::{
     AccessibilityValue,
     element::{JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle, TsTypes},
+    geometry::Axis,
     keymap::When,
     prelude::*,
 };
@@ -49,6 +50,7 @@ use crate::{
         parse_date, written,
     },
     popup::{self, DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, Presence},
+    roving::{Pattern, Roving, member},
     time_field::{self, FieldConfig, HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision},
 };
 
@@ -914,22 +916,26 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                         return None;
                     }
                     let change = change.clone();
+                    // One stop of Tab for the column: Up / Down (Home /
+                    // End) move between the presets, Return / Space
+                    // chooses one (WAI-ARIA's dialog has every control in
+                    // the tab sequence).
+                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical));
                     let buttons = presets
                         .into_iter()
                         .map(|p| {
                             let change = change.clone();
                             let label = p.label.clone();
                             let description = p.description.clone();
-                            view()
+                            let node = element_ref();
+                            let item = group.register(node, false.into(), props.disabled, || {});
+                            member(view(), &node, Some(item))
                                 .role(AccessibilityRole::Button)
                                 .label(label.clone())
                                 .when_some(description.clone(), |v, d| {
                                     v.accessibility_description(d)
                                 })
                                 .disabled(props.disabled)
-                                // Not a stop of Tab (`gpui-component`'s
-                                // `tab_stop(false)`).
-                                .focusable(false)
                                 .app_class(props.preset_class)
                                 .inline_style(move || props.preset_style.get())
                                 .on_press(move || {

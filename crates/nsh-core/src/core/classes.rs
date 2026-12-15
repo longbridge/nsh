@@ -2879,6 +2879,7 @@ impl<M: TextEngine> Core<M> {
         let mut text = crate::text::AttributedText::default();
         text.push("0", font);
         let prepared = self.text_engine.prepare(&text);
+        self.measure_cache.prepares += 1;
         let w = self.text_engine.measure(&prepared, None).width.0;
         // Fonts are few; a bound keeps scaled sizes from growing it.
         if self.zero_advances.len() >= 64 {

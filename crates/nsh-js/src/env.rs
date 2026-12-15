@@ -789,6 +789,10 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
                     (c"languages", languages),
                     (c"timeZone", string(cx, settings.time_zone.as_str())),
                     (c"hourCycle", string(cx, settings.hour_cycle.name())),
+                    (
+                        c"shortDatePattern",
+                        string(cx, settings.short_date_pattern.as_str()),
+                    ),
                     (c"firstDayOfWeek", number(first_day_of_week)),
                     (
                         c"measurementSystem",
@@ -1478,6 +1482,14 @@ export interface LocaleSettings {
    * them. `TimeField`'s and `DatePicker`'s `hourCycle` is `"h12"` for
    * `"h11"` and `"h12"`, `"h23"` for the others. */
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  /** How the user writes a short date, as an ICU / CLDR date pattern
+   * (Unicode TR 35's field letters: `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`;
+   * text in single quotes is literal). The system's short date format with
+   * the user's change to it, on macOS, iOS, Windows and Android; the
+   * region's elsewhere (CLDR's for common languages, else `"y-MM-dd"`).
+   * Use it to write dates in the order and form the user set, which
+   * `Intl`'s `dateStyle: "short"` (the locale's own) does not follow. */
+  readonly shortDatePattern: string;
   /** The day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s
    * `firstDay`): 1 for Monday to 7 for Sunday. A calendar's first column.
    * The system's setting, else the region's (7 in the US, 1 in Germany).

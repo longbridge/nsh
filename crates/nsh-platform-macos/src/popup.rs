@@ -579,7 +579,14 @@ fn key_changed(panel: &NSWindow) {
 /// without a view, the one holding it now), which becomes the key window
 /// when the group has the keyboard. The window the focus leaves gives its
 /// first responder up, so the view that had it hears its blur first.
+/// Native components hear the move ([`crate::native::responder_changed`]).
 pub(crate) fn make_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> bool {
+    let moved = move_first_responder(window, responder);
+    crate::native::responder_changed(window);
+    moved
+}
+
+fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> bool {
     if OPEN.with_borrow(Vec::is_empty) {
         return window.makeFirstResponder(responder);
     }

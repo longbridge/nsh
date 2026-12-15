@@ -570,6 +570,7 @@ impl Perform for State {
             }
             0x09 => {
                 self.x = ((self.x / 8 + 1) * 8).min(self.cols - 1);
+                self.wrap_pending = false;
             }
             0x0a..=0x0c => self.linefeed(),
             0x0d => {
@@ -677,6 +678,7 @@ impl Perform for State {
                 }
                 self.top = top;
                 self.x = 0;
+                self.wrap_pending = false;
             }
             'S' => self.scroll_up_no_scrollback(n),
             'T' => self.scroll_down(n),
@@ -722,6 +724,7 @@ impl Perform for State {
                 self.linefeed();
             }
             ([], b'M') => {
+                self.wrap_pending = false;
                 if self.y == self.top {
                     self.scroll_down(1);
                 } else {
@@ -904,6 +907,53 @@ mod tests {
         t.feed(b"a0\r\na1\r\na2\r\na3\r\na4");
         assert_eq!(screen(&t), ["a1", "a2", "a3", "a4"]);
         assert_eq!(t.line_count(), 4);
+    }
+
+    #[test]
+    fn insert_line_clears_wrap_pending() {
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[LX");
+        assert_eq!(screen(&t), ["X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn delete_line_clears_wrap_pending() {
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[MX");
+        assert_eq!(screen(&t), ["X", "", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn reverse_index_clears_wrap_pending() {
+        // Moving up within the screen.
+        let mut t = term(4, 3);
+        t.feed(b"\r\nabcd\x1bMX");
+        assert_eq!(screen(&t), ["   X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+
+        // At the top margin, scrolling down also clears wrap_pending.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1bMX");
+        assert_eq!(screen(&t), ["   X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn tab_clears_wrap_pending() {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\tX");
+        assert_eq!(screen(&t), ["abcX", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn sgr_preserves_wrap_pending() {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\x1b[31mX");
+        assert_eq!(screen(&t), ["abcd", "X"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
     }
 
     #[test]

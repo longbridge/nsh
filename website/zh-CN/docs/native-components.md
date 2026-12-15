@@ -266,6 +266,35 @@ prop 变更之后发出的命令能看到新的 prop。
 每当内容变化时，以点（iOS）或 dp（Android）为单位上报尺寸。上面的 badge 每次 `text` 变化时都会测量标签，并上报标签尺寸加上内边距，因此
 `alignSelf: "flex-start"` 能让 badge 恰好与文字等宽。
 
+## 键盘焦点
+
+组件默认不是 Tab 停靠点。在元素上设置 `focusable`，它才进入 Tab 顺序：
+
+```tsx
+<DatePicker focusable value={date} />
+```
+
+NSH 的键盘焦点到达组件时，会调用 Rust 的 `NativeComponent::focus(direction)`（Java 为 `NshComponent.focus(int direction)`）。
+Tab 进入时 `direction` 为 `FocusDirection::Forward`，Shift + Tab 为 `Backward`，`ref.focus()` 或点按为 `Programmatic`。
+有自己原生控件的组件把焦点交给第一个、最后一个或当前的控件，并返回 `true`。焦点离开时调用 `blur()`。
+
+组件自己的控件拿着按键时，Tab 离开最后一个控件后由组件交还焦点：`ComponentContext::focus_next()` 把 NSH 的焦点移到组件之后的停靠点，
+`focus_previous()` 移到之前的停靠点（Java 为 `NshComponentContext.focusNext()` / `focusPrevious()`）。两者可在任意线程调用。
+
+```rust
+impl NativeComponent for DatePicker {
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        // Windows：对选择器窗口里的第一个或最后一个字段调用 SetFocus。
+        self.focus_field(direction == FocusDirection::Backward);
+        true
+    }
+}
+// 在选择器自己的 Tab 处理里，越过最后一个字段时：
+// self.context.focus_next();
+```
+
+Android 上的 Rust 方法和该 trait 的其他方法一样，还多一个 `JNIEnv` 参数。
+
 ## 在 iOS 上注册（Swift）
 
 实现 `NshComponent`，并在 `NshAppView` 上注册一个工厂：

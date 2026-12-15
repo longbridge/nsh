@@ -600,6 +600,10 @@ An image that stands on its own (a paragraph or a table cell of images) is laid 
 `w-full` fills that width, `max-w-full` keeps a wider image inside it, and an image of a fixed width keeps it, at the
 start of the line. An image in a line of text keeps the size it asks for.
 
+Screen readers announce a plain image from `renderImage` as a button named by its alt text. Activating it calls
+`onImagePress`. If you add controls to the image, screen readers reach those controls instead. An image in a link
+stays a link.
+
 `Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
 highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's color, the same on every platform; TeX it cannot read shows as its source in monospace.
 

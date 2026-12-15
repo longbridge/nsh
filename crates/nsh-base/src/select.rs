@@ -264,7 +264,7 @@ pub struct SelectProps {
     #[prop(default)]
     pub cleanable: Prop<bool>,
     /// It does not open: no presses, no keyboard focus, `disabled:` styles
-    /// apply to the trigger and screen readers say it is dimmed.
+    /// apply to the select and its parts, and screen readers say it is dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
@@ -978,6 +978,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         },
     );
     view()
+        .disabled(props.disabled)
         .child(trigger)
         .child(clear)
         .child(listbox::present(lb, anchor, width, parts, hooks))
