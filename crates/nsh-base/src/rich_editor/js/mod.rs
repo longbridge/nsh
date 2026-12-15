@@ -31,7 +31,9 @@ use nsh_core::{
 pub(crate) use self::{
     commands::{RichCommand, RichCommandName, RichFormat},
     json::SliceJson,
-    plugins::{RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks},
+    plugins::{
+        RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks, take_key_answer,
+    },
 };
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
