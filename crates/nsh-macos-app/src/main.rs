@@ -113,6 +113,7 @@ mod nshm {
             /// `nsh-extra` with the modules this link has.
             fn extra() -> Registry {
                 let mut registry = Registry::ui_set("nsh-extra");
+                registry.defined_by(nsh_extra::__NSH_NATIVE_MODULE_CRATE);
                 // SAFETY: the linker resolves each gate to the module's
                 // `nsh_have_*` or to `nsh_part_none`, both of this type.
                 $(unsafe { $gate(&mut registry) };)*

@@ -1095,6 +1095,8 @@ pub struct Registry {
     namespace: Option<&'static str>,
     /// The JS module a UI set is imported as (`app/native`).
     ui_set: Option<&'static str>,
+    /// The crate that defines the set ([`Registry::defined_by`]).
+    defined_by: Option<SetCrate>,
     /// The files its crates ship, with the targets they are for
     /// ([`Registry::assets_for`]; none: every target).
     assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
@@ -1112,6 +1114,26 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
+}
+
+/// The crate that defines a UI set: its Cargo package name and version
+/// (`nsh-extra`, `0.3.1`), as `#[native_module]` records them in the
+/// crate it expands in. A host reports the sets it links by it, so a
+/// package can say which version of a crate it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SetCrate {
+    /// The crate's package name, as `Cargo.toml` spells it (`nsh-extra`).
+    pub name: &'static str,
+    /// The crate's version (`0.3.1`).
+    pub version: &'static str,
+}
+
+impl SetCrate {
+    /// Crate `name` at `version`.
+    pub const fn new(name: &'static str, version: &'static str) -> SetCrate {
+        SetCrate { name, version }
+    }
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
@@ -1362,6 +1384,20 @@ impl Registry {
     /// runtime module's (`None`: a Rust app's components).
     pub fn specifier(&self) -> Option<&'static str> {
         self.ui_set.or(self.namespace)
+    }
+
+    /// Records that crate `krate` defines the set. `#[native_module]`
+    /// does it for the set it makes; its submodules belong to the same
+    /// crate. The runtime's own sets (`nsh`, `nsh/base`) record none.
+    pub fn defined_by(&mut self, krate: SetCrate) -> &mut Self {
+        self.defined_by = Some(krate);
+        self
+    }
+
+    /// The crate that defines the set, if recorded
+    /// ([`Registry::defined_by`]).
+    pub fn defining_crate(&self) -> Option<SetCrate> {
+        self.defined_by
     }
 
     /// The runtime values and types exported as they are
