@@ -844,15 +844,16 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is deleted.
-        if std::mem::take(&mut input.selected_all) {
-            if input.text.is_empty() {
+        // A selection is deleted, else the character before the caret.
+        let mut range = input.edit_range();
+        if range.is_empty() {
+            let Some(c) = input.text[..range.end].chars().next_back() else {
+                input.selection = None;
                 return;
-            }
-            input.text.clear();
-        } else if input.text.pop().is_none() {
-            return;
+            };
+            range.start -= c.len_utf8();
         }
+        input.replace(range, "");
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),

@@ -1599,6 +1599,10 @@ impl Headless {
                     command: Command::SelectAll,
                 } => self.select_all_in(*id),
                 MountItem::Command {
+                    id,
+                    command: Command::SetSelection { start, end },
+                } => self.set_selection_in(*id, *start, *end),
+                MountItem::Command {
                     id: ROOT_ID,
                     command: Command::SetAppUrl(url),
                 } => self.set_page_url(url, false),
@@ -3156,12 +3160,9 @@ impl Headless {
             return;
         }
         let mut text = nsh_core::text_edit::pasted(text, input.config.multiline);
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if let Some(max) = input.config.max_length {
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
@@ -3169,10 +3170,7 @@ impl Headless {
         if text.is_empty() {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push_str(&text);
+        input.replace(range, &text);
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3194,7 +3192,8 @@ impl Headless {
             return;
         };
         if !input.valued_while_composing {
-            input.text.push_str(&composed);
+            let range = input.edit_range();
+            input.replace(range, &composed);
             input.count += 1;
             let payload = EventPayload::Text {
                 text: input.text.clone(),
@@ -3362,12 +3361,9 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if input
             .config
             .max_length
@@ -3375,10 +3371,7 @@ impl Headless {
         {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push(c);
+        input.replace(range, c.encode_utf8(&mut [0; 4]));
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3405,13 +3398,34 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        input.selected_all = true;
-        let end = input.text.encode_utf16().count() as f64;
+        input.select_all();
+        self.report_selected(id);
+    }
+
+    /// `setSelection(start, end)` on input `id`: UTF-16 offsets of its text
+    /// are selected, so the next edit replaces them, reported as the
+    /// platforms report a selection.
+    fn set_selection_in(&mut self, id: NodeId, start: u32, end: u32) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        input.select_utf16(start, end);
+        self.report_selected(id);
+    }
+
+    /// `onSelectionChange` of input `id` with what is selected in it.
+    fn report_selected(&self, id: NodeId) {
+        let Some(input) = self.screen.input(id) else {
+            return;
+        };
+        let range = input.edit_range();
+        let start = input.text[..range.start].encode_utf16().count() as f64;
+        let end = input.text[..range.end].encode_utf16().count() as f64;
         self.send(
             id,
             EventKind::SelectionChange,
             EventPayload::Map(vec![
-                ("start", PayloadValue::Number(0.0)),
+                ("start", PayloadValue::Number(start)),
                 ("end", PayloadValue::Number(end)),
             ]),
         );
@@ -3446,7 +3460,7 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
-        let end = PayloadValue::Number(input.text.encode_utf16().count() as f64);
+        let end = PayloadValue::Number(input.caret_utf16() as f64);
         self.send(
             id,
             EventKind::SelectionChange,
