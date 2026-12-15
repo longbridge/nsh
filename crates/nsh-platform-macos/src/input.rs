@@ -4530,7 +4530,8 @@ fn end_momentum(surface: &Rc<Surface>) {
 /// view (header buttons, fields) or a view with press or touch handlers is
 /// nearer.
 pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
-    let Some(hit) = pick(&event_root(surface), x, y) else {
+    let root = event_root(surface);
+    let Some(hit) = pick(&root, x, y) else {
         return false;
     };
     if hit.native.is_some() {
@@ -4554,15 +4555,12 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     }
     // Nothing decided: the strip of a hidden title bar drags the window,
     // as the system's bar would (#2274).
-    in_hidden_title_bar(surface, y)
+    in_hidden_title_bar(surface, &root, y)
 }
 
-/// Whether `y` (root coordinates) is in the main window's hidden title bar.
-fn in_hidden_title_bar(surface: &Surface, y: f32) -> bool {
-    if surface.input.window_root.borrow().is_some() {
-        return false;
-    }
-    let top = surface.environment.get().title_bar.top.0;
+/// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.
+fn in_hidden_title_bar(surface: &Surface, root: &NshView, y: f32) -> bool {
+    let top = crate::window::hidden_title_bar_top(surface, root.id());
     top > 0.0 && y >= 0.0 && y < top
 }
 
@@ -5010,5 +5008,106 @@ mod tests {
         // Detaching the button before release blocks Press.
         button.unparent();
         assert!(!can_release_press(&surface, &button));
+    }
+
+    #[test]
+    fn hidden_title_bar_drag_respects_views_and_bounds() {
+        use nsh_core::{
+            Bounds, EventKind, MountItem, Point, Points, Size, ViewKind, ViewProps, geometry::Edges,
+        };
+        use nsh_engine::Environment;
+
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let env = Environment {
+            title_bar: Edges {
+                top: Points(48.0),
+                ..Edges::default()
+            },
+            ..Environment::default()
+        };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, env);
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+        };
+        let rect = |x, y, w, h| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        };
+        surface.root.state_mut().frame = rect(0.0, 0.0, 500.0, 300.0);
+        surface.root.place();
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 12,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 10,
+                frame: rect(0.0, 0.0, 500.0, 48.0),
+            },
+            MountItem::Frame {
+                id: 11,
+                frame: rect(100.0, 7.0, 120.0, 34.0),
+            },
+            MountItem::Frame {
+                id: 12,
+                frame: rect(240.0, 7.0, 120.0, 34.0),
+            },
+            MountItem::ViewProps {
+                id: 11,
+                props: Box::new(ViewProps {
+                    focusable: Some(false),
+                    window_drag: Some(false),
+                    ..Default::default()
+                }),
+            },
+        ]);
+        {
+            let views = surface.mounter.borrow();
+            views
+                .views
+                .get(&12)
+                .unwrap()
+                .state_mut()
+                .events
+                .set(EventKind::Touch, true);
+        }
+
+        // Unclaimed space in the hidden title bar strip drags (above and below 28pt).
+        assert!(window_drag(&surface, 420.0, 16.0));
+        assert!(window_drag(&surface, 420.0, 38.0));
+        // Below the hidden title bar strip does not drag.
+        assert!(!window_drag(&surface, 420.0, 80.0));
+        // Explicit `windowDrag: false` and touch/pan targets do not drag.
+        assert!(!window_drag(&surface, 150.0, 16.0));
+        assert!(!window_drag(&surface, 280.0, 16.0));
     }
 }
