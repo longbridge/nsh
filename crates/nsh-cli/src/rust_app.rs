@@ -6807,6 +6807,7 @@ impl BuiltOnce {
         // instead of the bail-out this used to be — an app's own path
         // crate, and a checkout CLI's crates, live out there.
         let mut external: Vec<PathBuf> = Vec::new();
+        let mut workspace_roots: Vec<PathBuf> = Vec::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut queue = vec![member.clone(), workspace.clone()];
         while let Some(dir) = queue.pop() {
@@ -6816,6 +6817,27 @@ impl BuiltOnce {
             let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
                 continue;
             };
+            // An external crate may inherit dependencies, features or
+            // path patches from its own workspace root (`foo.workspace =
+            // true`): that manifest, and the `path = "…"` values it
+            // declares (`[workspace.dependencies]`, `[patch]`), are
+            // inputs the crate's own manifest never names. Hash the
+            // root manifest below and queue it like any other, so a
+            // change there (or in a crate it points at) is a miss
+            // here instead of a stale hit. The root is found as
+            // Cargo finds it: the nearest manifest at or above the
+            // crate declaring a workspace.
+            if !dir.starts_with(&workspace)
+                && !installed.as_deref().is_some_and(|d| dir.starts_with(d))
+                && let Some(root) = owning_workspace_root(&dir)
+            {
+                if !workspace_roots.contains(&root) {
+                    workspace_roots.push(root.clone());
+                }
+                if root != dir && !seen.contains(&root) {
+                    queue.push(root);
+                }
+            }
             for path in toml_paths(&text) {
                 let full = resolve_path(&dir, &path);
                 if full.starts_with(&workspace) {
@@ -6835,6 +6857,13 @@ impl BuiltOnce {
         external.sort();
         // A crate inside another hashed crate is already covered.
         external.dedup_by(|b, a| b.starts_with(a));
+        workspace_roots.sort();
+        workspace_roots.dedup();
+        for root in &workspace_roots {
+            hash.update(b"\0workspace-root:");
+            hash.update(relative_to(&aliases, root.as_os_str()).as_bytes());
+            hash.update(fs::read(root.join("Cargo.toml")).ok()?);
+        }
         hash_dir(&mut hash, &member).ok()?;
         let mut budget = EXTERNAL_HASH_CAP;
         for dir in &external {
@@ -7005,6 +7034,33 @@ fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     full
 }
 
+/// Whether the manifest `text` declares a workspace: a `[workspace]`
+/// header, or a `[workspace.…]` one (`[workspace.dependencies]` &c.
+/// declare the table implicitly).
+fn manifest_declares_workspace(text: &str) -> bool {
+    text.lines().any(|line| {
+        let Some(header) = line.trim().strip_prefix('[') else {
+            return false;
+        };
+        let header = header.split(']').next().unwrap_or_default().trim();
+        let header = header.trim_start_matches('[').trim();
+        let header = header.trim_matches('"').trim_matches('\'');
+        header == "workspace" || header.starts_with("workspace.")
+    })
+}
+
+/// The workspace root `dir` belongs to, as Cargo finds it: the nearest
+/// directory at or above `dir` whose manifest declares a workspace
+/// ([`manifest_declares_workspace`]). A root package's manifest (with
+/// a `[package]` of its own) is a workspace root too, and is returned
+/// like any other; nested workspaces resolve to the nearest one.
+fn owning_workspace_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find_map(|ancestor| {
+        let text = fs::read_to_string(ancestor.join("Cargo.toml")).ok()?;
+        manifest_declares_workspace(&text).then_some(ancestor.to_path_buf())
+    })
+}
+
 /// The `path = "…"` values of a manifest.
 fn toml_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -7042,8 +7098,20 @@ fn hash_dir(hash: &mut sha2::Sha256, dir: &Path) -> std::io::Result<()> {
 /// caller then gives up on the shortcut, never serving a stale binary).
 /// `target/`, `.git/` and `node_modules/` are never read — build
 /// output and VCS/dependency-internal state, not crate sources.
+/// Symlinked directories are never followed (an error, so the caller
+/// gives up): a link back to an ancestor would otherwise recurse
+/// until the stack gave out, the byte budget counting only file
+/// bytes that an empty-directory loop never spends. A symlink to a
+/// file is still read: following it is bounded by `budget`, which
+/// every visit's bytes spend against.
 fn hash_dir_limited(hash: &mut sha2::Sha256, dir: &Path, budget: &mut u64) -> std::io::Result<()> {
     use sha2::Digest as _;
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) && dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "symlinked directory in hashed crate",
+        ));
+    }
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<_, _>>()?;
@@ -7056,7 +7124,14 @@ fn hash_dir_limited(hash: &mut sha2::Sha256, dir: &Path, budget: &mut u64) -> st
             continue;
         }
         hash.update(path.file_name().unwrap_or_default().as_encoded_bytes());
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() && path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "symlinked directory in hashed crate",
+            ));
+        }
+        if meta.is_dir() {
             hash_dir_limited(hash, &path, budget)?;
         } else {
             let bytes = fs::read(&path)?;
@@ -8043,6 +8118,175 @@ mod tests {
         use sha2::Digest as _;
         let mut budget = 1u64;
         assert!(super::hash_dir_limited(&mut sha2::Sha256::new(), &ext, &mut budget).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// S1: an external crate inheriting a dependency from its own
+    /// workspace root (`unicode-linebreak.workspace = true`) is hashed
+    /// through that root: changing the root's feature list changes
+    /// the fingerprint, though neither the crate nor the generated
+    /// lock file changes.
+    #[test]
+    fn an_external_crates_workspace_inherited_dependency_is_hashed_into_the_fingerprint() {
+        let base =
+            std::env::temp_dir().join(format!("nsh-built-external-wsdeps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
+        let ws = base.join("ws");
+        let host = ws.join("host");
+        let checkout = base.join("checkout");
+        let foo = checkout.join("crates/foo");
+        for dir in [&host, &foo.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"host\"]\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+        std::fs::write(
+            host.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"host\"\n\n[dependencies]\nfoo = {{ path = \"{}\" }}\n",
+                foo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+        let root_manifest = |features: &str| {
+            format!(
+                "[workspace]\nmembers = [\"crates/foo\"]\n\n[workspace.dependencies]\n\
+                 unicode-linebreak = {{ version = \"0.1\", features = [{features}] }}\n"
+            )
+        };
+        std::fs::write(checkout.join("Cargo.toml"), root_manifest("\"alpha\"")).unwrap();
+        std::fs::write(
+            foo.join("Cargo.toml"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             unicode-linebreak.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(foo.join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "host"]);
+
+        let once = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        let again = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_eq!(again.fingerprint, once.fingerprint);
+
+        // Only the workspace root's inherited feature list changes.
+        std::fs::write(checkout.join("Cargo.toml"), root_manifest("\"beta\"")).unwrap();
+        let changed = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_ne!(changed.fingerprint, once.fingerprint);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// S2: an external crate that is a member of its own workspace and
+    /// inherits a path dependency (`bar.workspace = true`, declared
+    /// by the root as `bar = { path = "ext/bar" }`) is hashed through
+    /// that root: changing `ext/bar`'s source changes the fingerprint,
+    /// though no manifest names it with a literal host path.
+    #[test]
+    fn an_external_crates_workspace_path_dependency_is_hashed_into_the_fingerprint() {
+        let base =
+            std::env::temp_dir().join(format!("nsh-built-external-wspath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
+        let ws = base.join("ws");
+        let host = ws.join("host");
+        let approot = base.join("app-ws");
+        let foo = approot.join("ext/foo");
+        let bar = approot.join("ext/bar");
+        for dir in [&host, &foo.join("src"), &bar.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"host\"]\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+        std::fs::write(
+            host.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"host\"\n\n[dependencies]\nfoo = {{ path = \"{}\" }}\n",
+                foo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            approot.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"ext/foo\", \"ext/bar\"]\n\n[workspace.dependencies]\n\
+             bar = { path = \"ext/bar\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            foo.join("Cargo.toml"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             bar.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bar.join("Cargo.toml"),
+            "[package]\nname = \"bar\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let bar_src = bar.join("src/lib.rs");
+        std::fs::write(foo.join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
+        std::fs::write(&bar_src, "pub fn bar() {}\n").unwrap();
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "host"]);
+
+        let once = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        let again = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_eq!(again.fingerprint, once.fingerprint);
+
+        // Only the workspace-declared path crate's source changes.
+        std::fs::write(&bar_src, "pub fn bar() {} // changed\n").unwrap();
+        let changed = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_ne!(changed.fingerprint, once.fingerprint);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A symlinked directory inside an external crate (here looping
+    /// back to the crate itself) gives up on the shortcut instead of
+    /// recursing through the link until the stack gives out.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_in_an_external_crate_bails_out_of_the_fingerprint() {
+        let base =
+            std::env::temp_dir().join(format!("nsh-built-external-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
+        let ws = base.join("ws");
+        let host = ws.join("host");
+        let ext = base.join("ext-crate");
+        for dir in [&host, &ext.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"host\"]\n").unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+        std::fs::write(
+            host.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"host\"\n\n[dependencies]\next = {{ path = \"{}\" }}\n",
+                ext.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ext.join("Cargo.toml"), "[package]\nname = \"ext\"\n").unwrap();
+        std::fs::write(ext.join("src/lib.rs"), "pub fn ext() {}\n").unwrap();
+        std::os::unix::fs::symlink(&ext, ext.join("loop")).unwrap();
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "host"]);
+        assert!(super::BuiltOnce::of_in(&ws, "host", &cmd, None).is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
