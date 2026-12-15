@@ -229,9 +229,9 @@ pub(crate) fn cli_exe() -> std::io::Result<PathBuf> {
 pub(crate) fn android(dev: bool, development: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
     // An app with its own library takes only classes.dex from the
     // prebuilt runtime: build no libnsh.so for it at all.
-    let own_library = crate::rust_app::current().is_some();
-    let prebuilt = prebuilt_android(dev, abis, own_library)?;
-    match crate::rust_app::current() {
+    let app = crate::rust_app::current();
+    let prebuilt = prebuilt_android(dev, abis, app.is_some())?;
+    match app {
         // The app's own library with the prebuilt Java runtime.
         Some(app) => app.android(&prebuilt, dev, development, abis),
         None => Ok(prebuilt),
@@ -242,9 +242,9 @@ pub(crate) fn android(dev: bool, development: bool, abis: &[String]) -> anyhow::
 /// development one, a Rust app's too, built for `abis` (empty: every ABI)
 /// ([`crate::rust_app::RustApp::test_android`]).
 pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
-    let own_library = crate::rust_app::current().is_some();
-    let prebuilt = prebuilt_android(true, abis, own_library)?;
-    match crate::rust_app::current() {
+    let app = crate::rust_app::current();
+    let prebuilt = prebuilt_android(true, abis, app.is_some())?;
+    match app {
         Some(app) => app.test_android(&prebuilt, abis),
         None => Ok(prebuilt),
     }
@@ -253,12 +253,7 @@ pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
 /// The arguments after `xtask` that build the Android runtime: only
 /// `classes.dex` (`dex_only`, for an app that builds its own library),
 /// else only `abis` (none named: xtask's defaults, every ABI).
-fn android_xtask_args<'a>(
-    release: bool,
-    dev: bool,
-    abis: &'a [String],
-    dex_only: bool,
-) -> Vec<&'a str> {
+fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
     let mut args = vec!["android"];
     if release {
         args.push("--release");
