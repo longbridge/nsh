@@ -785,9 +785,12 @@ password required right after sleep) to run tests that way.
 - **Inputs**: content types / autofill, keyboard types, autocapitalization; input accessory views are never shown
   (there is no software keyboard); `keyboardShouldPersistTaps` is ignored.
 - **No desktop equivalent**: the status bar, haptics; the safe area and keyboard height are 0.
-- **Signing**: the development host and packaged apps are signed ad hoc unless given a signing identity: both
-  take the same `--sign`, which keeps the app's signature, and so its keychain access, the same across rebuilds.
-  To distribute an app, sign it with a Developer ID and notarize it.
+- **Signing**: the development host is signed ad hoc unless given a signing identity. `nsh package --target macos`
+  signs only with `--sign`, as `--target ios` does: without it the `.app` is left unsigned for a pipeline that signs
+  it elsewhere (its entitlements written next to it), and no update archive is made, since an installed app would
+  update itself to a bundle macOS does not trust. `--sign -` signs the package ad hoc. Both commands take the same
+  `--sign`, which keeps the app's signature, and so its keychain access, the same across rebuilds. To distribute an
+  app, sign it with a Developer ID and notarize it.
 
 ## Standalone shutdown
 

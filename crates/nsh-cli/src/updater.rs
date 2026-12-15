@@ -74,7 +74,7 @@ pub(crate) struct ExtensionsConfig {
 }
 
 /// The app's version, as packages have it.
-fn version(config: &AppConfig) -> &str {
+pub(crate) fn version(config: &AppConfig) -> &str {
     config.version.as_deref().unwrap_or("1.0.0")
 }
 
@@ -245,7 +245,12 @@ fn archive_name(name: &str, version: &str, extension: &str) -> String {
 
 /// [`archive_name`] for `platform` (`macos-x86_64`): a macOS package built
 /// for another processor (`nsh package --arch`).
-fn platform_archive_name(name: &str, version: &str, platform: &str, extension: &str) -> String {
+pub(crate) fn platform_archive_name(
+    name: &str,
+    version: &str,
+    platform: &str,
+    extension: &str,
+) -> String {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })

@@ -839,7 +839,9 @@ struct PackageArgs {
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.
-    /// "Apple Development: …" or "Developer ID Application: …"; for a
+    /// "Apple Development: …" or "Developer ID Application: …", or `-` to
+    /// sign a macOS package ad hoc; without it iOS and macOS packages are
+    /// unsigned (and a macOS one has no update archive). For a
     /// Windows MSIX package, a certificate (`.pfx`, its password in
     /// `NSH_WINDOWS_CERT_PASSWORD`) to sign it for installing outside the
     /// Store.
