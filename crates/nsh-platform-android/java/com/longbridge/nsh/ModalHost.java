@@ -43,6 +43,8 @@ final class ModalHost {
     private final ModalBackPreview backPreview = new ModalBackPreview();
     /** A cancelled or completed gesture settling the content back to rest, while it runs. */
     private ValueAnimator backSettle;
+    /** What the preview last wrote as each panel's translation, in `backPanels` order. */
+    private float[] backWritten;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
      * waits for its layout to start), or the entrance waiting for the
@@ -268,8 +270,7 @@ final class ModalHost {
         if (dialog == null || closing) return;
         container.setAlpha(1);
         container.setTranslationY(0);
-        container.setScaleX(1);
-        container.setScaleY(1);
+        resetBackTransform();
         awayFocus = container.findFocus();
         keys.focusLost();
         if (mounter.handle() != 0) Native.keyReset(mounter.handle());
@@ -443,14 +444,14 @@ final class ModalHost {
 
     /**
      * Predictive back (Android 14+): the gesture that will ask this dialog
-     * to close follows the finger first: the content slides down and
-     * shrinks a little while it runs ({@link ModalBackPreview}), settles
-     * back when the gesture is cancelled, and on completion hands over to
-     * {@link #backPressed} — the close, or the content's own exit under it,
-     * carries on from where the gesture left it. With the animators off
-     * (less motion) nothing moves, and the press still runs on completion;
-     * below Android 14 the plain callback in {@link #present} runs the
-     * press at once, as before.
+     * to close follows the finger first: the panel slides down and shrinks
+     * a little while it runs ({@link ModalBackPreview}; the backdrop behind
+     * it stays put), settles back when the gesture is cancelled, and on
+     * completion hands over to {@link #backPressed} — the close, or the
+     * panel's own exit under it, carries on from where the gesture left it.
+     * With the animators off (less motion) nothing moves, and the press
+     * still runs on completion; below Android 14 the plain callback in
+     * {@link #present} runs the press at once, as before.
      */
     @TargetApi(34)
     private final class ModalBack implements OnBackAnimationCallback {
@@ -473,6 +474,8 @@ final class ModalHost {
         @Override
         public void onBackInvoked() {
             backPressed();
+            // Closing now (closeOnEscape): dismiss owns the exit, the settle
+            // returns at once and present() resets the preview next show.
             settleBackPreview();
         }
     }
@@ -484,22 +487,52 @@ final class ModalHost {
         applyBackTransform();
     }
 
-    /** Puts the content where the preview's follow puts it, about its bottom edge. */
-    private void applyBackTransform() {
-        boolean fade = animation == 1;
-        if (container.getWidth() > 0) {
-            container.setPivotX(container.getWidth() / 2f);
-            container.setPivotY(container.getHeight());
+    /**
+     * The modal root's panel views: the presented layers after the
+     * full-bounds backdrop behind them (see {@link ModalBackPreview#panels}).
+     * Empty before layout, and when the only child is ambiguous.
+     */
+    private java.util.List<View> backPanels() {
+        java.util.List<View> panels = new java.util.ArrayList<>();
+        if (root.getWidth() <= 0) return panels;
+        boolean[] fullBounds = new boolean[root.getChildCount()];
+        for (int i = 0; i < fullBounds.length; i++) {
+            View child = root.getChildAt(i);
+            fullBounds[i] = child.getLeft() <= 0 && child.getTop() <= 0
+                    && child.getRight() >= root.getWidth()
+                    && child.getBottom() >= root.getHeight();
         }
-        container.setTranslationY(backPreview.translationY(
-                container.getResources().getDisplayMetrics().density, fade));
-        float scale = backPreview.scale(fade);
-        container.setScaleX(scale);
-        container.setScaleY(scale);
-        container.setAlpha(backPreview.alpha());
+        boolean[] panelFlags = ModalBackPreview.panels(fullBounds);
+        for (int i = 0; i < panelFlags.length; i++) {
+            if (panelFlags[i]) panels.add(root.getChildAt(i));
+        }
+        return panels;
     }
 
-    /** A cancelled or completed gesture: the content settles back to rest. */
+    /** Puts each panel where the preview's follow puts it, about its bottom edge. */
+    private void applyBackTransform() {
+        boolean fade = animation == 1;
+        float density = container.getResources().getDisplayMetrics().density;
+        float translationY = backPreview.translationY(density, fade);
+        float scale = backPreview.scale(fade);
+        float alpha = backPreview.alpha();
+        java.util.List<View> panels = backPanels();
+        backWritten = new float[panels.size()];
+        for (int i = 0; i < panels.size(); i++) {
+            View panel = panels.get(i);
+            if (panel.getWidth() > 0) {
+                panel.setPivotX(panel.getWidth() / 2f);
+                panel.setPivotY(panel.getHeight());
+            }
+            panel.setTranslationY(translationY);
+            backWritten[i] = translationY;
+            panel.setScaleX(scale);
+            panel.setScaleY(scale);
+            panel.setAlpha(alpha);
+        }
+    }
+
+    /** A cancelled or completed gesture: the panels settle back to rest. */
     private void settleBackPreview() {
         if (dialog == null || closing) return;
         if (backPreview.atRest() || !ValueAnimator.areAnimatorsEnabled()) {
@@ -511,6 +544,10 @@ final class ModalHost {
         backSettle.setDuration(200);
         backSettle.addUpdateListener(a -> {
             backPreview.setEased((float) a.getAnimatedValue());
+            if (backTakenOver()) {
+                a.cancel();
+                return;
+            }
             applyBackTransform();
         });
         backSettle.addListener(new AnimatorListenerAdapter() {
@@ -528,6 +565,21 @@ final class ModalHost {
         backSettle.start();
     }
 
+    /**
+     * Whether the core's animation driver has written a panel since the
+     * preview last did: its exit (or entrance) owns the panel's animated
+     * properties from there, and the settle must not write over them.
+     */
+    private boolean backTakenOver() {
+        if (backWritten == null) return false;
+        java.util.List<View> panels = backPanels();
+        if (panels.size() != backWritten.length) return true;
+        for (int i = 0; i < panels.size(); i++) {
+            if (panels.get(i).getTranslationY() != backWritten[i]) return true;
+        }
+        return false;
+    }
+
     private void cancelBackSettle() {
         if (backSettle != null) {
             backSettle.cancel();
@@ -535,14 +587,16 @@ final class ModalHost {
         }
     }
 
-    /** The content at rest at once: no follow, no settle. */
+    /** Every panel at rest at once: no follow, no settle. */
     private void resetBackTransform() {
         cancelBackSettle();
         backPreview.reset();
-        container.setTranslationY(0);
-        container.setScaleX(1);
-        container.setScaleY(1);
-        container.setAlpha(1);
+        for (View panel : backPanels()) {
+            panel.setTranslationY(0);
+            panel.setScaleX(1);
+            panel.setScaleY(1);
+            panel.setAlpha(1);
+        }
     }
 
     void dismiss() {

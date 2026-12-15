@@ -1,12 +1,13 @@
 package com.longbridge.nsh;
 
 /**
- * Predictive-back preview for a modal window: how far its content follows
+ * Predictive-back preview for a modal window: how far its panel follows
  * the back gesture under way. The system reports the gesture's
- * {@code progress} (0 to 1); the content moves down and shrinks a little
+ * {@code progress} (0 to 1); the panel moves down and shrinks a little
  * as it nears completion, so a released gesture reads as the close it is
  * about to run, and a cancelled one settles back (the host animates
- * {@link #setEased} from the gesture's end to rest).
+ * {@link #setEased} from the gesture's end to rest). The backdrop behind
+ * the panel does not follow (see {@link #panels}).
  *
  * <p>The mapping is the reference sheet preview's: the travel is eased by
  * a square root of the progress, reaching {@link #TRAVEL_DP}dp down at
@@ -65,8 +66,27 @@ final class ModalBackPreview {
         return fade ? 1f : 1f - SHRINK * eased;
     }
 
-    /** The content's alpha under this follow. */
+    /** The panel's alpha under this follow. */
     float alpha() {
         return 1f - DIM * eased;
+    }
+
+    /**
+     * Which of the modal root's children the preview transforms, given each
+     * child's bounds against the root's (`fullBounds[i]` when child <i>i</i>
+     * covers the whole root). The presented layers put the full-bounds
+     * backdrop first, behind the panel (`vec![backdrop, panel]` in Sheet
+     * and Dialog alike), so it stays fixed and everything after it follows;
+     * with no such first child the content itself follows; a lone
+     * full-bounds child is ambiguous — a backdrop with nothing over it, or
+     * full-screen content -- so nothing follows rather than moving a scrim
+     * by itself.
+     */
+    static boolean[] panels(boolean[] fullBounds) {
+        boolean[] panels = new boolean[fullBounds.length];
+        if (fullBounds.length == 1 && fullBounds[0]) return panels;
+        int first = fullBounds.length > 0 && fullBounds[0] ? 1 : 0;
+        for (int i = first; i < panels.length; i++) panels[i] = true;
+        return panels;
     }
 }

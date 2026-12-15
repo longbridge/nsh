@@ -57,10 +57,34 @@ public final class ModalBackPreviewTest {
         check("reset is at rest", preview.atRest());
         check("reset does not travel", preview.translationY(density, false) == 0);
 
+        // Panel selection: the full-bounds backdrop behind stays fixed.
+        check("no children, no panels", ModalBackPreview.panels(new boolean[] {}).length == 0);
+        check("a lone full-bounds child is ambiguous",
+                eq(ModalBackPreview.panels(new boolean[] {true}), new boolean[] {false}));
+        check("a lone content child follows",
+                eq(ModalBackPreview.panels(new boolean[] {false}), new boolean[] {true}));
+        check("backdrop then panel",
+                eq(ModalBackPreview.panels(new boolean[] {true, false}), new boolean[] {false, true}));
+        check("backdrop then a full-bounds panel wrapper",
+                eq(ModalBackPreview.panels(new boolean[] {true, true}), new boolean[] {false, true}));
+        check("no backdrop: all content follows",
+                eq(ModalBackPreview.panels(new boolean[] {false, false}), new boolean[] {true, true}));
+        check("backdrop then two panels",
+                eq(ModalBackPreview.panels(new boolean[] {true, false, false}),
+                        new boolean[] {false, true, true}));
+
         System.out.println("ModalBackPreviewTest: ok");
     }
 
     private static void check(String what, boolean ok) {
         if (!ok) throw new AssertionError(what);
+    }
+
+    private static boolean eq(boolean[] a, boolean[] b) {
+        if (a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
     }
 }
