@@ -29,6 +29,19 @@ final class Decor extends Drawable {
     final float[] borderWidths = new float[4];
     /** Top, right, bottom, left. */
     final int[] borderColors = new int[4];
+    /**
+     * A border or outline width snapped to whole device pixels, as browsers
+     * paint them (CSS Values 4, "snap as a border width"): at least one
+     * pixel when not zero, otherwise rounded down. A 1 dp border at density
+     * 2.625 is two clean rows instead of two rows and a 63 % third.
+     */
+    static float snapWidth(float px) {
+        if (!(px > 0)) return 0;
+        // The epsilon keeps a width given as n / density (2 / 2.625 dp) at
+        // n px despite float rounding.
+        return Math.max(1, (float) Math.floor(px + 1e-3f));
+    }
+
     /** 0 solid, 1 dashed, 2 dotted. */
     int borderStyle;
     /**
