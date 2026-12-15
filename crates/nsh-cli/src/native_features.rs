@@ -281,7 +281,7 @@ pub(crate) fn part_gates(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn bundle(code: &str) -> nsh_bundler::NativeUse {
@@ -296,6 +296,53 @@ mod tests {
         RustCodeUse {
             web_view: true,
             ..Default::default()
+        }
+    }
+
+    /// The gate a bundle links a part a host reports by
+    /// (`nsh_engine::HOST_PARTS`): `nsh_std_<module>` for a standard module,
+    /// `nsh_part_<part>` for `nsh/base`'s parts and `nsh-extra`'s modules
+    /// (`extra-camera`: `nsh_part_extra_camera`).
+    pub(crate) fn gate_of(part: &str) -> String {
+        let name = part.replace('-', "_");
+        if ["zlib", "crypto"].contains(&part) {
+            format!("nsh_std_{name}")
+        } else {
+            format!("nsh_part_{name}")
+        }
+    }
+
+    /// The parts a host reports (`nsh_engine::HOST_PARTS`) other than
+    /// `nsh-extra`'s are those whose gates the load-failing features here
+    /// (`PART_FEATURES`, `zlib`, `crypto`) need, one part per gate: what a
+    /// package's `parts` lists for the gates its bundle links.
+    #[test]
+    fn host_parts_are_named_after_their_gates() {
+        let gates: Vec<&str> = BY_GATE
+            .iter()
+            .filter(|(feature, _)| {
+                PART_FEATURES
+                    .iter()
+                    .chain(&["zlib", "crypto"])
+                    .any(|f| f == feature)
+            })
+            .flat_map(|(_, gates)| gates.iter().copied())
+            .collect();
+        let parts = nsh_engine::HOST_PARTS
+            .iter()
+            .filter(|p| !p.starts_with("extra-"));
+        for part in parts.clone() {
+            let gate = gate_of(part);
+            assert!(
+                gates.contains(&gate.as_str()),
+                "no feature links `{gate}` of part `{part}`"
+            );
+        }
+        for gate in gates {
+            assert!(
+                parts.clone().any(|p| gate_of(p) == gate),
+                "a host does not report the part of `{gate}`"
+            );
         }
     }
 

@@ -844,6 +844,14 @@ The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-co
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
 
+An app reports the Rust nshm it links by the crate each `#[native_module]` set comes from: its package name and
+version. Together with the runtime's version and the optional parts it serves (`plot`,
+`rich-editor`, the `zlib` module, `nsh-extra`'s `extra-camera`…), this is the app's host profile (`nsh_engine::host_profile`), which a package's needs
+are checked against before it runs ([Signed packages](./signed-packages.md)). Publish an nshm with a version that says
+what changed, as for any crate: an app linking `0.3.4` runs packages built against `0.3.0` up to `0.3.4`; publish
+`0.4.0` for a breaking change.
+`nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
+
 ### What the packaged app needs
 
 An nshm that uses a system feature declares what the packaged app needs in its `Cargo.toml`, under

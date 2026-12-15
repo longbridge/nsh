@@ -34,6 +34,15 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   linked nshm with their versions, runtime parts), serialisable so it can travel to a distribution service. `HostProfile::check` is the single comparison (minimum runtime included) shared by every
   consumer; it returns `Unsatisfied` with every unmet requirement. `build` checks crate names, part names and versions
   before signing; `resign` keeps both fields as written.
+- **A host's profile** (`nsh_engine::host_profile`, `crates/nsh-engine/src/host_profile.rs`): built from the UI sets a
+  host serves, so every platform that runs signed packages (not web) and every embedder gets it the same way. Linked
+  nshm come from the crate each `#[native_module]` set records (`Registry::defining_crate`: package name and version
+  from Cargo where the attribute expands), submodules under their own crate; the runtime's own sets record none. Parts are only those whose absence makes
+  a package fail to load (`nsh_engine::HOST_PARTS`, named after the gates a bundle links them by, which `nsh-cli`'s
+  tests keep in step): `nsh/base`'s parts one by one (`editor` and `diff` apart) and `nsh-extra`'s modules
+  (`extra-<module>`) as the sets register them (`Registry::provides`, so a trimmed runner reports what it serves, not
+  what it was compiled with), and `nsh-js`'s standard modules. NSH's own nshm are listed as linked but never
+  required: their version is the runtime's, which `minRuntime` covers.
 - **Signing again** (`nsh_package::resign`, `nsh publish <package>`): CI builds and signs with keys of its own (test apps trust
   their root), a platform signs the package again with the key production apps trust. Only the header's
   `certificate` and `createdAt` and the signature change: the header is rewritten as JSON, not through `Header`,
