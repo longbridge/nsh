@@ -22,6 +22,8 @@ pub mod gpu;
 #[cfg(feature = "shader")]
 mod frames;
 mod host_channel;
+#[cfg(feature = "js-core")]
+mod host_profile;
 mod local_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
@@ -66,6 +68,8 @@ use std::{
 
 pub use app_directory::app_dir_name;
 use crossbeam_channel::{Receiver, Sender};
+#[cfg(feature = "js-core")]
+pub use host_profile::{HOST_PARTS, host_profile};
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,

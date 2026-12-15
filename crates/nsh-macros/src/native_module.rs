@@ -339,6 +339,7 @@ const CHAIN: &[&str] = &[
     "gpu_renderer_source",
     "fake",
     "defined_by",
+    "provides",
     // `nsh_gpu::GpuRegistry`, `nsh_base`'s `RichExtensionRegistry`.
     "gpu_renderer",
     "rich_extension",

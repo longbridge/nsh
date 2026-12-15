@@ -1097,6 +1097,8 @@ pub struct Registry {
     ui_set: Option<&'static str>,
     /// The crate that defines the set ([`Registry::defined_by`]).
     defined_by: Option<SetCrate>,
+    /// The optional runtime parts the set provides ([`Registry::provides`]).
+    provides: Arc<Vec<&'static str>>,
     /// The files its crates ship, with the targets they are for
     /// ([`Registry::assets_for`]; none: every target).
     assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
@@ -1400,6 +1402,27 @@ impl Registry {
         self.defined_by
     }
 
+    /// Records that the set provides optional runtime part `part`, by its
+    /// part name (`plot`, `diff`, `extra-camera`; `nsh_engine::HOST_PARTS`
+    /// lists them): what the set registers for it is there, so importing
+    /// it works. A
+    /// runtime built or linked without the part does not record it. A host
+    /// reports the parts its sets provide, so a package that does not load
+    /// without one can tell. Recording a part again does nothing.
+    pub fn provides(&mut self, part: &'static str) -> &mut Self {
+        if !self.provides.contains(&part) {
+            Arc::make_mut(&mut self.provides).push(part);
+        }
+        self
+    }
+
+    /// The optional runtime parts the set provides itself
+    /// ([`Registry::provides`]), not those of its submodules
+    /// ([`Registry::sets`] lists them).
+    pub fn provided(&self) -> &[&'static str] {
+        &self.provides
+    }
+
     /// The runtime values and types exported as they are
     /// ([`Registry::reexport`]).
     pub fn reexports(&self) -> (&[&'static str], &[&'static str]) {
@@ -1447,14 +1470,15 @@ impl Registry {
 
     /// What the set and its submodules register that their description
     /// leaves out (the names of their fakes and GPU renderers, how many
-    /// setups they have, whether they have tokens and scroll bars): with
+    /// setups they have, whether they have tokens and scroll bars, the
+    /// parts they provide): with
     /// it, two ways of making a set compare in full (`describe_split`).
     pub(crate) fn undescribed(&self) -> String {
         let sets = self.sets().into_iter().map(|set| {
             let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
             let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
             let sources = (set.tokens.is_some(), set.scrollbars.is_some());
-            (fakes, renderers, set.setups.len(), sources)
+            (fakes, renderers, set.setups.len(), sources, set.provided())
         });
         format!("{:?}", Vec::from_iter(sets))
     }

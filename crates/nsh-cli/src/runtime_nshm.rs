@@ -437,6 +437,34 @@ mod tests {
         }
     }
 
+    /// Each module of `nsh-extra` is the part `extra-<module>` a host
+    /// reports (`nsh_engine::HOST_PARTS`), linked by the runner's gate for
+    /// it, and every such part is a module.
+    #[test]
+    fn extra_modules_are_host_parts() {
+        let features: Vec<&str> = EXTRA_EXPORTS.iter().map(|(_, f)| *f).collect();
+        for feature in &features {
+            let part = format!("extra-{feature}");
+            assert!(
+                nsh_engine::HOST_PARTS.contains(&part.as_str()),
+                "a host does not report `{part}`"
+            );
+            let served = [("nsh-extra".to_owned(), vec![(*feature).to_owned()])];
+            assert_eq!(
+                gates_of(&served),
+                [crate::native_features::tests::gate_of(&part)]
+            );
+        }
+        for part in nsh_engine::HOST_PARTS {
+            if let Some(module) = part.strip_prefix("extra-") {
+                assert!(
+                    features.contains(&module),
+                    "nsh-extra has no module {module}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_runner_keeps_the_parts_of_the_served_nshm() {
         let served = vec![

@@ -699,6 +699,8 @@ nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-co
 
 [nsh-omarchy 的 `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
 
+应用按每个 `#[native_module]` set 所在的 crate 报告它链接的 Rust nshm：crate 的包名、版本，以及它注册的标识。连同运行时版本和它提供的可选部件（`plot`、`rich-editor`、`zlib` 模块、`nsh-extra` 的 `extra-camera`……），这就是应用的宿主描述（`nsh_engine::host_profile`）；包在运行前会对照它检查自己的需要（[签名包](./signed-packages.md)）。发布 nshm 时像发布任何 crate 一样用版本号说明改了什么：链接 `0.3.x` 的应用能运行针对 `0.3.0` 及之后 `0.3` 版本构建的包。`nsh-extra` 等 NSH 自己的 nshm 跟随运行时的版本，包的 `minRuntime` 已经覆盖它们。
+
 ### 打包的应用需要什么
 
 用到系统功能的 nshm 在 `Cargo.toml` 里声明打包的应用需要什么：写在 `[package.metadata.nsh]` 下；只有某个 feature 需要时，写在 `[package.metadata.nsh.features.<feature>]` 下。`nsh` 构建安装包时，会把应用链接的每个 crate 的条目（按 Cargo 实际开启的 feature）加进去；开发宿主拿到其中的 iOS `Info.plist` 键和 Android 条目：
