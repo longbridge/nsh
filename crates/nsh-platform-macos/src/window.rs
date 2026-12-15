@@ -139,7 +139,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release.
+    /// that point, as do its drags and release. Hits inside the content (in a
+    /// hidden title bar's strip on macOS 27+) need no special hand-on here
+    /// because every window root accepts first responder (`NshView::acceptsFirstResponder`)
+    /// and answers `false` to `mouseDownCanMoveWindow`.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]

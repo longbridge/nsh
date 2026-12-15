@@ -5,27 +5,28 @@
 //! items, so clicks at their lower part reach them.
 
 use std::{
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 use nsh_base::input;
 use nsh_core::{
-    desktop::{TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind},
     element::desktop,
     prelude::*,
 };
 use nsh_platform_macos as platform;
 use platform::{
     objc2::{
-        MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
         rc::{Allocated, Retained},
         runtime::AnyObject,
         sel,
     },
     objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-        NSScreen, NSToolbar, NSView, NSWindow, NSWindowButton, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventMask,
+        NSEventModifierFlags, NSEventType, NSScreen, NSToolbar, NSView, NSWindow, NSWindowButton,
+        NSWindowStyleMask,
     },
     objc2_foundation::{
         NSArray, NSDate, NSDefaultRunLoopMode, NSObject, NSPoint, NSProcessInfo, NSRect, NSSize,
@@ -577,11 +578,13 @@ fn toolbar_keeps_its_height(mtm: MainThreadMarker, window: &NSWindow) {
 }
 
 const STRIP_TITLE: &str = "NSH hidden strip drag";
+const STRIP_MODAL_TITLE: &str = "NSH hidden strip modal";
 static INACTIVE_PRESS_DOWNS: AtomicUsize = AtomicUsize::new(0);
 static INACTIVE_PRESSES: AtomicUsize = AtomicUsize::new(0);
 static FIELD_FOCUSES: AtomicUsize = AtomicUsize::new(0);
 static FIELD_BLURS: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_FIELD: AtomicU32 = AtomicU32::new(0);
+static STRIP_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[component]
 fn StripContent() -> impl IntoElement {
@@ -593,11 +596,16 @@ fn StripContent() -> impl IntoElement {
     desktop::current_window().set(attributes);
     let field = element_ref();
     let applied = signal(0u32);
+    let modal_open = signal(false);
     set_interval(Duration::from_millis(5), move || {
         let want = FOCUS_FIELD.load(Ordering::SeqCst);
         if want != applied.get_untracked() {
             applied.set(want);
             field.focus();
+        }
+        let want_modal = STRIP_MODAL_OPEN.load(Ordering::SeqCst);
+        if want_modal != modal_open.get_untracked() {
+            modal_open.set(want_modal);
         }
     });
     view()
@@ -653,6 +661,17 @@ fn StripContent() -> impl IntoElement {
                     }),
             ),
         )
+        .child(
+            desktop::window()
+                .id("strip-modal")
+                .title(STRIP_MODAL_TITLE)
+                .kind(WindowKind::Dialog)
+                .parent("strip")
+                .modal(true)
+                .open(modal_open)
+                .default_size(size(px(260.0), px(140.0)))
+                .content(|| view().flex_1().child(text("Modal"))),
+        )
 }
 
 #[component]
@@ -705,6 +724,18 @@ fn dispatch_mouse(app: &NSApplication, event: &NSEvent, ms: u64) {
 /// WindowServer dragging or delayed/dropped non-key clicks; meanwhile,
 /// unclaimed empty space in the hidden title bar still takes NSH's own
 /// `window_drag` press path.
+fn find_test_id(view: &NSView, id: &str) -> Option<Retained<NSView>> {
+    if view
+        .accessibilityIdentifier()
+        .is_some_and(|v| v.to_string() == id)
+    {
+        return Some(view.retain());
+    }
+    view.subviews()
+        .iter()
+        .find_map(|child| find_test_id(&child, id))
+}
+
 #[allow(clippy::field_reassign_with_default)]
 fn hidden_strip_blocks_appkit_drag(mtm: MainThreadMarker) {
     INACTIVE_PRESS_DOWNS.store(0, Ordering::SeqCst);
@@ -712,6 +743,7 @@ fn hidden_strip_blocks_appkit_drag(mtm: MainThreadMarker) {
     FIELD_FOCUSES.store(0, Ordering::SeqCst);
     FIELD_BLURS.store(0, Ordering::SeqCst);
     FOCUS_FIELD.store(0, Ordering::SeqCst);
+    STRIP_MODAL_OPEN.store(false, Ordering::SeqCst);
 
     let app = NSApplication::sharedApplication(mtm);
     // SAFETY: created on the process main thread.
@@ -897,6 +929,72 @@ fn hidden_strip_blocks_appkit_drag(mtm: MainThreadMarker) {
         2,
         "LeftMouseUp on focusable=false view in upper 28pt strip while editing must complete press"
     );
+
+    // While an app modal dialog blocks `<Window>`, neither the window's root
+    // nor a key stop inside it may accept first responder; once the modal
+    // closes, both accept again and AppKit's titlebar drag block stays intact.
+    let active_tab = find_test_id(&root, "active-tab").expect("active-tab view");
+    assert!(
+        active_tab.acceptsFirstResponder(),
+        "key stop in unblocked <Window> must accept first responder"
+    );
+    STRIP_MODAL_OPEN.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if app
+            .windows()
+            .iter()
+            .any(|w| w.title().to_string() == STRIP_MODAL_TITLE && w.isVisible())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "strip modal dialog never appeared"
+        );
+        pump(10);
+    }
+    pump(50);
+    assert!(
+        !active_tab.acceptsFirstResponder(),
+        "key stop in a <Window> blocked by a modal dialog must refuse first responder"
+    );
+    assert!(
+        !root.acceptsFirstResponder(),
+        "root of a <Window> blocked by a modal dialog must refuse first responder"
+    );
+    STRIP_MODAL_OPEN.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !app
+            .windows()
+            .iter()
+            .any(|w| w.title().to_string() == STRIP_MODAL_TITLE && w.isVisible())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "strip modal dialog never closed");
+        pump(10);
+    }
+    pump(100);
+    assert!(
+        active_tab.acceptsFirstResponder(),
+        "key stop must accept first responder again after modal closes"
+    );
+    assert!(
+        root.acceptsFirstResponder(),
+        "window root must accept first responder again after modal closes"
+    );
+    if has_opaque_titlebar_rect {
+        // SAFETY: selector verified above; returns NSRect.
+        let rect: NSRect = unsafe { msg_send![&*root, _opaqueRectForWindowMoveWhenInTitlebar] };
+        let bounds = root.bounds();
+        assert!(
+            (rect.size.width - bounds.size.width).abs() <= 1.0
+                && (rect.size.height - bounds.size.height).abs() <= 1.0,
+            "window root must block AppKit titlebar drag again after modal closes: {rect:?} vs {bounds:?}"
+        );
+    }
 
     println!(
         "title bar: <Window> hidden strip blocks AppKit drag over focusable=false views and keeps NSH window_drag"
