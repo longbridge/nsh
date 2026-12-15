@@ -177,7 +177,7 @@ interface PackageUpdate {
 }
 ```
 
-像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且当前运行时能运行它时，返回这个包。没有新包、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
+像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且应用能运行它时，返回这个包：应用的运行时、链接的 Rust nshm 和运行时部件满足清单条目写明的包的需要。没有新包（应用无法运行的条目会在日志里写明原因）、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
 
 传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
 
@@ -268,7 +268,7 @@ interface ExtensionUpdate {
 ```
 
 获取扩展的清单（`url`，用于 `nsh.json` 设置了 `"extensions": { "source": "runtime" }` 的应用），当其中的包比已安装的版本新
-（未安装时任何版本都算）且本运行时能运行时，返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
+（未安装时任何版本都算）且应用能运行它时（与 `checkForPackage` 相同），返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
 没有新版本、应用不运行扩展，或在应用不更新的地方（Web、`nsh run`）时返回 `null`；`id` 不是单个路径段、没有传 `url`，
 以及 `checkForPackage` 会拒绝的情况下拒绝。
 

@@ -32,6 +32,7 @@ mod play;
 mod provisioning;
 mod publish_ios;
 mod publish_windows;
+mod requires;
 mod run;
 mod runner_link;
 mod runtime;

@@ -69,6 +69,11 @@ impl Imported {
 pub struct NativeUse {
     /// What it imports of each native module, by specifier.
     pub imports: BTreeMap<String, Imported>,
+    /// The native modules of [`Self::imports`] it imports statically (an
+    /// import declaration or a re-export, in any chunk), by specifier. The
+    /// others it loads only with a literal `import()`, which rejects
+    /// rather than failing the load where the module is not linked.
+    pub static_imports: BTreeSet<String>,
     /// It may use the globals of `crypto` ([`nsh_core::js::CRYPTO_GLOBALS`]):
     /// it spells one of their names (as a variable, a member or a key it
     /// destructures, in a string or a template), reads a computed member of
@@ -181,6 +186,8 @@ impl NativeUse {
 
     /// Adds what `other` uses: the use of code made of both.
     pub fn merge(&mut self, other: &NativeUse) {
+        self.static_imports
+            .extend(other.static_imports.iter().cloned());
         for (specifier, imported) in &other.imports {
             match (self.import(specifier), imported) {
                 (Imported::All, _) => {}
@@ -416,6 +423,7 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         let source = it.source.value.as_str();
         if (self.is_native)(source) {
+            self.uses.static_imports.insert(source.to_owned());
             let imported = self.uses.import(source);
             for specifier in it.specifiers.iter().flatten() {
                 match specifier {
@@ -436,6 +444,9 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
         if (self.is_native)(it.source.value.as_str()) {
+            self.uses
+                .static_imports
+                .insert(it.source.value.as_str().to_owned());
             let imported = self.uses.import(it.source.value.as_str());
             for specifier in &it.specifiers {
                 imported.add(specifier.local.name().as_str());
@@ -446,6 +457,9 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
         if (self.is_native)(it.source.value.as_str()) {
+            self.uses
+                .static_imports
+                .insert(it.source.value.as_str().to_owned());
             *self.uses.import(it.source.value.as_str()) = Imported::All;
         }
         walk::walk_export_all_declaration(self, it);
@@ -669,6 +683,28 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// Imports and re-exports are static; a module reached only with a
+    /// literal `import()` is not, in one chunk or across merged ones.
+    #[test]
+    fn static_imports_are_told_from_import_calls() {
+        let found = uses(
+            r#"import { View } from "nsh"; export { Button } from "nsh/base";
+            export * from "nsh/desktop"; import * as z from "nsh/zlib"; use(z);
+            const lazy = () => import("zlib"); import(name);"#,
+        );
+        let statics = |uses: &NativeUse| uses.static_imports.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            statics(&found),
+            ["nsh", "nsh/base", "nsh/desktop", "nsh/zlib"]
+        );
+        assert!(found.imports.contains_key("zlib"));
+        // Statically in one chunk, with `import()` in another: static.
+        let mut dynamic = uses(r#"const m = await import("nsh/base");"#);
+        assert!(dynamic.static_imports.is_empty());
+        dynamic.merge(&uses(r#"import { Button } from "nsh/base";"#));
+        assert_eq!(statics(&dynamic), ["nsh/base"]);
     }
 
     /// The pattern of an app that runs on shells with and without an

@@ -180,7 +180,8 @@ device.
   what binds an update to the app. Apps sharing a signing key install whatever their `"updater"` source serves.
 - That this run is the package itself: an NSH module running inside another app cannot replace it.
 - An OTA package: its signature against `packages.roots`, the app id, a build newer than the running one
-  and than any the app ran before, the runtime it needs, its size and SHA-256.
+  and than any the app ran before, the runtime and the native code it needs (nshm and runtime parts, from the
+  manifest's entry before downloading and from the package after), its size and SHA-256.
 
 On macOS, `nsh package` makes the update archive only of an app it signs (`--sign`): an unsigned app has none
 ([Unsigned packages](./packaging.md#unsigned-packages)). `--sign -` signs ad hoc, which is fine to test, but Gatekeeper

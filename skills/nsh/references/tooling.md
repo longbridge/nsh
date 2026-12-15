@@ -292,7 +292,7 @@ nsh verify .nsh/out/com.example.app-2.nshpkg --root keys/root.pub
 ```
 
 - `build` must grow with every release. Hosts refuse older builds.
-- `--source-map package|file|none`, `--strip-debug`, `--min-runtime <version>` (default: this CLI's version; older runtimes refuse it).
+- `--source-map package|file|none`, `--strip-debug`, `--min-runtime <version>` (default: this CLI's version; older runtimes refuse it). The package also requires each Rust nshm of `nsh.lock` it imports, at the locked version (optional when only `import()` loads it), and the runtime parts it imports; hosts without them refuse it.
 - `nsh revoke --root <secret> --extend <last list> --key <id> -o <list>` revokes a key; ship lists separately from the app.
 - `nsh publish <file.nshpkg> --key .. --cert ..` signs a package again, for a platform that signs its apps' packages.
 - NSH verifies and runs packages. Delivery is the host's job.
