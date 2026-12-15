@@ -2936,7 +2936,10 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
 /// Applies JS's `text` unless the user edited since JS saw `count`. The
 /// caret goes to the end of the new text.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
-    if count < input.count.get() || input.text() == text {
+    if count < input.count.get() {
+        return;
+    }
+    if input.text() == text {
         input.reported_text.replace(text.to_owned());
         return;
     }
@@ -5494,6 +5497,138 @@ mod tests {
         }]);
         assert_eq!(input.selection(), (1, 1));
         // The focus map outlives the test: it must not hold the view.
+        blur_all(&surface);
+    }
+
+    /// Dropping a stale `InputValue` (either immediately or when flushed after
+    /// an IME composition ends) must leave `reported_text` intact so later
+    /// edits back to that stale text still emit `ChangeText` and `KeyPress`.
+    #[test]
+    fn dropping_a_stale_value_keeps_reported_text_intact() {
+        use nsh_core::MountItem;
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 30,
+                kind: nsh_core::ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 30,
+                before: None,
+            },
+            MountItem::Input {
+                id: 30,
+                config: Box::default(),
+            },
+            MountItem::InputContent {
+                id: 30,
+                content: Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+            },
+            MountItem::InputValue {
+                id: 30,
+                text: "a".into(),
+                count: 0,
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(30).unwrap();
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        let input = input_of(&view).unwrap();
+        focus(&view);
+        surface.take_events();
+
+        // User types "b" -> "ab" (count 1), then JS sends stale "a" (count 0).
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "ab");
+        assert_eq!(input.count.get(), 1);
+        assert!(surface.take_events().contains(&(
+            30,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: "ab".into(),
+                count: 1,
+            },
+        )));
+
+        apply(&[MountItem::InputValue {
+            id: 30,
+            text: "a".into(),
+            count: 0,
+        }]);
+        assert_eq!(input.text(), "ab");
+        surface.take_events();
+
+        let back = crate::input::KeyEvent {
+            vk: VK_BACK.0,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(key(&surface, &back));
+        assert_eq!(input.text(), "a");
+        assert_eq!(input.count.get(), 2);
+        let events = surface.take_events();
+        assert!(events.contains(&(
+            30,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: "a".into(),
+                count: 2,
+            },
+        )));
+        assert!(events.contains(&(
+            30,
+            EventKind::KeyPress,
+            EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".into()))]),
+        )));
+
+        // Same when a stale value arrives during IME composition and flushes on commit.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "n");
+        process(&surface, &view, &input);
+        apply(&[MountItem::InputValue {
+            id: 30,
+            text: "a".into(),
+            count: 2,
+        }]);
+        input.send(EM_SETSEL, 1, 2);
+        replace_selection(&input, "你");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "a你");
+        assert_eq!(input.count.get(), 3);
+        surface.take_events();
+
+        assert!(key(&surface, &back));
+        assert_eq!(input.text(), "a");
+        assert_eq!(input.count.get(), 4);
+        let events = surface.take_events();
+        assert!(events.contains(&(
+            30,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: "a".into(),
+                count: 4,
+            },
+        )));
+        assert!(events.contains(&(
+            30,
+            EventKind::KeyPress,
+            EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".into()))]),
+        )));
         blur_all(&surface);
     }
 
