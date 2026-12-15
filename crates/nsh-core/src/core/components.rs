@@ -205,11 +205,6 @@ impl Handlers {
         self.by_node.remove(&node);
     }
 
-    /// Keeps the handlers of the nodes `keep` keeps.
-    pub(super) fn retain_nodes(&mut self, mut keep: impl FnMut(&NodeId) -> bool) {
-        self.by_node.retain(|node, _| keep(node));
-    }
-
     /// Moves node `old`'s handlers to node `new` (a slot's target moving to
     /// another node), after the ones `new` has.
     pub(super) fn rename(&mut self, old: NodeId, new: NodeId) {
@@ -230,6 +225,98 @@ impl Handlers {
     pub(super) fn len(&self) -> usize {
         self.by_node.values().map(Vec::len).sum()
     }
+}
+
+/// A view's listeners of nested components' emitted events, by nested host,
+/// each host's in the order its element was given them. Indexed by node so
+/// mounting, reconciling, emitting and forgetting released nodes stay O(1)
+/// per affected node instead of scanning every listener in the view.
+#[derive(Default)]
+pub(super) struct EventHandlers {
+    by_node: FxHashMap<NodeId, Vec<Listener<dyn Any>>>,
+}
+
+impl EventHandlers {
+    /// Nested component `node`'s event listeners, in order.
+    pub(super) fn of(&self, node: NodeId) -> &[Listener<dyn Any>] {
+        self.by_node.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces `node`'s listeners with `listeners` (must be non-empty);
+    /// returns whether `node` already had listeners.
+    pub(super) fn replace(&mut self, node: NodeId, listeners: Vec<Listener<dyn Any>>) -> bool {
+        debug_assert!(!listeners.is_empty());
+        self.by_node.insert(node, listeners).is_some()
+    }
+
+    /// Drops `node`'s listeners; returns whether `node` had any.
+    pub(super) fn remove(&mut self, node: NodeId) -> bool {
+        self.by_node.remove(&node).is_some()
+    }
+
+    /// Drains every nested host id that currently has listeners.
+    pub(super) fn drain_nodes(&mut self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_node.drain().map(|(node, _)| node)
+    }
+
+    /// How many listeners there are, on all nested hosts.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_node.values().map(Vec::len).sum()
+    }
+}
+
+/// A view's touch responders, by node.
+#[derive(Default)]
+pub(super) struct Responders {
+    by_node: FxHashMap<NodeId, Rc<ResponderEl>>,
+}
+
+impl Responders {
+    /// Node `node`'s responder, if any.
+    pub(super) fn get(&self, node: NodeId) -> Option<&Rc<ResponderEl>> {
+        self.by_node.get(&node)
+    }
+
+    /// Sets `node`'s responder.
+    pub(super) fn insert(&mut self, node: NodeId, responder: Rc<ResponderEl>) {
+        self.by_node.insert(node, responder);
+    }
+
+    /// Drops `node`'s responder.
+    pub(super) fn remove(&mut self, node: NodeId) {
+        self.by_node.remove(&node);
+    }
+
+    /// Moves node `old`'s responder to node `new` (a slot's target moving to
+    /// another node).
+    pub(super) fn rename(&mut self, old: NodeId, new: NodeId) {
+        if old == new {
+            return;
+        }
+        if let Some(responder) = self.by_node.remove(&old) {
+            self.by_node.insert(new, responder);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.by_node.clear();
+    }
+
+    /// How many responders there are, on all nodes.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_node.len()
+    }
+}
+
+/// Nodes and regions released from a host's view whose per-host records
+/// (`handlers`, `event_handlers`, `responders`, `bound`, `regions`) wait to be
+/// cleaned at the next batch boundary.
+#[derive(Default)]
+pub(super) struct ReleasedHost {
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) regions: Vec<u32>,
 }
 
 /// Beyond this many JS children on a host, maintain an `FxHashSet` index so
@@ -475,11 +562,10 @@ pub(super) struct Instance {
     slots: Vec<(&'static str, NodeId)>,
     /// The view's handlers of native events, by node.
     pub(super) handlers: Handlers,
-    /// The events of nested components, by their host (a handful: a list
-    /// beats a map).
-    pub(super) event_handlers: Vec<(NodeId, Listener<dyn Any>)>,
+    /// The events of nested components, by their host.
+    pub(super) event_handlers: EventHandlers,
     /// The view's parts in the touch responder, by node.
-    pub(super) responders: Vec<(NodeId, Rc<ResponderEl>)>,
+    pub(super) responders: Responders,
     /// The app's `style` on the host, applied after the root's own inline
     /// style and animated values.
     pub(super) app_style: Option<crate::StylePatch>,
@@ -492,8 +578,9 @@ pub(super) struct Instance {
     /// entries.
     pub(super) bound: FxHashMap<NodeId, Box<super::views::BoundNode>>,
     /// The regions owned by this host's view, so unmounting releases them
-    /// without scanning the surface-wide region table.
-    pub(super) regions: Vec<u32>,
+    /// without scanning the surface-wide region table and removing a region
+    /// forgets it in O(1).
+    pub(super) regions: FxHashSet<u32>,
     /// In a view placing its JS children one by one: them, each with
     /// whether it is text, as a signal.
     pub(super) js_kids: Option<crate::element::Signal<Vec<(NodeId, JsText)>>>,
@@ -734,13 +821,13 @@ impl Instance {
             children_wanted: false,
             slots: Vec::new(),
             handlers: Handlers::default(),
-            event_handlers: Vec::new(),
-            responders: Vec::new(),
+            event_handlers: EventHandlers::default(),
+            responders: Responders::default(),
             app_style,
             dirty: false,
             remake: false,
             bound: FxHashMap::default(),
-            regions: Vec::new(),
+            regions: FxHashSet::default(),
             js_kids: None,
             js_kids_dirty: false,
             cell_owner: None,
@@ -1323,13 +1410,13 @@ pub(super) struct Components {
     by_name: FxHashMap<NodeId, ByName>,
     /// Expanded node -> the host of the component whose view made it.
     pub(super) owners: FxHashMap<NodeId, NodeId>,
-    /// Changes when reconciliation releases an expanded element or raw
-    /// node. A region that only populates or retains nodes needs no sweep
-    /// of its host's listeners and bindings.
-    pub(super) release_generation: u64,
-    /// Region hosts to clean before the next binding/event round. Several
-    /// regions of one view can release nodes in the same patch batch.
-    pub(super) released_hosts: FxHashSet<NodeId>,
+    /// Region hosts to clean before the next binding/event round, with the
+    /// exact nodes and regions released from each host. Several regions of one
+    /// view can release nodes in the same patch batch.
+    pub(super) released_hosts: FxHashMap<NodeId, ReleasedHost>,
+    /// Hosts currently being torn down in [`Core::release_component`]; their
+    /// own releasing nodes and regions need no deferred cleanup entries.
+    releasing_hosts: FxHashSet<NodeId>,
     /// JS child -> the host JS inserted it in: JS moves a node by
     /// inserting it elsewhere (no `Remove` first), which the host must
     /// hear as the child leaving it ([`Core::apply`]).
@@ -1633,8 +1720,8 @@ impl Default for Components {
             instances: FxHashMap::default(),
             by_name: FxHashMap::default(),
             owners: FxHashMap::default(),
-            release_generation: 0,
-            released_hosts: FxHashSet::default(),
+            released_hosts: FxHashMap::default(),
+            releasing_hosts: FxHashSet::default(),
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
             #[cfg(test)]
@@ -1789,6 +1876,22 @@ impl Components {
         let id = self.next_id;
         self.next_id += 2;
         id
+    }
+
+    pub(super) fn record_released_node(&mut self, host: NodeId, id: NodeId) {
+        if !self.releasing_hosts.contains(&host) {
+            self.released_hosts.entry(host).or_default().nodes.push(id);
+        }
+    }
+
+    pub(super) fn record_released_region(&mut self, host: NodeId, region: u32) {
+        if !self.releasing_hosts.contains(&host) {
+            self.released_hosts
+                .entry(host)
+                .or_default()
+                .regions
+                .push(region);
+        }
     }
 
     pub(super) fn mark(&mut self, host: NodeId) {
@@ -3276,6 +3379,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(inst) = self.components.instances.get_mut(&host) {
                 inst.slots.retain(|(_, n)| *n != id);
             }
+            self.components.record_released_node(host, id);
             self.components.mark(host);
         }
     }
@@ -3540,11 +3644,7 @@ impl<M: TextEngine> Core<M> {
             };
             inst.dirty = false;
             let rooted = inst.rooted;
-            let before = self.components.release_generation;
             let failed = self.render(host, &mut inst);
-            if self.components.release_generation != before {
-                self.components.released_hosts.insert(host);
-            }
             let rerooted = inst.rooted != rooted;
             self.components.instances.insert(host, inst);
             if rerooted {
@@ -4195,9 +4295,7 @@ impl<M: TextEngine> Core<M> {
             self.bind_parts(host, host, bound, &mut el);
         });
         inst.handlers.clear();
-        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
-        inst.event_handlers.clear();
-        self.sync_listened(inst, &heard);
+        self.clear_event_handlers(inst);
         inst.responders.clear();
         let old = inst.root.take();
         let first = old.is_none();
@@ -4330,9 +4428,7 @@ impl<M: TextEngine> Core<M> {
         };
         let part = Part::Component(c.name);
         inst.handlers.clear();
-        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
-        inst.event_handlers.clear();
-        self.sync_listened(inst, &heard);
+        self.clear_event_handlers(inst);
         inst.responders.clear();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         let prev = match inst.root.take() {
@@ -4773,7 +4869,6 @@ impl<M: TextEngine> Core<M> {
         // gives it, not also what the runs before gave it.
         if old.bits() != 0 {
             inst.handlers.remove(id);
-            inst.responders.retain(|(n, _)| *n != id);
         }
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
@@ -4782,7 +4877,9 @@ impl<M: TextEngine> Core<M> {
         // The responder hears the touches the platform reports.
         if let Some(responder) = &el.responder {
             mask.set(EventKind::Touch, true);
-            inst.responders.push((id, responder.clone()));
+            inst.responders.insert(id, responder.clone());
+        } else if old.bits() != 0 {
+            inst.responders.remove(id);
         }
         // Only the events that changed (with a slot's own when the node
         // takes a slot's props: they stay).
@@ -6545,18 +6642,12 @@ impl<M: TextEngine> Core<M> {
                 let user = (!el.style.is_empty()).then(|| self.components.lowered(&el.style));
                 self.set_user(id, user);
             }
-            // Made again, it hears this run's listeners only.
-            if kept {
-                inst.event_handlers.retain(|(n, _)| *n != id);
-                self.sync_listened(inst, &[id]);
-            }
             // The view's listeners of its node's events, after its root's.
             if self.is_host(id) {
                 self.set_given_handlers(id, std::mem::take(&mut el.handlers));
             }
-            inst.event_handlers
-                .extend(c.on_event.into_iter().map(|listener| (id, listener)));
-            self.sync_listened(inst, &[id]);
+            // Made again, it hears this run's listeners only.
+            self.set_event_handlers(inst, id, c.on_event, kept);
             // Its `ComponentRef`.
             let element_ref = el.attrs.take_element_ref();
             if old_attrs.element_ref() != element_ref.as_ref()
@@ -7275,12 +7366,11 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn release_id(&mut self, id: NodeId) {
-        self.components.release_generation = self.components.release_generation.wrapping_add(1);
         if let Some(host) = self.components.owners.remove(&id) {
             // Cells can replace/empty their static root outside a region's
-            // matching pass. Their released bindings need the same sweep
+            // matching pass. Their released bindings need the same cleanup
             // even if the next region only populates new nodes.
-            self.components.released_hosts.insert(host);
+            self.components.record_released_node(host, id);
         }
         self.forget_node_extras(id);
         // A root component's host is its view's: only the name goes.
@@ -7308,9 +7398,6 @@ impl<M: TextEngine> Core<M> {
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
-        // Slot/JS nodes can lose this view's part without being deleted or
-        // leaving `owners`, so count expanded releases as well as raw IDs.
-        self.components.release_generation = self.components.release_generation.wrapping_add(1);
         match e.part {
             Part::Slot => {
                 // A newer placeholder placed this node since this one did:
@@ -7399,6 +7486,8 @@ impl<M: TextEngine> Core<M> {
         let Some(mut inst) = self.components.instances.remove(&host) else {
             return;
         };
+        self.components.released_hosts.remove(&host);
+        self.components.releasing_hosts.insert(host);
         // The app's element in a slot: the holder takes the slot's props.
         self.target_released(host);
         if self
@@ -7456,27 +7545,28 @@ impl<M: TextEngine> Core<M> {
             // The component its root is, with its alias.
             if matches!(root.part, Part::Component(_)) {
                 self.release_expanded(root);
-                return;
-            }
-            let node = self.native_id(host);
-            if let Some(r) = root
-                .attrs
-                .rare
-                .as_ref()
-                .and_then(|r| r.element_ref.as_ref())
-            {
-                r.detach(node);
-            }
-            if root.part == Part::VirtualList {
-                self.release_virtual_list(node);
-            }
-            if let Some((_, raw)) = root.text {
-                self.release_id(raw);
-            }
-            for c in root.children {
-                self.release_expanded(c);
+            } else {
+                let node = self.native_id(host);
+                if let Some(r) = root
+                    .attrs
+                    .rare
+                    .as_ref()
+                    .and_then(|r| r.element_ref.as_ref())
+                {
+                    r.detach(node);
+                }
+                if root.part == Part::VirtualList {
+                    self.release_virtual_list(node);
+                }
+                if let Some((_, raw)) = root.text {
+                    self.release_id(raw);
+                }
+                for c in root.children {
+                    self.release_expanded(c);
+                }
             }
         }
+        self.components.releasing_hosts.remove(&host);
     }
 
     /// Releases the component's own list `id`: its cells, and what knew of
@@ -7980,9 +8070,8 @@ impl<M: TextEngine> Core<M> {
             .instances
             .get(&host)?
             .responders
-            .iter()
-            .find(|(n, _)| *n == id)
-            .map(|(_, r)| r.clone())
+            .get(id)
+            .cloned()
     }
 
     /// Runs `listener` of a node of `host`'s view (or of a list row of it);
@@ -10267,14 +10356,41 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Records, for each of `ids`, whether `inst` still holds one of their
-    /// handlers — what [`Scope::has_listeners`](crate::element::Scope::has_listeners)
-    /// reads. Call after any mutation of `inst.event_handlers`, with the
-    /// ids it may have lost or gained, so no site can forget it.
-    pub(super) fn sync_listened(&self, inst: &Instance, ids: &[NodeId]) {
-        for id in ids {
-            let listened = inst.event_handlers.iter().any(|(n, _)| n == id);
-            self.components.runtime.set_listened(*id, listened);
+    /// Replaces `inst`'s listeners of nested component `id`'s emitted events
+    /// and updates [`Scope::has_listeners`](crate::element::Scope::has_listeners)
+    /// when `id`'s listened state changes.
+    pub(super) fn set_event_handlers(
+        &self,
+        inst: &mut Instance,
+        id: NodeId,
+        listeners: Vec<Listener<dyn Any>>,
+        kept: bool,
+    ) {
+        let (was_listened, listened) = if listeners.is_empty() {
+            (kept && inst.event_handlers.remove(id), false)
+        } else {
+            (inst.event_handlers.replace(id, listeners), true)
+        };
+        if listened != was_listened {
+            self.components.runtime.set_listened(id, listened);
+        }
+    }
+
+    /// Drops `inst`'s listeners of nested component `id` and clears
+    /// [`Scope::has_listeners`](crate::element::Scope::has_listeners) when
+    /// `id` had any.
+    pub(super) fn remove_event_handlers(&self, inst: &mut Instance, id: NodeId) {
+        if inst.event_handlers.remove(id) {
+            self.components.runtime.set_listened(id, false);
+        }
+    }
+
+    /// Drops all nested-component event listeners held by `inst` and clears
+    /// [`Scope::has_listeners`](crate::element::Scope::has_listeners) for
+    /// every previously listened nested host.
+    pub(super) fn clear_event_handlers(&self, inst: &mut Instance) {
+        for id in inst.event_handlers.drain_nodes() {
+            self.components.runtime.set_listened(id, false);
         }
     }
 
@@ -10293,17 +10409,13 @@ impl<M: TextEngine> Core<M> {
                 };
                 // In order, found one at a time (no list per event).
                 let mut from = 0;
-                while let Some((at, listener)) =
-                    self.components.instances.get(&parent).and_then(|inst| {
-                        inst.event_handlers
-                            .iter()
-                            .enumerate()
-                            .skip(from)
-                            .find(|(_, (n, _))| *n == host)
-                            .map(|(at, (_, l))| (at, l.clone()))
-                    })
+                while let Some(listener) = self
+                    .components
+                    .instances
+                    .get(&parent)
+                    .and_then(|inst| inst.event_handlers.of(host).get(from).cloned())
                 {
-                    from = at + 1;
+                    from += 1;
                     if let Err(message) = caught(|| listener.call(event.as_any())) {
                         self.component_failed(owner, message);
                     }
