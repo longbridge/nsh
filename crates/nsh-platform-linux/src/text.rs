@@ -2620,6 +2620,28 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
 
 /// The render node of a laid out text: glyph runs split where the color
 /// or decoration changes, decorations, the shadow.
+/// Glyph positions snapped to `px` (a quarter device pixel, GPUI's
+/// four subpixel phases): the run's origin and each cumulative pen
+/// position round to the grid, so widths are grid differences and the
+/// snapped total matches the laid-out width. Snapping to whole device
+/// pixels instead jittered small-text spacing by up to a pixel per
+/// pair (an advance is a difference of two roundings); a quarter pixel
+/// bounds the advance error at a quarter pixel, at the cost of the
+/// extra raster phases GSK then pays — the same price GPUI pays.
+fn snapped_widths(x: f32, advances: &[f32], px: f32) -> (f32, Vec<f32>) {
+    let origin = (x / px).round() * px;
+    let mut pen = x - origin;
+    let mut snapped = 0.0f32;
+    let mut widths = Vec::with_capacity(advances.len());
+    for advance in advances {
+        pen += advance;
+        let next = (pen / px).round() * px;
+        widths.push(next - snapped);
+        snapped = next;
+    }
+    (origin, widths)
+}
+
 fn build(
     text: &AttributedText,
     layout: &LinuxLayout,
@@ -2638,7 +2660,10 @@ fn build(
         )]);
     }
     let default = ResolvedTextStyle::default();
-    let px = device_pixel();
+    // Quarter device pixels, as GPUI's four subpixel phases: whole
+    // pixels jitter small-text spacing by up to a pixel per pair (see
+    // `snapped_widths`).
+    let px = device_pixel() / 4.0;
     for run in &layout.runs {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
@@ -2664,20 +2689,16 @@ fn build(
             let mut string = pango::GlyphString::new();
             string.set_size(glyphs.len() as i32);
             let mut width = 0;
-            // Glyphs start on whole device pixels (rounding the pen, so the
-            // run keeps its laid out width): GSK rasterizes a glyph once
-            // per sub-pixel phase it is drawn at, and up to four phases made
-            // the first frame's glyph work several times what it needs.
-            let origin = (x / px).round() * px;
-            let mut pen = x - origin;
-            let mut snapped = 0.0f32;
-            for (info, g) in string.glyph_info_mut().iter_mut().zip(glyphs) {
+            let advances: Vec<f32> = glyphs.iter().map(|g| from_pango(g.width)).collect();
+            let (origin, snapped_widths) = snapped_widths(x, &advances, px);
+            for (info, (g, snapped)) in string
+                .glyph_info_mut()
+                .iter_mut()
+                .zip(glyphs.iter().zip(snapped_widths.iter()))
+            {
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                pen += from_pango(g.width);
-                let next = (pen / px).round() * px;
-                geometry.set_width(pango::units_from_double(f64::from(next - snapped)));
-                snapped = next;
+                geometry.set_width(pango::units_from_double(f64::from(*snapped)));
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
@@ -4402,6 +4423,27 @@ mod tests {
             assert_eq!(selected(&view), (None, false, false, false));
             window.destroy();
         });
+    }
+
+    /// Glyph advances snap to quarter device pixels: every drawn width
+    /// is a grid multiple within a grid of its laid-out advance, and
+    /// the run's snapped total stays within a grid of its laid-out
+    /// width (whole-pixel snapping missed by up to a pixel a pair).
+    #[test]
+    fn glyph_advances_snap_to_quarter_pixels() {
+        // 14px advances (HarfBuzz, kern on) at scale 1: grid 1/4px.
+        let advances = [3.51f32, 7.59, 6.36, 7.27, 3.83];
+        let (origin, widths) = super::snapped_widths(0.37, &advances, 0.25);
+        assert!((origin / 0.25).fract().abs() < 1e-6, "{origin}");
+        for (width, advance) in widths.iter().zip(&advances) {
+            assert!((width / 0.25).fract().abs() < 1e-4, "{width}");
+            assert!((width - advance).abs() <= 0.25, "{width} vs {advance}");
+        }
+        let laid_out: f32 = advances.iter().sum();
+        let total: f32 = widths.iter().sum();
+        assert!((total - laid_out).abs() <= 0.25, "{total} vs {laid_out}");
+        // The `a` of "back" (7.59px) draws at 7.5, not the whole-pixel 8.
+        assert_eq!(super::snapped_widths(0.0, &[7.59], 0.25), (0.0, vec![7.5]));
     }
 
     /// Nothing of a hidden run is drawn: not its color emoji, its
