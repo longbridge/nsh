@@ -22,7 +22,10 @@
   The setting affects drawing only and stays out of
   `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
-  also inherit the setting.
+  also inherit the setting. macOS inputs draw their text, field editor and placeholders with the context's font
+  smoothing off too when `antialiased` (`text_input.rs`: `draw_glyphs` around the field cells' and field editor's
+  drawing; a multiline input's TextKit 2 layout fragments, as overriding its text view's `drawRect:` changes how
+  TextKit 2 lays out and scrolls). The other platforms draw no smoothing to turn off.
   Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to
   `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
