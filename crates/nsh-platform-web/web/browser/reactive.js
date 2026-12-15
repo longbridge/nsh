@@ -144,10 +144,14 @@ export function createReactive(invoke, live, values) {
     });
     // Built now, hidden, so their resources start loading.
     untracked(view);
-    let shown = false;
+    // The fallback is made once: a count going from 2 to 1 keeps it.
+    let shown = false, fallback, made = false;
     return computed(() => {
       if (!shown) {
-        if (count() > 0) return untracked(() => { const f = props.fallback; return typeof f === "function" ? f() : f; });
+        if (count() > 0) return untracked(() => {
+          if (!made) { made = true; const f = props.fallback; fallback = typeof f === "function" ? f() : f; }
+          return fallback;
+        });
         shown = true;
       }
       return view;

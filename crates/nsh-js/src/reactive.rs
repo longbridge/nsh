@@ -1496,6 +1496,15 @@ pub(crate) fn batch_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
     r::batch(Js(cx), f)
 }
 
+/// Ends a listener's batch as `batch(fn)` does: shows what error
+/// boundaries caught while its effects ran, and throws the error a run
+/// kept. `true` when an exception is pending.
+pub(crate) fn finish_listener(cx: *mut JsContext) -> bool {
+    let v = finish(cx, UNDEFINED);
+    // SAFETY: an inline check; `undefined` or the exception marker.
+    unsafe { qjs::JS_IsException(v) }
+}
+
 /// Runs `f` with no listener (untracked).
 pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
     r::untracked(Js(cx), f)

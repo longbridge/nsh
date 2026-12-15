@@ -6439,7 +6439,14 @@ unsafe extern "C" fn loading_run(
             qjs::JS_ToFloat64(cx, &mut waiting, n);
             qjs::JS_FreeValue(cx, n);
             if waiting > 0.0 {
-                return reactive::untracked_with(cx, || {
+                // Made once: a count going from 2 to 1 keeps the fallback.
+                let made = qjs::JS_GetPropertyStr(cx, shown, c"made".as_ptr());
+                let made_already = qjs::JS_ToBool(cx, made) > 0;
+                qjs::JS_FreeValue(cx, made);
+                if made_already {
+                    return qjs::JS_GetPropertyStr(cx, shown, c"fallback".as_ptr());
+                }
+                let made = reactive::untracked_with(cx, || {
                     let fallback = qjs::JS_GetPropertyStr(cx, props, c"fallback".as_ptr());
                     if !qjs::JS_IsFunction(cx, fallback) || !node_ptr(cx, fallback).is_null() {
                         return fallback;
@@ -6448,6 +6455,12 @@ unsafe extern "C" fn loading_run(
                     qjs::JS_FreeValue(cx, fallback);
                     r
                 });
+                if qjs::JS_IsException(made) {
+                    return made;
+                }
+                qjs::JS_SetPropertyStr(cx, shown, c"fallback".as_ptr(), qjs::JS_DupValue(cx, made));
+                qjs::JS_SetPropertyStr(cx, shown, c"made".as_ptr(), qjs::JS_TRUE);
+                return made;
             }
             qjs::JS_SetPropertyStr(cx, shown, c"done".as_ptr(), qjs::JS_TRUE);
         }

@@ -3366,12 +3366,16 @@
 				return untracked(() => memoize(props.children));
 			});
 			untracked(view);
-			let shown = false;
+			let shown = false, fallback, made = false;
 			return computed(() => {
 				if (!shown) {
 					if (count() > 0) return untracked(() => {
-						const f = props.fallback;
-						return typeof f === "function" ? f() : f;
+						if (!made) {
+							made = true;
+							const f = props.fallback;
+							fallback = typeof f === "function" ? f() : f;
+						}
+						return fallback;
 					});
 					shown = true;
 				}

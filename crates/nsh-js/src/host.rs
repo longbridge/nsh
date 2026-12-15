@@ -735,9 +735,15 @@ impl Host {
                 let result = payload.and_then(|payload| {
                     grant_user_files(raw, event, payload_in);
                     // One batch per event, as for Rust listeners.
-                    nsh_core::reactive::batch(crate::reactive::Js(raw), || {
+                    let called = nsh_core::reactive::batch(crate::reactive::Js(raw), || {
                         f.call::<_, ()>((payload,))
-                    })
+                    });
+                    // Its effects ran at the batch's end: what they threw
+                    // reaches error boundaries (or this listener) now.
+                    if crate::reactive::finish_listener(raw) && called.is_ok() {
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    called
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
