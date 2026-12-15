@@ -202,7 +202,8 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
   growth still depend on the host's viewport.
 - With a host theme or theme overrides, text inherits the `foreground` token unless it sets its own color.
 - `AppView::run_package(&package)` runs a [signed package](./signed-packages.md#loading-packages-in-a-host-app)
-  from `verify_package` or `load_package`; `accept_package` records it once your app decided it is healthy.
+  from `verify_package_for` or `load_package_for`, given `host_profile()` so a package needing native code your
+  build lacks is refused before it is accepted; `accept_package` records it once your app decided it is healthy.
 - `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
   (`my_app::registry()`, which `#[native_module]` makes; [Building with Rust](./rust.md)), and gives your app's own sets: an app reaches the functions and classes of one by name with
   [`nativeModule`](../modules/nsh.md#nativemodule) and is built with the stock `nsh build`. The repository's

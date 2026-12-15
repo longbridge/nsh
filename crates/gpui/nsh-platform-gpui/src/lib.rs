@@ -78,10 +78,16 @@ pub use nsh_engine::{
     Limits, PackageInfo, Root,
 };
 /// Signed packages: verifying, unpacking and accepting them
-/// (`docs/dev/signed-packages.md`).
+/// (`docs/dev/signed-packages.md`), and what this host offers them
+/// ([`host_profile`]).
 #[cfg(feature = "js")]
-pub use nsh_engine::{LoadedPackage, accept_package, load_package, package, verify_package};
+pub use nsh_engine::{
+    LoadedPackage, accept_package, load_package, load_package_for, package, verify_package,
+    verify_package_for,
+};
 
+#[cfg(feature = "js")]
+pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{

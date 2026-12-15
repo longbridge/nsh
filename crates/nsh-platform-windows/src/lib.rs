@@ -89,6 +89,8 @@ pub use nsh_engine::{
 };
 pub use windows;
 
+#[cfg(feature = "js")]
+pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{

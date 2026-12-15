@@ -735,8 +735,13 @@ pub unsafe extern "C" fn nsh_trust_open_package(
         let bytes =
             std::fs::read(path).map_err(|err| format!("cannot read package {path}: {err}"))?;
         let mut store = trust.store.lock().expect("trust");
-        let loaded = nsh_engine::load_package(&mut store, &bytes, &trust.packages)
-            .map_err(|err| format!("refused package: {err}"))?;
+        let loaded = nsh_engine::load_package_for(
+            &mut store,
+            &bytes,
+            &trust.packages,
+            &crate::host_profile(),
+        )
+        .map_err(|err| format!("refused package: {err}"))?;
         let app = loaded.app;
         let c = |s: String| CString::new(s).unwrap_or_default();
         Ok(NshPackage {

@@ -320,6 +320,11 @@ pub struct Bundle {
     /// them.
     #[cfg(feature = "js-core")]
     pub unloaded_extensions: Vec<UnloadedExtension>,
+    /// What the signed package the bundle came from needs of its host
+    /// ([`Bundle::from_package`]): an engine whose UI sets do not meet it
+    /// ([`host_profile()`]) runs none of its code and reports why.
+    #[cfg(feature = "js-core")]
+    pub requirements: Option<Arc<nsh_package::Requirements>>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
 }
@@ -419,6 +424,14 @@ pub trait Trial: Send + Sync + std::fmt::Debug + 'static {
     fn healthy(&self);
     /// The app did not start, or its VM was stopped ([`AppError::is_fatal`]).
     fn failed(&self, error: &AppError);
+    /// The engine ran none of the package's code: this host does not meet
+    /// its needs (`nsh_package::HostProfile::check`). That says nothing
+    /// against the package, and a later app build may run it, so a trial
+    /// that would discard a failed package undoes itself and keeps it.
+    /// By default, as [`Trial::failed`].
+    fn unmet(&self, error: &AppError) {
+        self.failed(error);
+    }
 }
 
 /// A chunk of a split bundle (`nsh_bundler::Chunk`): app code that
@@ -555,6 +568,8 @@ impl Bundle {
             extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             unloaded_extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            requirements: None,
         }
     }
 
@@ -581,6 +596,8 @@ impl Bundle {
             extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             unloaded_extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            requirements: None,
         }
     }
 
@@ -814,6 +831,7 @@ impl Bundle {
             bundle.policy.declared = Some(declared);
         }
         bundle.app_id = Some(package.app.id.clone());
+        bundle.requirements = Some(Arc::new(package.requirements.clone()));
         bundle.package = Some(Arc::new(PackageInfo {
             id: package.app.id.clone(),
             name: package.app.name.clone(),
@@ -877,6 +895,50 @@ pub fn verify_package(
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     unpack_verified_package(package, assets_root)
+}
+
+/// [`load_package`] on a host that offers `host` (its [`host_profile()`]):
+/// also refused, before anything is written or accepted, when the host does
+/// not meet what the package needs (the runtime, the Rust nshm and the
+/// runtime parts its header lists): the message names every unmet need.
+#[cfg(feature = "js-core")]
+pub fn load_package_for(
+    trust: &mut nsh_package::TrustStore,
+    bytes: &[u8],
+    assets_root: &std::path::Path,
+    host: &nsh_package::HostProfile,
+) -> Result<LoadedPackage, String> {
+    let package = verify_package_for(trust, bytes, assets_root, host)?;
+    accept_package(trust, &package)?;
+    Ok(package)
+}
+
+/// [`verify_package`] on a host that offers `host` (its [`host_profile()`]):
+/// also refused, before anything is written, when the host does not meet
+/// what the package needs, as [`load_package_for`].
+#[cfg(feature = "js-core")]
+pub fn verify_package_for(
+    trust: &nsh_package::TrustStore,
+    bytes: &[u8],
+    assets_root: &std::path::Path,
+    host: &nsh_package::HostProfile,
+) -> Result<LoadedPackage, String> {
+    let package = trust
+        .verify(bytes, BYTECODE_VERSION)
+        .map_err(|e| e.to_string())?;
+    runs_on(&package, host).map_err(|e| e.to_string())?;
+    unpack_verified_package(package, assets_root)
+}
+
+/// Whether `host` meets what `package` needs. Its minimum runtime was
+/// checked when it was verified (with its own message), so only the nshm
+/// and the parts can be unmet here.
+#[cfg(feature = "js-core")]
+pub(crate) fn runs_on(
+    package: &nsh_package::VerifiedPackage,
+    host: &nsh_package::HostProfile,
+) -> Result<(), nsh_package::Unsatisfied> {
+    host.check(&package.requirements)
 }
 
 /// Writes the assets of `package`, already verified, under `assets_root`
@@ -1112,6 +1174,10 @@ struct UpdaterOverNetwork {
         allow(dead_code)
     )]
     policy: Option<Policy>,
+    /// What the app offers packages ([`host_profile()`] of its engine's UI
+    /// sets): a download needing more is refused.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    host: nsh_package::HostProfile,
 }
 
 /// The extensions of a run and how they stand (`nsh/extensions`'
@@ -1162,10 +1228,13 @@ impl UpdaterOverNetwork {
         assets: Option<Arc<dyn Assets>>,
         bundle: &Bundle,
         extensions: ExtensionStates,
+        ui_sets: &[nsh_core::element::Registry],
     ) -> Option<Arc<dyn nsh_core::runtime::UpdaterHost>> {
         if assets.is_none() && bundle.updater_config.is_none() {
             return None;
         }
+        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        let _ = ui_sets;
         Some(Arc::new(UpdaterOverNetwork {
             network: network?,
             assets,
@@ -1173,6 +1242,8 @@ impl UpdaterOverNetwork {
             running: bundle.package.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: host_profile(ui_sets),
         }))
     }
 }
@@ -1190,6 +1261,9 @@ impl UpdaterOverNetwork {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            // A Rust app takes no packages of its code.
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: host_profile(&[]),
         }))
     }
 }
@@ -1224,7 +1298,7 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
         roots: &[String],
         newer_than: u64,
     ) -> Result<nsh_core::runtime::PackageVersion, String> {
-        let app = updates::verify_download(file, updates, app_id, roots, newer_than)?;
+        let app = updates::verify_download(file, updates, app_id, roots, newer_than, &self.host)?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
         version.build = app.build;
@@ -1251,7 +1325,7 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
             .ok_or("the app has no update configuration")?;
         let policy = self.policy.as_ref().ok_or("the app runs no extensions")?;
         let app = updates::verify_extension_download(
-            file, updates, id, &config, policy, roots, newer_than,
+            file, updates, id, &config, policy, roots, newer_than, &self.host,
         )?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
@@ -3209,6 +3283,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 config.assets.clone(),
                 bundle,
                 extension_states(bundle),
+                &config.ui_sets,
             ),
             App::Rust(_) => UpdaterOverNetwork::of(config.network.clone(), config.assets.clone()),
         });
@@ -3440,6 +3515,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                             config.assets.clone(),
                             bundle,
                             extensions.clone(),
+                            &config.ui_sets,
                         ),
                         extensions,
                         app_url: app_url.clone(),
@@ -6692,6 +6768,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::default(),
         };
         (net, host)
     }
@@ -6745,6 +6823,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::default(),
         };
         let mut body = Vec::new();
         let err = host
@@ -7017,6 +7097,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::default(),
         };
         let url = format!("http://127.0.0.1:{redirect_port}/latest/app.tar.gz");
 
