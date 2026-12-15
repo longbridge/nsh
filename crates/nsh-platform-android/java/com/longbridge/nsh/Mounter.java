@@ -546,7 +546,13 @@ final class Mounter {
                         ((Box) v).events = mask;
                         v.setClickable((mask & (1L << Native.PRESS)) != 0);
                     }
-                    if (v instanceof ScrollBox) ((ScrollBox) v).events = mask;
+                    if (v instanceof ScrollBox) {
+                        ((ScrollBox) v).events = mask;
+                        // Its content box has its id and takes its presses (`ScrollBox.pressBox`); never its pans
+                        // or pinches, which stay the scroll view's.
+                        ((ScrollBox) v).content.events = mask & ((1L << Native.PRESS) | (1L << Native.LONG_PRESS)
+                                | (1L << Native.PRESS_IN) | (1L << Native.PRESS_OUT));
+                    }
                     boolean presses = (mask & ((1L << Native.PRESS) | (1L << Native.LONG_PRESS)
                             | (1L << Native.PRESS_IN) | (1L << Native.PRESS_OUT))) != 0;
                     if (v instanceof TextBox && presses && ((TextBox) v).press == null) {
