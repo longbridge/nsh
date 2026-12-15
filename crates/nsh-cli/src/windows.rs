@@ -434,11 +434,13 @@ fn uninstall_removes(config: &AppConfig, id: &str) -> Vec<String> {
         .filter_map(|entry| {
             let names: Vec<&str> = entry.split(['/', '\\']).collect();
             let inside = names.iter().all(|n| {
-                !n.is_empty() && *n != "." && *n != ".." && !n.contains([':', '*', '?', '\0'])
+                !n.is_empty()
+                    && !n.ends_with(['.', ' '])
+                    && !n.contains([':', '*', '?', '\0'])
             });
             if !inside {
                 ui::warn(format!(
-                    "nsh.json windows.removeOnUninstall: left out `{entry}`, which is not a path of names inside the app's data directory (no `..`, `.`, empty names, drives, `*` or `?`)"
+                    "nsh.json windows.removeOnUninstall: left out `{entry}`, which is not a path of names inside the app's data directory (no `..`, `.`, empty names, names ending in `.` or a space, drives, `*` or `?`)"
                 ));
                 return None;
             }
@@ -1231,6 +1233,11 @@ mod tests {
             "*",
             "a?",
             "\\server\\share",
+            "...",
+            "a.",
+            "a ",
+            " ",
+            "engine/. ",
         ] {
             assert!(
                 removes(
