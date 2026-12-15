@@ -463,6 +463,10 @@ pub(crate) fn revoke_list(
                 &fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
             )?;
             let (sequence, keys, packages) = list.contents()?;
+            // A list signed before ids were checked may hold key ids in
+            // capitals, which revoke nothing: carry them over in the case
+            // devices compare.
+            let keys = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
             (keys, packages, Some(sequence))
         }
         None => (Vec::new(), Vec::new(), None),
@@ -475,8 +479,22 @@ pub(crate) fn revoke_list(
             "give --sequence (higher than any list published before) or --extend the last list"
         ),
     };
-    all_keys.extend(keys.iter().cloned());
-    all_packages.extend(packages.iter().cloned());
+    for key in keys {
+        all_keys.push(revoked_id(
+            key,
+            16,
+            "--key",
+            "a release key id, as `nsh keygen` prints it",
+        )?);
+    }
+    for package in packages {
+        all_packages.push(revoked_id(
+            package,
+            64,
+            "--package",
+            "a package SHA-256, as `nsh verify` prints it",
+        )?);
+    }
     let list = revoke(&root, sequence, &all_keys, &all_packages);
     write(out, list.to_json().as_bytes())?;
     let (_, keys, packages) = list.contents()?;
@@ -487,6 +505,16 @@ pub(crate) fn revoke_list(
         packages.len()
     );
     Ok(())
+}
+
+/// A key id or package hash for a revocation list, in the lower-case hex
+/// that devices compare it with: anything else would be signed into a list
+/// that revokes nothing.
+fn revoked_id(value: &str, digits: usize, flag: &str, expected: &str) -> anyhow::Result<String> {
+    if value.len() != digits || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{flag} {value}: expected {expected} ({digits} hex digits)");
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -579,6 +607,80 @@ mod tests {
         let package = store.verify(&fs::read(&out).unwrap(), "v").unwrap();
         assert_eq!(package.key_id, platform.public().id());
         assert_eq!(package.app.build, 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A key id typed in capitals revokes the key, and an entry that can
+    /// match no key or package is refused instead of signed.
+    #[test]
+    fn revoke_takes_ids_in_any_case_and_refuses_what_matches_nothing() {
+        let dir = std::env::temp_dir().join(format!("nsh-revoke-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (root, key) = release_key(&dir, "release");
+        write(&dir.join("root.secret"), root.to_base64().as_bytes()).unwrap();
+        let cert =
+            Certificate::from_json(&fs::read_to_string(dir.join("release.cert")).unwrap()).unwrap();
+        let contents = Contents {
+            app: App {
+                id: "com.example.demo".into(),
+                name: "Demo".into(),
+                version: "1.0.0".into(),
+                build: 1,
+            },
+            capabilities: None,
+            source: "1".into(),
+            bytecode: None,
+            source_map: None,
+            assets: Vec::new(),
+            min_runtime: None,
+            extension: None,
+        };
+        let package = build(&contents, &key, &cert).unwrap();
+        let list = dir.join("revoked.json");
+        let sign_list = |keys: &[String], packages: &[String]| {
+            revoke_list(
+                &dir.join("root.secret"),
+                None,
+                Some(1),
+                keys,
+                packages,
+                &list,
+            )
+        };
+
+        let revoked = |keys: &[String], packages: &[String]| {
+            sign_list(keys, packages).unwrap();
+            let mut store = TrustStore::new();
+            store.add_root(root.public());
+            store
+                .update_revocations(
+                    Revocations::from_json(&fs::read_to_string(&list).unwrap()).unwrap(),
+                )
+                .unwrap();
+            matches!(
+                store.verify(&package, "v"),
+                Err(nsh_package::Error::Revoked(_))
+            )
+        };
+        let mut store = TrustStore::new();
+        store.add_root(root.public());
+        let sha256 = store.verify(&package, "v").unwrap().sha256;
+
+        assert!(revoked(&[key.public().id().to_ascii_uppercase()], &[]));
+        assert!(revoked(&[], &[sha256.to_ascii_uppercase()]));
+
+        for (keys, packages) in [
+            (vec![dir.join("release.pub").display().to_string()], vec![]),
+            (vec![key.public().to_base64()], vec![]),
+            (vec![], vec![format!("sha256:{}", "a".repeat(64))]),
+            (vec![], vec!["a".repeat(63)]),
+        ] {
+            assert!(
+                sign_list(&keys, &packages).is_err(),
+                "{keys:?} {packages:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -374,6 +374,9 @@ enum Command {
         /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
+        /// Arguments for the desktop app after --, excluding the host's options.
+        #[arg(last = true, value_name = "ARG")]
+        app_args: Vec<String>,
         /// Dev server port (replaces the previous NSH development session on
         /// it). Default: the port this app had last, else the first free one
         /// from 8790; with --server-only, 8790.
@@ -710,10 +713,12 @@ enum Command {
         /// with `--extend`: that list's plus one).
         #[arg(long)]
         sequence: Option<u64>,
-        /// A release key id to revoke (repeatable).
+        /// A release key id to revoke (repeatable; 16 hex digits, as `nsh
+        /// keygen` prints it).
         #[arg(long = "key")]
         keys: Vec<String>,
-        /// A package SHA-256 to revoke (repeatable; `nsh verify` prints it).
+        /// A package SHA-256 to revoke (repeatable; 64 hex digits, as `nsh
+        /// verify` prints it).
         #[arg(long = "package")]
         packages: Vec<String>,
         /// The list to write.
@@ -1570,6 +1575,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     listen,
                     release,
                     run::HostFlags {
+                        app_args: Vec::new(),
                         limits,
                         trace: false,
                         fps: false,
@@ -1639,6 +1645,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             })
         }
         Command::Run {
+            app_args,
             entry,
             port,
             release,
@@ -1673,6 +1680,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 dev_listen(port, target, false, None),
                 release,
                 run::HostFlags {
+                    app_args,
                     limits,
                     trace,
                     fps,
@@ -1799,6 +1807,16 @@ mod command_tests {
     use clap::Parser as _;
 
     use super::{Cli, Command, checkout_of, run::Target, stale};
+
+    #[test]
+    fn run_keeps_app_arguments_separate_from_host_options() {
+        let cli = Cli::try_parse_from(["nsh", "run", "--", "--port", "a b", "", "--"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run { app_args, port: None, entry, .. }
+                if app_args == ["--port", "a b", "", "--"] && entry == std::path::Path::new(".")
+        ));
+    }
 
     #[test]
     fn extensions_publish_and_run_parse() {

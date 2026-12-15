@@ -138,6 +138,12 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
 
 ## Dev server (nsh dev / nsh run)
 
+- On macOS, Windows and Linux, `nsh run -- <args>` puts the app's arguments after the development host's
+  `--`. Each host stops parsing there and scopes the remaining arguments and working directory to its run
+  (`nsh_engine::dev_launch`). `desktop_context` gives only the standalone engine this launch, or the
+  process launch in a packaged app. Rust roots run directly; the macOS development runner skips the
+  AppKit options the CLI adds. `Application.launch()` reads the snapshot, never the embedding host's argv.
+
 - The CLI watches sources with notify and pushes every rebuild over WebSocket (`/ws`, default port 8790, or `--port`) to all
   connected hosts; new clients subscribe before receiving the current state, so no event is missed. Protocol: `crates/nsh-dev/src/protocol.rs`
   (JSON text frames + binary frames).
