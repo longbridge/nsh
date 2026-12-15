@@ -66,6 +66,9 @@ fn shell() -> impl IntoElement {
 | `lineHeight` | `number` | `18` | 每行高度，单位为点。 |
 | `accessibilityLabel` | `string` | 无 | 屏幕阅读器读出的终端名称。 |
 | `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 光标：覆盖在所在单元格上、一格宽的方块，颜色和形状由应用决定。 |
+| `readOnly` | `boolean` | `false` | 只查看输出，仍可滚动、选择和复制。设为只读时释放键盘焦点，并取消待处理的聚焦请求。 |
+| `structuredInput` | `boolean` | `false` | 通过 `onInput` 发送原始输入而非编码后的 `onData`。程序查询的应答仍走 `onData`。 |
+| `palette` | `TerminalPalette` | 无 | 可选的 `foreground`、`background` 和 `ansi`（16 个 CSS 颜色，先普通后高亮）。 |
 | `sendComposing` | `boolean` | `false` | 键盘正在组字时就逐次发送，而不只在提交时发送：手机键盘尚在组字的单词，每个字母一输入就送达程序（同一会话的其他屏幕也能看到）；已发送的字母被改写（自动更正、选用建议）时，发送退格和新文本。此时组字内容不在光标处绘制，由程序回显。用字母组字的输入法（拼音、假名）会先发送这些字母再删除。 |
 | `class`、`style` | `string`、`StyleProp<ViewStyle>` | 无 | 终端本身：背景、内边距、边框。 |
 
@@ -73,6 +76,8 @@ fn shell() -> impl IntoElement {
 
 | 事件 | 参数 | 触发时机 |
 |---|---|---|
+| `onInput` | `TerminalInput` | 启用结构化输入时，`kind` 为 `text`、`paste`（两者都有 `text`）、`key`（`key`、`modifiers`）或 `mouse`（`action`、`button`、从零开始的 `col` 和 `row`、`modifiers`）。 |
+| `onFocus`、`onBlur` | | 终端获得、失去键盘焦点。 |
 | `onData` | `{ data }` | 发给程序的文本：用户输入或粘贴的内容（程序要求时使用括号粘贴）、没有文字的按键按程序期望的编码，以及对程序查询的应答。 |
 | `onResize` | `{ cols, rows }` | 行列数变化时，首次布局后也会触发。 |
 | `onTitleChange` | `{ title }` | 程序设置了标题。 |
@@ -87,11 +92,13 @@ fn shell() -> impl IntoElement {
 | `reset()` | 清空屏幕和回滚缓冲区。 |
 | `clear_input()` | 像 Enter 一样忘掉隐藏输入框中已输入的内容：供自行向程序发送 Enter 的应用（按键栏）使用，使手机键盘只对接下来输入的内容组字。 |
 | `text()` | 所有行的文本，返回 Promise。 |
-| `focus()` | 获取键盘焦点，手机上会弹出软键盘。 |
+| `blur()` | 释放键盘焦点，取消布局前请求的聚焦。 |
+| `refresh()` | 外部模拟器自行更新后，按当前屏幕重绘。 |
+| `focus()` | 输入框完成布局后获取键盘焦点。只读时忽略此请求。 |
 
 ## 颜色
 
-程序要求的颜色按原样显示：16 个 ANSI 颜色使用 VS Code 终端的配色，在浅色和深色背景上都清晰可读；256 色和 24 位颜色按给定值显示。没有指定颜色的文字使用主题的 `foreground`；没有背景色的单元格显示终端自身的背景，即应用的 `class`。
+默认情况下，前 16 个 ANSI 颜色使用 VS Code 终端配色，未指定颜色的文字使用主题的 `foreground`，未指定背景色的单元格显示终端自身的背景。可用 `palette` 覆盖这些默认值。其余索引色和 24 位颜色按程序给出的值显示。
 
 ## 替换模拟器
 
@@ -104,3 +111,5 @@ provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
 ```
 
 如果应用想使用另一个终端的完整视图（包括它自己的渲染器），把它注册为[原生组件](../docs/native-components.md)。
+
+`screen_size()` 可返回模拟器实际行列数，视图请求调整大小后，在程序响应前仍按实际尺寸定位光标和输入法。实现 `visit_line()` 可借用每行的文本和样式。程序同时启用鼠标跟踪和 SGR（1006）时，内置模拟器按请求报告鼠标事件。外部模拟器通过 `mouse_tracking()` 选择报告哪些事件。拖动是带有按钮信息的移动事件。视图报告主键和次键按下；原生输入接口不提供中键按下事件。有历史输出时，Shift+PageUp 和 Shift+PageDown 在本地翻页。

@@ -74,6 +74,9 @@ default).
 | `lineHeight` | `number` | `18` | The height of a row, in points. |
 | `accessibilityLabel` | `string` | none | What screen readers say the terminal is. |
 | `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | The cursor: a box one cell wide over the cell it is at; its color and shape are the app's. |
+| `readOnly` | `boolean` | `false` | Keep scrolling, selection and copy without keyboard or mouse input to the program. Turning it on releases the keyboard and cancels pending focus. |
+| `structuredInput` | `boolean` | `false` | Send user input to `onInput` instead of encoding it for `onData`. Answers to program queries still go to `onData`. |
+| `palette` | `TerminalPalette` | none | Optional `foreground`, `background` and `ansi` (16 CSS colors, normal then bright). |
 | `sendComposing` | `boolean` | `false` | Send what a keyboard composes as it changes, not only what it commits: each letter of a word a phone's keyboard is still composing reaches the program at once (another screen on the same session shows it), and a change to letters sent already (autocorrect, a suggestion) sends backspaces and the new text. The composition is then not drawn at the cursor; the program echoes it. An input method that composes characters from letters (pinyin, kana) would send those letters and erase them. |
 | `class`, `style` | `string`, `StyleProp<ViewStyle>` | none | The terminal itself: its background, padding, border. |
 
@@ -81,6 +84,8 @@ default).
 
 | Event | Payload | When |
 |---|---|---|
+| `onInput` | `TerminalInput` | With structured input: `kind` is `text` or `paste` (both with `text`), `key` (`key`, `modifiers`) or `mouse` (`action`, `button`, zero-based `col` and `row`, `modifiers`). |
+| `onFocus`, `onBlur` | | The terminal gained or lost keyboard focus. |
 | `onData` | `{ data }` | Text for the program: what the user typed or pasted (bracketed when the program asks), the keys with no text as the program expects them, and answers to the program's queries. |
 | `onResize` | `{ cols, rows }` | The size in cells changed, first once laid out. |
 | `onTitleChange` | `{ title }` | The program set the title. |
@@ -95,13 +100,15 @@ default).
 | `reset()` | Clears the screen and the scrollback. |
 | `clear_input()` | Forgets what was typed into the hidden input, as Enter does: for an app that sends Enter to the program itself (a key bar), so a phone's keyboard composes only what is typed next. |
 | `text()` | The text of every line, as a promise. |
-| `focus()` | Takes the keyboard focus, showing the software keyboard on phones. |
+| `blur()` | Releases keyboard focus and cancels focus requested before layout. |
+| `refresh()` | Redraws the screen after an external emulator updates it. |
+| `focus()` | Takes keyboard focus as soon as the input is laid out. Ignored while read-only. |
 
 ## Colors
 
-The program's colors show as it asks for them: the 16 ANSI colors in VS Code's terminal palette, which reads well on
-light and dark backgrounds, 256-color and 24-bit colors as given. Text without a color is the theme's `foreground`;
-cells without a background show the terminal's own, the app's `class`.
+By default the first 16 ANSI colors use VS Code's terminal palette, uncolored text uses the theme's
+`foreground`, and cells without a background show the terminal's own. Override these with `palette`.
+The other indexed colors and 24-bit colors stay as the program requested.
 
 ## Another emulator
 
@@ -117,3 +124,10 @@ provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
 
 An app that wants another terminal's whole view, its renderer included, registers it as a
 [native component](../docs/native-components.md).
+
+An emulator can return its actual geometry from `screen_size()` while a resize is pending, keeping the cursor
+and input method on the right cell. Implement `visit_line()` to lend the view each run of text and its style.
+The built-in emulator reports pointer input when the program enables both tracking and SGR (1006).
+External emulators choose reports with `mouse_tracking()`. A drag is a move with a button held.
+The view reports primary and secondary presses; native input does not expose a middle-button press.
+Shift+PageUp and Shift+PageDown page through local history when available.

@@ -16,13 +16,16 @@
 //! native component instead (`docs/dev/embedding.md`).
 
 mod emulator;
+mod input;
 mod keys;
+mod palette;
 mod vt;
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -35,12 +38,14 @@ use nsh_core::{
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
-        TerminalEmulatorFactory, TerminalLine, TerminalModes, TerminalRun, TerminalSize,
-        TerminalStyle,
+        TerminalEmulatorFactory, TerminalLine, TerminalModes, TerminalMouseTracking, TerminalRun,
+        TerminalSize, TerminalStyle,
     },
+    input::{TerminalInput, TerminalMouseAction, TerminalMouseButton},
+    palette::{TerminalAnsi, TerminalPalette},
     vt::VtEmulator,
 };
-use crate::{input, theme};
+use crate::theme;
 
 /// The props of [`Terminal`].
 #[derive(Clone, Copy, PartialEq, Props)]
@@ -76,6 +81,15 @@ pub struct TerminalProps {
     /// send those letters and erase them.
     #[prop(default)]
     pub send_composing: Prop<bool>,
+    /// Show output without taking keyboard focus or reporting user input.
+    #[prop(default)]
+    pub read_only: Prop<bool>,
+    /// Report user input through onInput instead of encoding it for onData.
+    /// Replies from the emulator still go to onData.
+    #[prop(default)]
+    pub structured_input: Prop<bool>,
+    /// Default text, background and ANSI colors.
+    pub palette: Prop<Option<TerminalPalette>>,
 }
 
 /// The events of a [`Terminal`].
@@ -94,11 +108,18 @@ pub enum TerminalEvent {
     TitleChange(SharedString),
     /// The program rang the bell.
     Bell,
+    /// User input when structuredInput is set, before terminal encoding.
+    #[args(event)]
+    Input(TerminalInput),
+    /// The terminal took keyboard focus.
+    Focus,
+    /// The terminal lost keyboard focus.
+    Blur,
 }
 
 /// The methods of a [`Terminal`]'s ref.
 pub struct TerminalApi {
-    term: Term,
+    term: Rc<Term>,
 }
 
 impl TerminalApi {
@@ -125,15 +146,32 @@ impl TerminalApi {
     /// The text of every line, scrollback and screen, one per line.
     pub fn text(&self) -> String {
         let emu = self.term.emu.borrow();
-        (0..emu.line_count())
-            .map(|i| emu.line(i).text().trim_end().to_owned())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut text = String::new();
+        for i in 0..emu.line_count() {
+            if i != 0 {
+                text.push('\n');
+            }
+            let start = text.len();
+            emu.visit_line(i, &mut |run, _| text.push_str(run));
+            text.truncate(start + text[start..].trim_end().len());
+        }
+        text
     }
 
-    /// Takes the keyboard focus (showing the software keyboard).
+    /// Takes keyboard focus once the input is mounted and laid out.
+    /// Ignored while read-only.
     pub fn focus(&self) {
-        self.term.sink.focus();
+        self.term.focus();
+    }
+
+    /// Gives up keyboard focus and cancels a focus requested before layout.
+    pub fn blur(&self) {
+        self.term.blur();
+    }
+
+    /// Redraws the current grid after an external emulator changed it.
+    pub fn refresh(&self) {
+        self.term.rev.update(|r| *r += 1);
     }
 
     /// Forgets what was typed into the terminal's hidden input, as Enter
@@ -144,14 +182,13 @@ impl TerminalApi {
     }
 }
 
-#[derive(Clone)]
 struct Term {
-    emu: Rc<RefCell<Box<dyn TerminalEmulator>>>,
-    /// The size in cells the emulator has, `None` before the first layout.
-    size: Rc<Cell<Option<TerminalSize>>>,
+    emu: RefCell<Box<dyn TerminalEmulator>>,
+    /// The last size requested from the emulator, `None` before the first layout.
+    size: Cell<Option<TerminalSize>>,
     /// The size the latest layout gave while it waits to be applied, and
     /// when: a drag of the box's edge lays it out every frame.
-    pending: Rc<Cell<Option<(TerminalSize, Instant)>>>,
+    pending: Cell<Option<(TerminalSize, Instant)>>,
     /// The component's owner: the wait for a pending size runs under it,
     /// not under whatever asked for the size (the effect that sizes the
     /// grid to a new font, which runs again and would cancel it).
@@ -168,7 +205,15 @@ struct Term {
     /// the hidden input goes on the cursor's cell.
     rows_frame: Signal<Bounds<Points>>,
     /// What of the hidden input's text was sent.
-    sink_text: Rc<RefCell<SinkText>>,
+    sink_text: RefCell<SinkText>,
+    read_only: Prop<bool>,
+    structured_input: Prop<bool>,
+    pending_focus: Cell<bool>,
+    sink_ready: Cell<bool>,
+    list: ElementRef,
+    scroll: Cell<Points>,
+    above_bottom: Signal<Points>,
+    advances: RefCell<Advances>,
 }
 
 /// What the hidden input's text held and what of it the program has, so
@@ -304,6 +349,50 @@ impl SinkText {
 }
 
 impl Term {
+    fn screen_size(&self, emu: &dyn TerminalEmulator) -> TerminalSize {
+        emu.screen_size().or(self.size.get()).unwrap_or_default()
+    }
+
+    fn focus(&self) {
+        if !self.read_only.get_untracked() {
+            self.pending_focus.set(true);
+            self.focus_if_ready();
+        }
+    }
+
+    fn focus_if_ready(&self) {
+        if self.pending_focus.get()
+            && self.sink_ready.get()
+            && self.sink.node().is_some()
+            && !self.read_only.get_untracked()
+            && self.rows_frame.get_untracked().size.width.0 > 0.0
+            && self.rows_frame.get_untracked().size.height.0 > 0.0
+        {
+            self.pending_focus.set(false);
+            self.sink.focus();
+        }
+    }
+
+    fn blur(&self) {
+        self.pending_focus.set(false);
+        self.sink.blur();
+    }
+
+    fn set_focused(&self, focused: bool) {
+        if focused && self.read_only.get_untracked() {
+            return;
+        }
+        self.pending_focus.set(false);
+        if self.focused.get_untracked() != focused {
+            self.focused.set(focused);
+            self.cx.emit(if focused {
+                TerminalEvent::Focus
+            } else {
+                TerminalEvent::Blur
+            });
+        }
+    }
+
     fn write(&self, bytes: &[u8]) {
         let events = {
             let mut emu = self.emu.borrow_mut();
@@ -324,7 +413,8 @@ impl Term {
 
     fn send(&self, data: &str) {
         if !data.is_empty() {
-            self.cx.emit(TerminalEvent::Data(data.to_owned().into()));
+            self.cx
+                .emit(TerminalEvent::Data(Arc::<str>::from(data).into()));
         }
     }
 
@@ -334,7 +424,7 @@ impl Term {
     /// and redraws every row nor has the program redraw its screen at each
     /// column it crosses: the rows are clipped to the box meanwhile, as
     /// terminals do.
-    fn resize(&self, size: TerminalSize) {
+    fn resize(self: &Rc<Self>, size: TerminalSize) {
         if self.size.get().is_none() {
             return self.apply_size(size);
         }
@@ -352,7 +442,7 @@ impl Term {
     /// changed. The wait is the terminal's own: one made under an effect
     /// (a font change) went with that effect's next run, leaving the size
     /// pending, and no later layout started another.
-    fn resize_after(&self, delay: Duration) {
+    fn resize_after(self: &Rc<Self>, delay: Duration) {
         let term = self.clone();
         self.owner.run(|| {
             set_timeout(delay, move || {
@@ -391,7 +481,7 @@ impl Term {
             sink.live = live;
             sink.changed(text)
         };
-        self.send(&typed);
+        self.typed(&typed);
     }
 
     /// An input method's composition in the hidden input started, changed
@@ -406,7 +496,7 @@ impl Term {
             sink.live = live;
             sink.composed(c.composing)
         };
-        self.send(&typed);
+        self.typed(&typed);
     }
 
     /// Empties the hidden input after a line was sent: a phone's keyboard
@@ -432,19 +522,89 @@ impl Term {
             sink.sent.is_empty() && !sink.composing
         };
         if key == "Backspace" && empty {
-            self.send(&BACKSPACE.to_string());
+            self.key("backspace", keys::KeyBytes::Fixed("\x7f"));
+        }
+    }
+
+    fn typed(&self, typed: &str) {
+        if self.read_only.get_untracked() {
+            return;
+        }
+        if !self.structured_input.get_untracked() {
+            return self.send(typed);
+        }
+        // Software keyboards can replace a previously reported composition.
+        for part in typed.split_inclusive(BACKSPACE) {
+            let text = part.strip_suffix(BACKSPACE).unwrap_or(part);
+            if !text.is_empty() {
+                self.cx.emit(TerminalEvent::Input(TerminalInput::Text {
+                    text: Arc::<str>::from(text).into(),
+                }));
+            }
+            if part.ends_with(BACKSPACE) {
+                self.key("backspace", keys::KeyBytes::Fixed("\x7f"));
+            }
+        }
+    }
+
+    fn key(&self, stroke: &str, bytes: keys::KeyBytes) {
+        if self.read_only.get_untracked() {
+            return;
+        }
+        if matches!(stroke, "shift+pageup" | "shift+pagedown") {
+            let emu = self.emu.borrow();
+            if emu.line_count() > usize::from(self.screen_size(emu.as_ref()).rows) {
+                let page = self.rows_frame.get_untracked().size.height;
+                let delta = if stroke == "shift+pageup" {
+                    -page
+                } else {
+                    page
+                };
+                let offset = (self.scroll.get() + delta).max(px(0.0));
+                self.list.scroll_to_offset(offset, false);
+                return;
+            }
+        }
+        if self.structured_input.get_untracked() {
+            let (key, modifiers) = match stroke.rsplit_once('+') {
+                Some((_, key)) => {
+                    let parsed = nsh_core::keymap::Keystroke::parse_with(stroke, apple_keys())
+                        .expect("registered keystroke");
+                    (key, parsed.modifiers)
+                }
+                None => (stroke, Default::default()),
+            };
+            self.cx.emit(TerminalEvent::Input(TerminalInput::Key {
+                key: Arc::<str>::from(key).into(),
+                modifiers,
+            }));
+        } else {
+            let modes = self.emu.borrow().modes();
+            self.send(&bytes.encode(modes));
+        }
+        if stroke == "enter" || stroke == "ctrl+m" {
+            self.clear_input();
         }
     }
 
     fn paste(&self, text: &str) {
+        if self.read_only.get_untracked() {
+            return;
+        }
+        if self.structured_input.get_untracked() {
+            self.cx.emit(TerminalEvent::Input(TerminalInput::Paste {
+                text: Arc::<str>::from(text).into(),
+            }));
+            return;
+        }
         let bracketed = self.emu.borrow().modes().bracketed_paste;
         self.send(&keys::encode_paste(text, bracketed));
     }
 
-    fn bind_keys(&self) {
+    fn bind_keys(self: &Rc<Self>) {
         let term = self.clone();
         effect(move || {
-            if !term.focused.get() {
+            if term.read_only.get() || !term.focused.get() {
                 return;
             }
             for (keys, bytes) in keys::bindings(apple_keys()) {
@@ -457,14 +617,7 @@ impl Term {
                         for_focus: true,
                         ..Default::default()
                     },
-                    move |_| {
-                        let modes = term.emu.borrow().modes();
-                        let data = bytes.encode(modes);
-                        term.send(&data);
-                        if data == "\r" {
-                            term.clear_input();
-                        }
-                    },
+                    move |stroke| term.key(stroke, bytes),
                 );
             }
         });
@@ -508,7 +661,7 @@ fn text_scale() -> f32 {
 /// sliver) is no size to fit: the terminal keeps the grid it has, so hiding
 /// it never shrinks the screen to one cell and resizes the program, and
 /// showing it again needs no replay of the output.
-fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
+fn fit_cells(term: &Rc<Term>, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
     if cell_width.0 <= 0.0
         || line_height.0 <= 0.0
         || frame.size.width < cell_width
@@ -532,7 +685,7 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
 /// bracketed pastes) and its size in cells, and leaves the rest to the app:
 /// the program and how bytes reach it, its background, padding and cursor
 /// look. Colors are those the program asks for: the 16 ANSI colors in a
-/// fixed palette (VS Code's terminal's), 256 and 24-bit colors as given; the default
+/// customizable palette (VS Code's terminal's by default), 256 and 24-bit colors as given; the default
 /// foreground is the theme's `foreground`, the default background the
 /// view's own.
 ///
@@ -545,10 +698,10 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         Some(factory) => factory.make(size, scrollback),
         None => Box::new(VtEmulator::new(size, scrollback)),
     };
-    let term = Term {
-        emu: Rc::new(RefCell::new(emu)),
-        size: Rc::new(Cell::new(None)),
-        pending: Rc::new(Cell::new(None)),
+    let term = Rc::new(Term {
+        emu: RefCell::new(emu),
+        size: Cell::new(None),
+        pending: Cell::new(None),
         owner: Owner::current(),
         rev: signal(0),
         cx,
@@ -556,10 +709,29 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         focused: signal(false),
         composition: signal(None),
         rows_frame: signal(Bounds::default()),
-        sink_text: Rc::default(),
-    };
+        sink_text: RefCell::default(),
+        read_only: props.read_only,
+        structured_input: props.structured_input,
+        pending_focus: Cell::new(false),
+        sink_ready: Cell::new(false),
+        list: element_ref(),
+        scroll: Cell::default(),
+        above_bottom: signal(Points(0.0)),
+        advances: RefCell::default(),
+    });
     cx.methods(TerminalApi { term: term.clone() });
     term.bind_keys();
+    {
+        let term = term.clone();
+        effect(move || {
+            if term.read_only.get() {
+                term.blur();
+                term.set_focused(false);
+                term.composition.set(None);
+                *term.sink_text.borrow_mut() = SinkText::default();
+            }
+        });
+    }
 
     let family = move || font_family(props.font_family.get());
     let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
@@ -586,27 +758,48 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         row(row_term.clone(), props, font, cell_width, lh, at)
     })
     .alignment(ListAlignment::Bottom)
-    .estimated_item_size(lh.get_untracked());
+    .estimated_item_size(move || lh.get())
+    .element_ref(&term.list)
+    .on_scroll({
+        let term = term.clone();
+        move |e: &ScrollEvent| {
+            term.scroll.set(e.offset.y);
+            term.above_bottom
+                .set((e.content_size.height - e.size.height - e.offset.y).max(px(0.0)));
+        }
+    });
 
     let (layout_term, press_term) = (term.clone(), term.clone());
     view()
         .overflow_hidden()
         .font_family(family)
         .text_size(move || Length::from(props.font_size.get()))
-        .text_color(move || theme().foreground)
-        .on_press(move |_: &PressEvent| press_term.sink.focus())
+        .text_color(move || {
+            props
+                .palette
+                .with(|palette| palette.as_ref().and_then(|p| p.foreground))
+                .map_or_else(|| theme().foreground, AdaptiveColor::from)
+        })
+        .on_press(move |_: &PressEvent| press_term.focus())
         // A press focuses the sink: Tab goes to the sink, not to the box.
         .focusable(false)
         // The cells fill the box inside the app's padding.
         .child(
             // One selectable area: a drag selects across the lines.
             rows.selectable(true)
+                .bg(move || {
+                    props
+                        .palette
+                        .with(|palette| palette.as_ref().and_then(|p| p.background))
+                        .map_or(AdaptiveColor::TRANSPARENT, AdaptiveColor::from)
+                })
                 .flex_1()
                 .min_h(px(0.0))
                 .on_layout(move |b: &Bounds<Points>| {
                     if layout_term.rows_frame.get_untracked() != *b {
                         layout_term.rows_frame.set(*b);
                     }
+                    layout_term.focus_if_ready();
                     fit_cells(
                         &layout_term,
                         *b,
@@ -615,25 +808,39 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     );
                 }),
         )
-        .child(sink(term, props, cell_width, lh))
+        .child(input::pointer(term.clone(), cell_width, lh))
+        .child(when(
+            move || !props.read_only.get(),
+            move || sink(term.clone(), props, cell_width, lh),
+        ))
 }
 
 /// Line `at`: its runs, and the cursor when it is on it.
 fn row(
-    term: Term,
+    term: Rc<Term>,
     props: TerminalProps,
     font: Memo<String>,
     cell_width: Memo<Points>,
     lh: Memo<Points>,
     at: Position,
 ) -> impl IntoElement {
-    let line = {
+    let line = Rc::new(RefCell::new(TerminalLine::default()));
+    let changed = {
         let term = term.clone();
+        let line = line.clone();
+        let revision = Cell::new(0u64);
         computed(move || {
             term.rev.get();
-            term.emu.borrow().line(at.index())
+            if line
+                .borrow_mut()
+                .read(term.emu.borrow().as_ref(), at.index())
+            {
+                revision.set(revision.get() + 1);
+            }
+            revision.get()
         })
     };
+    let drawing = term.clone();
     // The column of the cursor, shown or hidden, when it is on this line:
     // where an input method's composition is drawn (nowhere, so not drawn,
     // while the emulator has fewer lines than the screen's rows).
@@ -644,7 +851,7 @@ fn row(
             let emu = term.emu.borrow();
             let first_screen = emu
                 .line_count()
-                .checked_sub(term.size.get().unwrap_or_default().rows as usize)?;
+                .checked_sub(term.screen_size(emu.as_ref()).rows as usize)?;
             let at_cursor = emu.cursor_position();
             (at.index() == first_screen + at_cursor.row as usize).then_some(at_cursor.col)
         })
@@ -663,7 +870,7 @@ fn row(
         }
         term.rev.get();
         let emu = term.emu.borrow();
-        let rows = term.size.get().unwrap_or_default().rows;
+        let rows = term.screen_size(emu.as_ref()).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor.col)
@@ -684,28 +891,34 @@ fn row(
         // line whole.
         .child(dynamic(move || {
             let cw = cell_width.get().0;
-            let font = font.get();
-            let line = line.get();
-            let mut cells = backgrounds(&line, cw);
-            let parts = segments(&line, cw, |g| advance(&font, g));
-            if parts.is_empty() {
-                // An empty line keeps its empty text: a blank line stays in
-                // a copy.
-                cells.push(text("").select_text().into_element());
-                return cells;
-            }
-            cells.extend(parts.into_iter().enumerate().map(|(i, part)| {
-                let (x, spacing) = (part.x, part.spacing);
-                segment_view(part.runs)
-                    .select_text()
-                    .whitespace_nowrap()
-                    .when(i > 0, |t| t.continues_text(true))
-                    .absolute()
-                    .left(px(x))
-                    .when(spacing != 0.0, |t| t.letter_spacing(px(spacing)))
-                    .into_element()
-            }));
-            cells
+            changed.get();
+            let line = line.borrow();
+            props.palette.with(|palette| {
+                let palette = palette.as_ref().unwrap_or(&DEFAULT_PALETTE);
+                let mut cells = backgrounds(&line, cw, palette);
+                let parts = font.with(|font| {
+                    let mut cache = drawing.advances.borrow_mut();
+                    segments(&line, cw, |g| cache.advance(font, g))
+                });
+                if parts.is_empty() {
+                    // An empty line keeps its empty text: a blank line stays in
+                    // a copy.
+                    cells.push(text("").select_text().into_element());
+                    return cells;
+                }
+                cells.extend(parts.into_iter().enumerate().map(|(i, part)| {
+                    let (x, spacing) = (part.x, part.spacing);
+                    segment_view(part.runs, palette)
+                        .select_text()
+                        .whitespace_nowrap()
+                        .when(i > 0, |t| t.continues_text(true))
+                        .absolute()
+                        .left(px(x))
+                        .when(spacing != 0.0, |t| t.letter_spacing(px(spacing)))
+                        .into_element()
+                }));
+                cells
+            })
         }))
         // What an input method is composing, over the cells from the cursor
         // on, underlined as platforms mark it, on the theme's background.
@@ -718,7 +931,12 @@ fn row(
                     .bottom_0()
                     .left(move || Length::from(cell_width.get() * caret.get().unwrap_or(0) as f32))
                     .justify_center()
-                    .bg(move || theme().background)
+                    .bg(move || {
+                        props
+                            .palette
+                            .with(|palette| palette.as_ref().and_then(|p| p.background))
+                            .map_or_else(|| theme().background, AdaptiveColor::from)
+                    })
                     .pointer_events(PointerEvents::None)
                     .child(
                         text(move || SharedString::from(composing.get().unwrap_or_default()))
@@ -740,6 +958,31 @@ fn row(
                     .inline_style(props.cursor_style)
             },
         ))
+}
+
+impl TerminalLine {
+    // Recycled rows keep their buffers. A refresh visits every visible row
+    // but changes just the bindings of rows whose content actually changed.
+    fn read(&mut self, emu: &dyn TerminalEmulator, index: usize) -> bool {
+        let mut count = 0;
+        let mut changed = false;
+        emu.visit_line(index, &mut |text, style| {
+            if let Some(run) = self.runs.get_mut(count) {
+                if run.style != style || run.text != text {
+                    run.style = style;
+                    text.clone_into(&mut run.text);
+                    changed = true;
+                }
+            } else {
+                self.runs.push(TerminalRun::new(text, style));
+                changed = true;
+            }
+            count += 1;
+        });
+        changed |= count != self.runs.len();
+        self.runs.truncate(count);
+        changed
+    }
 }
 
 /// A piece of a line drawn as one text, at `x` in the row.
@@ -781,18 +1024,20 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     for run in &line.runs {
         // The run's cells: each character with a width, and the zero-width
         // ones after it.
-        let mut cells: Vec<&str> = Vec::new();
         let mut start = 0;
-        for (i, c) in run.text.char_indices() {
-            if i > start && c.width().unwrap_or(0) > 0 {
-                cells.push(&run.text[start..i]);
-                start = i;
+        let ends = run
+            .text
+            .char_indices()
+            .skip(1)
+            .filter(|(_, c)| c.width().unwrap_or(0) > 0)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(run.text.len()));
+        for end in ends {
+            let g = &run.text[start..end];
+            start = end;
+            if g.is_empty() {
+                continue;
             }
-        }
-        if start < run.text.len() {
-            cells.push(&run.text[start..]);
-        }
-        for g in cells {
             let width = text_width(g);
             let kind = if width < 2 && g.is_ascii() {
                 Kind::Narrow
@@ -838,21 +1083,32 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     out.into_iter().map(|(_, _, segment)| segment).collect()
 }
 
-thread_local! {
-    /// Graphemes' advances by font, as the platform's text engine measures
-    /// them.
-    static ADVANCES: RefCell<HashMap<(String, String), f32>> = RefCell::new(HashMap::new());
+/// Only the terminal's current font. Arbitrary program output must not
+/// retain an unbounded set of graphemes (or a single huge combining run).
+#[derive(Default)]
+struct Advances {
+    font: String,
+    widths: HashMap<String, f32>,
 }
 
-/// How wide `font` draws `grapheme`, in points (measured once).
-fn advance(font: &str, grapheme: &str) -> f32 {
-    let key = (font.to_owned(), grapheme.to_owned());
-    if let Some(width) = ADVANCES.with_borrow(|a| a.get(&key).copied()) {
-        return width;
+impl Advances {
+    fn advance(&mut self, font: &str, grapheme: &str) -> f32 {
+        if self.font != font {
+            font.clone_into(&mut self.font);
+            self.widths.clear();
+        }
+        if let Some(&width) = self.widths.get(grapheme) {
+            return width;
+        }
+        let width = measure_text(font, grapheme).0;
+        if grapheme.len() <= 64 {
+            if self.widths.len() == 4096 {
+                self.widths.clear();
+            }
+            self.widths.insert(grapheme.to_owned(), width);
+        }
+        width
     }
-    let width = measure_text(font, grapheme).0;
-    ADVANCES.with_borrow_mut(|a| a.insert(key, width));
-    width
 }
 
 /// How many cells `text` takes (a wide character two).
@@ -861,31 +1117,46 @@ fn text_width(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
+const DEFAULT_PALETTE: TerminalPalette = TerminalPalette {
+    foreground: None,
+    background: None,
+    ansi: None,
+};
+
 /// A run's text and cell colors, `None` the defaults, swapped when it is
 /// inverse (the defaults then the theme's, in either appearance).
-fn colors(s: TerminalStyle) -> (Option<AdaptiveColor>, Option<AdaptiveColor>) {
+fn colors(
+    s: TerminalStyle,
+    palette: &TerminalPalette,
+) -> (Option<AdaptiveColor>, Option<AdaptiveColor>) {
     let (fg, bg) = (
-        s.fg.map(|c| AdaptiveColor::from(color(c))),
-        s.bg.map(|c| AdaptiveColor::from(color(c))),
+        s.fg.map(|c| AdaptiveColor::from(color(c, palette))),
+        s.bg.map(|c| AdaptiveColor::from(color(c, palette))),
     );
     if !s.inverse {
         return (fg, bg);
     }
     let theme = theme();
     (
-        Some(bg.unwrap_or(theme.background)),
-        Some(fg.unwrap_or(theme.foreground)),
+        Some(
+            bg.or_else(|| palette.background.map(Into::into))
+                .unwrap_or(theme.background),
+        ),
+        Some(
+            fg.or_else(|| palette.foreground.map(Into::into))
+                .unwrap_or(theme.foreground),
+        ),
     )
 }
 
 /// The cells' backgrounds in `line`, `cell` points wide: a box under each
 /// run with a background of its own, none for the others.
-fn backgrounds(line: &TerminalLine, cell: f32) -> Vec<AnyElement> {
+fn backgrounds(line: &TerminalLine, cell: f32, palette: &TerminalPalette) -> Vec<AnyElement> {
     let mut col = 0usize;
     let mut boxes = Vec::new();
     for run in &line.runs {
         let cols = text_width(&run.text);
-        if let (_, Some(bg)) = colors(run.style) {
+        if let (_, Some(bg)) = colors(run.style, palette) {
             boxes.push(
                 view()
                     .absolute()
@@ -906,17 +1177,21 @@ fn backgrounds(line: &TerminalLine, cell: f32) -> Vec<AnyElement> {
 /// A segment's text: its runs as spans, or a lone run's text and style on
 /// the text itself (a node fewer). A dim or hidden lone run stays a span,
 /// so its opacity is its glyphs' and not a selection's over them.
-fn segment_view(mut runs: Vec<TerminalRun>) -> Text {
+fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
     if runs.len() == 1 && !runs[0].style.dim && !runs[0].style.hidden {
         let run = runs.pop().expect("one run");
-        return styled(text(run.text), run.style);
+        return styled(text(run.text), run.style, palette);
     }
-    text("").children(runs.into_iter().map(run_view).collect::<Vec<_>>())
+    text("").children(
+        runs.into_iter()
+            .map(|run| run_view(run, palette))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// `el` in a run's style: its colors, weight, slant and lines.
-fn styled(mut el: Text, s: TerminalStyle) -> Text {
-    if let (Some(fg), _) = colors(s) {
+fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
+    if let (Some(fg), _) = colors(s, palette) {
         el = el.text_color(fg);
     }
     if s.bold {
@@ -934,9 +1209,9 @@ fn styled(mut el: Text, s: TerminalStyle) -> Text {
     el
 }
 
-fn run_view(run: TerminalRun) -> AnyElement {
+fn run_view(run: TerminalRun, palette: &TerminalPalette) -> AnyElement {
     let s = run.style;
-    let mut el = styled(text(run.text), s);
+    let mut el = styled(text(run.text), s, palette);
     if s.dim || s.hidden {
         el = el.opacity(if s.hidden { 0.0 } else { 0.6 });
     }
@@ -950,7 +1225,10 @@ const ANSI: [u32; 16] = [
     0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
 ];
 
-fn color(c: TerminalColor) -> Hsla {
+fn color(c: TerminalColor, palette: &TerminalPalette) -> Hsla {
+    if let (TerminalColor::Indexed(n @ 0..=15), Some(ansi)) = (c, &palette.ansi) {
+        return ansi.0[n as usize];
+    }
     let hex = match c {
         TerminalColor::Rgb(r, g, b) => (r as u32) << 16 | (g as u32) << 8 | b as u32,
         TerminalColor::Indexed(n) => indexed(n),
@@ -983,7 +1261,7 @@ fn indexed(n: u8) -> u32 {
 /// narrow input scrolls its end, where the composition is, to its one
 /// point.
 fn sink(
-    term: Term,
+    term: Rc<Term>,
     props: TerminalProps,
     cell_width: Memo<Points>,
     lh: Memo<Points>,
@@ -1004,18 +1282,31 @@ fn sink(
         let term = term.clone();
         computed(move || {
             term.rev.get();
-            let at = term.emu.borrow().cursor_position();
+            let emu = term.emu.borrow();
+            let at = emu.cursor_position();
             let frame = term.rows_frame.get();
             let lh = lh.get();
-            let rows = term.size.get().unwrap_or_default().rows as f32;
-            let above = (frame.size.height - lh * rows).max(Points(0.0));
+            let rows = term.screen_size(emu.as_ref()).rows as f32;
+            let above = frame.size.height - lh * rows + term.above_bottom.get();
             point(
                 frame.origin.x + cell_width.get() * at.col as f32,
                 frame.origin.y + above + lh * at.row as f32,
             )
         })
     };
-    input()
+    let layout = term.clone();
+    let unmount = term.clone();
+    cleanup(move || {
+        unmount.pending_focus.set(false);
+        unmount.sink_ready.set(false);
+    });
+    crate::input()
+        .on_layout(move |b: &Bounds<Points>| {
+            layout
+                .sink_ready
+                .set(b.size.width.0 > 0.0 && b.size.height.0 > 0.0);
+            layout.focus_if_ready();
+        })
         .element_ref(&term.sink)
         .absolute()
         .left(move || Length::from(place.get().x))
@@ -1056,11 +1347,10 @@ fn sink(
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_submit(move |_: &str| {
-            submit.send("\r");
-            submit.clear_input();
+            submit.key("enter", keys::KeyBytes::Fixed("\r"));
         })
-        .on_focus(move || focus.focused.set(true))
-        .on_blur(move || blur.focused.set(false))
+        .on_focus(move || focus.set_focused(true))
+        .on_blur(move || blur.set_focused(false))
 }
 
 #[cfg(test)]

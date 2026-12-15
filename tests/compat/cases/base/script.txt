@@ -5782,6 +5782,31 @@ covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
 
+# base-terminal-input
+tap id:case-base-terminal-input
+tap id:term-focus
+expect Keyboard Editing
+type label:Remote t
+key left
+expect Actions [t:left] Bytes []
+tap id:term-blur
+expect Keyboard Released
+tap id:term-focus
+expect Keyboard Editing
+tap id:term-lock
+expect Keyboard Released
+expect Read-only output
+style text:"Read-only output" color #ddddddff
+tap id:term-focus
+absent Keyboard Editing
+expect Keyboard Released
+covers [props] Terminal.readOnly
+covers [props] Terminal.structuredInput
+covers [props] Terminal.palette
+covers [events] Terminal.onInput
+covers [events] onFocus
+covers [events] onBlur
+
 # base-terminal-props
 tap id:case-base-terminal-props
 # What the keyboard composes reaches the program as it changes.
