@@ -9,7 +9,7 @@ order: 2
 `nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -79,6 +79,24 @@ full(); // "Ada Lovelace"
 ```
 
 Use `computed` when a derivation is expensive or read in several places. For a cheap expression, a plain function (`const full = () => first() + " " + last()`) is just as reactive.
+
+```ts
+function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+```
+
+An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
+
+## linkedSignal
+
+```ts
+function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
+```
+
+A signal whose value is `fn()`, computed again when what `fn` reads changes, that can also be set. A value set holds until `fn`'s sources change, then `fn`'s value replaces it. Use it in place of an effect writing a signal, such as a selection that resets when its options change. Rust: `linked_signal(f) -> LinkedSignal<T>` ([linkedSignal](../docs/reactivity.md#linkedsignal)).
+
+```ts
+const selected = linkedSignal(() => options()[0]);
+```
 
 ## effect
 
@@ -264,6 +282,23 @@ function Feed() {
     </ErrorBoundary>
   );
 }
+```
+
+## Loading
+
+```ts
+function Loading(props: {
+  fallback?: JSX.Element | (() => JSX.Element);
+  children?: JSX.Element;
+}): JSX.Element;
+```
+
+Renders `fallback` while a resource made under its children has its first load running, then the children. The children are built at once, hidden, so their loads start; once shown they stay shown when a resource loads again. A resource with an initial value does not count, a boundary with no loads shows at once, and a resource counts for the nearest `<Loading>` above it. Rust: `loading(view, fallback)` ([Loading boundaries](../docs/reactivity.md#loading-boundaries)).
+
+```tsx
+<Loading fallback={<Text>Loading…</Text>}>
+  <Posts />
+</Loading>
 ```
 
 ## token

@@ -276,15 +276,11 @@ pub(crate) fn is_async_function(cx: *mut JsContext, f: JsValue) -> bool {
         if !qjs::JS_IsFunction(cx, f) {
             return false;
         }
-        let ctor = qjs::JS_GetPropertyStr(cx, f, c"constructor".as_ptr());
-        let name = if qjs::JS_IsObject(ctor) {
-            qjs::JS_GetPropertyStr(cx, ctor, c"name".as_ptr())
-        } else {
-            UNDEFINED
-        };
-        let yes = is_string(cx, name, "AsyncFunction");
-        qjs::JS_FreeValue(cx, name);
-        qjs::JS_FreeValue(cx, ctor);
+        // `AsyncFunction.prototype[Symbol.toStringTag]`: the constructor's
+        // `name` can be empty in a packaged app's engine.
+        let tag = qjs::JS_GetProperty(cx, f, qjs::JS_ATOM_Symbol_toStringTag as _);
+        let yes = is_string(cx, tag, "AsyncFunction");
+        qjs::JS_FreeValue(cx, tag);
         if qjs::JS_HasException(cx) {
             qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
         }
