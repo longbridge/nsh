@@ -4,6 +4,36 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Indexed component event handlers, responders, regions, and `O(released)` `forget_released` (`nsh-core`
+`core/{components,views,slots}.rs`, 2026-12-15, Linux x86_64, release, against `06b6d3bef`):
+
+- Replaced flat `Vec` storage for `Instance::event_handlers`, `Instance::responders`, and `Instance::regions` with
+  `NodeId`-indexed `EventHandlers` / `Responders` (`FxHashMap`, matching `Handlers`) and `FxHashSet<u32>`. Mounting
+  nested components with event listeners, updating/retarging slot responders, `route_emit`, and `responder_el` no longer
+  scan the whole view linearly.
+- Replaced host-wide `forget_released` scans (which collected all live `event_handlers` and called `sync_listened` with
+  an `O(N²)` `iter().any` loop on every single released node, plus `O(N)` `retain` passes over `handlers`, `responders`,
+  `bound`, and `regions`) with exact per-host `ReleasedHost` node/region tracking (`O(released)` cleanup) while skipping
+  deferred cleanup entries for hosts already being torn down in `release_component`.
+
+`cargo test --release -p nsh-core --lib bench_component_event_handlers_and_forget_released -- --ignored --nocapture`
+(three alternating rounds of saved baseline and optimized binaries, min–max and median speedup; full `Core::commit()`
+timings include `each` diffing and Taffy layout of all `N` rows):
+
+| Workload (`N = 4,000` / `10,000` rows with event listeners & responders) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `pop_1_row` (full commit popping 1 row, 4k / 10k) | 4.52–4.60 / 24.31–24.59 ms | 0.98–1.01 / 3.28–3.80 ms | 4.56× / 7.32× |
+| `delete_1_sibling` (full commit deleting 1 leading sibling, 4k / 10k) | 5.26–5.86 / 26.33–26.39 ms | 1.75–1.85 / 5.67–7.08 ms | 3.14× / 4.19× |
+| `emit_200` (200 nested component emits on tail hosts, 4k / 10k) | 268.9–300.9 / 638.5–870.3 µs | 61.8–104.6 / 74.5–97.7 µs | 2.97× / 8.52× |
+| `responder_10k` (10,000 `responder_el` lookups, 4k / 10k) | 5.91–5.95 / 14.53–14.67 ms | 41.2–48.4 / 40.3–80.8 µs | 138× / 357× |
+| `mount` (full 10k-row mount + layout) | 180.69–185.32 ms | 173.97–176.03 ms | 1.05× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first
+commit 983 µs, first frame 5,860 µs). `single_node_removal_cleans_only_released_records_independent_of_live_count`,
+`nested_component_event_listeners_preserve_order_and_track_has_listeners`, and
+`slot_responders_follow_retarget_and_clear_on_unplace` pin `O(released)` cleanup work, listener ordering / `has_listeners`
+tracking, and slot responder retargeting/unplacing.
+
 RichEditor code blocks, TableMap, and `Cmd+A` selection hot paths (`nsh-base` `rich_editor/{model/mod,tables/map,view/{controller,render,table}}.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
 
 - **`RichEditor::inline_of` & span reuse (`render.rs`, `model/mod.rs`)**: replaced linear `tokens.iter().find` and
