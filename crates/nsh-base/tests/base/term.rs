@@ -101,6 +101,80 @@ fn a_drag_resizes_the_terminal_once_it_settles_not_at_every_column() {
     app.wait_for("text:Sizes 80x24, 90x24").unwrap();
 }
 
+/// A terminal in a box 80 of its 13px cells wide whose font grows to 16px
+/// at 50 ms and whose rows to 24 at 60 ms, each in its own turn (two
+/// controls, as an app's settings change them), and whose box then narrows
+/// to 60 of those cells at 400 ms. The sizes it reported are named: the
+/// first `start`, the grid of the new font `font`, then `narrow`.
+#[component]
+fn Restyled(_props: HarnessProps) -> impl IntoElement {
+    let sizes = signal(Vec::<String>::new());
+    let font_size = signal(Points(13.0));
+    let line_height = signal(Points(18.0));
+    let cell = measure_text("13px monospace", "0000000000") / 10.0;
+    let font_cell = measure_text("16px monospace", "0000000000") / 10.0;
+    let rows = (18.0f32 * 24.5 / 24.0).floor() as u32;
+    let grid = move |w: Points| ((w.0 / font_cell.0).floor() as u32, rows);
+    let (font, narrow) = (grid(cell * 80.5), grid(cell * 60.5));
+    let width = signal(cell * 80.5);
+    let _font = set_timeout(std::time::Duration::from_millis(50), move || {
+        font_size.set(Points(16.0))
+    });
+    let _rows = set_timeout(std::time::Duration::from_millis(60), move || {
+        line_height.set(Points(24.0))
+    });
+    let _narrow = set_timeout(std::time::Duration::from_millis(400), move || {
+        width.set(cell * 60.5)
+    });
+    view()
+        .child(
+            view()
+                .w(move || Length::from(width.get()))
+                .h(px(18.0 * 24.5))
+                .child(
+                    terminal()
+                        .font_family("monospace")
+                        .font_size(move || font_size.get())
+                        .line_height(move || line_height.get())
+                        .flex_1()
+                        .on_resize(move |e: &TerminalEvent| {
+                            if let TerminalEvent::Resize(cols, rows) = e {
+                                let name = match (*cols, *rows) {
+                                    (80, 24) => "start".to_owned(),
+                                    size if size == font => "font".to_owned(),
+                                    size if size == narrow => "narrow".to_owned(),
+                                    _ => format!("{cols}x{rows}"),
+                                };
+                                sizes.update(|s| s.push(name));
+                            }
+                        }),
+                ),
+        )
+        .child(text(move || format!("Sizes {}", sizes.get().join(", "))))
+}
+
+/// A font change sizes the grid again through the terminal's own effect;
+/// the wait for the size to settle is the terminal's, so the effect
+/// running again for the second change (the rows after the font) does not
+/// cancel it, which left the size pending for good: no resize for the
+/// font, nor for any later layout (issue #6210).
+#[test]
+fn a_font_change_in_two_steps_resizes_the_terminal_and_later_layouts_still_do() {
+    let config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Restyled>(|| {
+            HarnessProps { cols: 80 }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Sizes start").unwrap();
+    app.run_for(std::time::Duration::from_millis(300)).unwrap();
+    app.wait_for("text:Sizes start, font").unwrap();
+    app.run_for(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("text:Sizes start, font, narrow").unwrap();
+}
+
 /// A terminal whose ref takes raw byte slices split mid-character and
 /// mid-escape-sequence, displaying the emulator text and last title.
 #[component]

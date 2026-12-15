@@ -152,6 +152,10 @@ struct Term {
     /// The size the latest layout gave while it waits to be applied, and
     /// when: a drag of the box's edge lays it out every frame.
     pending: Rc<Cell<Option<(TerminalSize, Instant)>>>,
+    /// The component's owner: the wait for a pending size runs under it,
+    /// not under whatever asked for the size (the effect that sizes the
+    /// grid to a new font, which runs again and would cancel it).
+    owner: Owner,
     rev: Signal<u64>,
     cx: Scope<TerminalEvent>,
     sink: ElementRef,
@@ -345,20 +349,24 @@ impl Term {
     }
 
     /// Applies the pending size once it has held, waiting again while it
-    /// changed.
+    /// changed. The wait is the terminal's own: one made under an effect
+    /// (a font change) went with that effect's next run, leaving the size
+    /// pending, and no later layout started another.
     fn resize_after(&self, delay: Duration) {
         let term = self.clone();
-        set_timeout(delay, move || {
-            let Some((size, at)) = term.pending.get() else {
-                return;
-            };
-            let left = at.saturating_duration_since(now());
-            if left.is_zero() {
-                term.pending.set(None);
-                term.apply_size(size);
-            } else {
-                term.resize_after(left);
-            }
+        self.owner.run(|| {
+            set_timeout(delay, move || {
+                let Some((size, at)) = term.pending.get() else {
+                    return;
+                };
+                let left = at.saturating_duration_since(now());
+                if left.is_zero() {
+                    term.pending.set(None);
+                    term.apply_size(size);
+                } else {
+                    term.resize_after(left);
+                }
+            })
         });
     }
 
@@ -541,6 +549,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         emu: Rc::new(RefCell::new(emu)),
         size: Rc::new(Cell::new(None)),
         pending: Rc::new(Cell::new(None)),
+        owner: Owner::current(),
         rev: signal(0),
         cx,
         sink: element_ref(),
