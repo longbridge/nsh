@@ -1355,6 +1355,16 @@ pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
 }
 
+/// The first launch of this desktop app (TS: `Application.launch()`), in
+/// the same form as [`super::next_second_instance`]. Empty in embedded
+/// views and on other platforms. Treat arguments as untrusted input.
+pub fn launch() -> crate::single_instance::SecondInstance {
+    super::engine_context::<crate::single_instance::SecondInstance>()
+        .as_deref()
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Whether the system opens the app when the user logs in (TS:
 /// `Application.launchAtLogin()`), as the system has it now: ask again when
 /// the app shows it, as the user may change it in the system's settings.

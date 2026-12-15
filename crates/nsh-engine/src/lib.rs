@@ -91,6 +91,7 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
+
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::{CoverageSink, CoverageSnapshot};
@@ -187,6 +188,41 @@ impl From<Bundle> for App {
     fn from(bundle: Bundle) -> Self {
         App::Js(bundle)
     }
+}
+
+/// Give a desktop development host's app only its own arguments. The
+/// platform copies the launch into the standalone engine's context.
+#[doc(hidden)]
+pub fn dev_launch(args: impl Iterator<Item = String>) -> nsh_core::element::EngineContextGuard {
+    let cwd = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    EngineContext::default()
+        .with(nsh_core::single_instance::SecondInstance::new(
+            args.collect(),
+            cwd,
+        ))
+        .enter()
+}
+
+/// Only the standalone desktop app owns the launch. An embedded view
+/// mounts a plain JS root in itself rather than an implicit main window
+/// (#3514, #4143), and must never see its host's command line.
+#[doc(hidden)]
+pub fn desktop_context(standalone: bool) -> EngineContext {
+    use nsh_core::single_instance::SecondInstance;
+
+    let context = EngineContext::default();
+    if standalone {
+        let launch = nsh_core::element::engine_context::<SecondInstance>()
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(SecondInstance::current);
+        return context.with(launch);
+    }
+    #[cfg(feature = "js-core")]
+    let context = with_inline_root(context);
+    context
 }
 
 impl App {
@@ -6258,6 +6294,27 @@ fn media_files_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_launch_belongs_only_to_the_standalone_engine() {
+        use nsh_core::element::desktop::launch;
+
+        let args = vec!["--trace".to_owned(), "a b".to_owned(), String::new()];
+        let _host = super::dev_launch(args.clone().into_iter());
+        let standalone = super::desktop_context(true);
+        let embedded = super::desktop_context(false);
+        let _app = standalone.enter();
+        assert_eq!(launch().args, args);
+        assert_eq!(
+            launch().cwd,
+            std::env::current_dir().unwrap().to_string_lossy()
+        );
+        {
+            let _view = embedded.enter();
+            assert_eq!(launch(), Default::default());
+        }
+        assert_eq!(launch().args, args);
+    }
+
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
         use nsh_core::tailwind::Platform;

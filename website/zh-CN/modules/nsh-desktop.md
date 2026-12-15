@@ -417,6 +417,7 @@ nsh.json 中没有 `"capabilities"` 的应用可以打开除浮层（overlay）�
 const Application: {
   quit(): void;
   restart(): void;
+  launch(): { args: string[]; cwd: string };
   launchAtLogin(): Promise<boolean>;
   setLaunchAtLogin(enabled: boolean): Promise<void>;
   on(event: "secondInstance", listener: (launch: { args: string[]; cwd: string }) => void): () => void;
@@ -434,6 +435,7 @@ const Application: {
 |---|---|---|
 | `quit()` | `quit()` | 退出应用，与应用菜单的「退出」项（`{ role: "quit" }`）和平台的退出快捷键相同。 |
 | `restart()` | `restart()` | 像 `quit()` 一样退出应用，然后用相同的参数重新启动它。 |
+| `launch()` | `launch()` | 读取首次启动的参数和工作目录，格式与 [`secondInstance`](#单实例) 相同。 |
 | `launchAtLogin()` | `launch_at_login()` | 系统是否在用户登录时打开应用（见[登录时打开](#登录时打开)）。 |
 | `setLaunchAtLogin(enabled)` | `set_launch_at_login(enabled)` | 打开或关闭登录时打开应用。 |
 | `on("secondInstance", listener)` | `next_second_instance()` | 应用运行时再次被启动（[单实例](#单实例)）。 |
@@ -659,6 +661,12 @@ if (path) {
 
 ### 单实例
 
+无论是否开启 `singleInstance`，桌面应用都能用 `Application.launch()`（Rust：`nsh_core::element::desktop::launch()`）读取首次启动的参数和工作目录。
+`args` 不含程序路径。参数中的相对路径以 `cwd` 为准，无法获取工作目录时 `cwd` 为空字符串。
+用 [`nsh run`](../docs/cli.md#nsh-run) 启动时，只有 `--` 后面的参数会传给应用。
+在 macOS 上从访达或程序坞启动时，`args` 为空，文档仍通过 `openFiles` 送达。
+嵌入其他应用的视图、无头测试和三大桌面平台以外的环境返回 `{ args: [], cwd: "" }`。
+
 桌面应用通常只运行一份：再次打开时把正在运行的应用带到前台。应用在 nsh.json 中写 `"singleInstance": true` 开启。
 之后第二次启动会把它的命令行交给正在运行的应用，并在打开窗口、启动引擎之前退出；正在运行的应用以
 `secondInstance` 报告这次启动，带上参数（不含程序路径）和启动时的目录，并报告 `reopen`，由应用决定显示哪个窗口：
@@ -670,10 +678,13 @@ if (path) {
 ```tsx
 import { Application } from "nsh/desktop";
 
-Application.on("secondInstance", ({ args, cwd }) => {
+function openLaunch({ args, cwd }: ReturnType<typeof Application.launch>) {
   const file = args.find((arg) => !arg.startsWith("-"));
   if (file) openDocument(resolve(cwd, file));
-});
+}
+
+openLaunch(Application.launch());
+Application.on("secondInstance", openLaunch);
 ```
 
 Rust 代码 await `nsh_core::prelude` 的 `next_second_instance()`，得到带 `args` 和 `cwd` 的 `SecondInstance`。没有监听者时到达的启动会

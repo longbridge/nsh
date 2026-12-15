@@ -112,6 +112,8 @@ impl Target {
 /// How the development host runs the app and what it shows besides it.
 #[derive(Debug, Clone)]
 pub(crate) struct HostFlags {
+    /// The desktop app's arguments, separate from the host's.
+    pub(crate) app_args: Vec<String>,
     /// The VM limits an embedding app would set (`--limits`); `None`: none,
     /// as an app on its own.
     pub(crate) limits: Option<HostLimits>,
@@ -228,12 +230,16 @@ pub(crate) fn run(
     window: HostWindow<'_>,
 ) -> anyhow::Result<()> {
     let HostFlags {
+        app_args,
         limits,
         trace,
         fps,
         points_per_cell,
         sign,
     } = flags;
+    if !app_args.is_empty() && !matches!(target, Target::Macos | Target::Linux | Target::Windows) {
+        bail!("app arguments after -- need --target macos, linux or windows");
+    }
     if points_per_cell.is_some() && target != Target::Tui {
         bail!("--points-per-cell needs --target tui");
     }
@@ -275,6 +281,7 @@ pub(crate) fn run(
             listen,
             release,
             HostFlags {
+                app_args,
                 limits,
                 trace,
                 fps,
@@ -285,7 +292,15 @@ pub(crate) fn run(
         );
     }
     if crate::rust_app::is_root(entry) {
-        return run_rust_app(entry, listen, target, device, &work, sign.as_deref());
+        return run_rust_app(
+            entry,
+            listen,
+            target,
+            device,
+            &work,
+            sign.as_deref(),
+            &app_args,
+        );
     }
     if target == Target::Android {
         return run_android(entry, listen, release, limits, &work, trace, device);
@@ -352,6 +367,7 @@ pub(crate) fn run(
             if !schemes.is_empty() {
                 command.args(["--schemes", &schemes.join(",")]);
             }
+            command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the Linux host")
         }
         // In place too: the AppKit host makes itself a regular app (menu
@@ -377,6 +393,7 @@ pub(crate) fn run(
                 .args(["-ApplePersistenceIgnoreState", "YES"])
                 .args(config.macos_host_args())
                 .args(window.args());
+            command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the macOS host")
         }
         Target::Windows => {
@@ -387,6 +404,7 @@ pub(crate) fn run(
                 .args(["--app-id", &crate::package::app_id(entry)?])
                 .args(crate::windows::host_args(entry, &work)?)
                 .args(window.args());
+            command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the Windows host")
         }
         // In place on every OS: GPUI makes the process a regular app (on
@@ -527,6 +545,7 @@ fn run_rust_app(
     device: Option<&str>,
     work: &Path,
     sign: Option<&str>,
+    app_args: &[String],
 ) -> anyhow::Result<()> {
     let app =
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
@@ -591,6 +610,7 @@ fn run_rust_app(
                 "running {name} ({})",
                 ui::dim("Rust, no JS runtime")
             ));
+            command.args(app_args);
             run_rust_local(&app, &mut command)
         }
         Target::Catalyst => {
@@ -760,6 +780,7 @@ fn run_tui(
         trace,
         fps,
         points_per_cell,
+        app_args: _,
         sign: _,
     } = flags;
     let config = crate::package::read_config(entry)?;
