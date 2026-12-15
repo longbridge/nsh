@@ -29,9 +29,11 @@
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
-  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed ad hoc
-  (`codesign -s -`) by default or with `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime) and
-  verified with `codesign --verify --deep --strict`; `--run` opens it. `--profile <file.provisionprofile>` embeds the
+  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`. Without `--sign`, the
+  bundle is left unsigned and verification and the updater archive are skipped (matching iOS without `--sign`). With
+  `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime, or ad hoc with `--sign -`), nested
+  extensions and the app are signed inside-out, verified with `codesign --verify --deep --strict`, and archived for
+  `updater` when configured; `--run` opens the app. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
   `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes

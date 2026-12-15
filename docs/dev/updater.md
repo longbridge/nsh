@@ -7,7 +7,8 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
 ## Flow
 
 1. `nsh.json`'s `"updater"` (`github` or `url`, `channels`, `publicKey`) is checked by `nsh package`, which adds it with the app's
-   id and version to the package's assets as `nsh-updater.json`, and leaves `<name>-<version>-<os>-<arch>.<ext>`.
+   id and version to the package's assets as `nsh-updater.json`, and leaves `<name>-<version>-<os>-<arch>.<ext>` (on
+   macOS only when `--sign` is passed, since `nsh-updater` verifies macOS bundles with `codesign --verify --deep --strict`).
 2. `nsh update-manifest` writes `latest.json` and `latest.json.sig` for one version's archives; with `--previous`,
    a zstd patch per platform from the previous version (`Asset::deltas`, `nsh_updater::delta`).
 3. `checkForUpdate` reads the asset, gets the manifest, checks the signature, the id and that the version is newer.

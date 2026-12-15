@@ -104,12 +104,13 @@ opens the new version. The
 ## Publish a release
 
 `version` in `nsh.json` must be [semver](https://semver.org) and grow with each release. With `"updater"` set,
-`nsh package` also writes an archive named for its platform. Package on each platform, then write the manifest:
+`nsh package` also writes an archive named for its platform (on macOS, when `--sign` is passed). Package on each
+platform, then write the manifest:
 
 ```sh
-nsh package --target linux   # My-App-1.3.0-linux-x86_64.tar.gz
-nsh package --target macos   # My-App-1.3.0-macos-aarch64.tar.gz
-nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
+nsh package --target linux                        # My-App-1.3.0-linux-x86_64.tar.gz
+nsh package --target macos --sign "Developer ID Application: …" # My-App-1.3.0-macos-aarch64.tar.gz
+nsh package --target windows                      # My-App-1.3.0-windows-x86_64.zip
 
 nsh update-manifest *.tar.gz *.zip \
   --notes CHANGES.md \
@@ -182,9 +183,10 @@ device.
 - An OTA package: its signature against `packages.roots`, the app id, a build newer than the running one
   and than any the app ran before, the runtime it needs, its size and SHA-256.
 
-On macOS, `nsh package` signs ad hoc, which is fine to test, but Gatekeeper may stop it on other Macs. To distribute, sign
-the `.app` with your Developer ID, notarize it, and archive it again under the same name (`tar -czf <archive> <Name>.app`)
-before `nsh update-manifest`.
+On macOS, `nsh package` without `--sign` writes an unsigned `.app` and skips the update archive because `nsh-updater`
+verifies the app's code signature (`codesign --verify --deep --strict`). Pass `--sign -` to write an ad hoc signed
+archive for local testing, or sign with your Developer ID, notarize and staple the `.app`, and archive it under the
+same name (`tar -czf <archive> <Name>.app`) before `nsh update-manifest`.
 
 ## Rust apps
 

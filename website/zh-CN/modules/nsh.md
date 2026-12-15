@@ -2343,7 +2343,7 @@ Activity，核心会丢弃应用没有声明的链接。和 scheme 一样，任�
 | 平台 | 应用如何声明链接 |
 | --- | --- |
 | iOS | `nsh package` 签名应用时使用的 `com.apple.developer.associated-domains` entitlement 中的 `applinks:<主机>`，排在 `ios.entitlements` 列出的条目之后；真机构建的描述文件必须授予 Associated Domains。包括启动应用的链接和运行中到达的链接 |
-| macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：`nsh package` 以 ad hoc 方式签名的应用不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
+| macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：请在 `macos.entitlements` 中列出，并用 `--sign` 和授予它的描述文件签名应用（不带 `--sign` 时 `.app` 未签名）。之后应用就会接收这些链接 |
 | Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
 | Web | 页面本身就是链接：`nsh package` 略过 `links` 并给出警告 |
 | Windows、Linux | 没有应用链接：由浏览器打开，`nsh package` 略过 `links` 并给出警告 |

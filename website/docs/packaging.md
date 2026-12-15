@@ -8,8 +8,8 @@ group: publishing
 # Packaging
 
 `nsh package` turns an app into something you can install: a `.app` for the iOS simulator, a signed `.ipa` for iOS
-devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
-`--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
+devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a `.app` for macOS (unsigned
+without `--sign`, signed with `--sign`), a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
 
 The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
 app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
@@ -133,7 +133,7 @@ writes them in its platform's own form:
 | `--app-version <version>` | Version, such as `1.2.0`. |
 | `--build <n>` | Build number. |
 | `--icon <png>` | App icon: a square PNG, ideally 1024×1024. |
-| `--sign <identity>` | iOS and macOS: the code signing identity (for iOS devices, or macOS packages with Hardened Runtime and a secure timestamp). |
+| `--sign <identity>` | iOS and macOS: the code signing identity (for iOS devices, or macOS packages with Hardened Runtime and a secure timestamp; `-` signs macOS ad hoc; omitted leaves macOS `.app` unsigned). |
 | `--profile <file>` | iOS: the provisioning profile for devices (`.mobileprovision`). Repeat it to give each [app extension](#app-extensions) its own. macOS: the app's profile (`.provisionprofile`), embedded and granting the entitlements only a profile can; a Mac App Store profile for `--format pkg`. |
 | `--installer-sign <identity>` | macOS `--format pkg`: the identity that signs the installer package (`3rd Party Mac Developer Installer: …`), see [The Mac App Store](#the-mac-app-store). |
 | `--keystore <file>` | Android: a release keystore (default: the debug key). |
@@ -555,11 +555,13 @@ nsh package --target macos --run
 
 Writes `.nsh/out/<Name>.app`: the executable in `Contents/MacOS/`, and `nsh/assets/…`, `nsh/app.json` (the window
 title, the app's appearance, its activation policy and nsh.json's window options) and a TSX app's `nsh/bundle.nshc` in
-`Contents/Resources/`. Without `--sign`, the app is signed ad hoc; it needs macOS 14 or later, or the later version it
-names ([Minimum system version](#minimum-system-version)). See [macOS](./macos.md#packaging).
+`Contents/Resources/`. Without `--sign`, NSH writes an unsigned `.app` and skips signature verification and the
+updater archive, matching iOS. This lets two-stage or remote signing pipelines sign the bundle outside NSH. The app
+needs macOS 14 or later, or the later version it names ([Minimum system version](#minimum-system-version)). See
+[macOS](./macos.md#packaging).
 
-To sign the app for distribution, pass `--sign <identity>` (such as `"Developer ID Application: …"` or
-`"Apple Development: …"`):
+To sign the app, pass `--sign <identity>` (such as `"Developer ID Application: …"` or `"Apple Development: …"`, or `-`
+for ad hoc signing on this Mac):
 
 ```sh
 nsh package --target macos --sign "Developer ID Application: Example Inc (ABCDE12345)"
@@ -605,9 +607,10 @@ the app's `nsh.json`, relative to `nsh.json`:
 
 Each package copies the extensions into `Contents/PlugIns/` and syncs their `CFBundleShortVersionString` and
 `CFBundleVersion` to match the app's `version` and `build`. Each extension's bundle identifier must start with the app's
-(`<app_id>.`), and when `CFBundleSupportedPlatforms` is present it must include `MacOSX`. Before signing the `.app`,
-NSH signs each extension inside-out — nested `.framework` and `.dylib` items in `Contents/Frameworks/` first (with no
-entitlements), then the `.appex` with its own entitlements — using the package's signing identity (ad hoc or `--sign`).
+(`<app_id>.`), and when `CFBundleSupportedPlatforms` is present it must include `MacOSX`. When `--sign` is passed,
+NSH signs each extension inside-out before signing the `.app`: nested `.framework` and `.dylib` items in
+`Contents/Frameworks/` first (with no entitlements), then the `.appex` with its own entitlements. Without `--sign`,
+NSH skips signing them; sign nested frameworks and extensions inside-out before signing the `.app`.
 
 ### Sign, notarize and distribute
 
@@ -663,7 +666,8 @@ This writes `.nsh/out/<Name>.app`. With a certificate, NSH signs nested framewor
 with Hardened Runtime (`--options runtime`) and a secure timestamp (`--timestamp`) as notarization requires, and
 verifies the result with `codesign --verify --deep --strict`. `--arch universal` runs on both Apple silicon and Intel
 Macs (it needs `rustup target add x86_64-apple-darwin` for a Rust app); leave it out for this Mac's processor only.
-Without `--sign` the app is signed ad hoc, which runs on the Mac that built it but is stopped by Gatekeeper elsewhere.
+Without `--sign`, the `.app` is unsigned (and NSH skips the updater archive). Pass `--sign -` to sign ad hoc for local
+testing on this Mac; Gatekeeper stops unsigned or ad hoc bundles on other Macs.
 
 #### Notarize and staple
 
@@ -689,9 +693,10 @@ Archive the stapled app for download. A zip made with `ditto` keeps its signatur
 ditto -c -k --keepParent Notes.app Notes-1.4.0-macos.zip
 ```
 
-With [`"updater"`](./app-updates.md#set-the-source) in `nsh.json`, `nsh package` also writes
-`<Name>-<version>-macos-<arch>.tar.gz` for self-updates. It holds the app as packaged, before notarization: archive the
-stapled app again under the same name, then write the manifest, as [App Updates](./app-updates.md#publish-a-release)
+With [`"updater"`](./app-updates.md#set-the-source) in `nsh.json` and `--sign`, `nsh package` also writes
+`<Name>-<version>-macos-<arch>.tar.gz` for self-updates. Without `--sign`, NSH skips the archive because `nsh-updater`
+verifies the app's code signature before installing. The packaged archive holds the app before notarization: archive
+the stapled app again under the same name, then write the manifest, as [App Updates](./app-updates.md#publish-a-release)
 describes:
 
 ```sh
@@ -1270,8 +1275,9 @@ Entitlements:
   grants associated domains as `*` and keychain groups as `TEAMID.*`); otherwise `nsh package` stops and names the
   entitlement, so enable its capability for the app's identifier and download the profile again.
 - **The iOS simulator** is signed with the app's entitlements as they are.
-- **macOS** packages are signed with the app's entitlements, ad hoc by default or with `--sign <identity>` (Hardened
-  Runtime). macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
+- **macOS** packages are signed with the app's entitlements when `--sign <identity>` is passed (Hardened Runtime for
+  certificates, or ad hoc with `--sign -`; without `--sign`, the `.app` is left unsigned and no entitlements are
+  signed into it). macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
   provisioning profile that grants them: pass it with `--profile <file.provisionprofile>`, and `nsh package` embeds it
   as `Contents/embedded.provisionprofile`, checks those entitlements against it and signs the app with its identity
   (without one, it warns about them). A Mac App Store package always takes its profile ([The Mac App Store](#the-mac-app-store)).

@@ -816,8 +816,9 @@ struct PackageArgs {
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.
-    /// "Apple Development: …" or "Developer ID Application: …"; for a
-    /// Windows MSIX package, a certificate (`.pfx`, its password in
+    /// "Apple Development: …", "Developer ID Application: …", or "-" for
+    /// ad hoc macOS signing (omitted: unsigned `.app`); for a Windows MSIX
+    /// package, a certificate (`.pfx`, its password in
     /// `NSH_WINDOWS_CERT_PASSWORD`) to sign it for installing outside the
     /// Store.
     #[arg(long)]
@@ -2181,12 +2182,24 @@ mod command_tests {
         ));
         let cli = Cli::try_parse_from(["nsh", "run"]).unwrap();
         assert!(matches!(cli.command, Command::Run { sign: None, .. }));
+        let cli = Cli::try_parse_from(["nsh", "package", "--target", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Package(ref args) if args.sign.is_none()
+        ));
+        let cli =
+            Cli::try_parse_from(["nsh", "package", "--target", "macos", "--sign", "-"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Package(ref args) if args.sign.as_deref() == Some("-")
+        ));
         let cli = Cli::try_parse_from(["nsh", "package", "--target", "macos", "--sign", identity])
             .unwrap();
         assert!(matches!(
             cli.command,
             Command::Package(ref args) if args.sign.as_deref() == Some(identity)
         ));
+        assert!(Cli::try_parse_from(["nsh", "package", "--target", "macos", "--no-sign"]).is_err());
     }
 
     #[test]

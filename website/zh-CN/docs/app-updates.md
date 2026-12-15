@@ -89,12 +89,12 @@ if (update?.canInstall) {
 
 ## 发布新版本
 
-`nsh.json` 的 `version` 必须符合 [semver](https://semver.org)，并且每次发布都要增大。设置 `"updater"` 后，`nsh package` 还会写出一个以平台命名的压缩包。在各平台分别打包，然后生成清单：
+`nsh.json` 的 `version` 必须符合 [semver](https://semver.org)，并且每次发布都要增大。设置 `"updater"` 后，`nsh package` 还会写出一个以平台命名的压缩包（macOS 需传入 `--sign`）。在各平台分别打包，然后生成清单：
 
 ```sh
-nsh package --target linux   # My-App-1.3.0-linux-x86_64.tar.gz
-nsh package --target macos   # My-App-1.3.0-macos-aarch64.tar.gz
-nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
+nsh package --target linux                        # My-App-1.3.0-linux-x86_64.tar.gz
+nsh package --target macos --sign "Developer ID Application: …" # My-App-1.3.0-macos-aarch64.tar.gz
+nsh package --target windows                      # My-App-1.3.0-windows-x86_64.zip
 
 nsh update-manifest *.tar.gz *.zip \
   --notes CHANGES.md \
@@ -148,7 +148,7 @@ if (await checkForPackage()) {
 - 当前进程就是这个包本身：运行在其他应用内的 NSH 模块无法替换宿主。
 - OTA 包：按 `packages.roots` 校验签名、应用 id、比当前运行及之前运行过的都新的构建号、所需运行时、大小和 SHA-256。
 
-macOS 上 `nsh package` 用的是 ad hoc 签名，可用于测试，但在其他 Mac 上可能被 Gatekeeper 拦截。正式分发时，请用 Developer ID 给 `.app` 签名并公证，再以同样的文件名重新打包（`tar -czf <压缩包> <Name>.app`），然后运行 `nsh update-manifest`。
+macOS 上不带 `--sign` 运行 `nsh package` 只会写出未签名的 `.app` 并跳过更新压缩包，因为 `nsh-updater` 安装前会用 `codesign --verify --deep --strict` 校验代码签名。本机测试可传入 `--sign -` 生成 ad hoc 签名的压缩包；正式分发时，请用 Developer ID 签名、公证并装订 `.app`，再以同样的文件名归档（`tar -czf <压缩包> <Name>.app`），然后运行 `nsh update-manifest`。
 
 ## Rust 应用
 

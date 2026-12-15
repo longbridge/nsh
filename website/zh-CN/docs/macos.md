@@ -111,7 +111,7 @@ nsh package App.tsx --target macos [--run]   # TSX 应用
   Resources/AppIcon.icns     图标（nsh.json 指定了图标时，用 sips 转换）
 ```
 
-不传 `--sign` 时，`.app` 使用 ad hoc 签名，因此可以在构建它的 Mac 上运行。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
+不传 `--sign` 时，`.app` 保持未签名，NSH 也会跳过签名校验和更新压缩包（与 iOS 一致）。需要本机 ad hoc 签名时传入 `--sign -`；传入证书身份 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发。传入 `--sign` 时，NSH 会用 `codesign --verify --deep --strict` 校验结果。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
 
 TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 Apple 芯片上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
 （`runtime/macos/nsh-macos-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Xcode：链接器是

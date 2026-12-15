@@ -1,10 +1,10 @@
 //! `nsh package`: builds an installable app from the prebuilt runtime, the
 //! app bundle and its assets. Needs no Rust; iOS packaging uses Xcode's
 //! command line tools (`codesign`, and `actool` for icons), macOS packaging
-//! `codesign` and `sips`, Linux packaging `tar`; Windows packaging needs
-//! nothing (`windows.rs`), nor does the web's (`web.rs`). Each desktop OS
-//! packages with its native backend's runner; GPUI is the backend for
-//! embedding in GPUI apps and has no package of its own.
+//! `sips` (and `codesign` with `--sign`), Linux packaging `tar`; Windows
+//! packaging needs nothing (`windows.rs`), nor does the web's (`web.rs`). Each
+//! desktop OS packages with its native backend's runner; GPUI is the backend
+//! for embedding in GPUI apps and has no package of its own.
 
 use std::{
     ffi::OsString,
@@ -41,7 +41,8 @@ pub(crate) enum PackageTarget {
     /// Flatpak manifest (and bundle, with `flatpak-builder`), with
     /// `--format deb` or `rpm` a Debian or RPM package.
     Linux,
-    /// macOS (AppKit): a signed `.app` (ad hoc without `--sign`).
+    /// macOS (AppKit): a signed `.app` with `--sign` (or an unsigned `.app`
+    /// without `--sign`).
     Macos,
     /// Windows: a directory with the runner as `<name>.exe` (the app's
     /// icon embedded) and the bundle, and the same as a `.zip`.
@@ -2087,7 +2088,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         );
     }
     // The profile is checked before the long build, not after it.
-    if options.target == PackageTarget::Macos {
+    if options.target == PackageTarget::Macos && options.sign.is_some() {
         macos_signing(&options, config, &id)?;
     }
     let executable = executable_name(&name);
@@ -2952,22 +2953,47 @@ fn android_sounds(config: &AppConfig, built: &crate::build::Built) -> Vec<(Strin
 /// `Contents/Resources/nsh/` (where the runner looks), `nsh/app.json` (the
 /// window's title and the app's appearance, which the window opens in),
 /// the icon as `AppIcon.icns`, and any `macos.extensions` in
-/// `Contents/PlugIns/`; signed ad hoc by default (Apple silicon runs no
-/// unsigned code) or with `--sign` (Hardened Runtime and secure timestamp),
-/// then verified with `codesign --verify --deep --strict`.
+/// `Contents/PlugIns/`. Without `--sign`, leaves the bundle unsigned and skips
+/// verification and the updater archive (matching iOS without `--sign`). With
+/// `--sign <identity>`, signs nested extensions and the app (Hardened Runtime
+/// and secure timestamp for certificates, or ad hoc for `--sign -`), verifies
+/// with `codesign --verify --deep --strict`, and writes any updater archive.
 fn package_macos(
     options: &PackageOptions<'_>,
     config: &AppConfig,
     app: &App<'_>,
     built: &crate::build::Built,
 ) -> anyhow::Result<()> {
+    let mut runners = macos_runners(options.arch)?;
+    let linked = link_macos_runner(options, config, built, &mut runners);
+    let result = package_macos_bundle(options, config, app, built, &runners);
+    if let Some(linked) = linked {
+        let _ = fs::remove_file(linked);
+    }
+    result
+}
+
+/// Assembles `<out>/<name>.app` from `runners`, then signs, verifies and
+/// archives it when `options.sign` is set (or leaves the bundle unsigned and
+/// skips verification and the updater archive when `options.sign` is `None`).
+fn package_macos_bundle(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    app: &App<'_>,
+    built: &crate::build::Built,
+    runners: &[MacRunner],
+) -> anyhow::Result<()> {
     let App {
         name,
         id,
         executable,
     } = *app;
-    let mut runners = macos_runners(options.arch)?;
-    let linked = link_macos_runner(options, config, built, &mut runners);
+    if runners.is_empty() {
+        bail!("no macOS release runner found");
+    }
+    for runner in runners {
+        check_macos_runner(&runner.path)?;
+    }
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
     if app.exists() {
@@ -2979,10 +3005,7 @@ fn package_macos(
     let nsh = resources.join("nsh");
     fs::create_dir_all(&macos)?;
     fs::create_dir_all(&nsh)?;
-    install_macos_runner(&runners, &macos.join(executable))?;
-    if let Some(linked) = linked {
-        let _ = fs::remove_file(linked);
-    }
+    install_macos_runner(runners, &macos.join(executable))?;
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(nsh.join("bundle.nshc"), &built.bytecode)?;
@@ -3010,8 +3033,8 @@ fn package_macos(
         info["application"] = application.clone();
     }
     // macOS opens web links in the app only under a profile that grants
-    // Associated Domains, which an ad hoc package has not: the links are
-    // there for an app signed so.
+    // Associated Domains, which an unsigned or ad hoc package has not: the
+    // links are there for an app signed so.
     fs::write(
         nsh.join("app.json"),
         app_json(info, &config.app_links(), config.window.as_ref()),
@@ -3034,67 +3057,96 @@ fn package_macos(
     plist::Value::Dictionary(plist)
         .to_file_xml(contents.join("Info.plist"))
         .context("write Info.plist")?;
-    let identity = options.sign.unwrap_or("-");
-    let store = options.format == crate::android::Format::Pkg;
-    let (profile, entitlements) = macos_signing(options, config, id)?;
-    for key in entitlements.keys() {
-        if profile.is_none() && crate::apple::needs_profile(key) {
-            if identity == "-" {
-                ui::warn(format!(
-                    "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     sign {} again with your Developer ID and such a profile before running it",
-                    ui::path(&app)
-                ));
-            } else {
-                ui::warn(format!(
-                    "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     pass such a profile with --profile <file.provisionprofile>",
-                    ui::path(&app)
-                ));
+    if let Some(identity) = options.sign {
+        let store = options.format == crate::android::Format::Pkg;
+        let (profile, entitlements) = macos_signing(options, config, id)?;
+        for key in entitlements.keys() {
+            if profile.is_none() && crate::apple::needs_profile(key) {
+                if identity == "-" {
+                    ui::warn(format!(
+                        "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                         sign {} again with your Developer ID and such a profile before running it",
+                        ui::path(&app)
+                    ));
+                } else {
+                    ui::warn(format!(
+                        "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                         pass such a profile with --profile <file.provisionprofile>",
+                        ui::path(&app)
+                    ));
+                }
             }
         }
+        // The app's signature seals its extensions': sign them inside-out first.
+        crate::app_extensions::sign_macos(&extensions, identity, options.out)?;
+        if let Some(profile) = &profile {
+            // Embedded before signing: the signature seals it.
+            fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
+                .with_context(|| format!("copy {}", profile.path.display()))?;
+        }
+        if store {
+            // App Store Connect refuses a package with a file still marked as
+            // downloaded (ITMS-91109), as a profile or an asset from a browser
+            // is: copies keep their extended attributes.
+            clear_extended_attributes(&app)?;
+        }
+        let mut entitlements_path = None;
+        if !entitlements.is_empty() {
+            let path = options.out.join(format!("{executable}.entitlements"));
+            plist::Value::Dictionary(entitlements).to_file_xml(&path)?;
+            entitlements_path = Some(path);
+        }
+        codesign_macos(&app, identity, entitlements_path.as_deref())?;
+        codesign_verify(&app)?;
+        if store {
+            let installer = options
+                .installer_sign
+                .expect("checked by check_mac_app_store");
+            let pkg = options.out.join(format!("{name}.pkg"));
+            productbuild(&app, installer, &pkg)?;
+            step.done(format!("packaged {}", ui::path(&pkg)));
+            return Ok(());
+        }
+        // Named after what the executable holds: with no `--arch`, the runner
+        // as it was built or came.
+        let archs = lipo_archs(&macos.join(executable))?;
+        crate::updater::archive_macos_app(
+            config,
+            name,
+            &app,
+            options.out,
+            &macos_update_platforms(&archs),
+        )?;
+        step.done(format!("packaged {}", ui::path(&app)));
+    } else {
+        // Without `--sign`, leave the bundle unsigned (matching iOS) and skip
+        // the updater archive: `nsh-updater` verifies macOS update bundles with
+        // `codesign --verify --deep --strict`, so an archive of an unsigned
+        // bundle would always fail installation.
+        let mut entitlements = config.macos.entitlements()?;
+        config.web_media_entitlements(&mut entitlements);
+        let has_entitlements = !entitlements.is_empty();
+        let has_updater = config.updater.is_some();
+        step.done(format!("packaged {} (unsigned)", ui::path(&app)));
+        match (has_entitlements, has_updater) {
+            (true, true) => ui::warn(format!(
+                "{} is unsigned (entitlements not applied, update archive skipped): pass --sign <identity> (or --sign - for ad hoc) to sign and archive it",
+                ui::path(&app)
+            )),
+            (true, false) => ui::warn(format!(
+                "{} is unsigned (entitlements not applied): pass --sign <identity> (or --sign - for ad hoc) to sign it",
+                ui::path(&app)
+            )),
+            (false, true) => ui::warn(format!(
+                "{} is unsigned (update archive skipped): pass --sign <identity> (or --sign - for ad hoc) to sign and archive it",
+                ui::path(&app)
+            )),
+            (false, false) => ui::warn(format!(
+                "{} is unsigned: pass --sign <identity> (or --sign - for ad hoc) to sign it",
+                ui::path(&app)
+            )),
+        }
     }
-    // The app's signature seals its extensions': sign them inside-out first.
-    crate::app_extensions::sign_macos(&extensions, identity, options.out)?;
-    if let Some(profile) = &profile {
-        // Embedded before signing: the signature seals it.
-        fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
-            .with_context(|| format!("copy {}", profile.path.display()))?;
-    }
-    if store {
-        // App Store Connect refuses a package with a file still marked as
-        // downloaded (ITMS-91109), as a profile or an asset from a browser
-        // is: copies keep their extended attributes.
-        clear_extended_attributes(&app)?;
-    }
-    let mut entitlements_path = None;
-    if !entitlements.is_empty() {
-        let path = options.out.join(format!("{executable}.entitlements"));
-        plist::Value::Dictionary(entitlements).to_file_xml(&path)?;
-        entitlements_path = Some(path);
-    }
-    codesign_macos(&app, identity, entitlements_path.as_deref())?;
-    codesign_verify(&app)?;
-    if store {
-        let installer = options
-            .installer_sign
-            .expect("checked by check_mac_app_store");
-        let pkg = options.out.join(format!("{name}.pkg"));
-        productbuild(&app, installer, &pkg)?;
-        step.done(format!("packaged {}", ui::path(&pkg)));
-        return Ok(());
-    }
-    // Named after what the executable holds: with no `--arch`, the runner
-    // as it was built or came.
-    let archs = lipo_archs(&macos.join(executable))?;
-    crate::updater::archive_macos_app(
-        config,
-        name,
-        &app,
-        options.out,
-        &macos_update_platforms(&archs),
-    )?;
-    step.done(format!("packaged {}", ui::path(&app)));
     if options.run {
         let status = Command::new("open")
             .arg(&app)
@@ -3479,6 +3531,211 @@ fn lipo_archs(path: &Path) -> anyhow::Result<Vec<String>> {
         .split_whitespace()
         .map(str::to_owned)
         .collect())
+}
+
+/// Validates one 64-bit little-endian macOS Mach-O `MH_EXECUTE` slice at
+/// `slice_offset` with length `slice_len`, including its load-command table
+/// and `LC_SEGMENT_64` / `LC_MAIN` file bounds.
+fn is_valid_macho64_slice(
+    file: &mut fs::File,
+    slice_offset: u64,
+    slice_len: u64,
+    expected_cpu: Option<u32>,
+) -> anyhow::Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const MH_MAGIC_64_BE: u32 = 0xcffa_edfe;
+    const MH_EXECUTE: u32 = 2;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const LC_MAIN: u32 = 0x8000_0028;
+
+    let be_u32 = |bytes: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let le_u32 = |bytes: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let le_u64 = |bytes: &[u8], at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    };
+
+    if slice_len < 32 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(slice_offset))?;
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header)?;
+    let Some(magic) = be_u32(&header, 0) else {
+        return Ok(false);
+    };
+    let (Some(cpu), Some(filetype), Some(ncmds), Some(sizeofcmds)) = (
+        le_u32(&header, 4),
+        le_u32(&header, 12),
+        le_u32(&header, 16),
+        le_u32(&header, 20),
+    ) else {
+        return Ok(false);
+    };
+    if magic != MH_MAGIC_64_BE
+        || !matches!(cpu, 0x0100_000c | 0x0100_0007)
+        || expected_cpu.is_some_and(|want| cpu != want)
+        || filetype != MH_EXECUTE
+        || ncmds == 0
+        || 32u64
+            .checked_add(u64::from(sizeofcmds))
+            .is_none_or(|end| end > slice_len)
+    {
+        return Ok(false);
+    }
+    let mut cmds = vec![0u8; sizeofcmds as usize];
+    file.read_exact(&mut cmds)?;
+    let mut pos = 0usize;
+    let mut has_segment_data = false;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (le_u32(&cmds, pos), le_u32(&cmds, pos + 4)) else {
+            return Ok(false);
+        };
+        let cmdsize = cmdsize as usize;
+        if cmdsize < 8 || pos.checked_add(cmdsize).is_none_or(|end| end > cmds.len()) {
+            return Ok(false);
+        }
+        if cmd == LC_SEGMENT_64 {
+            if cmdsize < 72 {
+                return Ok(false);
+            }
+            let (Some(fileoff), Some(filesize)) =
+                (le_u64(&cmds, pos + 40), le_u64(&cmds, pos + 48))
+            else {
+                return Ok(false);
+            };
+            if fileoff
+                .checked_add(filesize)
+                .is_none_or(|end| end > slice_len)
+            {
+                return Ok(false);
+            }
+            if filesize > 0 {
+                has_segment_data = true;
+            }
+        } else if cmd == LC_MAIN {
+            if cmdsize < 24 {
+                return Ok(false);
+            }
+            let Some(entryoff) = le_u64(&cmds, pos + 8) else {
+                return Ok(false);
+            };
+            if entryoff >= slice_len {
+                return Ok(false);
+            }
+        }
+        pos += cmdsize;
+    }
+    Ok(has_segment_data)
+}
+
+/// Checks that `path` is a valid, executable macOS Mach-O `MH_EXECUTE` binary
+/// (thin 64-bit or universal with valid slice and segment bounds), so unsigned
+/// macOS packaging cannot replace an existing `.app` with a non-macOS host
+/// stub, dylib, truncated file or non-executable binary.
+fn check_macos_runner(path: &Path) -> anyhow::Result<()> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("read {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            bail!(
+                "the macOS release runner {} is not executable",
+                path.display()
+            );
+        }
+    }
+    let file_len = metadata.len();
+    let invalid = || {
+        anyhow::anyhow!(
+            "the macOS release runner {} is not a macOS Mach-O executable: \
+             package for macOS on macOS, or set NSH_RUNTIME to a macOS runtime",
+            path.display()
+        )
+    };
+    let be_u32 = |bytes: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let be_u64 = |bytes: &[u8], at: usize| -> Option<u64> {
+        Some(u64::from_be_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    };
+
+    if file_len < 8 {
+        return Err(invalid());
+    }
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix)
+        .with_context(|| format!("read {}", path.display()))?;
+    match be_u32(&prefix, 0) {
+        Some(0xcffa_edfe) => {
+            if !is_valid_macho64_slice(&mut file, 0, file_len, None)
+                .with_context(|| format!("read {}", path.display()))?
+            {
+                return Err(invalid());
+            }
+        }
+        Some(magic @ (0xcafe_babe | 0xcafe_babf)) => {
+            let entry_size: u64 = if magic == 0xcafe_babf { 32 } else { 20 };
+            let count = be_u32(&prefix, 4).unwrap_or(0);
+            if count == 0 {
+                return Err(invalid());
+            }
+            let Some(table_len) = u64::from(count)
+                .checked_mul(entry_size)
+                .and_then(|bytes| bytes.checked_add(8))
+            else {
+                return Err(invalid());
+            };
+            if table_len > file_len {
+                return Err(invalid());
+            }
+            let mut entries = vec![0u8; (table_len - 8) as usize];
+            file.read_exact(&mut entries)
+                .with_context(|| format!("read {}", path.display()))?;
+            for i in 0..count as usize {
+                let at = i * entry_size as usize;
+                let Some(cpu) = be_u32(&entries, at) else {
+                    return Err(invalid());
+                };
+                if !matches!(cpu, 0x0100_000c | 0x0100_0007) {
+                    return Err(invalid());
+                }
+                let (offset, size) = if magic == 0xcafe_babf {
+                    let (Some(o), Some(s)) = (be_u64(&entries, at + 8), be_u64(&entries, at + 16))
+                    else {
+                        return Err(invalid());
+                    };
+                    (o, s)
+                } else {
+                    let (Some(o), Some(s)) = (be_u32(&entries, at + 8), be_u32(&entries, at + 12))
+                    else {
+                        return Err(invalid());
+                    };
+                    (u64::from(o), u64::from(s))
+                };
+                if offset < table_len
+                    || size < 32
+                    || offset.checked_add(size).is_none_or(|end| end > file_len)
+                {
+                    return Err(invalid());
+                }
+                if !is_valid_macho64_slice(&mut file, offset, size, Some(cpu))
+                    .with_context(|| format!("read {}", path.display()))?
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
 }
 
 /// The architectures of a Mach-O file, as `lipo -archs` names them: those
@@ -4749,6 +5006,7 @@ mod tests {
         assert_eq!(lipo_archs(&thin).unwrap(), ["x86_64"]);
         // The header says what `lipo` does.
         for file in [&universal, &thin] {
+            check_macos_runner(file).unwrap();
             let lipo = Command::new("lipo")
                 .arg("-archs")
                 .arg(file)
@@ -4762,6 +5020,377 @@ mod tests {
         }
         // The part taken out is not left beside the executable.
         assert!(!dir.join("Thin.x86_64").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--profile` on macOS requires `--sign` (and takes a single profile),
+    /// checked before building.
+    #[test]
+    fn macos_profile_requires_sign_before_building() {
+        let one = [PathBuf::from("App.provisionprofile")];
+        let two = [
+            PathBuf::from("App.provisionprofile"),
+            PathBuf::from("Extra.provisionprofile"),
+        ];
+        let options = |sign, profiles| PackageOptions {
+            entry: Path::new("App.tsx"),
+            target: PackageTarget::Macos,
+            out: Path::new(".nsh/out"),
+            config: AppConfig::default(),
+            id: None,
+            sign,
+            profiles,
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Apk,
+            arch: None,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            development: false,
+        };
+        assert_eq!(
+            package(options(None, &one)).unwrap_err().to_string(),
+            "--profile is embedded in a signed app: add --sign <identity>"
+        );
+        assert_eq!(
+            package(options(
+                Some("Developer ID Application: Acme (TEAMID)"),
+                &two
+            ))
+            .unwrap_err()
+            .to_string(),
+            "a macOS package takes one --profile, the app's"
+        );
+    }
+
+    /// Unsigned macOS packaging refuses invalid runners (ELF/PE stubs,
+    /// truncated Mach-O headers, dylibs, out-of-bounds universal slices, or
+    /// non-executable files) before replacing any existing `.app` bundle.
+    #[test]
+    fn macos_package_rejects_non_macho_runner_before_replacing_bundle() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-macos-non-macho-runner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let sentinel = out.join("Demo.app/Contents/sentinel");
+        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        fs::write(&sentinel, b"keep").unwrap();
+
+        let config = AppConfig::default();
+        let built = crate::build::rust_root();
+        let app_meta = App {
+            name: "Demo",
+            id: "com.example.demo",
+            executable: "Demo",
+        };
+        let options = PackageOptions {
+            entry: &dir,
+            target: PackageTarget::Macos,
+            out: &out,
+            config: AppConfig::default(),
+            id: None,
+            sign: None,
+            profiles: &[],
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Apk,
+            arch: None,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            development: false,
+        };
+
+        let make_macho64 = |filetype: u32, sizeofcmds: u32| -> Vec<u8> {
+            let mut bytes = vec![0u8; 32];
+            bytes[0..4].copy_from_slice(&0xcffa_edfe_u32.to_be_bytes());
+            bytes[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes()); // CPU_TYPE_ARM64
+            bytes[12..16].copy_from_slice(&filetype.to_le_bytes());
+            bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+            bytes[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
+            bytes
+        };
+        let make_truncated_after_cmds = || -> Vec<u8> {
+            let mut bytes = make_macho64(2, 72);
+            let mut seg = vec![0u8; 72];
+            seg[0..4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+            seg[4..8].copy_from_slice(&72u32.to_le_bytes());
+            seg[40..48].copy_from_slice(&0u64.to_le_bytes()); // fileoff
+            seg[48..56].copy_from_slice(&16384u64.to_le_bytes()); // filesize past EOF
+            bytes.extend_from_slice(&seg);
+            bytes
+        };
+        let make_fat32 = |offset: u32, size: u32, payload: &[u8]| -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            bytes.extend_from_slice(&0x0100_000c_u32.to_be_bytes());
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(&offset.to_be_bytes());
+            bytes.extend_from_slice(&size.to_be_bytes());
+            bytes.extend_from_slice(&14u32.to_be_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+
+        let dylib = make_macho64(6, 0);
+        let truncated_cmds = make_macho64(2, 64);
+        let truncated_after_cmds = make_truncated_after_cmds();
+        let fat_oob = make_fat32(4096, 64, &[]);
+        let fat_dylib = make_fat32(28, 32, &dylib);
+        let fat_truncated_after_cmds =
+            make_fat32(28, truncated_after_cmds.len() as u32, &truncated_after_cmds);
+
+        let cases: Vec<(&str, &[u8])> = vec![
+            ("elf", b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00"),
+            ("pe", b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00"),
+            ("empty-fat", b"\xca\xfe\xba\xbe\x00\x00\x00\x00"),
+            ("truncated-4b", b"\xcf\xfa\xed\xfe"),
+            (
+                "truncated-12b",
+                b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00",
+            ),
+            ("truncated-cmds", &truncated_cmds),
+            ("truncated-after-cmds", &truncated_after_cmds),
+            ("dylib", &dylib),
+            ("fat-oob", &fat_oob),
+            ("fat-dylib", &fat_dylib),
+            ("fat-truncated-after-cmds", &fat_truncated_after_cmds),
+        ];
+
+        for (name, bytes) in cases {
+            let runner_path = dir.join(format!("runner-{name}"));
+            fs::write(&runner_path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&runner_path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let runners = [MacRunner {
+                path: runner_path,
+                arch: None,
+                fat: false,
+            }];
+            let error = package_macos_bundle(&options, &config, &app_meta, &built, &runners)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("not a macOS Mach-O executable"),
+                "{name}: {error}"
+            );
+            assert_eq!(fs::read(&sentinel).unwrap(), b"keep", "{name}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let non_exec = dir.join("runner-non-exec");
+            fs::write(&non_exec, make_macho64(2, 0)).unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            let runners = [MacRunner {
+                path: non_exec,
+                arch: None,
+                fat: false,
+            }];
+            let error = package_macos_bundle(&options, &config, &app_meta, &built, &runners)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not executable"), "{error}");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Without `--sign`, macOS packaging assembles the `.app` bundle
+    /// (including embedded extensions and runtime updater config) without
+    /// signing, verifying, writing entitlements files or archiving an update
+    /// tarball; passing `--sign` (`-` or a certificate identity) runs all of
+    /// them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_package_without_sign_leaves_app_unsigned_and_skips_update_archive() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-macos-unsigned-default-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let source = dir.join("main.c");
+        fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        let runner_bin = dir.join("runner");
+        let status = Command::new("cc")
+            .env_remove("IPHONEOS_DEPLOYMENT_TARGET")
+            .args(["-o"])
+            .arg(&runner_bin)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let archs = lipo_archs(&runner_bin).unwrap();
+        let platforms = macos_update_platforms(&archs);
+        assert_eq!(platforms.len(), 1);
+        let expected_archive = format!("Demo-1.2.3-{}.tar.gz", platforms[0]);
+
+        let ext_src = dir.join("Share.appex");
+        fs::create_dir_all(ext_src.join("Contents/MacOS")).unwrap();
+        fs::copy(&runner_bin, ext_src.join("Contents/MacOS/Share")).unwrap();
+        let mut ext_plist = plist::Dictionary::new();
+        ext_plist.insert("CFBundleIdentifier".into(), "com.example.demo.share".into());
+        ext_plist.insert("CFBundleExecutable".into(), "Share".into());
+        ext_plist.insert(
+            "CFBundleSupportedPlatforms".into(),
+            plist::Value::Array(vec!["MacOSX".into()]),
+        );
+        plist::Value::Dictionary(ext_plist)
+            .to_file_xml(ext_src.join("Contents/Info.plist"))
+            .unwrap();
+
+        let make_config = || -> AppConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "Demo",
+                "id": "com.example.demo",
+                "version": "1.2.3",
+                "build": 4,
+                "updater": { "github": "example/demo" },
+                "macos": {
+                    "entitlements": { "com.apple.security.app-sandbox": true },
+                    "extensions": [{
+                        "path": ext_src,
+                        "entitlements": { "com.apple.security.app-sandbox": true }
+                    }]
+                }
+            }))
+            .unwrap()
+        };
+
+        let runners = [MacRunner {
+            path: runner_bin.clone(),
+            arch: None,
+            fat: false,
+        }];
+        let app_meta = App {
+            name: "Demo",
+            id: "com.example.demo",
+            executable: "Demo",
+        };
+
+        let run_case = |out: &Path, sign: Option<&str>| {
+            fs::create_dir_all(out).unwrap();
+            let config = make_config();
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.bytecode = b"demo-bytecode".to_vec();
+            crate::updater::add_config(&config, app_meta.id, &dir, out, &mut built).unwrap();
+            let options = PackageOptions {
+                entry: &dir,
+                target: PackageTarget::Macos,
+                out,
+                config: make_config(),
+                id: None,
+                sign,
+                profiles: &[],
+                installer_sign: None,
+                keystore: None,
+                abis: &[],
+                format: crate::android::Format::Apk,
+                arch: None,
+                run: false,
+                device: None,
+                asset_url: None,
+                shared_runtime: false,
+                development: false,
+            };
+            package_macos_bundle(&options, &config, &app_meta, &built, &runners).unwrap();
+        };
+
+        let unsigned_out = dir.join("unsigned");
+        run_case(&unsigned_out, None);
+        let unsigned_app = unsigned_out.join("Demo.app");
+        assert!(unsigned_app.join("Contents/Info.plist").is_file());
+        assert!(unsigned_app.join("Contents/MacOS/Demo").is_file());
+        assert!(
+            unsigned_app
+                .join("Contents/Resources/nsh/bundle.nshc")
+                .is_file()
+        );
+        assert!(
+            unsigned_app
+                .join("Contents/Resources/nsh/app.json")
+                .is_file()
+        );
+        assert!(
+            unsigned_app
+                .join("Contents/Resources/nsh/assets")
+                .join(nsh_updater::CONFIG_ASSET)
+                .is_file()
+        );
+        let embedded_ext = unsigned_app.join("Contents/PlugIns/Share.appex");
+        let embedded_info = plist::Value::from_file(embedded_ext.join("Contents/Info.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            embedded_info
+                .get("CFBundleShortVersionString")
+                .and_then(plist::Value::as_string),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            embedded_info
+                .get("CFBundleVersion")
+                .and_then(plist::Value::as_string),
+            Some("4")
+        );
+        assert!(!unsigned_app.join("Contents/_CodeSignature").exists());
+        assert!(!embedded_ext.join("Contents/_CodeSignature").exists());
+        assert!(codesign_verify(&unsigned_app).is_err());
+        assert!(!unsigned_out.join("Demo.entitlements").exists());
+        assert!(
+            !unsigned_out
+                .join("com.example.demo.share.entitlements")
+                .exists()
+        );
+        assert!(!unsigned_out.join(&expected_archive).exists());
+
+        let signed_out = dir.join("signed");
+        run_case(&signed_out, Some("-"));
+        let signed_app = signed_out.join("Demo.app");
+        assert!(
+            signed_app
+                .join("Contents/_CodeSignature/CodeResources")
+                .is_file()
+        );
+        assert!(
+            signed_app
+                .join("Contents/PlugIns/Share.appex/Contents/_CodeSignature/CodeResources")
+                .is_file()
+        );
+        codesign_verify(&signed_app).unwrap();
+        assert!(signed_out.join("Demo.entitlements").is_file());
+        assert!(
+            signed_out
+                .join("com.example.demo.share.entitlements")
+                .is_file()
+        );
+        let archive = signed_out.join(&expected_archive);
+        assert!(archive.is_file());
+        let list = Command::new("tar")
+            .args(["-tzf"])
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(list.status.success());
+        assert!(
+            String::from_utf8_lossy(&list.stdout)
+                .lines()
+                .any(|line| line == "Demo.app/Contents/Info.plist")
+        );
+
         fs::remove_dir_all(&dir).unwrap();
     }
 

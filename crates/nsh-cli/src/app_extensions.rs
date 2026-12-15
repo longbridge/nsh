@@ -11,8 +11,8 @@
 //! Connect flags a mismatch), and signed before the app, whose signature
 //! seals it: on iOS devices with its own provisioning profile and entitlements
 //! ([`crate::provisioning`]), in the iOS simulator ad hoc, and on macOS with
-//! the package's signing identity (Hardened Runtime when signed with a
-//! certificate, or ad hoc).
+//! the package's `--sign` identity (Hardened Runtime when signed with a
+//! certificate, or ad hoc with `--sign -`; left unsigned without `--sign`).
 
 use std::{
     fs,
