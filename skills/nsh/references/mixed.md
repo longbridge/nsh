@@ -307,6 +307,7 @@ into background work if needed.
 | `bool`, `String`, `SharedString` | `boolean`, `string` |
 | `Option<T>` | `T \| null`; a trailing one is also optional (`opening?: number \| null`) |
 | `Vec<T>` | `T[]` |
+| `BTreeMap<String, V>`, `HashMap<String, V>` | `Record<string, V>`, a plain object. A returned `HashMap`'s key order is unspecified; `BTreeMap` gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order |
 | `Vec<u8>` | `Uint8Array`, copied. A `Buffer` is accepted |
 | `SystemTime` | `Date` |
 | `JsonValue` | Any JSON value |
