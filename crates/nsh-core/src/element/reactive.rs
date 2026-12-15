@@ -125,6 +125,8 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
 
 /// The API of type `A` the component on `host` registered.
 pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
+    // What the running handler wrote reaches the component first.
+    crate::reactive::flush(Rust);
     let entry = with_data(|d| d.apis.get(&host).cloned())?;
     entry.api.downcast::<A>().ok()
 }
@@ -133,6 +135,8 @@ pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
 /// the component on `host`; `None` without one, or with one of another
 /// type.
 pub(crate) fn call_api(host: crate::NodeId, call: super::MethodCall) -> Option<super::JsResult> {
+    // What the running handler wrote reaches the component first.
+    crate::reactive::flush(Rust);
     // Out of the data first: the method writes signals.
     let entry = with_data(|d| d.apis.get(&host).cloned())?;
     call(&*entry.api)

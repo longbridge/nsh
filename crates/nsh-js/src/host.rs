@@ -734,8 +734,9 @@ impl Host {
                 };
                 let result = payload.and_then(|payload| {
                     grant_user_files(raw, event, payload_in);
-                    // One batch per event, as for Rust listeners.
-                    let called = nsh_core::reactive::batch(crate::reactive::Js(raw), || {
+                    // One batch per event, as for Rust listeners (a component
+                    // method it calls runs the effects first, `call_method`).
+                    let called = nsh_core::reactive::handler_batch(crate::reactive::Js(raw), || {
                         f.call::<_, ()>((payload,))
                     });
                     // Its effects ran at the batch's end: what they threw

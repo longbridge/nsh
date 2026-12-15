@@ -287,6 +287,9 @@ pub struct Graph<H: Host> {
     /// Debug builds: signals already warned about ([`warn_write`]).
     #[cfg(debug_assertions)]
     warned: rustc_hash::FxHashSet<(u32, u32)>,
+    /// Whether an event handler's batch ([`handler_batch`]) runs its body
+    /// as the outermost round: [`flush`] may run what it queued so far.
+    flushable: bool,
     /// The host's own state.
     pub data: H::Data,
 }
@@ -306,6 +309,7 @@ impl<H: Host> Graph<H> {
             bodies: Vec::new(),
             #[cfg(debug_assertions)]
             warned: Default::default(),
+            flushable: false,
             spare: Vec::new(),
             exec: 0,
             runs: 0,
@@ -1640,6 +1644,46 @@ fn warn_write<H: Host>(h: H, id: u32) {
 /// Runs `f` as one batch: its writes apply together at the end.
 pub fn batch<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
     run_updates(h, false, f)
+}
+
+/// Runs an event handler `f` as one batch ([`batch`]) that [`flush`] can
+/// bring forward: a component API the handler reads sees the effects of
+/// what it wrote before.
+pub fn handler_batch<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    let Some(wait) = begin_updates(h, false) else {
+        return f();
+    };
+    let was = std::mem::replace(&mut g(h).flushable, !wait);
+    let r = f();
+    g(h).flushable = was;
+    end_updates(h, wait);
+    r
+}
+
+/// Runs now what the running handler's batch ([`handler_batch`]) queued so
+/// far (its computations, then its effects, as its end would) and goes on
+/// batching the rest. Called before a component's API is read or called:
+/// its state is what effects copy into it (a table's columns, from the
+/// app's signals), and a handler that wrote those signals expects the API
+/// to see the writes, as it did before handlers were batched. Does nothing
+/// outside a handler's body (in an effect, a computation or a nested run).
+pub fn flush<H: Host>(h: H) {
+    let graph = g(h);
+    if !graph.flushable || graph.listener != NONE || graph.running != NONE {
+        return;
+    }
+    let pending = graph.updates.as_ref().is_some_and(|q| !q.is_empty())
+        || graph.effects.as_ref().is_some_and(|q| !q.is_empty());
+    if !pending {
+        return;
+    }
+    graph.flushable = false;
+    complete_updates(h, false);
+    let graph = g(h);
+    graph.open_updates();
+    graph.open_effects();
+    graph.exec += 1;
+    graph.flushable = true;
 }
 
 /// Runs `f` under owner `owner` with no listener, as a root runs (what `f`

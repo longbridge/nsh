@@ -7598,8 +7598,9 @@ impl<M: TextEngine> Core<M> {
             .flatten()
             .map(crate::text::GeometryScope::enter);
         // One batch per event: effects run once after the handler, with
-        // every write it made (reads inside still see each write).
-        let handled = crate::reactive::batch(crate::element::reactive::Rust, || {
+        // every write it made (reads inside still see each write; a
+        // component API the handler uses runs them first, `reactive::flush`).
+        let handled = crate::reactive::handler_batch(crate::element::reactive::Rust, || {
             self.dispatch_event(id, kind, payload)
         });
         self.flush_component_emits();
