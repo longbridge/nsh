@@ -1238,6 +1238,35 @@ fn mime_of(name: &str) -> &'static str {
 pub struct PressOptions {
     /// The point in the view the press lands on; its middle when omitted.
     pub position: Option<Point<Points>>,
+    /// The mouse button that presses: `"primary"` when omitted.
+    pub button: Option<PressButton>,
+}
+
+/// The mouse button of a press ([`PressOptions::button`]). The secondary
+/// button is `rightClick`'s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum PressButton {
+    /// The primary button, or a finger's tap.
+    #[default]
+    Primary,
+    /// The middle button (the wheel).
+    Middle,
+    /// The mouse's back side button (the DOM's button 3).
+    Back,
+    /// The mouse's forward side button (the DOM's button 4).
+    Forward,
+}
+
+impl PressButton {
+    /// The core's button, none for the primary one (a plain press).
+    fn mouse_button(self) -> Option<nsh_core::MouseButton> {
+        match self {
+            PressButton::Primary => None,
+            PressButton::Middle => Some(nsh_core::MouseButton::Middle),
+            PressButton::Back => Some(nsh_core::MouseButton::Back),
+            PressButton::Forward => Some(nsh_core::MouseButton::Forward),
+        }
+    }
 }
 
 /// How far a drag moves the finger ([`App::drag`]), in points.
@@ -2539,13 +2568,26 @@ impl App {
     /// (a sheet's backdrop around its panel). On iOS, a header button of
     /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
     /// `id:<key>` or its label: it presses it, or opens its menu.
+    /// `options.button` presses with the mouse's middle, back or forward
+    /// button instead: the view and those around it listening hear
+    /// `onMouseUp` with that `button`, and no `onPress` (the back button
+    /// goes back too, as in browsers). Desktops and the web, headless
+    /// only for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn press(
         this: Instance<Self>,
         selector: String,
         options: Option<PressOptions>,
     ) -> Result<(), JsError> {
         let at = options.and_then(|options| options.position);
-        step(&this, move |app| app.press(&selector, at)).await
+        let button = options
+            .and_then(|options| options.button)
+            .and_then(PressButton::mouse_button);
+        match button {
+            None => step(&this, move |app| app.press(&selector, at)).await,
+            Some(button) => {
+                step(&this, move |app| app.press_button(&selector, at, button)).await
+            }
+        }
     }
 
     /// Types `text` at the end of the input `selector` names (or the first
