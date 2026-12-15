@@ -521,3 +521,69 @@ fn a_press_at_a_scaled_view_lands_on_it() {
         assert_eq!(press.page_position, point(px(60.0), px(30.0)));
     }
 }
+
+#[test]
+fn popup_menu_anchor_scales_back_to_the_platforms_points() {
+    use crate::desktop::{DesktopCommand, MenuItem};
+
+    for scale in [1.0, 1.25, 0.8] {
+        let mut c = approx();
+        at_ratio(&mut c, 2.0, scale);
+        c.set_ui_scale(scale);
+        let _ = c.commit().unwrap();
+
+        // A context menu event arrives at platform point (100, 60); the core
+        // hands it to the app in app points, and a PopupMenu anchored at that
+        // page_position returns to platform point (100, 60).
+        let mut payload = EventPayload::ContextMenu(crate::ContextMenuEvent {
+            position: point(px(25.0), px(15.0)),
+            page_position: point(px(100.0), px(60.0)),
+            ..Default::default()
+        });
+        payload.unscale(scale);
+        let EventPayload::ContextMenu(event) = payload else {
+            unreachable!()
+        };
+
+        let items: Arc<[MenuItem]> = Arc::from([MenuItem::Separator]);
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(Box::new(DesktopCommand::PopupMenu {
+                        items: items.clone(),
+                        at: Some(event.page_position),
+                    })),
+                },
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(Box::new(DesktopCommand::PopupMenu {
+                        items,
+                        at: None,
+                    })),
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let anchors: Vec<Option<Point<Points>>> = batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    command: Command::Desktop(desktop),
+                    ..
+                } => match desktop.as_ref() {
+                    DesktopCommand::PopupMenu { at, .. } => Some(*at),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            anchors,
+            vec![Some(point(px(100.0), px(60.0))), None],
+            "scale {scale}"
+        );
+    }
+}

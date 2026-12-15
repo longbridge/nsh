@@ -345,12 +345,12 @@
   positions, scroll offsets, sizes the platform reports, overlay areas), and `Core::scale_mount` converts each batch
   as it leaves (frames with their edges on device pixels, borders and outlines on whole device pixels and never under
   one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, headers and
-  sheet heights, inputs' text styles, scroll commands). Text is typeset by the platform's engine at the size it is
-  drawn at (`UiScaled` wraps the engine: lengths go in times the scale, measurements come back divided), so glyphs
-  are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound through a node of
-  the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the values the
-  platform feeds (scroll, pull, pan) are divided by it (`AnimationOp::SetInputScale`, `Graph::input_points`). At 1.0
-  nothing is converted: the batches are byte for byte the ones without a scale (`core/ui_scale_tests.rs`).
+  sheet heights, inputs' text styles, scroll, edit-menu and popup-menu commands). Text is typeset by the platform's
+  engine at the size it is drawn at (`UiScaled` wraps the engine: lengths go in times the scale, measurements come back
+  divided), so glyphs are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound
+  through a node of the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the
+  values the platform feeds (scroll, pull, pan) are divided by it (`AnimationOp::SetInputScale`, `Graph::input_points`).
+  At 1.0 nothing is converted: the batches are byte for byte the ones without a scale (`core/ui_scale_tests.rs`).
 
   A change lays the surface out again as `Core::remount` does (views, their state and focus stay) and scrolls each
   scroll view to the offset it had in the app's points, so the content at its start stays there. The app reads its

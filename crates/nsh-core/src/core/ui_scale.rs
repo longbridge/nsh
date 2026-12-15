@@ -418,8 +418,14 @@ fn command(command: &mut Command, s: f32) {
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
-        // Window commands are in the screen's points; the rest carry no
-        // lengths of the surface.
+        Command::Desktop(desktop) => {
+            // Window commands stay in the screen's points; a popup menu's
+            // anchor is in the surface's root coordinates.
+            if let crate::desktop::DesktopCommand::PopupMenu { at, .. } = desktop.as_mut() {
+                *at = at.map(|p| p * s);
+            }
+        }
+        // The rest carry no lengths of the surface.
         _ => {}
     }
 }
