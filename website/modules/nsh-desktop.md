@@ -418,6 +418,7 @@ An app without `"capabilities"` in nsh.json may open windows of every kind excep
 const Application: {
   quit(): void;
   restart(): void;
+  launch(): { args: string[]; cwd: string };
   launchAtLogin(): Promise<boolean>;
   setLaunchAtLogin(enabled: boolean): Promise<void>;
   on(event: "secondInstance", listener: (launch: { args: string[]; cwd: string }) => void): () => void;
@@ -435,6 +436,7 @@ const Application: {
 |---|---|---|
 | `quit()` | `quit()` | Quits the app, as the application menu's Quit item (`{ role: "quit" }`) and the platform's quit key do. |
 | `restart()` | `restart()` | Quits the app as `quit()` does, then starts it again with the same arguments. |
+| `launch()` | `launch()` | The first launch, in the same form as [`secondInstance`](#single-instance). |
 | `launchAtLogin()` | `launch_at_login()` | Whether the system opens the app when the user logs in ([Opening at login](#opening-at-login)). |
 | `setLaunchAtLogin(enabled)` | `set_launch_at_login(enabled)` | Turns opening the app at login on or off. |
 | `on("secondInstance", listener)` | `next_second_instance()` | The app was launched again while it runs ([Single instance](#single-instance)). |
@@ -722,6 +724,12 @@ web.
 
 ### Single instance
 
+`Application.launch()` (Rust: `nsh_core::element::desktop::launch()`) reads the arguments after the program name
+and the working directory of the first launch, even without `singleInstance`. Resolve relative paths against
+`cwd` (empty if unknown). Under `nsh run`, only arguments [after `--`](../docs/cli.md#nsh-run) reach the app.
+On macOS a Finder or Dock launch has no arguments; documents arrive through `openFiles`. In an embedded view,
+in headless tests and outside the three desktop platforms the result is `{ args: [], cwd: "" }`.
+
 A desktop app usually runs once: opening it again asks the running app to show itself. An app opts in with
 `"singleInstance": true` in nsh.json. A second launch then hands its command line to the running app and exits before it
 opens a window or starts its engine; the running app reports the launch as `secondInstance`, with the arguments (the
@@ -735,10 +743,13 @@ it chooses:
 ```tsx
 import { Application } from "nsh/desktop";
 
-Application.on("secondInstance", ({ args, cwd }) => {
+function openLaunch({ args, cwd }: ReturnType<typeof Application.launch>) {
   const file = args.find((arg) => !arg.startsWith("-"));
   if (file) openDocument(resolve(cwd, file));
-});
+}
+
+openLaunch(Application.launch());
+Application.on("secondInstance", openLaunch);
 ```
 
 Rust code awaits `next_second_instance()` of `nsh_core::prelude`, a `SecondInstance` with `args` and `cwd`. A launch that
