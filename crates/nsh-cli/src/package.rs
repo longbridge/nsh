@@ -3740,7 +3740,7 @@ pub(crate) fn desktop_entry_string(value: &str) -> String {
 
 /// Build metadata for device packages, from the active Xcode installation.
 /// Keep tool discovery outside `info_plist` so its defaults stay testable on every OS.
-fn ios_toolchain_info() -> anyhow::Result<plist::Dictionary> {
+pub(crate) fn ios_toolchain_info() -> anyhow::Result<plist::Dictionary> {
     fn read(program: &str, args: &[&str]) -> anyhow::Result<String> {
         let output = Command::new(program)
             .args(args)
