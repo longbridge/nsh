@@ -84278,3 +84278,62 @@ fn list_scroll_commands_take_the_scroll_back_from_the_gesture() {
     c.commit();
     assert_eq!(ownership_of(&c, 2), Idle);
 }
+
+#[test]
+fn an_overlay_closing_from_js_passes_escape_back_and_presses_outside_through() {
+    // `<Overlay closing>` (an app's own popup kept mounted for its exit
+    // animation) decodes to the same prop as `nsh-base`'s popups use: while
+    // set, Escape/back and presses outside are not its.
+    use crate::js::host::{HostCx, HostProps};
+    let mut cx = HostCx::for_element(Tag::Overlay);
+    let decode = |cx: &mut HostCx, v: bool| {
+        <Prop as HostProps>::decode("closing", &HostTestValue::Bool(v), cx)
+            .expect("an overlay prop")
+            .expect("a value")
+    };
+    let on = decode(&mut cx, true);
+    assert_eq!(on, Prop::Overlay(crate::OverlayProp::Closing(true)));
+    let off = decode(&mut cx, false);
+    assert!(
+        crate::js::host::declarations().contains("closing?: boolean;"),
+        "typed for TSX"
+    );
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            Op::Listen {
+                id: 4,
+                event: EventKind::Cancel,
+                enabled: true,
+            },
+            Op::Listen {
+                id: 4,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    c.commit();
+    assert!(c.closes_on_press_outside(4));
+    assert!(c.overlay_cancel(ROOT_ID, true));
+    js_events(&mut c);
+
+    apply(&mut c, vec![Op::SetProp { id: 4, prop: on }]);
+    c.commit();
+    assert!(!c.closes_on_press_outside(4), "presses outside pass through");
+    assert!(!c.overlay_cancel(ROOT_ID, true), "Escape and back pass through");
+    assert!(js_events(&mut c).is_empty());
+
+    apply(&mut c, vec![Op::SetProp { id: 4, prop: off }]);
+    c.commit();
+    assert!(c.closes_on_press_outside(4), "back to hearing them");
+    assert!(c.overlay_cancel(ROOT_ID, true));
+}
