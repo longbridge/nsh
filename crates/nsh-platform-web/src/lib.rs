@@ -1530,6 +1530,7 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    gpu::clear();
     encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());

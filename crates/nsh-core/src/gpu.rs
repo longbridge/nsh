@@ -66,6 +66,8 @@ pub mod web {
     /// The GPU views of the page (runtime internal: `nsh-gpu` implements
     /// it, the web backend feeds it what the core mounts).
     pub trait WebGpuViews {
+        /// Drops the stopped app's views before another app reuses their ids.
+        fn clear(&self);
         /// View `id`'s renderer (`None`: removed).
         fn set(&self, id: NodeId, source: Option<GpuSource>);
         /// Props set (`None`: removed) before its next frame.

@@ -3007,6 +3007,8 @@ class Player {
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
     this.fileOperations.clear();
+    // Replacing an app skips the individual view deletions.
+    for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
@@ -5440,6 +5442,7 @@ class Player {
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
     canvas.dataset.nshGpu = String(id);
     el.insertBefore(canvas, el.firstChild);
+    (this.gpuViews ??= new Set()).add(el);
     el._gpuCanvas = canvas;
     // Node ids are local to a player. Its WebAssembly.Memory is shared
     // with its renderer and stays the same object when its buffer grows.
@@ -5487,6 +5490,7 @@ class Player {
     const canvases = this.wasm.memory.__nshGpuCanvases;
     if (canvases?.get(id) === el._gpuCanvas) canvases.delete(id);
     el._gpuCanvas.remove();
+    this.gpuViews.delete(el);
     el._gpuCanvas = null;
     el._gpuResize?.disconnect();
     el._gpuResize = null;

@@ -403,6 +403,13 @@ fn wake(id: NodeId, generation: u64) {
 }
 
 impl WebGpuViews for Runtime {
+    fn clear(&self) {
+        // Keep the device and the generation counter: old wakers must
+        // never target a new renderer with the same node id.
+        self.views.take();
+        self.woken.borrow_mut().clear();
+    }
+
     fn set(&self, id: NodeId, source: Option<GpuSource>) {
         // SAFETY of `'static`: the runtime is leaked once per thread.
         let this: &'static Runtime = RUNTIME.with(|rt| *rt);
