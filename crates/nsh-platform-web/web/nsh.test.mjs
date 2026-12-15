@@ -4236,6 +4236,29 @@ function withCanvases(f) {
   }
 }
 
+test("two players can mount GPU canvases with the same view id", (t) => {
+  const { document, ResizeObserver } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver }));
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() {} }) };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  const mount = () => {
+    const { player } = fakePlayer();
+    const el = { _id: 2, insertBefore() {} };
+    player.views = new Map([[2, el]]);
+    player.op_gpu(["gpu", 2, true]);
+    return { player, canvas: el._gpuCanvas };
+  };
+  const a = mount(), b = mount();
+  // The renderer can ask for its canvas after the other player mounts.
+  const lookup = p => p.wasm.memory.__nshGpuCanvases?.get(2);
+  assert.equal(lookup(a.player), a.canvas);
+  assert.equal(lookup(b.player), b.canvas);
+  b.player.op_gpu(["gpu", 2, false]);
+  assert.equal(lookup(b.player), undefined);
+  assert.equal(lookup(a.player), a.canvas);
+  a.player.op_gpu(["gpu", 2, false]);
+});
+
 test("an effect hides its children under its canvas once its shader draws", () => {
   const { player, el } = shaderPlayer();
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));

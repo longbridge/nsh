@@ -102,9 +102,9 @@ pub(crate) fn install() {
     }
 }
 
-/// The canvas the page made for view `id` (`globalThis.__nshGpuCanvases`).
+/// The canvas of view `id` in this player, even when another uses the same id.
 fn canvas(id: NodeId) -> Option<web_sys::HtmlCanvasElement> {
-    let map = js_sys::Reflect::get(&js_sys::global(), &"__nshGpuCanvases".into()).ok()?;
+    let map = js_sys::Reflect::get(&wasm_bindgen::memory(), &"__nshGpuCanvases".into()).ok()?;
     let map: js_sys::Map = map.dyn_into().ok()?;
     map.get(&(id as f64).into()).dyn_into().ok()
 }
