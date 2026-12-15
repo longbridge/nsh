@@ -8863,6 +8863,43 @@ mod tests {
         app.wait_for("Ends 3@6 4@6").unwrap();
     }
 
+    /// A line wrapped into two texts, the second continuing the first
+    /// (`continues_text`, DiffView's soft wrap), in a selectable view.
+    #[component]
+    fn WrappedLine() -> impl IntoElement {
+        let copied = signal(String::new());
+        let area = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(text("Select all").on_press(move || area.select_all()))
+            .child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        copied.set(e.text.to_string());
+                    })
+                    .child(text("time zone "))
+                    .child(text("DEFAULT now()").continues_text(true)),
+            )
+            .child(text(move || format!("Copied [{}]", copied.get())))
+    }
+
+    /// The selected text joins a wrapped line's parts as the platforms'
+    /// copies do: with nothing between them, the space it wrapped at kept
+    /// (#6110).
+    #[test]
+    fn a_selection_joins_a_wrapped_lines_parts() {
+        let mut config = EngineConfig::new(crate::windowed_root::<WrappedLine>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Select all").unwrap();
+        app.wait_for("Copied [time zone DEFAULT now()]").unwrap();
+    }
+
     /// A gate a stalled engine waits at until the test opens it (30 s at
     /// most, so a failing test cannot hang the run).
     struct Gate {
