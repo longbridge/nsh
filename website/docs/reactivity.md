@@ -397,7 +397,7 @@ let save = move || {
 };
 ```
 
-Every event handler already runs in one batch: effects run once, after the handler. `batch` returns what its function returns.
+Every event handler already runs in one batch: effects run once, after the handler. Reads inside the handler still see each write, and a component method the handler calls (a ref's API) first runs the effects its writes queued, so the component sees them too. `batch` returns what its function returns.
 
 Debug builds warn when a signal is written inside a tracked effect or a component body; derive the value with `computed` or `linkedSignal` instead.
 
