@@ -10,10 +10,11 @@ use super::{
     style::{StyleRefinement, Styled, Variant},
 };
 use crate::{
-    AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, Bounds,
-    ContextMenuEvent, EdgeInsets, EventKind, EventPayload, Hsla, ImageSource, KeyCapture, KeyEvent,
-    ListContentStyle, LiveRegion, MouseEvent, NativeProp, NodeId, PanActivation, PinchEvent,
-    PointerEvents, Points, PressEvent, Prop, Size, Tag, TouchEvent, WheelEvent,
+    AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, Bounds, CanDrop,
+    ContextMenuEvent, DragEvent, DragValue, EdgeInsets, EventKind, EventPayload, Hsla, ImageSource,
+    KeyCapture, KeyEvent, ListContentStyle, LiveRegion, MouseEvent, NativeProp, NodeId,
+    PanActivation, PinchEvent, PointerEvents, Points, PressEvent, Prop, Size, Tag, TouchEvent,
+    WheelEvent,
     geometry::{Axis, DevicePixels, Radians},
     style::Color,
 };
@@ -214,6 +215,7 @@ impl<E: Event> AnyEvent for E {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RareAttrs {
     pub(crate) accessible: Option<bool>,
+    pub(crate) fallback_image_button: Option<Arc<str>>,
     pub(crate) hint: Option<SharedString>,
     pub(crate) description: Option<SharedString>,
     pub(crate) value: Option<AccessibilityValue>,
@@ -263,6 +265,7 @@ pub(crate) struct RareAttrs {
 impl RareAttrs {
     pub(crate) fn is_empty(&self) -> bool {
         self.accessible.is_none()
+            && self.fallback_image_button.is_none()
             && self.hint.is_none()
             && self.description.is_none()
             && self.value.is_none()
@@ -516,8 +519,13 @@ pub(crate) struct ComponentEl {
     pub(crate) on_event: Vec<Listener<dyn Any>>,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
-    /// what registers it (a web runtime's side module).
-    pub(crate) by_name: Option<std::any::TypeId>,
+    /// what registers it (a web runtime's side module). Its type
+    /// (`component_type_id`).
+    pub(crate) by_name: Option<fn() -> std::any::TypeId>,
+    /// Where it was built: the component reads the context of where it is
+    /// placed, then, for the types that one does not provide, this one's
+    /// (whichever component places it and whenever it is made).
+    pub(crate) caller: super::Owner,
 }
 
 impl Clone for ComponentEl {
@@ -529,6 +537,7 @@ impl Clone for ComponentEl {
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
             by_name: self.by_name,
+            caller: self.caller,
         }
     }
 }
@@ -762,6 +771,7 @@ crate::static_reactive!(AccessibilityState: AccessibilityState);
 crate::static_reactive!(EdgeInsets: EdgeInsets);
 crate::static_reactive!(Style: Style);
 crate::static_reactive!(PointerEvents: PointerEvents);
+crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
@@ -1997,6 +2007,90 @@ pub trait Interactive: Element {
         )
     }
 
+    /// Makes it a drag source carrying `value` to the drop destinations of
+    /// the app ([`Self::on_drop`]; TSX `dragValue`), as GPUI's `on_drag`
+    /// and SwiftUI's `draggable`. A pointer drags once it moved 4 points,
+    /// a finger after a long press, so a press, a context menu and a
+    /// scroll still work; Escape cancels the drag. Its `data-dragging:`
+    /// classes apply while it is dragged. See [`crate::drag`].
+    fn drag_value(mut self, value: impl IntoReactive<DragValue>) -> Self {
+        super::host::bind_prop(self.node(), value, |v| Prop::DragValue(Some(v)));
+        self
+    }
+
+    /// What follows the pointer while it is dragged ([`Self::drag_value`];
+    /// TSX `dragPreview`): `preview`, its top left corner at the pointer,
+    /// over everything and taking no touches. Without one nothing follows
+    /// the pointer.
+    fn drag_preview(mut self, preview: impl IntoElement) -> Self {
+        let mut holder = ElNode::new(Tag::Overlay);
+        holder.key = Some("dragPreview".into());
+        holder.attrs.pointer_events = PointerEvents::None;
+        for prop in [
+            crate::OverlayProp::DragPreview(true),
+            crate::OverlayProp::Placement(crate::overlay::Placement::Bottom),
+            crate::OverlayProp::Align(crate::overlay::Align::Start),
+            crate::OverlayProp::Offset(Points::ZERO),
+            crate::OverlayProp::Margin(Points::ZERO),
+        ] {
+            super::host::set(&mut holder, Prop::Overlay(prop));
+        }
+        holder.children.push(preview.into_element().0);
+        let node = self.node();
+        node.children
+            .retain(|c| c.key.as_deref() != Some("dragPreview"));
+        node.children.push(holder);
+        self
+    }
+
+    /// Whether this drop destination takes a drag's value, asked once per
+    /// drag (TSX `canDrop`, GPUI's `can_drop`). Without it, it takes every
+    /// value.
+    fn can_drop(mut self, can_drop: impl Into<CanDrop>) -> Self {
+        super::host::set(self.node(), Prop::CanDrop(Some(can_drop.into())));
+        self
+    }
+
+    /// A drag it takes came over this drop destination (TSX
+    /// `onDragEnter`). Its `data-drag-over:` classes apply until it leaves.
+    fn on_drag_enter<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::DragEnter,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
+    /// A drag it takes moved over this drop destination, and as it came:
+    /// where the pointer is in it ([`DragEvent::position`], of
+    /// [`DragEvent::size`]), to show where a drop would go (TSX
+    /// `onDragOver`).
+    fn on_drag_over<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::DragOver,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
+    /// The drag left this drop destination without dropping on it (TSX
+    /// `onDragLeave`).
+    fn on_drag_leave<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::DragLeave,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
+    /// A drag it takes was let go over it, with where (TSX `onDrop`).
+    /// Listening makes it a drop destination; when destinations are
+    /// nested, the innermost under the pointer that takes the value gets
+    /// the drag. See [`crate::drag`].
+    fn on_drop<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::Drop,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
     /// The mouse came over it or an element inside it (never on touches):
     /// where (the DOM's `mouseenter`).
     fn on_mouse_enter<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
@@ -2076,8 +2170,10 @@ pub trait Interactive: Element {
     /// enabled listening ancestors within the native window; named
     /// shortcuts keep their priority.
     ///
-    /// A focused native input reports none, to itself or around it: it
-    /// keeps the keys that edit it, as its input method composes from them.
+    /// A focused native input reports only the keys it does not use (a
+    /// function key, or Tab on a single-line input), to itself and around
+    /// it, so a capture rule around it can take them: it keeps the keys
+    /// that edit it, as its input method composes from them.
     /// A component that types into a hidden input binds the keys it reacts
     /// to while that input has the focus ([`on_key_with`](crate::element::on_key_with)
     /// with `for_focus`), as `nsh-base`'s `Terminal` does, and an input's
@@ -2098,8 +2194,8 @@ pub trait Interactive: Element {
     /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
     /// loses the focus, or the app opens a menu or an alert while a key is
     /// held, treat the keys held as released (a hold's timer ends there
-    /// too). A focused native input reports none, as with
-    /// [`Self::on_key_down`].
+    /// too). A focused native input reports only the keys it lets
+    /// through, as with [`Self::on_key_down`].
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -2223,8 +2319,8 @@ pub trait Interactive: Element {
 
     /// Claims the touches of a gesture as `claim` says (TS:
     /// `onStartShouldSetResponder`, `PanResponder`): as the responder it
-    /// hears them alone (`on_responder_*`), and native scroll views around
-    /// it stop taking them over. Several claims may be given.
+    /// hears them alone (`on_responder_*`), and native scroll views and
+    /// pans around it stop taking them over. Several claims may be given.
     fn claim_touches(mut self, claim: super::TouchClaim) -> Self {
         if let Some(pan) = claim.pan {
             super::host::set(self.node(), Prop::PanActivation(Some(pan)));
@@ -2907,6 +3003,15 @@ impl Interactive for View {}
 impl ParentElement for View {}
 
 impl View {
+    /// A pressable wrapper for a rendered image. The core gives it the
+    /// image button's role, label and focus stop only while its content
+    /// has no controls of its own. Internal to TextView.
+    #[doc(hidden)]
+    pub fn __fallback_image_button(mut self, alt: &str) -> Self {
+        self.0.attrs.rare_mut().fallback_image_button = Some(Arc::from(alt));
+        self
+    }
+
     /// Its frame follows the element carrying `target` (a tab list's
     /// indicator on the selected tab): along the main axis of its parent
     /// (vertical in a flex column, else horizontal) it spans that element's
@@ -3383,6 +3488,7 @@ impl<C: Component> ComponentElement<C> {
             props: Box::new(props),
             on_event: Vec::new(),
             by_name: None,
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,
@@ -3414,7 +3520,8 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
-            by_name: Some(std::any::TypeId::of::<C>()),
+            by_name: Some(super::component::component_type_id::<C>),
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,

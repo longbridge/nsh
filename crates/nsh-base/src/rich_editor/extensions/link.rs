@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::rich_editor::{
     commands::{BoxCommand, command, tiptap},
     extensions::history::is_history_transaction,
-    model::{Attrs, Fragment, MarkType, Node, Slice, utf16_len},
+    model::{Attrs, Fragment, Mark, MarkType, Node, Slice, utf16_len},
     state::{
         ClickEvent, EditorState, Plugin, PluginKey, PluginSpec, Transaction, TransactionOrigin,
     },
@@ -144,25 +144,74 @@ pub fn is_link_whitespace(c: char) -> bool {
 /// `protocols`. `javascript:`, `data:`, `vbscript:` and other schemes are
 /// refused.
 pub fn is_allowed_uri(uri: &str, protocols: &[String]) -> bool {
-    let uri: String = uri.chars().filter(|c| !is_link_whitespace(*c)).collect();
-    if uri.is_empty() {
+    let cleaned: std::borrow::Cow<'_, str> = if uri.chars().any(is_link_whitespace) {
+        std::borrow::Cow::Owned(uri.chars().filter(|c| !is_link_whitespace(*c)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(uri)
+    };
+    let s = cleaned.as_ref();
+    let Some(first) = s.chars().next() else {
         return true;
-    }
-    let schemes: Vec<String> = DEFAULT_PROTOCOLS
-        .iter()
-        .map(|p| regex::escape(p))
-        .chain(
+    };
+
+    // Match Tiptap's `(?i)^(?:(?:<schemes>):|[^a-z]|[a-z0-9+.-]+(?:[^a-z+.-:]|$))`
+    // without compiling a regex on every call.
+    if starts_with_scheme(s, DEFAULT_PROTOCOLS.iter().copied())
+        || starts_with_scheme(
+            s,
             protocols
                 .iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| regex::escape(p)),
+                .map(String::as_str)
+                .filter(|p| !p.is_empty()),
         )
-        .collect();
-    let pattern = format!(
-        r"(?i)^(?:(?:{}):|[^a-z]|[a-z0-9+.\-]+(?:[^a-z+.\-:]|$))",
-        schemes.join("|")
-    );
-    Regex::new(&pattern).is_ok_and(|re| re.is_match(&uri))
+    {
+        return true;
+    }
+    if !first.is_ascii_alphabetic() {
+        return true;
+    }
+
+    // `s` starts with an ASCII letter. Scan the leading `[a-zA-Z0-9+.-]+` run:
+    // if it ends at EOF or at anything other than `:`, or contains an ASCII
+    // digit after the first character (matching `[^a-z+.-:]`), it is allowed.
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    let mut has_digit = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || matches!(b, b'+' | b'.' | b'-') {
+            i += 1;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i == bytes.len() || bytes[i] != b':' || has_digit
+}
+
+fn starts_with_scheme<'a>(uri: &str, mut schemes: impl Iterator<Item = &'a str>) -> bool {
+    schemes.any(|scheme| {
+        if scheme.is_ascii() {
+            let n = scheme.len();
+            uri.len() > n
+                && uri.as_bytes()[n] == b':'
+                && uri.is_char_boundary(n)
+                && uri[..n].eq_ignore_ascii_case(scheme)
+        } else {
+            let mut u = uri.chars();
+            for sc in scheme.chars() {
+                let Some(uc) = u.next() else {
+                    return false;
+                };
+                if !uc.to_lowercase().eq(sc.to_lowercase()) {
+                    return false;
+                }
+            }
+            u.next() == Some(':')
+        }
+    })
 }
 
 static HAS_PROTOCOL: LazyLock<Regex> =
@@ -751,9 +800,11 @@ struct ClickLink {
     options: LinkOptions,
 }
 
+const CLICK_KEY: &str = "handleClickLink";
+
 impl PluginSpec for ClickLink {
     fn key(&self) -> PluginKey {
-        PluginKey::new("handleClickLink")
+        PluginKey::new(CLICK_KEY)
     }
 
     fn handle_click(
@@ -819,11 +870,7 @@ impl PluginSpec for ClickLink {
 
 /// The link mark of type `ty` at `pos` in `doc` and the range of the text
 /// it covers around `pos`.
-pub fn link_at(
-    doc: &Node,
-    pos: usize,
-    ty: &MarkType,
-) -> Option<(crate::rich_editor::model::Mark, usize, usize)> {
+pub fn link_at(doc: &Node, pos: usize, ty: &MarkType) -> Option<(Mark, usize, usize)> {
     let resolved = doc.resolve(pos).ok()?;
     let parent = resolved.parent();
     let start = resolved.start(resolved.depth);
@@ -835,6 +882,18 @@ pub fn link_at(
         .flat_map(|n| n.marks().iter())
         .find(|m| &m.ty == ty)?
         .clone();
+    let (from, to) = link_range_for_mark(parent, start, pos, &mark)?;
+    Some((mark, from, to))
+}
+
+/// The range of the contiguous children of `parent` around `pos` that carry
+/// `mark`. `start` is the position where `parent`'s content starts.
+fn link_range_for_mark(
+    parent: &Node,
+    start: usize,
+    pos: usize,
+    mark: &Mark,
+) -> Option<(usize, usize)> {
     // The children around `pos` carrying the same mark.
     let mut spans = Vec::new();
     let mut offset = start;
@@ -860,7 +919,60 @@ pub fn link_at(
         }
         to = *e;
     }
-    Some((mark, from, to))
+    Some((from, to))
+}
+
+/// The position to use for a press on a link at `pos`, when `contains` accepts
+/// the drawn range of the link after or before it. A press in the trailing
+/// half of a link's last glyph maps to the boundary after the link; when
+/// another link starts there, step back onto the last character or atom of
+/// the link before it so [`link_at`] opens that link.
+pub(crate) fn click_pos(
+    state: &EditorState,
+    pos: usize,
+    contains: impl Fn(usize, usize) -> bool,
+) -> Option<usize> {
+    let Some(options) = link_options(state) else {
+        return Some(pos);
+    };
+    let ty = state.schema().mark_type(&options.mark)?;
+    let resolved = state.doc().resolve(pos).ok()?;
+    let parent = resolved.parent();
+    let start = resolved.start(resolved.depth);
+    let after = resolved.node_after();
+    let before = resolved.node_before();
+    let after_mark = after
+        .as_ref()
+        .and_then(|node| node.marks().iter().find(|mark| mark.ty == ty));
+    if let Some((from, to)) =
+        after_mark.and_then(|mark| link_range_for_mark(parent, start, pos, mark))
+        && contains(from, to)
+    {
+        return Some(pos);
+    }
+    let before = before.as_ref()?;
+    let before_mark = before
+        .marks()
+        .iter()
+        .find(|mark| mark.ty == ty)
+        .filter(|mark| after_mark != Some(*mark))?;
+    let (from, to) = link_range_for_mark(parent, start, pos, before_mark)?;
+    if !contains(from, to) {
+        return None;
+    }
+    if after_mark.is_none() {
+        return Some(pos);
+    }
+    let step = before
+        .text()
+        .and_then(|text| text.chars().next_back())
+        .map_or(before.node_size(), char::len_utf16);
+    pos.checked_sub(step)
+}
+
+/// Whether `plugin` is the link click handler installed by [`link`].
+pub(crate) fn is_click_plugin(plugin: &Plugin) -> bool {
+    plugin.key().name() == CLICK_KEY
 }
 
 /// The key of the plugin keeping the link options in the state, where the
@@ -1177,6 +1289,57 @@ mod tests {
         assert!(!is_allowed_uri("data:text/html,x", &[]));
         assert!(!is_allowed_uri("web+app:x", &[]));
         assert!(is_allowed_uri("web+app:x", &["web+app".into()]));
+    }
+
+    #[test]
+    fn allowed_uris_match_tiptap_regex_on_edge_cases() {
+        let protocols = vec!["web+app".to_owned(), "custom.proto".to_owned()];
+        let schemes: Vec<String> = DEFAULT_PROTOCOLS
+            .iter()
+            .map(|p| regex::escape(p))
+            .chain(protocols.iter().map(|p| regex::escape(p)))
+            .collect();
+        let reference = Regex::new(&format!(
+            r"(?i)^(?:(?:{}):|[^a-z]|[a-z0-9+.\-]+(?:[^a-z+.\-:]|$))",
+            schemes.join("|")
+        ))
+        .unwrap();
+
+        let cases = [
+            "",
+            "   \t\n\u{3000}",
+            "https://a.com",
+            "HTTPS://a.com",
+            "mailto:a@b.co",
+            "/relative/path",
+            "#section",
+            "?query=1",
+            "relative/path:with-colon",
+            "plain-word",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "java\u{0000}script:alert(1)",
+            "java\u{2003}script:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,x",
+            "web+app:open",
+            "WEB+APP:open",
+            "custom.proto:x",
+            "other.proto:x",
+            "h2:foo",
+            "123:foo",
+            "中文:foo",
+            "a:",
+        ];
+        for case in cases {
+            let stripped: String = case.chars().filter(|c| !is_link_whitespace(*c)).collect();
+            let expected = stripped.is_empty() || reference.is_match(&stripped);
+            assert_eq!(
+                is_allowed_uri(case, &protocols),
+                expected,
+                "mismatch for {case:?}"
+            );
+        }
     }
 
     #[test]

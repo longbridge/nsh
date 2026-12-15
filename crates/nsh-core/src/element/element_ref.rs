@@ -22,8 +22,9 @@ use std::{
 };
 
 use super::{
-    Answer, Component,
+    Answer, Component, ReadSignal, cleanup,
     reactive::Kept,
+    signal,
     task::{Action, Executor},
 };
 use crate::{
@@ -47,6 +48,7 @@ pub(crate) struct Target {
     /// The node, 0 while none carries it.
     node: Cell<NodeId>,
     executor: Weak<Executor>,
+    watches_direction: Cell<bool>,
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -55,13 +57,28 @@ pub(crate) struct RefTarget(Rc<Target>);
 
 impl RefTarget {
     pub(crate) fn attach(&self, node: NodeId) {
-        self.0.node.set(node);
+        if self.0.node.replace(node) != node {
+            self.direction_changed();
+        }
     }
 
     /// Forgets `node` when it is the one carrying the ref.
     pub(crate) fn detach(&self, node: NodeId) {
         if self.0.node.get() == node {
             self.0.node.set(0);
+            self.direction_changed();
+        }
+    }
+
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        Some(self.0.node.get()).filter(|&node| node != 0)
+    }
+
+    fn direction_changed(&self) {
+        if self.0.watches_direction.get()
+            && let Some(executor) = self.0.executor.upgrade()
+        {
+            executor.watches.borrow_mut().directions_dirty = true;
         }
     }
 }
@@ -89,7 +106,7 @@ pub struct FollowTarget(pub(crate) RefTarget);
 impl FollowTarget {
     /// The node carrying the ref now.
     pub(crate) fn node(&self) -> Option<NodeId> {
-        Some(self.0.0.node.get()).filter(|&n| n != 0)
+        self.0.node()
     }
 
     /// A target carried by `node`, with no ref behind it (the core's
@@ -99,6 +116,7 @@ impl FollowTarget {
         Self(RefTarget(Rc::new(Target {
             node: Cell::new(node),
             executor: Weak::new(),
+            watches_direction: Cell::new(false),
         })))
     }
 }
@@ -371,6 +389,7 @@ impl ElementRef {
         Self(Kept::new(Rc::new(Target {
             node: Cell::new(0),
             executor: Rc::downgrade(executor),
+            watches_direction: Cell::new(false),
         })))
     }
 
@@ -378,6 +397,30 @@ impl ElementRef {
     /// lives).
     pub fn node(&self) -> Option<NodeId> {
         self.0.with(|t| t.node.get()).filter(|&n| n != 0)
+    }
+
+    /// Watches whether the element carrying the ref lays out right to left.
+    /// A ref without an element has no direction.
+    #[doc(hidden)]
+    pub fn layout_rtl(&self) -> ReadSignal<Option<bool>> {
+        let rtl = signal(None);
+        if let Some(target) = self.target()
+            && let Some(executor) = target.0.executor.upgrade()
+        {
+            target.0.watches_direction.set(true);
+            let watches = executor.watches.clone();
+            let id = watches.borrow_mut().add_direction(target, rtl);
+            let weak = Rc::downgrade(&watches);
+            cleanup(move || {
+                if let Some(watches) = weak.upgrade() {
+                    watches
+                        .borrow_mut()
+                        .directions
+                        .retain(|watch| watch.id != id);
+                }
+            });
+        }
+        rtl.read_only()
     }
 
     /// What an element carrying the ref holds; `None` once its owner is
@@ -783,18 +826,31 @@ impl ElementRef {
     /// pointer left the element. For a component whose own hit layer lies
     /// over content the app renders (a table's cells), from the hit layer's
     /// `onMouseMove` and `onMouseLeave`. The element's own `pointerEvents`
-    /// do not count.
-    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) {
-        self.reach(|node, executor| executor.act(Action::HoverAt(node, mouse)));
+    /// do not count. Answers the cursor of the innermost view under the
+    /// pointer that sets one ([`crate::Cursor::Auto`] for none, or when the
+    /// pointer left), for the hit layer to show: the platforms pick the
+    /// cursor from the view under the pointer, which is the hit layer's.
+    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) -> Answer<crate::Cursor> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::HoverAt(node, mouse, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(crate::Cursor::Auto);
+        }
+        answer
     }
 
-    /// How long the element's transitions run (`transition*`: the
-    /// longest duration plus its delay), with the styles of the commit
-    /// this call goes out with, so a class or style set before it counts;
-    /// zero when it has none or no rendered element carries the ref. The
-    /// platforms run transitions without reporting their end: a component
-    /// that keeps an element through its exit (a popup's ending style)
-    /// waits this long. Await it in a task.
+    /// How long the element's transitions run (`transition*`: the longest
+    /// duration plus its delay) and its keyframe animation with an end
+    /// (`animation*`: its delay and iterations; an endless one counts none),
+    /// whichever ends last, with the styles of the commit this call goes out
+    /// with, so a class or style set before it counts; zero when it has none or
+    /// no rendered element carries the ref. An animation still set then counts
+    /// in full, even one that has already run. The platforms run transitions
+    /// without reporting their end: a component that keeps an element through
+    /// its exit (a popup's ending style) waits this long. Await it in a task.
     pub fn transition_time(&self) -> Answer<std::time::Duration> {
         let (answer, slot) = Answer::new();
         let pending = slot.clone();

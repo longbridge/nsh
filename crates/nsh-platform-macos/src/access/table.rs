@@ -17,7 +17,7 @@ use crate::view::NshView;
 
 fn role(view: &NshView) -> Role {
     view.try_state()
-        .map_or(Role::None, |s| s.props.accessibility.role)
+        .map_or(Role::None, |s| s.props().accessibility.role)
 }
 
 fn is_table(role: Role) -> bool {
@@ -70,7 +70,10 @@ fn descendants(view: &NshView, accepts: fn(Role) -> bool) -> Vec<NshView> {
             return;
         }
         for child in view.child_views() {
-            if child.try_state().is_none_or(|s| s.access.ax.hidden) {
+            if child
+                .try_state()
+                .is_none_or(|s| s.access().is_some_and(|a| a.ax.hidden))
+            {
                 continue;
             }
             let role = role(&child);
@@ -220,8 +223,8 @@ pub(crate) fn columns(view: &NshView, visible: bool) -> Option<Retained<NSArray>
         return None;
     }
     let count = column_count(view);
-    let mut s = view.state_mut();
-    let columns = &mut s.access.columns;
+    let mut s = view.try_state_mut()?;
+    let columns = &mut s.access_mut().columns;
     columns.truncate(count);
     while columns.len() < count {
         let column = Column::alloc(view.ns().mtm()).set_ivars(ColumnState {
@@ -266,38 +269,48 @@ define_class!(
     impl Column {
         #[unsafe(method_id(accessibilityParent))]
         fn parent(&self) -> Option<Retained<AnyObject>> {
-            self.ivars().table.load().map(|v| v.into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                self.ivars().table.load().map(|v| v.into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method(accessibilityIndex))]
         fn index(&self) -> isize {
-            self.ivars().index as isize
+            crate::access::on_main(|| {
+                self.ivars().index as isize
+            })
         }
 
         #[unsafe(method_id(accessibilityChildren))]
         fn children(&self) -> Option<Retained<NSArray>> {
-            Some(array(&self.cells()))
+            crate::access::on_main(|| {
+                Some(array(&self.cells()))
+            })
         }
 
         #[unsafe(method_id(accessibilityHeader))]
         fn header(&self) -> Option<Retained<AnyObject>> {
-            self.cells().into_iter().find(|c| role(c) == Role::ColumnHeader)
-                .map(|v| v.ns().retain().into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                self.cells().into_iter().find(|c| role(c) == Role::ColumnHeader)
+                    .map(|v| v.ns().retain().into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method(accessibilityFrame))]
         fn frame(&self) -> NSRect {
-            self.cells().iter().map(|c| c.ns().accessibilityFrame()).reduce(|a, b| {
-                let x = a.origin.x.min(b.origin.x);
-                let y = a.origin.y.min(b.origin.y);
-                NSRect::new(
-                    objc2_foundation::NSPoint::new(x, y),
-                    objc2_foundation::NSSize::new(
-                        (a.origin.x + a.size.width).max(b.origin.x + b.size.width) - x,
-                        (a.origin.y + a.size.height).max(b.origin.y + b.size.height) - y,
-                    ),
-                )
-            }).unwrap_or_default()
+            crate::access::on_main(|| {
+                self.cells().iter().map(|c| c.ns().accessibilityFrame()).reduce(|a, b| {
+                    let x = a.origin.x.min(b.origin.x);
+                    let y = a.origin.y.min(b.origin.y);
+                    NSRect::new(
+                        objc2_foundation::NSPoint::new(x, y),
+                        objc2_foundation::NSSize::new(
+                            (a.origin.x + a.size.width).max(b.origin.x + b.size.width) - x,
+                            (a.origin.y + a.size.height).max(b.origin.y + b.size.height) - y,
+                        ),
+                    )
+                }).unwrap_or_default()
+            })
         }
     }
 );

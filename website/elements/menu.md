@@ -188,6 +188,25 @@ menu's trigger opens that menu in its place, and the arrow keys move between the
 </Toolbar>
 ```
 
+### The application menu: MenuBar
+
+`MenuBar` draws the application menu (`Menu.setApplicationMenu`) as such a bar, for a title bar the app draws itself on
+Windows and Linux. It shows the same items, with the standard menus the platform's own bar adds (an Edit menu, Exit or
+Quit), and follows the menu when the app sets it again; a chosen item runs the app's `onSelect` or its role, as in the
+platform's bar. On macOS, whose menu bar is the system's, and off the desktops it draws nothing, so one app keeps one
+menu everywhere. It has no look of its own: style its parts with the `…Class` props.
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="px-2 h-7 rounded-md aria-expanded:bg-muted"
+  popupClass="min-w-48 p-1 rounded-lg border border-border bg-popover"
+  itemClass="px-2 h-7 rounded-md hover:bg-muted focus:bg-muted disabled:opacity-50"
+  shortcutClass="text-muted-foreground"
+/>
+```
+
 ## Context menus
 
 ```tsx
@@ -217,6 +236,29 @@ When you control `open` and set it to `true` yourself, for a shortcut of your ow
 while one of its rows is the one asked about, the menu opens the same way: below the trigger, with the keyboard
 focus on its first enabled item, and closing it gives the focus back to the trigger. On macOS and iOS, a menu a pointer opened
 gives it back where it was before it opened: a press there gives the trigger no focus, so your app's shortcuts keep their keys.
+
+While a context menu is open, a secondary click outside it only closes it, on its trigger or elsewhere, as a click
+outside the platforms' own menus does. A list where every row has a context menu (a file list, a sidebar) can ask for the
+desktops' other habit instead: give the rows' menus `closeOnPressOutside={false}`, and a right click on another row
+closes the open menu and opens that row's at the pointer, in one click. A right click elsewhere on the same row opens
+its menu again where the pointer is. Opening one closes the other, so one context menu is up at a time; the menu that
+closes reports it in `onOpenChange` with the reason `"pressOutside"`.
+
+```tsx
+<Each of={files()}>
+  {(file) => (
+    <ContextMenu closeOnPressOutside={false} trigger={<FileRow file={file()} />}>
+      <MenuItem onSelect={() => rename(file())}><Text>Rename</Text></MenuItem>
+      <MenuItem onSelect={() => remove(file())}><Text>Delete</Text></MenuItem>
+    </ContextMenu>
+  )}
+</Each>
+```
+
+Such a menu otherwise stays open on a press outside as a `Menu` with `closeOnPressOutside={false}` does
+([Open state](#open-state)): `onCancel` hears the press, and a secondary click on a view with its own `onContextMenu`, or
+one the platform answers with its own menu, opens that menu beside it, for your app to close the context menu in
+`onCancel` if it wants to. On touch screens a finger held on another row's trigger closes it as that row's menu opens.
 
 ## Checkable items
 
@@ -389,6 +431,31 @@ Without `open`, a menu keeps its own state (from `defaultOpen` for `Menu`). With
 it in `onOpenChange({ open, reason })`: `"triggerPress"`, `"select"`, `"pressOutside"`, `"backdropPress"`, `"cancel"`,
 `"contextMenu"` or `"longPress"`.
 
+As a popup, a press outside closes the menu. On the desktops the press goes on to what is under the pointer, except a
+secondary click: outside an open menu it only closes it, as a click outside the platforms' own menus does.
+`closeOnPressOutside={false}` keeps the menu open instead: `onCancel` still hears the press, and a secondary click outside
+it also opens the menu it asks for (a row's `onContextMenu`, the platform's). A filter menu beside a list that closes
+itself in `onCancel` then lets a right click on a row close it and open the row's menu in one click:
+
+```tsx
+const filterOpen = signal(false);
+
+<Menu
+  open={filterOpen()}
+  onOpenChange={({ open }) => filterOpen.set(open)}
+  closeOnPressOutside={false}
+  onCancel={() => filterOpen.set(false)}
+  trigger={<Text>Filter</Text>}
+>
+  <MenuItem onSelect={() => sortBy("newest")}><Text>Newest first</Text></MenuItem>
+</Menu>
+```
+
+On touch screens a press outside a menu that stays open is no press of the menu's: it goes to what is under the finger,
+and `onCancel` does not hear it. Close such a menu there from the content the press reaches (or keep the default), as
+with a `Popover` that stays open.
+A sheet's backdrop closes the menu whatever `closeOnPressOutside` says.
+
 A `Submenu` keeps its own state unless the app sets its `open`, and reports each opening and closing the user asks for in `onOpenChange({ open,
 reason })`: `"hover"` (its item hovered, or another item of its menu), `"focus"` (the keyboard focus moved to another item of its
 menu), `"triggerPress"` (its item pressed, or Right, Return or Space on it), `"cancel"` (Left, Escape, back or its `back` row), or the menu's reason when the whole menu
@@ -471,6 +538,7 @@ import { MenuButton } from "nsh/base";
   title={email()}
   items={[
     { id: "settings", label: "Settings", icon: "gearshape" },
+    { id: "model", label: "Model", subtitle: model(), icon: "cpu" },
     { id: "read", label: "Mark all as read", disabled: !unread() },
     { id: "", label: "Language", items: languages.map((l) => ({ id: l.id, label: l.label, checked: l.id === lang() })) },
     { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
@@ -493,13 +561,18 @@ order, an appearance) and the app checks one: iOS shows it as a single-selection
 desktops as check marks; without it, checks are independent. The choice is that menu's own actions: a section or
 submenu inside it sets its own. A menu whose items are all one choice puts them in an untitled `inline` section with
 `singleSelection` (`{ id: "", label: "", inline: true, singleSelection: true, items }`). The children, `class` and
-`style` are the trigger, drawn by the app on every platform.
+`style` are the trigger, drawn by the app on every platform. An action's `subtitle` is a second line under its label
+in the system's secondary text (a setting's current value, what a command acts on); it shows on Apple platforms only:
+iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a submenu's or a
+section's `subtitle` is not shown.
 
 - **iOS and Mac Catalyst**: the trigger is covered by a transparent `UIButton` whose `UIMenu` is its primary action:
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
   Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
   closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
-  content under it. New `items` change the menu the next time it opens.
+  content under it. New `items` change the menu the next time it opens. The items show top to bottom in the order
+  given, whether the menu opens below the trigger or above it; on iOS 15 a menu opening upward lists them from the
+  bottom, with the first item next to the trigger, as UIKit offers no fixed order there.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
   `Menu.popup` from `nsh/desktop`), sections between separators; `icon`, `title` and `destructive` are not shown.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
@@ -513,7 +586,7 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | The menu's items, in order. |
+| `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | The menu's items, in order, top to bottom. |
 | `title` | `.title(..)` | `string` | none | iOS and Android: the menu's title, above its items. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It cannot be pressed and opens nothing. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the button. |
@@ -523,8 +596,8 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
 `accessibilityHint` follows reactive values; setting it to `undefined` removes the hint. On iOS and Android, the
 hint reaches the native button that screen readers activate.
 
-`MenuButtonItem` is `{ id, label, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`
-(Rust: `MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.icon(..)`,
+`MenuButtonItem` is `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`
+(Rust: `MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.subtitle(..)`, `.icon(..)`,
 `.svg(..)`, `.checked(..)`, `.disabled(..)`, `.destructive(..)`, `.single_selection(..)`). Its one event is `onSelect({ id })` (Rust:
 `.on_select(|id: &SharedString| ..)`), after the menu closed.
 
@@ -558,7 +631,8 @@ import { ContextMenu, MenuItem } from "nsh/base";
   secondary click, natively. The trigger itself is the preview the system lifts, clipped to its own rounded corners;
   the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them). `onOpenChange`, `onOpen`,
   `onSelect({ id })`, `onCancel` and `onClose` report what happened, as for the drawn menu. The system opens this menu
-  only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it.
+  only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it. The items keep their
+  order wherever the menu shows, as for `MenuButton` (iOS 16 and later).
 - **Android**: a held finger opens the system's popup menu, with the system's long-press haptic, below the trigger and
   lined up with its end (below the held point when the trigger's bottom is out of sight). `title` is its first row
   and `svg` the items' icons, as for `MenuButton`; `preview` is not used. It reports the same events, and unlike iOS
@@ -598,20 +672,26 @@ iOS only.
 |---|---|---|---|---|
 | `open` | `.open(..)` | `boolean` | none | Open, controlled by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the menu presents itself: `"auto"` follows the device and size class, `"popover"` always anchors at the trigger, and `"sheet"` always opens as a bottom sheet over a backdrop. |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | As a popup: the side of the trigger it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | As a popup: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the trigger and the popup. |
 | `margin` | `.margin(..)` | `number` | `0` | As a popup: the distance it keeps from the edges of the safe area. |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | As a popup: a press outside closes it. With `false` it stays open, `onCancel` hears the press and a secondary click there opens the menu it asks for ([Open state](#open-state)). |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup or the sheet, and the submenus' popups. |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
+| `grabber` | `.grabber(..)` | `boolean` | `false` | As a sheet: shows a pinned grabber above the scrolling items. Ignored in popup presentation. |
+| `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | As a sheet: decoration inside the grabber, separate from its touch and accessibility frame. |
+| `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | As a sheet: what screen readers call the grabber. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it when pressed. While the menu is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, made each time it opens. |
 
 ### ContextMenu
 
-`open`, `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |
@@ -619,6 +699,7 @@ iOS only.
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Nothing opens it: not the secondary button, held fingers, the keyboard or a screen reader. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the pointer and the popup. |
 | `margin` | `.margin(..)` | `number` | `0` | As a popup: the distance it keeps from the edges of the safe area. |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | As a popup: a press outside closes it. With `false` it stays open and `onCancel` hears the press, a secondary click on another `ContextMenu`'s trigger closes it and opens that one, and one elsewhere on its own trigger opens it again at the pointer ([Context menus](#context-menus)). Not used by the system menus of `items`. |
 | `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | iOS and Android: the system's context menu, in place of the children. Not used on the other platforms, which draw the children. |
 | `title` | `.title(..)` | `string` | none | iOS and Android: the system's menu's title, above its items. Not used on the other platforms. |
 | `preview` | `.preview(..)` | `JSX.Element` | none | iOS only, with `items`: what the system lifts beside its menu in place of the trigger. Made when a finger goes down, gone once the menu closed. |
@@ -659,6 +740,17 @@ iOS only.
 | style methods | | none | The list's look; give it a height (`.h(..)`). |
 
 `MenuSeparator` is a view you style (`class`, `style`), shown with the items of its level.
+
+### MenuBar
+
+| Prop | Rust | Type | Default | Description |
+|---|---|---|---|---|
+| `titleClass` | `.title_class(..)` | `string` | none | Each menu's title in the bar; `aria-expanded:` classes apply while its menu is open. |
+| `popupClass` | `.popup_class(..)` | `string` | none | The menus' popups, their submenus' too. |
+| `itemClass` | `.item_class(..)` | `string` | none | Each row, an item or a submenu's trigger, with its `hover:`, `focus:`, `checked:` and `disabled:` classes. |
+| `shortcutClass` | `.shortcut_class(..)` | `string` | none | A row's trailing text: its shortcut, or a submenu's `›`. |
+| `checkClass` | `.check_class(..)` | `string` | none | The check mark before a checked item's label. |
+| `separatorClass` | `.separator_class(..)` | `string` | none | The lines between groups of items. |
 
 ## Events
 

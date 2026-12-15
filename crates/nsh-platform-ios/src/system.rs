@@ -1,10 +1,14 @@
 //! System UI driven from JS: the status bar and alerts / action sheets.
+//! Also the process's memory: when the app goes to the background and under
+//! memory warnings it lets go of every surface's image caches, then of those
+//! the surfaces share (`observe_memory`).
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ptr::NonNull,
-    rc::Rc,
+    rc::{Rc, Weak},
+    sync::Once,
     time::{Duration, Instant},
 };
 
@@ -30,13 +34,27 @@ use objc2_ui_kit::{
     NSAttributedStringDocumentFormats, NSDocumentTypeDocumentAttribute,
     NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSRTFDTextDocumentType,
     NSRTFTextDocumentType, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIApplication, UIDevice, UIDeviceOrientation, UIInterfaceOrientation,
-    UIInterfaceOrientationMask, UIPopoverArrowDirection, UIStatusBarAnimation, UIStatusBarStyle,
-    UITextField, UITextFieldTextDidChangeNotification, UITextInput, UIUserInterfaceIdiom,
-    UIUserInterfaceStyle, UIView, UIViewController, UIWindowSceneGeometryPreferencesIOS,
+    UIAlertControllerStyle, UIApplication, UIApplicationDidEnterBackgroundNotification,
+    UIApplicationDidReceiveMemoryWarningNotification, UIDevice, UIDeviceOrientation,
+    UIInterfaceOrientation, UIInterfaceOrientationMask, UIPopoverArrowDirection,
+    UIStatusBarAnimation, UIStatusBarStyle, UITextField, UITextFieldTextDidChangeNotification,
+    UITextInput, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewController,
+    UIWindowSceneGeometryPreferencesIOS,
 };
 
+use crate::image::{ImageCaches, Trim};
+
+/// A surface's image caches while its app runs, which the process's memory
+/// observer trims ([`observe_memory`]).
+pub(crate) type SurfaceImages = Rc<RefCell<Option<ImageCaches>>>;
+
 thread_local! {
+    /// The image caches of the surfaces made on this thread (the main
+    /// thread's), as [`observe_memory`] registered them.
+    static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
+    /// The mounters of the apps running on this thread, whose shaders the
+    /// background trims ([`observe_shaders`]).
+    static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app asked for (one per process, like the bar).
     static STATUS_BAR: Cell<StatusBarConfig> = Cell::new(StatusBarConfig::default());
     /// The appearance the app asked for last (`setColorScheme`), for what
@@ -62,6 +80,121 @@ thread_local! {
 
 /// How long a turn asked for may take before the scene shows it.
 const TURN_TIME: Duration = Duration::from_secs(2);
+
+/// Lets go of the image caches of every surface, then of those they share,
+/// when the app goes to the background (`UIApplicationDidEnterBackgroundNotification`:
+/// it is in the background once all its scenes are, so every surface is)
+/// and under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`).
+/// Registers `images`, a new surface's; observes once per process, with
+/// its first surface.
+pub(crate) fn observe_memory(images: &SurfaceImages) {
+    SURFACE_IMAGES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        surfaces.retain(|s| s.strong_count() > 0);
+        surfaces.push(Rc::downgrade(images));
+    });
+    static OBSERVED: Once = Once::new();
+    OBSERVED.call_once(|| {
+        let center = NSNotificationCenter::defaultCenter();
+        let background = RcBlock::new(|_: NonNull<NSNotification>| trim_background_caches());
+        let pressure = RcBlock::new(|_: NonNull<NSNotification>| trim_on_memory_pressure());
+        // SAFETY: immutable UIKit constants.
+        let names = unsafe {
+            [
+                (UIApplicationDidEnterBackgroundNotification, &background),
+                (UIApplicationDidReceiveMemoryWarningNotification, &pressure),
+            ]
+        };
+        for (name, block) in names {
+            // No queue: the block runs where UIKit posts, the main thread,
+            // so the memory is free before the system looks again; the
+            // caches it clears lock for themselves. The center holds the
+            // registration for the process's life.
+            // SAFETY: the blocks capture nothing; they touch thread-safe
+            // caches and the surfaces registered on the thread they run on.
+            let _ = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, block)
+            };
+        }
+    });
+}
+
+/// Lets go of what is kept only to draw faster once the app is in the
+/// background: each surface's decoded images and shader picture canvases,
+/// cached canvas shadows, then the decoded images and drawings no view
+/// holds (L4). Clearing the budget
+/// last hands the freed memory back to the system (`Budget::clear`) with
+/// the surfaces' included.
+fn trim_background_caches() {
+    trim_surface_images(Trim::Background);
+    if let Some(mtm) = MainThreadMarker::new() {
+        trim_shaders(mtm);
+    }
+    nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
+}
+
+/// Lets go of every rebuildable image cache under memory pressure: each
+/// surface's decoded images and fetched bytes, the encoded bytes and
+/// remembered failures (L3), cached canvas shadows, then the decoded
+/// images and drawings no view holds (L4). The budget clears last, as in
+/// the background, so the memory it hands back includes everything freed
+/// before it.
+fn trim_on_memory_pressure() {
+    trim_surface_images(Trim::Pressure);
+    nsh_core::image::loader::loader().clear();
+    nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
+}
+
+/// Registers the mounter of an app that starts, whose shaders let go of
+/// their picture canvases when the app goes to the background
+/// ([`trim_background_caches`]).
+pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
+    SURFACE_MOUNTERS.with(|mounters| {
+        let mut mounters = mounters.borrow_mut();
+        mounters.retain(|m| m.strong_count() > 0);
+        mounters.push(std::sync::Arc::downgrade(mounter));
+    });
+}
+
+/// Lets the shaders of this thread's apps go of their picture canvases. A
+/// mounter that is borrowed (mounting while UIKit posts) keeps them this
+/// time.
+pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
+    let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
+        let mut mounters = mounters.borrow_mut();
+        mounters.retain(|m| m.strong_count() > 0);
+        mounters
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    });
+    for mounter in mounters {
+        if let Ok(mut mounter) = mounter.get(mtm).try_borrow_mut()
+            && let Some(mounter) = mounter.as_mut()
+        {
+            mounter.trim_shaders();
+        }
+    }
+}
+
+/// Trims the image caches of this thread's surfaces: UIKit posts the
+/// memory and background notifications on the main thread, where the
+/// surfaces register their caches.
+fn trim_surface_images(trim: Trim) {
+    let caches: Vec<_> = SURFACE_IMAGES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        surfaces.retain(|s| s.strong_count() > 0);
+        surfaces
+            .iter()
+            .filter_map(|s| s.upgrade()?.borrow().clone())
+            .collect()
+    });
+    for caches in caches {
+        caches.trim(trim);
+    }
+}
 
 /// The tint of a surface's alerts and action sheets for its design tokens
 /// ([`nsh_core::Command::Tokens`]): the theme's `primary` when the app has
@@ -559,9 +692,11 @@ pub(crate) fn show_dialog(
         );
         alert.addAction(&action);
     }
-    if let Some(popover) = alert.popoverPresentationController() {
-        // iPad and Mac: an action sheet is a popover; anchor it at the
-        // bottom center of the surface, without an arrow.
+    // iPad and Mac: an action sheet is a popover; anchor it at the bottom
+    // center of the surface, without an arrow. Not on iPhone: since iOS 26
+    // an iPhone sheet has a popover controller too, and once it has a source
+    // it is drawn as a popover from it, without its cancel action.
+    if !phone && let Some(popover) = alert.popoverPresentationController() {
         let bounds = view.bounds();
         popover.setSourceView(Some(view));
         popover.setSourceRect(CGRect::new(
@@ -633,7 +768,11 @@ pub(crate) fn dialog_point(
         .downcast::<UIAlertController>()
         .map_err(|_| "no dialog is shown")?;
     let Some(text) = button else {
-        if alert.popoverPresentationController().is_some() {
+        // Only an anchored sheet is a popover (`show_dialog`).
+        if alert
+            .popoverPresentationController()
+            .is_some_and(|popover| popover.sourceView().is_some())
+        {
             return Ok((2.0, 2.0));
         }
         return Err("the dialog can only be answered with a button".into());
@@ -1263,7 +1402,7 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 mod tests {
     use nsh_core::element::AdaptiveColor;
 
-    use super::{alert_tint, alert_tint_color};
+    use super::{alert_tint, alert_tint_color, observe_memory};
 
     /// A surface's alert tint comes from its own tokens alone (each
     /// `Mounter` keeps its own): a themed surface tints with its `primary`,
@@ -1297,5 +1436,106 @@ mod tests {
         assert_eq!(alert_tint_color(tint, true, true), None);
         assert_eq!(alert_tint_color(blue, true, true), Some(blue.dark));
         assert_eq!(alert_tint_color(tint, true, false), Some(tint.dark));
+    }
+
+    /// Posted as UIKit posts them, the background lets go of each surface's
+    /// decoded images and of the shared decoded images no view holds, and
+    /// keeps fetched and encoded bytes; a memory warning lets go of those
+    /// too. What a view holds (leased) stays through both.
+    #[test]
+    fn background_and_memory_warnings_reclaim_unleased_images_and_keep_leased_ones() {
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        use nsh_core::image::{
+            MemoryCache, budget,
+            loader::{Context, Location, Priority, loader},
+        };
+        use objc2_foundation::NSNotificationCenter;
+        use objc2_ui_kit::{
+            UIApplicationDidEnterBackgroundNotification,
+            UIApplicationDidReceiveMemoryWarningNotification,
+        };
+
+        let post = |name| {
+            // SAFETY: an immutable UIKit constant, posted with no object.
+            unsafe { NSNotificationCenter::defaultCenter().postNotificationName_object(name, None) }
+        };
+        // A surface's own caches, registered as `Surface::new` does.
+        let surface = crate::image::ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
+        )
+        .caches();
+        surface.fill("ios-system-surface");
+        let images = Rc::new(RefCell::new(Some(surface.clone())));
+        observe_memory(&images);
+
+        let cache = MemoryCache::new(budget());
+        let shown = cache.insert("ios-system-shown", 1_u8, 4096);
+        drop(cache.insert("ios-system-unshown-bg", 2_u8, 4096));
+        assert!(cache.contains(&"ios-system-unshown-bg"));
+
+        let path =
+            std::env::temp_dir().join(format!("nsh-ios-pressure-l3-{}.bin", std::process::id()));
+        std::fs::write(&path, b"encoded-image-bytes").unwrap();
+        let location = Location::File(path.clone());
+        let key = location.key();
+        let (tx, rx) = mpsc::channel();
+        let ticket = loader().read(
+            location,
+            &Context::default(),
+            Priority::Visible,
+            None,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let bytes = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader read completed")
+            .expect("file read succeeded");
+        drop(ticket);
+        assert_eq!(bytes.bytes(), b"encoded-image-bytes");
+        assert!(loader().encoded(&key).is_some());
+
+        // The observers have no queue: they run where the notification is
+        // posted, before it returns.
+        // SAFETY: an immutable UIKit constant.
+        post(unsafe { UIApplicationDidEnterBackgroundNotification });
+        assert_eq!(
+            surface.holds("ios-system-surface"),
+            (false, true),
+            "the background lets go of a surface's decoded images and keeps its fetched bytes"
+        );
+        assert!(cache.contains(&"ios-system-shown"));
+        assert!(!cache.contains(&"ios-system-unshown-bg"));
+        assert!(loader().encoded(&key).is_some(), "the background keeps L3");
+
+        surface.fill("ios-system-surface");
+        drop(cache.insert("ios-system-unshown-warning", 3_u8, 4096));
+        // SAFETY: as above.
+        post(unsafe { UIApplicationDidReceiveMemoryWarningNotification });
+        assert_eq!(
+            surface.holds("ios-system-surface"),
+            (false, false),
+            "a warning lets go of a surface's decoded images and fetched bytes"
+        );
+        assert!(cache.contains(&"ios-system-shown"));
+        assert!(!cache.contains(&"ios-system-unshown-warning"));
+        assert!(loader().encoded(&key).is_none(), "a warning lets go of L3");
+
+        // A surface whose app stopped is not trimmed any more.
+        images.borrow_mut().take();
+        surface.fill("ios-system-surface");
+        // SAFETY: as above.
+        post(unsafe { UIApplicationDidReceiveMemoryWarningNotification });
+        assert_eq!(surface.holds("ios-system-surface"), (true, true));
+
+        drop(shown);
+        cache.clear();
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -28,6 +28,9 @@
 //!   System Settings (`AppleActionOnDoubleClick`: zoom, minimize or
 //!   nothing). A single click without dragging reaches the app on release,
 //!   so overlays can close. This works with the system's title bar too.
+//!   The window server ignores that drag for a non-activating panel, so
+//!   such a panel follows the pointer itself, its top kept below the menu
+//!   bar as the window server keeps a window's.
 //! - **Menus** are `NSMenu`s: the application menu is the app's main menu
 //!   (its first submenu is the app menu, which AppKit titles with the app's
 //!   name), context menus pop up in the root view. Items with a role use
@@ -61,8 +64,8 @@ use dispatch2::DispatchQueue;
 use nsh_core::{
     EventKind, EventPayload, ImageSource, NodeId, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut,
+        TitleBarControls, TitleBarOptions, TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
     },
     geometry::{DevicePixels, Edges, Points, size},
 };
@@ -195,6 +198,12 @@ pub(crate) struct TitleBar {
     /// Where the app put the window's buttons: the close button's top left
     /// corner from the window's.
     controls_offset: Cell<Option<(f32, f32)>>,
+    /// Who draws the window's buttons in a hidden title bar: `App` hides
+    /// the traffic lights.
+    controls_by: Cell<TitleBarControls>,
+    /// NSH hid the traffic lights ([`show_traffic_lights`]): only those it
+    /// hid are shown again, not ones a host hid.
+    lights_hidden: Cell<bool>,
     /// The traffic lights placed in the app's bar; dropping it gives them
     /// back to AppKit.
     traffic_lights: RefCell<Option<TrafficLights>>,
@@ -289,6 +298,36 @@ pub(crate) fn update_area(surface: &Surface) {
     }
 }
 
+impl TitleBar {
+    /// The app draws the window's buttons in its hidden title bar
+    /// (`controls: "app"`): the traffic lights are hidden.
+    fn app_controls(&self) -> bool {
+        self.style.get() == TitleBarStyle::Hidden && self.controls_by.get() == TitleBarControls::App
+    }
+}
+
+/// Hides `window`'s traffic lights while the app draws its own buttons,
+/// or shows them again. AppKit may make them anew when the style changes,
+/// so this runs with every placement ([`place_controls`]).
+fn show_traffic_lights(bar: &TitleBar, window: &NSWindow) {
+    let hide = bar.app_controls();
+    if !hide && !bar.lights_hidden.get() {
+        return;
+    }
+    bar.lights_hidden.set(hide);
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind)
+            && button.isHidden() != hide
+        {
+            button.setHidden(hide);
+        }
+    }
+}
+
 /// Whether [`title_bar_area`] reads `window`'s toolbar height from
 /// `contentLayoutRect`: a toolbar without the title bar view around the
 /// window's buttons (a window without them).
@@ -315,7 +354,7 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         if !keeps_controls_in_full_screen(window) {
             return Edges::default();
         }
-        let left = if bar.full_screen_shown.get() {
+        let left = if bar.full_screen_shown.get() && !bar.app_controls() {
             controls_width(window)
         } else {
             0.0
@@ -341,12 +380,22 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         title_bar_view_height(window).unwrap_or_else(|| {
             toolbar_height(frame.size.height, window.contentLayoutRect(), natural)
         })
-    } else if bar.traffic_lights.borrow().is_some() {
-        // The app's bar, the traffic lights centered in it.
+    } else if bar.traffic_lights.borrow().is_some() || bar.app_controls() {
+        // The app's bar, the traffic lights centered in it (or none).
         bar.height.get().unwrap_or(natural)
     } else {
         natural
     };
+    if bar.app_controls() {
+        return Edges {
+            top: Points(if height > 0.0 {
+                height
+            } else {
+                TITLE_BAR_HEIGHT
+            }),
+            ..Edges::default()
+        };
+    }
     let left = controls_width(window);
     let mut top = if height > 0.0 {
         height
@@ -884,6 +933,13 @@ impl Drop for TrafficLights {
 /// them back to AppKit when there is none ([`TrafficLights`]). An explicit
 /// offset also keeps the original button spacing, even without a height.
 fn place_traffic_lights(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NSWindow) {
+    if bar.app_controls() {
+        // Hidden: AppKit keeps them where it lays them out.
+        let placed = bar.traffic_lights.borrow_mut().take();
+        drop(placed);
+        bar.full_screen_shown.set(false);
+        return;
+    }
     if full_screen(window) {
         follow_full_screen(surface, id, bar, window);
         return;
@@ -1121,6 +1177,7 @@ pub(crate) fn set_title_bar(
     bar.height.set(options.height.map(|h| h.0));
     bar.controls_offset
         .set(options.controls_offset.map(|p| (p.x.0, p.y.0)));
+    bar.controls_by.set(options.controls);
     apply_title_bar(surface, id, bar, window);
 }
 
@@ -1182,6 +1239,7 @@ pub(crate) fn place_controls(surface: &Surface, id: NodeId, bar: &TitleBar, wind
     if bar.placing.replace(true) {
         return;
     }
+    show_traffic_lights(bar, window);
     place_traffic_lights(surface, id, bar, window);
     place_at_offset(bar, window);
     bar.placing.set(false);
@@ -1260,9 +1318,97 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        window.performWindowDragWithEvent(event);
+        drag_window(surface, &window, event);
     }
     true
+}
+
+/// Moves `window` with the pointer from `event`, a press on a drag region or its
+/// first drag past the slop.
+///
+/// AppKit's `performWindowDragWithEvent:` moves the window as its title bar
+/// does (snapping, Spaces, kept below the menu bar), except for a
+/// non-activating panel: the window server ignores drags started from a
+/// `LeftMouseDragged` event on a `NonactivatingPanel` whether the app is
+/// active or not, and the panel would not move at all (#4476). Movable
+/// non-activating panels therefore follow the pointer themselves
+/// ([`PanelDrag`]) from the drags AppKit keeps delivering to the pressed
+/// window, with no tracking loop of its own, so timers, redraws and the
+/// release still reach the app.
+pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
+    if !follows_pointer_itself(window.styleMask()) {
+        window.performWindowDragWithEvent(event);
+        return;
+    }
+    if !window.isMovable() {
+        return;
+    }
+    let drag = PanelDrag {
+        window: window.retain(),
+        origin: window.frame().origin,
+        mouse: NSEvent::mouseLocation(),
+    };
+    *surface.input.panel_drag.borrow_mut() = Some(drag);
+}
+
+/// Whether a window with `style` is moved by [`PanelDrag`] rather than by the
+/// window server.
+fn follows_pointer_itself(style: NSWindowStyleMask) -> bool {
+    style.contains(NSWindowStyleMask::NonactivatingPanel)
+}
+
+/// A non-activating panel being dragged ([`drag_window`]).
+pub(crate) struct PanelDrag {
+    window: Retained<NSWindow>,
+    /// The window's origin and the pointer (screen coordinates) when it
+    /// started.
+    origin: NSPoint,
+    mouse: NSPoint,
+}
+
+impl PanelDrag {
+    /// The pointer moved: the window follows it, its top kept below the menu
+    /// bar of the screen the pointer is on (the window server keeps a
+    /// dragged window there too). The pointer stays on a screen, so the part
+    /// of the window it holds does as well. False when the button is no
+    /// longer down and the drag is over.
+    pub(crate) fn moved(&self, mtm: MainThreadMarker) -> bool {
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            return false;
+        }
+        let mouse = NSEvent::mouseLocation();
+        let frame = self.window.frame();
+        let target = NSPoint::new(
+            self.origin.x + (mouse.x - self.mouse.x),
+            self.origin.y + (mouse.y - self.mouse.y),
+        );
+        let area = NSScreen::screens(mtm)
+            .iter()
+            .find(|screen| contains(screen.frame(), mouse))
+            .or_else(|| self.window.screen())
+            .map(|screen| screen.visibleFrame());
+        let target = area.map_or(target, |area| below_menu_bar(target, frame.size, area));
+        if target.x != frame.origin.x || target.y != frame.origin.y {
+            self.window.setFrameOrigin(target);
+        }
+        true
+    }
+}
+
+/// Whether `rect` holds `point`, its edges included: the pointer's location
+/// reaches a screen's top edge.
+fn contains(rect: NSRect, point: NSPoint) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.height
+}
+
+/// `origin`, lowered so a window of `size` there has its top inside `area`,
+/// a screen's visible frame (below its menu bar).
+fn below_menu_bar(origin: NSPoint, size: NSSize, area: NSRect) -> NSPoint {
+    let top = area.origin.y + area.size.height - size.height;
+    NSPoint::new(origin.x, origin.y.min(top))
 }
 
 // --- Menus ------------------------------------------------------------------------------
@@ -1628,7 +1774,8 @@ fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
         Key::Enter => "\r".to_owned(),
         Key::Escape => "\u{1b}".to_owned(),
         Key::Tab => "\t".to_owned(),
-        Key::Backspace => "\u{8}".to_owned(),
+        // AppKit's Backspace key sends NSDeleteCharacter (0x7F), not ASCII BS.
+        Key::Backspace => "\u{7f}".to_owned(),
         Key::Space => " ".to_owned(),
         // AppKit's function key characters (NSUpArrowFunctionKey, ...).
         Key::Up => function(0xF700),
@@ -1667,16 +1814,23 @@ pub(crate) fn menu_icon_scale(mtm: MainThreadMarker) -> f32 {
         .fold(1.0, f32::max)
 }
 
-/// Gives `item` its icon once it has loaded (now when it is in memory); one
-/// that fails leaves the item as it is. The load goes in `loads`, whose
-/// owner gives it up with the menu.
+/// Gives `item` its image: the SF Symbol `symbol` names, which takes the
+/// place of `icon` (an unknown name falls back to it), or `icon` once it has
+/// loaded (now when it is in memory); one that fails leaves the item as it
+/// is. The load goes in `loads`, whose owner gives it up with the menu.
 fn set_icon(
     surface: &Surface,
     item: &NSMenuItem,
     icon: Option<&ImageSource>,
+    symbol: Option<&str>,
     loads: &mut Vec<crate::image::Load>,
 ) {
-    let Some(icon) = icon else { return };
+    let symbol = symbol.and_then(|name| {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+    });
+    if symbol.is_none() && icon.is_none() {
+        return;
+    }
     // From macOS 27 AppKit hides menu items' images unless they ask to be
     // shown (`NSMenuItemImageVisibilityVisible`, a system symbol's too; not
     // in objc2-app-kit yet).
@@ -1684,6 +1838,11 @@ fn set_icon(
         // SAFETY: the property, an `NSInteger`, exists: just checked.
         let () = unsafe { msg_send![item, setPreferredImageVisibility: 1_isize] };
     }
+    if let Some(symbol) = symbol {
+        item.setImage(Some(&symbol));
+        return;
+    }
+    let Some(icon) = icon else { return };
     let item = item.retain();
     let uri = icon.uri.clone();
     let scale = menu_icon_scale(surface.mtm);
@@ -1767,7 +1926,20 @@ pub(crate) fn menu(
                 if let Some(checked) = action.checked {
                     ns.setState(if checked { 1 } else { 0 });
                 }
-                set_icon(surface, &ns, action.icon.as_ref(), loads);
+                // `NSMenuItem.subtitle` is macOS 14.4's; earlier systems
+                // show the label alone.
+                if let Some(subtitle) = &action.subtitle
+                    && ns.respondsToSelector(sel!(setSubtitle:))
+                {
+                    ns.setSubtitle(Some(&NSString::from_str(subtitle)));
+                }
+                set_icon(
+                    surface,
+                    &ns,
+                    action.icon.as_ref(),
+                    action.symbol.as_deref(),
+                    loads,
+                );
                 menu.addItem(&ns);
                 last_separator = false;
             }
@@ -1776,12 +1948,13 @@ pub(crate) fn menu(
                 enabled,
                 items,
                 icon,
+                symbol,
                 ..
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
                 let ns = holder(surface, label, *enabled, items, loads);
-                set_icon(surface, &ns, icon.as_ref(), loads);
+                set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
             }
@@ -2071,6 +2244,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         assert_eq!(title(&action, &labels), "コピー");
         assert_eq!(title(&action, &english), "Copy");
@@ -2197,5 +2371,77 @@ mod tests {
         );
         assert_eq!(equivalent("mod+plus").0, "=");
         assert_eq!(equivalent("cmd+pagedown").0, "\u{f72d}");
+    }
+
+    #[test]
+    fn backspace_shortcut_uses_ns_delete_character() {
+        let equivalent = |text: &str| key_equivalent(&Shortcut::parse(text, true).unwrap());
+        // AppKit's physical Backspace/Delete key sends NSDeleteCharacter (0x7F).
+        assert_eq!(
+            equivalent("mod+backspace"),
+            ("\u{7f}".to_owned(), NSEventModifierFlags::Command)
+        );
+        assert_eq!(
+            equivalent("backspace"),
+            ("\u{7f}".to_owned(), NSEventModifierFlags::empty())
+        );
+        // Forward Delete remains NSDeleteFunctionKey (0xF728), distinct from Backspace.
+        assert_eq!(
+            equivalent("cmd+delete"),
+            ("\u{f728}".to_owned(), NSEventModifierFlags::Command)
+        );
+    }
+
+    #[test]
+    fn only_nonactivating_panels_follow_the_pointer_itself() {
+        let panel = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(panel));
+        let utility_panel =
+            NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(utility_panel));
+        assert!(follows_pointer_itself(
+            NSWindowStyleMask::NonactivatingPanel
+        ));
+        let titled = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
+        assert!(!follows_pointer_itself(titled));
+        assert!(!follows_pointer_itself(NSWindowStyleMask::Borderless));
+        assert!(!follows_pointer_itself(NSWindowStyleMask::UtilityWindow));
+    }
+
+    #[test]
+    fn a_dragged_panel_stays_below_the_menu_bar() {
+        // A 1440x900 screen with a 24pt menu bar and the Dock at the bottom.
+        let area = NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1440.0, 806.0));
+        let size = NSSize::new(300.0, 200.0);
+        let at = |x, y| below_menu_bar(NSPoint::new(x, y), size, area);
+        assert_eq!(at(100.0, 100.0), NSPoint::new(100.0, 100.0));
+        // Up into the menu bar: its top stops below it.
+        assert_eq!(at(100.0, 800.0), NSPoint::new(100.0, 676.0));
+        // Sideways and down it follows the pointer, which stays on a screen
+        // (another may be there).
+        assert_eq!(at(-150.0, 10.0), NSPoint::new(-150.0, 10.0));
+        assert_eq!(at(1300.0, 676.0), NSPoint::new(1300.0, 676.0));
+        // A second screen above the first.
+        let above = NSRect::new(NSPoint::new(0.0, 900.0), NSSize::new(1920.0, 1056.0));
+        assert_eq!(
+            below_menu_bar(NSPoint::new(0.0, 1900.0), size, above),
+            NSPoint::new(0.0, 1756.0)
+        );
+        // Taller than the area: its top still stays in.
+        let tall = NSSize::new(300.0, 1000.0);
+        assert_eq!(
+            below_menu_bar(NSPoint::new(0.0, 0.0), tall, area),
+            NSPoint::new(0.0, -124.0)
+        );
+    }
+
+    #[test]
+    fn a_screen_holds_points_on_its_edges() {
+        let rect = NSRect::new(NSPoint::new(-100.0, 0.0), NSSize::new(100.0, 50.0));
+        assert!(contains(rect, NSPoint::new(-100.0, 0.0)));
+        assert!(contains(rect, NSPoint::new(-0.5, 49.5)));
+        assert!(contains(rect, NSPoint::new(0.0, 50.0)));
+        assert!(!contains(rect, NSPoint::new(0.5, 10.0)));
+        assert!(!contains(rect, NSPoint::new(-50.0, 50.5)));
     }
 }

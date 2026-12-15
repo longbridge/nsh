@@ -26,6 +26,7 @@ mod context;
 #[cfg(feature = "dev")]
 mod dev;
 mod encode;
+mod gpu;
 mod host;
 mod image_cache;
 mod java;
@@ -37,6 +38,7 @@ pub mod notifications;
 mod package;
 pub mod permissions;
 pub mod picker;
+mod pixels;
 mod presenting;
 pub mod proxy;
 pub mod receiver;
@@ -44,6 +46,8 @@ mod selectable_view;
 mod shader;
 mod svg;
 mod text;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 use std::ffi::c_void;
 

@@ -778,42 +778,39 @@ pub(crate) fn is_code_mark(ty: &MarkType) -> bool {
 
 /// Converts two dashes into an em dash.
 pub fn em_dash() -> InputRule {
-    InputRule::text(Regex::new("--$").expect("a valid expression"), "\u{2014}")
+    InputRule::text(super::starter::regex("--$"), "\u{2014}")
 }
 
 /// Converts three dots into an ellipsis.
 pub fn ellipsis() -> InputRule {
-    InputRule::text(
-        Regex::new(r"\.\.\.$").expect("a valid expression"),
-        "\u{2026}",
-    )
+    InputRule::text(super::starter::regex(r"\.\.\.$"), "\u{2026}")
 }
 
 /// Typographic double quotes: opening after white space or an opening
 /// bracket, closing elsewhere.
 pub fn open_double_quote() -> InputRule {
     InputRule::text(
-        Regex::new(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(")$"#).expect("a valid expression"),
+        super::starter::regex(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(")$"#),
         "\u{201C}",
     )
 }
 
 /// The closing double quote.
 pub fn close_double_quote() -> InputRule {
-    InputRule::text(Regex::new(r#""$"#).expect("a valid expression"), "\u{201D}")
+    InputRule::text(super::starter::regex(r#""$"#), "\u{201D}")
 }
 
 /// The opening single quote.
 pub fn open_single_quote() -> InputRule {
     InputRule::text(
-        Regex::new(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(')$"#).expect("a valid expression"),
+        super::starter::regex(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(')$"#),
         "\u{2018}",
     )
 }
 
 /// The closing single quote (and apostrophe).
 pub fn close_single_quote() -> InputRule {
-    InputRule::text(Regex::new("'$").expect("a valid expression"), "\u{2019}")
+    InputRule::text(super::starter::regex("'$"), "\u{2019}")
 }
 
 /// The smart quote rules, in the order they must run.

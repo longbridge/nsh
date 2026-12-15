@@ -23,8 +23,8 @@ use std::cell::Cell;
 
 use nsh_core::{
     desktop::{
-        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarOptions, TitleBarStyle,
-        WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
+        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarControls, TitleBarOptions,
+        TitleBarStyle, WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
         WindowPointerEvents, WindowProgress, WindowRequest,
     },
     geometry::{Edges, Points, Size},
@@ -177,8 +177,12 @@ impl Attrs {
 }
 
 /// The caption buttons a hidden title bar draws, from the right: close,
-/// maximize (when it can), minimize (when it can).
+/// maximize (when it can), minimize (when it can); none when the app draws
+/// its own (`controls: "app"`).
 pub(crate) fn caption_buttons(attrs: &Attrs) -> Vec<u32> {
+    if attrs.title_bar.controls == TitleBarControls::App {
+        return Vec::new();
+    }
     let mut buttons = vec![HTCLOSE];
     if attrs.can_maximize() {
         buttons.push(HTMAXBUTTON);
@@ -609,14 +613,14 @@ impl Shell {
 
 // --- On the native window ---------------------------------------------------------------
 
-/// The level's place in the z-order: floating windows (and those above the
-/// taskbar, which Windows has no level of its own for) are topmost, the
-/// desktop's icons' level the bottom of the normal windows.
+/// The level's place in the z-order. Floating, above-Dock and screen-saver
+/// windows are all topmost on Win32. The desktop icon level is the bottom
+/// of the normal windows.
 fn level_order(level: WindowLevel) -> HWND {
     match level {
-        WindowLevel::Normal => HWND_NOTOPMOST,
-        WindowLevel::Floating | WindowLevel::AboveDock => HWND_TOPMOST,
+        WindowLevel::Floating | WindowLevel::AboveDock | WindowLevel::ScreenSaver => HWND_TOPMOST,
         WindowLevel::DesktopIcon => HWND_BOTTOM,
+        _ => HWND_NOTOPMOST,
     }
 }
 
@@ -962,8 +966,42 @@ pub(crate) fn set_color_scheme(surface: &Surface, hwnd: HWND, scheme: Appearance
         Appearance::Light => false,
         _ => crate::system::dark(surface),
     };
-    crate::window::set_dark_title_bar(hwnd, dark);
+    if crate::window::set_dark_title_bar(hwnd, dark) {
+        refresh_backdrop(hwnd);
+    }
     crate::window::invalidate(hwnd);
+}
+
+/// Sets the window's system backdrop again after its dark mode changed.
+/// DWM tints Mica and Acrylic for the dark mode the window had when the
+/// backdrop was set, and keeps that tint (until the material is set again,
+/// as on a maximize) while the frame already follows. Setting the same
+/// type again changes nothing, so the backdrop goes by way of none.
+fn refresh_backdrop(hwnd: HWND) {
+    let Some(shell) = crate::window::shell(hwnd) else {
+        return;
+    };
+    for kind in backdrop_refresh(system_backdrop(shell.attrs().backdrop)) {
+        // SAFETY: an i32-sized attribute value; fails quietly where the
+        // system lacks it.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &kind as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+    }
+}
+
+/// The `DWMWA_SYSTEMBACKDROP_TYPE` values that set system backdrop
+/// `backdrop` again: none, then its own; nothing when there is none.
+fn backdrop_refresh(backdrop: Backdrop) -> Vec<i32> {
+    match backdrop {
+        Backdrop::None => Vec::new(),
+        backdrop => vec![backdrop_type(Backdrop::None), backdrop_type(backdrop)],
+    }
 }
 
 /// Draws window `hwnd` (its caption buttons) dark: the app's scheme.
@@ -1124,7 +1162,11 @@ mod tests {
         // SAFETY: a plain query on the test's own window.
         let topmost =
             || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
-        for level in [WindowLevel::Floating, WindowLevel::AboveDock] {
+        for level in [
+            WindowLevel::Floating,
+            WindowLevel::AboveDock,
+            WindowLevel::ScreenSaver,
+        ] {
             set_level(hwnd, level);
             assert!(topmost(), "{level:?} makes the window topmost");
             set_level(hwnd, WindowLevel::Normal);
@@ -1255,6 +1297,17 @@ mod tests {
         assert!(!bare_when_zoomed(&attrs), "the system's, over a backdrop");
         attrs.frame = WindowFrameStyle::None;
         assert!(bare_when_zoomed(&attrs), "frameless");
+    }
+
+    #[test]
+    fn a_backdrop_is_set_again_by_way_of_none() {
+        assert!(backdrop_refresh(Backdrop::None).is_empty());
+        for backdrop in [Backdrop::Window, Backdrop::Sidebar, Backdrop::Popover] {
+            assert_eq!(
+                backdrop_refresh(backdrop),
+                [backdrop_type(Backdrop::None), backdrop_type(backdrop)]
+            );
+        }
     }
 
     #[test]
@@ -1436,5 +1489,21 @@ mod tests {
             caption_buttons(&Attrs::default()),
             vec![HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
         );
+    }
+
+    #[test]
+    fn app_drawn_controls_draw_no_caption_buttons() {
+        let shell = Shell::new(WindowKind::Normal);
+        let mut bar = TitleBarOptions::default();
+        bar.style = TitleBarStyle::Hidden;
+        bar.controls = TitleBarControls::App;
+        let mut diff = WindowAttributes::default();
+        diff.title_bar = Some(bar);
+        shell.merge(&diff);
+        let attrs = shell.attrs();
+        assert!(attrs.hidden_title_bar());
+        assert!(caption_buttons(&attrs).is_empty());
+        // The buttons' meaning stays: the app's own close still asks.
+        assert!(attrs.closable && attrs.minimizable && attrs.can_maximize());
     }
 }

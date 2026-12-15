@@ -1,4 +1,4 @@
-//! `NshView`: the UIView behind `<view>` and `<image>` (and, through
+//! Native view subclasses. `NshView` backs `<view>` and `<image>` (and, through
 //! [`crate::text_view::TextView`], `<text>`). It implements what plain
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
@@ -17,7 +17,8 @@ use objc2::{
     rc::{Retained, Weak},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSSet, NSString};
+use objc2_foundation::{NSArray, NSObject, NSSet, NSString, ns_string};
+use objc2_quartz_core::{CABasicAnimation, CALayer};
 use objc2_ui_kit::{
     NSLayoutConstraint, UIAccessibilityContainerType, UIAccessibilityCustomAction,
     UIAccessibilityTraitAdjustable, UIAccessibilityTraitButton, UIAccessibilityTraitHeader,
@@ -27,10 +28,111 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UITapGestureRecognizer, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
+
+#[derive(Default)]
+struct NshScrollViewIvars {
+    /// Outer scroll mask currently owned by [`crate::visual::Visual`].
+    mask: RefCell<Option<Weak<CALayer>>>,
+}
+
+define_class!(
+    #[unsafe(super(UIScrollView, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = NshScrollViewIvars]
+    struct NshScrollView;
+
+    impl NshScrollView {
+        #[unsafe(method_id(initWithFrame:))]
+        fn init_with_frame(this: objc2::rc::Allocated<Self>, frame: CGRect) -> Retained<Self> {
+            let this = this.set_ivars(NshScrollViewIvars::default());
+            // SAFETY: UIScrollView's designated initializer.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+
+        #[unsafe(method(setBounds:))]
+        fn set_bounds(&self, bounds: CGRect) {
+            // SAFETY: calling UIScrollView's implementation.
+            let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
+            self.sync_mask();
+        }
+    }
+);
+
+impl NshScrollView {
+    fn owns_mask(&self, layer: &CALayer) -> bool {
+        self.ivars()
+            .mask
+            .borrow()
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|ours| Retained::as_ptr(&ours) == std::ptr::from_ref(layer))
+    }
+
+    /// Keeps NSH's top-left-anchored outer scroll mask aligned with the scroll
+    /// view's viewport origin, mirroring any running `bounds.origin` animation
+    /// (such as UIKit keyboard avoidance) onto `mask.position`.
+    fn sync_mask(&self) {
+        let Some(mask) = self.layer().mask() else {
+            return;
+        };
+        if !self.owns_mask(&mask) {
+            return;
+        }
+        crate::decor::quiet(|| mask.setPosition(self.bounds().origin));
+        let pos_key = ns_string!("position");
+        // SAFETY: plain Core Animation getter.
+        let anim = unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) };
+        if let Some(anim) = anim.and_then(|a| a.downcast::<CABasicAnimation>().ok()) {
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let pos: Retained<CABasicAnimation> = unsafe { msg_send![&*anim, copy] };
+            pos.setKeyPath(Some(pos_key));
+            pos.setDelegate(None);
+            mask.addAnimation_forKey(&pos, Some(pos_key));
+        } else {
+            mask.removeAnimationForKey(pos_key);
+        }
+    }
+}
+
+pub(crate) fn scroll_view(mtm: MainThreadMarker) -> Retained<UIScrollView> {
+    // SAFETY: calls `NshScrollView::init_with_frame`.
+    let scroll: Retained<NshScrollView> =
+        unsafe { msg_send![NshScrollView::alloc(mtm), initWithFrame: CGRect::ZERO] };
+    Retained::into_super(scroll)
+}
+
+pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        let prev = scroll
+            .ivars()
+            .mask
+            .replace(mask.map(Weak::new))
+            .and_then(|w| w.load());
+        if let Some(prev) = prev
+            && mask.is_none_or(|m| Retained::as_ptr(&prev) != std::ptr::from_ref(m))
+        {
+            prev.removeAnimationForKey(ns_string!("position"));
+        }
+        if mask.is_some() {
+            scroll.sync_mask();
+        }
+    }
+}
+
+pub(crate) fn sync_scroll_mask(view: &UIView) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        scroll.sync_mask();
+    }
+}
+
+pub(crate) fn owns_scroll_mask(view: &UIView, layer: &CALayer) -> bool {
+    view.downcast_ref::<NshScrollView>()
+        .is_some_and(|scroll| scroll.owns_mask(layer))
+}
 
 #[derive(Default)]
 pub(crate) struct NshViewIvars {
@@ -55,6 +157,10 @@ pub(crate) struct NshViewIvars {
     /// `clipPath`: outside it, touches reach neither the view nor its
     /// subviews.
     clip: std::cell::Cell<Option<ClipInset>>,
+    /// The view that holds the children inside interactive glass
+    /// (`Decor::set_glass`): a touch on it, between the children, is a touch
+    /// on this view, which must land inside the glass for it to react.
+    glass: RefCell<Option<Retained<UIView>>>,
     /// An `increment` / `decrement` reported whose value has not arrived
     /// yet, and the value VoiceOver read since (`Some` once it asked).
     step: RefCell<Option<Option<String>>>,
@@ -382,15 +488,30 @@ impl NshView {
             }
             PointerEvents::Auto => hit(),
             PointerEvents::None => None,
-            PointerEvents::BoxNone => {
-                hit().filter(|v| !std::ptr::eq::<UIView>(&**v, self.as_ref()))
-            }
+            PointerEvents::BoxNone => hit().filter(|v| !self.is_own_box(v)),
             PointerEvents::BoxOnly => {
                 let visible =
                     self.isUserInteractionEnabled() && !self.isHidden() && self.alpha() > 0.01;
-                (visible && self.inside(point, event)).then(|| Retained::into_super(self.retain()))
+                (visible && self.inside(point, event)).then(|| {
+                    // Inside interactive glass, so that it reacts as well.
+                    let glass = self.ivars().glass.borrow().clone();
+                    glass.unwrap_or_else(|| Retained::into_super(self.retain()))
+                })
             }
         }
+    }
+
+    /// Whether `hit` is this view's own box rather than one of its children:
+    /// the view itself, or its interactive glass up to the view that holds
+    /// the children in it.
+    fn is_own_box(&self, hit: &UIView) -> bool {
+        std::ptr::eq::<UIView>(hit, self.as_ref())
+            || self
+                .ivars()
+                .glass
+                .borrow()
+                .as_ref()
+                .is_some_and(|g| std::ptr::eq::<UIView>(hit, &**g) || g.isDescendantOfView(hit))
     }
 
     /// The point is outside the view (and its hit slop) but in the area
@@ -739,6 +860,12 @@ impl NshView {
         self.ivars().clip.set(clip);
     }
 
+    /// The view that holds the children inside interactive glass, while
+    /// there is one.
+    pub(crate) fn set_glass(&self, glass: Option<Retained<UIView>>) {
+        self.ivars().glass.replace(glass);
+    }
+
     /// Replaces the label of the props set last (`MountItem::AccessibilityLabel`).
     pub(crate) fn set_accessibility_label(&self, label: Option<std::sync::Arc<str>>) {
         self.ivars().props.borrow_mut().accessibility.label = label;
@@ -900,6 +1027,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
                 UIAccessibilityTraitHeader
             }
             AccessibilityRole::Summary => UIAccessibilityTraitSummaryElement,
+            // UIKit has no status trait; a view given the role keeps no trait of
+            // its own (unlike `Summary`, which marks an app-launch summary).
+            AccessibilityRole::Status => UIAccessibilityTraitNone,
             AccessibilityRole::Progressbar | AccessibilityRole::Timer => {
                 UIAccessibilityTraitUpdatesFrequently
             }
@@ -1050,6 +1180,8 @@ mod tests {
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
+        // UIKit has no status trait to give a status element.
+        assert_eq!(traits_of(AccessibilityRole::Status, &[]), 0);
         // Without them every role keeps its traits.
         assert_eq!(traits_of(AccessibilityRole::Image, &[]), image);
         assert_eq!(

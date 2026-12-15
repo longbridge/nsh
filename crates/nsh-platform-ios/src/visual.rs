@@ -35,7 +35,7 @@ use objc2_ui_kit::{
     UIViewPropertyAnimator, UIVisualEffect, UIVisualEffectView,
 };
 
-use crate::decor::{cg_color, inset, rounded};
+use crate::decor::{Kind, cg_color, inset, rounded};
 
 /// Shadows sit below the background and the children.
 const SHADOW_Z: CGFloat = -2048.0;
@@ -99,7 +99,8 @@ pub(crate) struct Visual {
 
 /// What a backdrop draws: the blur's radius, which material draws it,
 /// whether that material takes the dark variant, the glass that takes the
-/// blur's place where UIKit has it, and that glass's tint.
+/// blur's place where UIKit has it, that glass's tint, and whether it reacts
+/// to touches.
 #[derive(Clone, Copy, PartialEq)]
 struct BackdropSpec {
     radius: f32,
@@ -109,6 +110,9 @@ struct BackdropSpec {
     /// The glass tint: `Some` (even transparent) where one was asked for,
     /// `None` for the system's own.
     tint: Option<Color>,
+    /// Interactive glass that holds the view's children
+    /// ([`hosts_glass`]).
+    interactive: bool,
     /// The view is masked: a [`PlainBlur`].
     plain: bool,
 }
@@ -121,6 +125,7 @@ impl BackdropSpec {
             && self.material == other.material
             && self.dark == other.dark
             && self.glass == other.glass
+            && self.interactive == other.interactive
             && self.plain == other.plain
     }
 }
@@ -162,15 +167,16 @@ fn blur_style(material: BackdropMaterial, dark: bool) -> UIBlurEffectStyle {
     }
 }
 
-/// A `UIGlassEffect` of `style`, or `None` where UIKit has no such class
-/// (before iOS 26) or no glass was asked for.
+/// A `UIGlassEffect` of `style`, reacting to touches when `interactive`, or
+/// `None` where UIKit has no such class (before iOS 26) or no glass was
+/// asked for.
 ///
 /// The class is looked up at runtime, the way `input.rs` looks up
 /// `UIKeyCommand`, rather than bound by `extern_class!`: that binds a
 /// class by its link-time symbol, which a system without the class fails
 /// to resolve when the app launches, and Rust cannot weakly link one yet
 /// (rust-lang/rust#29603).
-fn glass_effect(style: GlassEffect) -> Option<Retained<UIVisualEffect>> {
+fn glass_effect(style: GlassEffect, interactive: bool) -> Option<Retained<UIVisualEffect>> {
     let raw: isize = match style {
         GlassEffect::None => return None,
         // UIGlassEffectStyle, whose cases are regular and clear.
@@ -180,7 +186,30 @@ fn glass_effect(style: GlassEffect) -> Option<Retained<UIVisualEffect>> {
     let class = AnyClass::get(c"UIGlassEffect")?;
     // SAFETY: UIGlassEffect's documented factory, on the class just found,
     // which answers a UIVisualEffect. The caller holds a MainThreadMarker.
-    unsafe { Some(msg_send![class, effectWithStyle: raw]) }
+    let effect: Retained<UIVisualEffect> = unsafe { msg_send![class, effectWithStyle: raw] };
+    if interactive && effect.respondsToSelector(objc2::sel!(setInteractive:)) {
+        // SAFETY: UIGlassEffect's `interactive`, a BOOL, on the effect just
+        // made (it answers the setter).
+        let _: () = unsafe { msg_send![&effect, setInteractive: true] };
+    }
+    Some(effect)
+}
+
+/// Whether UIKit draws Liquid Glass (iOS 26 and later).
+pub(crate) fn has_glass() -> bool {
+    AnyClass::get(c"UIGlassEffect").is_some()
+}
+
+/// Whether a view of `style` holds its children in interactive glass: UIKit's
+/// glass reacts to a touch only when the touched view is inside it, so the
+/// children and the paint behind them move into the glass's content view
+/// ([`crate::decor::Decor`]), which clips them to the glass shape.
+pub(crate) fn hosts_glass(style: &ViewStyle) -> bool {
+    hosts_glass_with(style, has_glass)
+}
+
+fn hosts_glass_with(style: &ViewStyle, available: impl FnOnce() -> bool) -> bool {
+    style.glass_interactive && style.glass_effect != GlassEffect::None && available()
 }
 
 /// Sets a glass `effect`'s tint, or clears it (`None`: the system's own),
@@ -340,7 +369,7 @@ fn blur_animator(
 
 /// Whether `style` draws a backdrop: a blur, or glass where UIKit has it.
 pub(crate) fn has_backdrop(style: &ViewStyle) -> bool {
-    (style.glass_effect != GlassEffect::None && AnyClass::get(c"UIGlassEffect").is_some())
+    (style.glass_effect != GlassEffect::None && has_glass())
         || style.effects.as_ref().is_some_and(|e| {
             e.backdrop_filters
                 .iter()
@@ -400,18 +429,22 @@ impl Visual {
     }
 
     /// Shapes the effect layers of `view` (its own `layer`, or the content
-    /// view's when it clips its children) after `style`.
+    /// view's when it clips its children) after `style`. `glass` is the view
+    /// that holds the children inside interactive glass
+    /// ([`hosts_glass`]): the paint behind the children goes there too.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &mut self,
         view: &UIView,
+        glass: Option<&UIView>,
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
-        text: bool,
+        kind: Kind,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
+        let paint = glass.map_or_else(|| layer.clone(), |g| g.layer());
         let effects = style.effects.as_deref();
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
@@ -425,15 +458,16 @@ impl Visual {
         self.set_shadows(&layer, &outer, local, radii);
         // Text draws in the layer's own contents, below every sublayer:
         // effects inside the box would cover it.
+        let text = kind == Kind::Text;
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
-        self.set_insets(&layer, inner, local, radii, border);
+        self.set_insets(&paint, inner, local, radii, border);
         let gradients = if text {
             &[][..]
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(&layer, gradients, local, radii);
+        self.set_gradients(&paint, gradients, local, radii);
         self.set_outline(&layer, style, local, radii);
         let brightness = effects.map_or(1.0, |e| {
             e.filters
@@ -464,16 +498,19 @@ impl Visual {
             dark,
             glass: style.glass_effect,
             tint: style.glass_tint_color,
+            interactive: glass.is_some(),
             plain: effects.is_some_and(|e| !e.mask_images.is_empty()),
         };
-        self.set_backdrop(view, spec, local, radii, mtm);
+        self.set_backdrop(view, glass, spec, local, radii, mtm);
         // Last: the masks cover everything above, the backdrop's view
         // included.
         self.set_masks(
+            view,
             &layer,
             effects.map_or(&[][..], |e| &e.mask_images[..]),
             style.clip_path(),
             local,
+            kind == Kind::Scroll,
         );
     }
 
@@ -714,10 +751,12 @@ impl Visual {
     /// one, which is what a fade along one edge needs.
     fn set_masks(
         &mut self,
+        view: &UIView,
         layer: &CALayer,
         masks: &[Gradient],
         clip: Option<&ClipInset>,
         local: CGRect,
+        scroll: bool,
     ) {
         // Only a mask of ours is taken off: the decoration may have masked
         // the layer to its corners in the same pass.
@@ -731,8 +770,20 @@ impl Visual {
         });
         let gradient = match masks.first() {
             Some(mask) => {
-                let g = self.mask_image.get_or_insert_with(CAGradientLayer::new);
-                g.setFrame(local);
+                let g = self
+                    .mask_image
+                    .get_or_insert_with(|| new_mask(CAGradientLayer::new(), scroll));
+                if scroll {
+                    // Inside the clip the gradient is local to it.
+                    let frame = if clip.is_some() {
+                        local
+                    } else {
+                        layer.bounds()
+                    };
+                    crate::decor::quiet_frame(g, frame);
+                } else {
+                    g.setFrame(local);
+                }
                 shape_gradient(g, mask, local.size);
                 Some(g.clone())
             }
@@ -741,8 +792,11 @@ impl Visual {
         let shape = match clip {
             Some(clip) => {
                 let shown = self.clip.is_some();
-                let s = self.clip.get_or_insert_with(CAShapeLayer::new).clone();
-                crate::decor::quiet_frame(&s, local);
+                let s = self
+                    .clip
+                    .get_or_insert_with(|| new_mask(CAShapeLayer::new(), scroll))
+                    .clone();
+                crate::decor::quiet_frame(&s, if scroll { layer.bounds() } else { local });
                 let path = clip_outline(clip, local.size);
                 if shown && crate::interaction::transitions(nsh_core::TransitionProps::CLIP_PATH) {
                     crate::interaction::animate_geometry(&s, ns_string!("path"), || {
@@ -771,15 +825,20 @@ impl Visual {
             // its own (or none).
             unsafe { layer.setMask(top) };
         }
+        if scroll {
+            crate::native_view::set_scroll_mask(view, top);
+        }
     }
 
     /// `backdrop-filter: blur()`: a system blur behind the content, its
     /// material from `backdropMaterial` and its strength set by holding a
     /// property animator at a fraction; or, for `glassEffect`, a glass
-    /// material in the blur's place.
+    /// material in the blur's place. Interactive glass holds `glass`, the
+    /// view with the children, in its content view.
     fn set_backdrop(
         &mut self,
         view: &UIView,
+        glass: Option<&UIView>,
         spec: BackdropSpec,
         local: CGRect,
         radii: CornerRadii,
@@ -795,11 +854,18 @@ impl Visual {
             .as_ref()
             .is_none_or(|b| !b.spec.same_effect(&spec))
         {
+            // The children stay in the window while the old effect view
+            // goes: leaving it would take a focused input's keyboard down.
+            if let Some(glass) = glass
+                && self.backdrop.is_some()
+            {
+                view.addSubview(glass);
+            }
             self.backdrop = None;
             // Glass wherever UIKit has it. Where it does not (before iOS
             // 26), the view falls back to its blur, and one that asked for
             // glass alone draws nothing.
-            let effect = glass_effect(spec.glass);
+            let effect = glass_effect(spec.glass, spec.interactive);
             if effect.is_none() && spec.radius <= 0.0 {
                 return;
             }
@@ -826,8 +892,14 @@ impl Visual {
             };
             view.insertSubview_atIndex(&effect_view, 0);
             // Below the background's fill layer and every effect, which are
-            // sublayers of the same layer.
-            effect_view.layer().setZPosition(BACKDROP_Z);
+            // sublayers of the same layer. Interactive glass holds that
+            // paint with the children, and draws its material in a layer
+            // beside the one `layer()` answers once in a window (UIKit's own
+            // stack of the two): a position there would put the children
+            // under the material.
+            if !spec.interactive {
+                effect_view.layer().setZPosition(BACKDROP_Z);
+            }
             self.backdrop = Some(Backdrop {
                 view: effect_view,
                 animator,
@@ -837,6 +909,16 @@ impl Visual {
         }
         if let Some(b) = &mut self.backdrop {
             b.view.setFrame(local);
+            // Touches reach the children inside interactive glass, which
+            // reacts to them; other effect views leave them to the view.
+            b.view.setUserInteractionEnabled(glass.is_some());
+            if let Some(glass) = glass {
+                let content = b.view.contentView();
+                if glass.superview().as_deref() != Some(&*content) {
+                    content.addSubview(glass);
+                }
+                glass.setFrame(local);
+            }
             if b.spec.tint != spec.tint {
                 update_glass_tint(&b.view, spec.tint);
                 b.spec.tint = spec.tint;
@@ -905,6 +987,15 @@ fn resize<L: AsRef<CALayer>>(
         parent.addSublayer(l.as_ref());
         layers.push(l);
     }
+}
+
+/// A scroll mask's top-left anchor keeps a resize from changing position:
+/// `Decor::apply_along` animates its size without overriding the scroll.
+fn new_mask<L: AsRef<CALayer>>(mask: Retained<L>, scroll: bool) -> Retained<L> {
+    if scroll {
+        mask.as_ref().setAnchorPoint(CGPoint::ZERO);
+    }
+    mask
 }
 
 /// The even-odd shape mask of `layer` (created on first use).
@@ -1104,6 +1195,7 @@ mod tests {
             dark: false,
             glass,
             tint,
+            interactive: false,
             plain: false,
         }
     }
@@ -1134,5 +1226,29 @@ mod tests {
         other = base;
         other.plain = true;
         assert!(!base.same_effect(&other));
+        other = base;
+        other.interactive = true;
+        assert!(!base.same_effect(&other));
+    }
+
+    /// Only interactive glass where UIKit draws glass holds the children;
+    /// other views never ask whether UIKit has glass.
+    #[test]
+    fn interactive_glass_hosts_the_children_where_uikit_has_glass() {
+        let glass = |effect, interactive| ViewStyle {
+            glass_effect: effect,
+            glass_interactive: interactive,
+            ..ViewStyle::default()
+        };
+        let unasked = || -> bool { panic!("asked whether UIKit has glass") };
+        let (yes, no) = (|| true, || false);
+        let (regular, clear) = (GlassEffect::Regular, GlassEffect::Clear);
+        assert!(!hosts_glass_with(&ViewStyle::default(), unasked));
+        assert!(!hosts_glass_with(&glass(regular, false), unasked));
+        assert!(!hosts_glass_with(&glass(GlassEffect::None, true), unasked));
+        assert!(hosts_glass_with(&glass(regular, true), yes));
+        assert!(hosts_glass_with(&glass(clear, true), yes));
+        // Before iOS 26 the blur stands in: nothing to hold the children.
+        assert!(!hosts_glass_with(&glass(regular, true), no));
     }
 }

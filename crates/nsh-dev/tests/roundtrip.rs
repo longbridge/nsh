@@ -59,6 +59,13 @@ fn bundles_errors_and_logs_round_trip() {
             url_schemes: vec!["claim-test".into()],
             window: Some("{\"title\":\"Roundtrip\"}".into()),
             application: Some("{\"quitMode\":\"explicit\"}".into()),
+            extensions: vec![nsh_dev::protocol::DevExtension::new(
+                "com.example.roundtrip.tools",
+                "1.0.0",
+                2,
+                "1.4",
+                "export default () => {};",
+            )],
         },
         None,
         vec!["app/native".into()],
@@ -85,8 +92,13 @@ fn bundles_errors_and_logs_round_trip() {
             window,
             application,
             limits,
+            extensions,
         } => {
             assert_ne!(session, 0, "the server names its run");
+            assert_eq!(extensions.len(), 1);
+            assert_eq!(extensions[0].id, "com.example.roundtrip.tools");
+            assert_eq!(extensions[0].api, "1.4");
+            assert_eq!(extensions[0].source, "export default () => {};");
             assert_eq!(url_schemes, ["claim-test"]);
             assert_eq!(window.as_deref(), Some("{\"title\":\"Roundtrip\"}"));
             assert_eq!(application.as_deref(), Some("{\"quitMode\":\"explicit\"}"));
@@ -169,6 +181,141 @@ fn bundles_errors_and_logs_round_trip() {
         _ => None,
     });
     assert_eq!(gone.as_deref(), Some("test-device"));
+}
+
+/// A development build's hot update reaches the hosts while its bytecode
+/// compiles; a build of the same source keeps the last bytecode, also past
+/// a build error; one whose bytecode fails still went out as an update.
+#[test]
+fn a_hot_update_goes_out_before_its_bytecode_compiles() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server
+        .publish_hot(
+            "source v1".into(),
+            None,
+            AppInfo::default(),
+            None,
+            Vec::new(),
+            |_| Ok::<_, String>(vec![1]),
+        )
+        .unwrap();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(url, host("test-device", "bc-1"), move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    // The update is out before the bytecode compiles.
+    server.building();
+    server
+        .publish_hot(
+            "source v2".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v2".into(), None)),
+            Vec::new(),
+            |source| {
+                assert_eq!(source, "source v2");
+                match next_non_status(&rx) {
+                    DevEvent::Patch {
+                        version: 2,
+                        base: 1,
+                        code,
+                        ..
+                    } => assert_eq!(code, "patch v2"),
+                    other => panic!("{other:?}"),
+                }
+                Ok::<_, String>(vec![2])
+            },
+        )
+        .unwrap();
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 2, bytes, ..
+        } => assert_eq!(bytes, [2]),
+        other => panic!("{other:?}"),
+    }
+
+    // The same source again, after a build error: its bytecode is kept.
+    server.publish_error("syntax error");
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(_)));
+    server
+        .publish_hot(
+            "source v2".into(),
+            None,
+            AppInfo::default(),
+            Some(("true".into(), None)),
+            Vec::new(),
+            |_| -> Result<Vec<u8>, String> { panic!("the same source compiled again") },
+        )
+        .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 3,
+            base: 2,
+            ..
+        }
+    ));
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 3, bytes, ..
+        } => assert_eq!(bytes, [2]),
+        other => panic!("{other:?}"),
+    }
+
+    // Bytecode that does not compile: the update went out, the error comes
+    // back, and the next build's update applies to it.
+    let err = server
+        .publish_hot(
+            "source v4".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v4".into(), None)),
+            Vec::new(),
+            |_| Err::<Vec<u8>, _>("no bytecode".to_owned()),
+        )
+        .unwrap_err();
+    assert_eq!(err, "no bytecode");
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 4,
+            base: 3,
+            ..
+        }
+    ));
+    server.publish_error(err);
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(m) if m == "no bytecode"));
+    server
+        .publish_hot(
+            "source v5".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v5".into(), None)),
+            Vec::new(),
+            |_| Ok::<_, String>(vec![5]),
+        )
+        .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 5,
+            base: 4,
+            ..
+        }
+    ));
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 5, bytes, ..
+        } => assert_eq!(bytes, [5]),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Build numbers start at 1 in each run of the server: a host still running
@@ -946,6 +1093,86 @@ fn a_site_deployed_under_a_path_is_served_there() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The head (status line and headers, lowercased) and the body of
+/// `GET path` with the `headers` (lines ending with `\r\n`), over a plain
+/// HTTP/1.1 connection.
+fn exchange(addr: std::net::SocketAddr, path: &str, headers: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let at = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    let head = String::from_utf8_lossy(&response[..at]).to_ascii_lowercase();
+    (head, response[at + 4..].to_vec())
+}
+
+/// Both servers read files by ranges with the same reader; the packaged
+/// site sends a precompressed copy only for a whole file.
+#[test]
+fn assets_and_a_packaged_site_answer_ranges() {
+    let dir = std::env::temp_dir().join(format!("nsh-dev-ranges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<p>site</p>").unwrap();
+    std::fs::write(dir.join("clip.mp4"), b"0123456789").unwrap();
+    // A precompressed copy, as `nsh package` writes them.
+    std::fs::write(dir.join("clip.mp4.br"), b"compressed").unwrap();
+
+    let server = DevServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        "bc-1",
+        Some(dir.clone()),
+        |_| {},
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (head, body) = exchange(addr, "/assets/clip.mp4", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert!(head.contains("content-length: 10"), "{head}");
+    assert_eq!(body, b"0123456789");
+    let (head, body) = exchange(addr, "/assets/clip.mp4", "Range: bytes=2-5\r\n");
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert!(head.contains("content-range: bytes 2-5/10"), "{head}");
+    assert_eq!(body, b"2345");
+    let (head, _) = exchange(addr, "/assets/clip.mp4", "Range: bytes=10-\r\n");
+    assert!(head.starts_with("http/1.1 416"), "{head}");
+    assert!(head.contains("content-range: bytes */10"), "{head}");
+    drop(server);
+
+    let site = nsh_dev::SiteServer::start("127.0.0.1:0".parse().unwrap(), dir.clone()).unwrap();
+    let addr = site.local_addr();
+    // The whole file: its precompressed copy, to a browser that takes it.
+    let (head, body) = exchange(addr, "/clip.mp4", "Accept-Encoding: br\r\n");
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert_eq!(body, b"compressed");
+    // A range: bytes of the file itself.
+    let (head, body) = exchange(
+        addr,
+        "/clip.mp4",
+        "Accept-Encoding: br\r\nRange: bytes=-4\r\n",
+    );
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert!(head.contains("content-range: bytes 6-9/10"), "{head}");
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert_eq!(body, b"6789");
+    let (head, body) = exchange(addr, "/clip.mp4", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert_eq!(body, b"0123456789");
+    drop(site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A TCP relay in front of the server whose connection can be cut, as a
 /// phone's when it goes to the background or changes networks.
 struct Relay {
@@ -1418,4 +1645,314 @@ fn a_test_session_applies_each_build_at_once() {
     assert_eq!(server.prompting_clients(), 0);
     publish(&server, 2, None);
     assert_eq!(bundle(&rx), 2);
+}
+
+/// A session run with `--auto-reload`: a host that asks before reloading
+/// applies each build as it comes and shows no update prompt, and the
+/// server counts no prompting host, so a change to the app's Rust code
+/// starts the session again without waiting for one (#5606).
+#[test]
+fn auto_reload_applies_each_build_without_a_prompt() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.set_auto_reload(true);
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+    assert_eq!(server.prompting_clients(), 0);
+    publish(&server, 2, Some("patch v2"));
+    match next_non_status(&rx) {
+        DevEvent::Patch { version, base, .. } => assert_eq!((version, base), (2, 1)),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 2, .. }
+    ));
+    // Without a prompting host the session restarts at once; the server
+    // sends no restart prompt either.
+    server.restart_ready();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+/// A full-reload bundle arriving after held hot patches drops the stale
+/// patches so reload loads only the latest bundle, after which hot updates
+/// resume cleanly from the new running build.
+#[test]
+fn a_held_full_reload_drops_stale_hot_patches() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    // Hot patch to v2, then a full-reload bundle at v3 (no patch).
+    publish(&server, 2, Some("patch v2"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    publish(&server, 3, None);
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    // Reload delivers only bundle 3, never executing stale patch 1 -> 2.
+    client.reload();
+    match next_non_status(&rx) {
+        DevEvent::Bundle { version: 3, .. } => {}
+        other => panic!("expected bundle 3 without stale patch, got {other:?}"),
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // Consecutive hot updates resume normally from v3.
+    publish(&server, 4, Some("patch v4"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    publish(&server, 5, Some("patch v5"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    client.reload();
+    for (version, base) in [(4, 3), (5, 4)] {
+        match next_non_status(&rx) {
+            DevEvent::Patch {
+                version: v,
+                base: b,
+                ..
+            } => assert_eq!((v, b), (version, base)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 5, .. }
+    ));
+}
+
+/// A hot patch arriving after a held full-reload bundle does not connect to
+/// the running build and must not be replayed on reload.
+#[test]
+fn a_hot_patch_after_a_held_full_reload_is_not_replayed() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    // Full-reload bundle at v2, then a hot patch from v2 -> v3.
+    publish(&server, 2, None);
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    publish(&server, 3, Some("patch v3"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    // Reload delivers only bundle 3, without detached patch 2 -> 3.
+    client.reload();
+    match next_non_status(&rx) {
+        DevEvent::Bundle { version: 3, .. } => {}
+        other => panic!("expected bundle 3 without detached patch, got {other:?}"),
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+/// Switching to a Rust root clears any held JS patches and bundle so a later
+/// reload never replays them.
+#[test]
+fn switching_to_root_clears_held_updates() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    publish(&server, 2, Some("patch v2"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    // Switching to Root invalidates held JS updates immediately.
+    server.publish_root();
+    assert!(matches!(next_non_status(&rx), DevEvent::Root));
+    client.reload();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // Build errors after Root no longer re-emit a stale UpdateReady prompt.
+    server.publish_error("rust build error");
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::BuildFailed(message) if message == "rust build error"
+    ));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+/// Reconnecting to a new server session (different session id) holds its
+/// bundle and ignores patches whose base belongs to the new session rather
+/// than the old running build.
+#[test]
+fn reconnecting_to_a_new_session_drops_detached_patches() {
+    use std::sync::{Arc, Mutex};
+
+    let server1 = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    let server2 = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    publish(&server1, 1, None);
+    publish(&server2, 1, None);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let target = Arc::new(Mutex::new(server1.local_addr()));
+    let open: Arc<Mutex<Vec<std::net::TcpStream>>> = Arc::default();
+    let (relay_target, relay_open) = (target.clone(), open.clone());
+    std::thread::spawn(move || {
+        for device in listener.incoming().flatten() {
+            let upstream_addr = *relay_target.lock().unwrap();
+            let Ok(upstream) = std::net::TcpStream::connect(upstream_addr) else {
+                continue;
+            };
+            let mut open = relay_open.lock().unwrap();
+            open.push(device.try_clone().unwrap());
+            open.push(upstream.try_clone().unwrap());
+            for (mut from, mut to) in [
+                (device.try_clone().unwrap(), upstream.try_clone().unwrap()),
+                (upstream, device),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(format!("ws://{proxy_addr}{WS_PATH}"), info, move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    let session1 = match next_non_status(&rx) {
+        DevEvent::Bundle {
+            session,
+            version: 1,
+            ..
+        } => session,
+        other => panic!("{other:?}"),
+    };
+
+    // Switch the client to server2 (a different session id).
+    *target.lock().unwrap() = server2.local_addr();
+    for stream in open.lock().unwrap().drain(..) {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    // A hot patch on server2 (1 -> 2) does not apply to session1's build 1.
+    publish(&server2, 2, Some("patch v2"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    client.reload();
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            session,
+            version: 2,
+            ..
+        } => assert_ne!(session, session1),
+        other => panic!("expected bundle 2 from new session without patch, got {other:?}"),
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+/// When a held hot update's bytecode fails to compile after an earlier held
+/// build, reloading applies the valid patch chain without rolling back to the
+/// older held bundle.
+#[test]
+fn a_held_patch_whose_bundle_fails_to_compile_does_not_replay_an_older_bundle() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    publish(&server, 2, Some("patch v2"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    let err = server
+        .publish_hot(
+            "source v3".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v3".into(), None)),
+            Vec::new(),
+            |_| Err::<Vec<u8>, _>("no bytecode".to_owned()),
+        )
+        .unwrap_err();
+    server.publish_error(err);
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(_)));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+
+    client.reload();
+    for (version, base) in [(2, 1), (3, 2)] {
+        match next_non_status(&rx) {
+            DevEvent::Patch {
+                version: v,
+                base: b,
+                ..
+            } => assert_eq!((v, b), (version, base)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "stale bundle 2 must not be delivered after patches reached v3"
+    );
 }

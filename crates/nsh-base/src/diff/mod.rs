@@ -7,6 +7,7 @@
 mod controller;
 mod files;
 pub(crate) mod geometry;
+mod highlight;
 mod layout;
 mod model;
 mod parts;
@@ -14,10 +15,11 @@ mod patch;
 mod review;
 mod view;
 
-use nsh_core::prelude::*;
+use nsh_core::{element::Style, prelude::*};
 pub use parts::{DiffViewClasses, DiffViewPart, DiffViewStyles};
 
-use self::controller::Dv;
+use self::{controller::Dv, model::DiffModel};
+use crate::editor::{EditorRange, EditorToken};
 
 /// How a [`DiffView`] lays the two texts out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
@@ -113,6 +115,29 @@ pub struct DiffStats {
     pub hunks: u32,
 }
 
+impl DiffStats {
+    /// The counts of `model`.
+    pub(crate) fn of(model: &DiffModel) -> DiffStats {
+        let (added, deleted) = model.stats();
+        DiffStats {
+            added: added as u32,
+            deleted: deleted as u32,
+            hunks: model.hunks.len() as u32,
+        }
+    }
+}
+
+/// What [`DiffView::stats`] counts with: the props of a [`DiffView`] that
+/// change what differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffStatsOptions {
+    /// Whitespace changes do not count (default false), as
+    /// [`DiffViewProps::ignore_whitespace`].
+    #[prop(default)]
+    pub ignore_whitespace: bool,
+}
+
 /// A separator of a [`DiffView`] (`renderSeparator`): unchanged lines
 /// collapsed between changes, or a patch's hunk header.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
@@ -169,6 +194,10 @@ pub struct DiffLine {
     /// The one-based line number shown in the gutter, including any patch
     /// offset. Use this for display or matching source/patch line numbers.
     pub number: u64,
+    /// The index of its file among the patch's (`files()`); none for two
+    /// texts. `number` counts in that file.
+    #[prop(skip_none)]
+    pub file: Option<u32>,
 }
 
 /// Lines `start` to `end` (both included, from 0) of a side: the lines
@@ -198,6 +227,96 @@ pub struct DiffAnnotation {
     pub side: DiffSide,
     /// Its line, from 0.
     pub line: u32,
+}
+
+/// A range of one side's text that the app styles (`decorations`): the
+/// colors of its own highlighter, a symbol it marks. It is the editor's
+/// `EditorDecoration` for one side of a diff: `range`, `class`, `style`,
+/// `token`, `lineClass` and `lineStyle` mean what they mean there, with
+/// `side` (and, for a patch, `path`) saying whose text `range` counts in.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct DiffDecoration {
+    /// The side whose text it styles.
+    pub side: DiffSide,
+    /// With a `patch`, the file whose text it styles: its `path`, as
+    /// `files()` gives it. Its `range` then counts in that file's lines
+    /// (its line numbers less one), of which the view shows the lines of
+    /// its hunks only. A decoration without one styles nothing then; with
+    /// two texts the path is not read.
+    #[prop(skip_none)]
+    pub path: Option<SharedString>,
+    /// What it styles: lines from 0 and UTF-16 columns of `side`'s text
+    /// (as the editor's ranges). A column past its line's end is the end,
+    /// and a range past the last line styles nothing there.
+    pub range: EditorRange,
+    /// Tailwind classes of the range's text (colors, weights, `italic`,
+    /// `underline`, `bg-*`).
+    #[prop(skip_none)]
+    pub class: Option<SharedString>,
+    /// The inline style of the range's text, over `class`.
+    #[prop(skip_none)]
+    pub style: Option<Style>,
+    /// The kind of token its text is, colored as the built-in highlighting
+    /// colors it, in place of what that found there. Its `class` and
+    /// `style` apply over the token's colors.
+    #[prop(skip_none)]
+    pub token: Option<EditorToken>,
+    /// Tailwind classes of the rows of the lines it covers on its side
+    /// (a background), over the change's tint.
+    #[prop(skip_none)]
+    pub line_class: Option<SharedString>,
+    /// The inline style of those rows, over `lineClass`.
+    #[prop(skip_none)]
+    pub line_style: Option<Style>,
+}
+
+impl DiffDecoration {
+    /// Styles `range` of `side`'s text (with nothing yet: set a class, a
+    /// style or a token).
+    pub fn new(side: DiffSide, range: EditorRange) -> DiffDecoration {
+        DiffDecoration {
+            side,
+            range,
+            ..Default::default()
+        }
+    }
+
+    /// Sets the file of a patch it styles.
+    pub fn path(mut self, path: impl Into<SharedString>) -> DiffDecoration {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Sets the Tailwind classes of the range's text.
+    pub fn class(mut self, class: impl Into<SharedString>) -> DiffDecoration {
+        self.class = Some(class.into());
+        self
+    }
+
+    /// Sets the inline style of the range's text.
+    pub fn style(mut self, style: impl Into<Style>) -> DiffDecoration {
+        self.style = Some(style.into());
+        self
+    }
+
+    /// Sets the kind of token the range's text is.
+    pub fn token(mut self, token: EditorToken) -> DiffDecoration {
+        self.token = Some(token);
+        self
+    }
+
+    /// Sets the Tailwind classes of the rows of the lines it covers.
+    pub fn line_class(mut self, class: impl Into<SharedString>) -> DiffDecoration {
+        self.line_class = Some(class.into());
+        self
+    }
+
+    /// Sets the inline style of the rows of the lines it covers.
+    pub fn line_style(mut self, style: impl Into<Style>) -> DiffDecoration {
+        self.line_style = Some(style.into());
+        self
+    }
 }
 
 /// How a file of a [`DiffView`]'s patch changed, in git's terms.
@@ -346,6 +465,16 @@ pub struct DiffViewProps {
     /// the ref's `toggleFile`). Headers show when the patch has several
     /// files or this is set.
     pub render_file_header: Prop<Option<Renderer<DiffFile>>>,
+    /// Ranges of either side's text the app styles: the colors of its own
+    /// highlighter (a TextMate theme's, a language server's semantic
+    /// tokens), a symbol it marks. New texts keep them on the same lines
+    /// and columns, until the app sets new ones.
+    #[prop(default)]
+    pub decorations: Prop<Vec<DiffDecoration>>,
+    /// The built-in syntax highlighting (default true). Off, the texts are
+    /// not parsed, and the app's decorations color them alone.
+    #[prop(default = true)]
+    pub highlighting: Prop<bool>,
 }
 
 /// The events of a [`DiffView`].
@@ -445,6 +574,14 @@ impl DiffViewApi {
         self.dv.collapse_all();
     }
 
+    /// Line `line` (from 0) of `side` as `onLineNumberPress` reports it:
+    /// its gutter `number` and, for a patch, its `file`. Use it on the ends
+    /// of a [`DiffLineRange`] to tell the file and file lines it covers;
+    /// `null` past the side's last line.
+    pub fn line_info(&self, side: DiffSide, line: u32) -> Option<DiffLine> {
+        self.dv.line_info(side, line as usize)
+    }
+
     /// The lines selected on the line numbers, `null` for none.
     pub fn selected_lines(&self) -> Option<DiffLineRange> {
         self.dv.selection.get_untracked()
@@ -531,6 +668,24 @@ impl DiffViewApi {
     /// their horizontal scroll (`offset.x` is ignored).
     pub fn set_scroll_offset(&self, offset: Point<Points>) {
         self.dv.set_scroll_offset(offset.y);
+    }
+}
+
+#[module]
+impl DiffView {
+    /// What `old_text` and `new_text` differ by, as a [`DiffView`] showing
+    /// them reports it (`stats()`, `onStatsChange`), without mounting one.
+    pub fn stats(
+        old_text: String,
+        new_text: String,
+        options: Option<DiffStatsOptions>,
+    ) -> DiffStats {
+        let options = options.unwrap_or_default();
+        DiffStats::of(&DiffModel::compute_with(
+            &old_text,
+            &new_text,
+            options.ignore_whitespace,
+        ))
     }
 }
 

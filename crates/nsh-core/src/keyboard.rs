@@ -33,6 +33,11 @@ use crate::{
 /// opened) never comes. When `lifecycle()` leaves `Active`, the view loses
 /// the focus, or the app opens a menu or an alert while a key is held,
 /// treat the keys held as released.
+///
+/// A key the system cancels while it is down (iOS `pressesCancelled`,
+/// Android `FLAG_CANCELED`) also sends no up: NSH clears the held state as
+/// for a lost focus. A cancelled back gesture reaches `on_back_progress`
+/// with its cancel phase.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct KeyEvent {
@@ -82,6 +87,11 @@ pub struct KeyEvent {
     /// while the window stayed active). Always `false` on `on_key_down`,
     /// and `false` on platforms that do not report cancelled key releases.
     pub cancelled: bool,
+    /// Whether an input method is composing when this transition happened
+    /// (matching the W3C `KeyboardEvent.isComposing` flag: for example, while
+    /// entering CJK preedit text or a dead-key sequence). `false` when no
+    /// composition is active or on hosts without IME composition.
+    pub is_composing: bool,
 }
 
 impl Default for KeyEvent {
@@ -95,6 +105,7 @@ impl Default for KeyEvent {
             default_prevented: false,
             timestamp: 0.0,
             cancelled: false,
+            is_composing: false,
         }
     }
 }
@@ -111,6 +122,7 @@ impl PartialEq for KeyEvent {
             && self.default_prevented == other.default_prevented
             && self.timestamp.to_bits() == other.timestamp.to_bits()
             && self.cancelled == other.cancelled
+            && self.is_composing == other.is_composing
     }
 }
 
@@ -185,9 +197,54 @@ impl KeyCapture {
     }
 }
 
+/// Whether a focused native text input lets the key of canonical shortcut
+/// `stroke` go on to its ancestors' raw key listeners and capture rules:
+/// the keys the field does not own. A function key (F1 to F24, with any
+/// modifiers) always passes; Tab and Shift+Tab pass a single-line field,
+/// which uses them only to move the focus. Every other key edits the field
+/// or is the system's, and no ancestor hears it. A key that ends an input
+/// method composition (`composing`) stays the field's.
+#[doc(hidden)]
+pub fn input_passes_key(stroke: Option<&Keystroke>, multiline: bool, composing: bool) -> bool {
+    use crate::keymap::Key;
+    let Some(stroke) = stroke else {
+        return false;
+    };
+    if composing {
+        return false;
+    }
+    let m = &stroke.modifiers;
+    match stroke.key {
+        Key::F(_) => true,
+        Key::Tab => !multiline && !m.ctrl && !m.alt && !m.cmd,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_input_passes_only_tab_and_function_keys() {
+        let pass = |t: &str, multiline: bool| input_passes_key(Some(&stroke(t)), multiline, false);
+        assert!(pass("tab", false) && pass("shift+tab", false));
+        assert!(pass("f6", false) && pass("f6", true) && pass("shift+f6", true));
+        assert!(!pass("tab", true) && !pass("ctrl+tab", false));
+        for key in [
+            "a",
+            "enter",
+            "escape",
+            "left",
+            "backspace",
+            "ctrl+a",
+            "home",
+        ] {
+            assert!(!pass(key, false), "{key}");
+        }
+        assert!(!input_passes_key(Some(&stroke("tab")), false, true));
+        assert!(!input_passes_key(None, false, false));
+    }
 
     /// The keystroke `text` names on a non-Apple platform.
     fn stroke(text: &str) -> Keystroke {
@@ -200,12 +257,19 @@ mod tests {
         assert_eq!(event.key.as_str(), "Unidentified");
         assert_eq!(event.code.as_str(), "");
         assert_eq!(event.modifiers, Modifiers::default());
-        assert!(!event.repeat && !event.default_prevented && !event.cancelled);
+        assert!(
+            !event.repeat && !event.default_prevented && !event.cancelled && !event.is_composing
+        );
         let cancelled = KeyEvent {
             cancelled: true,
             ..Default::default()
         };
         assert_ne!(event, cancelled);
+        let composing = KeyEvent {
+            is_composing: true,
+            ..Default::default()
+        };
+        assert_ne!(event, composing);
     }
 
     #[test]

@@ -145,10 +145,21 @@ struct Bar {
     icons: MenuIcons,
 }
 
+/// Where a context menu opens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PopupAnchor {
+    /// At the current cursor position.
+    Cursor,
+    /// Client-area points of the popup's target window.
+    Client(f32, f32),
+    /// Physical screen pixels (e.g. a system tray icon or keyboard-anchored edit menu).
+    Screen(POINT),
+}
+
 /// A context menu: its items and where it shows.
 pub(crate) struct Popup {
     items: Arc<[MenuItem]>,
-    at: Option<(f32, f32)>,
+    at: PopupAnchor,
     /// `at` is the menu's top-end corner rather than its top-start one: it
     /// opens towards the left (a right-to-left layout's, anchored to a
     /// view's bottom-end corner).
@@ -164,6 +175,20 @@ pub(crate) struct Popup {
     /// An input's edit menu (`Command::OpenEditMenu`):
     /// [`close_edit_menu`] closes it.
     edit_menu: bool,
+    /// The tray icon's menu: [`tray_changed`] keeps it current while it
+    /// waits to show or is open.
+    tray: bool,
+}
+
+/// The tray icon's menu while it is open: the app replaces the tray's
+/// menu as it likes (`Tray.set` from an effect), and an item chosen from
+/// it must carry the app's current id, not one the app has let go (#5106).
+struct TrayMenu {
+    menu: HMENU,
+    /// Its items' shape ([`menu_shape`]).
+    shape: Vec<u8>,
+    /// Its commands, as [`append`] numbered them.
+    entries: Vec<Entry>,
 }
 
 /// What an item of a menu of the platform's own does.
@@ -199,6 +224,8 @@ pub(crate) struct Chrome {
     app_popup_ended: Cell<bool>,
     /// An input's edit menu is tracking now: [`close_edit_menu`] ends it.
     tracking_edit_menu: Cell<bool>,
+    /// The tray icon's menu, while it is tracking.
+    tray_menu: RefCell<Option<TrayMenu>>,
     /// The app's context menu tracking now, and the item a test chose
     /// from it (`nsh test --target windows`), carried out once it closes.
     #[cfg(feature = "dev")]
@@ -220,12 +247,13 @@ impl Chrome {
     pub(crate) fn app_popup(&self, items: Arc<[MenuItem]>, at: Option<(f32, f32)>) -> Popup {
         Popup {
             items,
-            at,
+            at: at.map_or(PopupAnchor::Cursor, |(x, y)| PopupAnchor::Client(x, y)),
             end: false,
             actions: Vec::new(),
             area: self.context_area.take(),
             awaited: true,
             edit_menu: false,
+            tray: false,
         }
     }
 }
@@ -352,7 +380,7 @@ fn frame_thickness(hwnd: HWND) -> i32 {
 
 /// Pixels per point of window `hwnd`: the surface's for its own window, the
 /// monitor's for one of the app's own.
-fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
+pub(crate) fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
     match crate::window::app_window_root(hwnd) {
         Some(_) => crate::window::dpi(hwnd) as f32 / 96.0,
         None => surface.scale(),
@@ -380,10 +408,11 @@ pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
         Some(attrs) if attrs.hidden_title_bar() => Edges {
             top: Points(caption_height(hwnd)),
-            right: Points(
-                caption_band(hwnd).2
-                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
-            ),
+            // No buttons drawn (the app draws its own): nothing at the end.
+            right: Points(match crate::shell::caption_buttons(&attrs).len() {
+                0 => 0.0,
+                n => caption_band(hwnd).2 + n as f32 * BUTTON_WIDTH,
+            }),
             bottom: Points(0.0),
             left: Points(0.0),
         },
@@ -615,25 +644,26 @@ pub(crate) enum LocalItem {
 /// Shows a context menu of the platform's own (a text field's) at the
 /// pointer.
 pub(crate) fn popup_actions(surface: &Surface, items: Vec<LocalItem>) {
-    popup_actions_at(surface, items, None, false);
+    popup_local(surface, items, PopupAnchor::Cursor, false, false);
 }
 
-/// Shows a context menu of the platform's own at `at` (in the window's
-/// points), or at the pointer; with `end`, `at` is its top-end corner (it
-/// opens towards the left).
+/// Shows a context menu of the platform's own at `at` (in screen pixels), or
+/// at the pointer; with `end`, `at` is its top-end corner (it opens towards
+/// the left).
 pub(crate) fn popup_actions_at(
     surface: &Surface,
     items: Vec<LocalItem>,
-    at: Option<(f32, f32)>,
+    at: Option<POINT>,
     end: bool,
 ) {
-    popup_local(surface, items, at, end, false);
+    let anchor = at.map_or(PopupAnchor::Cursor, PopupAnchor::Screen);
+    popup_local(surface, items, anchor, end, false);
 }
 
-/// Shows an input's edit menu (`Command::OpenEditMenu`) at `at` (in the
-/// window's points); [`close_edit_menu`] closes it.
-pub(crate) fn popup_edit_menu(surface: &Surface, items: Vec<LocalItem>, at: (f32, f32)) {
-    popup_local(surface, items, Some(at), false, true);
+/// Shows an input's edit menu (`Command::OpenEditMenu`) at `at` (in screen
+/// pixels); [`close_edit_menu`] closes it.
+pub(crate) fn popup_edit_menu(surface: &Surface, items: Vec<LocalItem>, at: POINT) {
+    popup_local(surface, items, PopupAnchor::Screen(at), false, true);
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`): one
@@ -656,7 +686,7 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
 fn popup_local(
     surface: &Surface,
     items: Vec<LocalItem>,
-    at: Option<(f32, f32)>,
+    at: PopupAnchor,
     end: bool,
     edit_menu: bool,
 ) {
@@ -688,6 +718,7 @@ fn popup_local(
                     icon: None,
                     symbol: None,
                     destructive: false,
+                    subtitle: None,
                 })
             }
         })
@@ -703,27 +734,166 @@ fn popup_local(
             area: None,
             awaited: false,
             edit_menu,
+            tray: false,
         },
     );
 }
 
-/// Shows the tray icon's menu at `at` (in the window's points): its items
-/// are reported as the app's context menus' are.
-pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f32)) {
+/// Shows the tray icon's menu at `at` (in screen pixels): its items are
+/// reported as the app's context menus' are.
+pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
     surface.chrome.context_area.take();
     popup(
         surface,
         surface.hwnd(),
         Popup {
             items,
-            at: Some(at),
+            at: PopupAnchor::Screen(at),
             end: false,
             actions: Vec::new(),
             area: None,
             awaited: false,
             edit_menu: false,
+            tray: true,
         },
     );
+}
+
+/// The app set the tray's menu to `items` (#5106). A tray menu waiting to
+/// show shows them. An open one with the same shape (the same items and
+/// submenus, in the same order) takes their ids, labels and states in
+/// place, so what is chosen is what the app has now; one whose shape
+/// changed closes, as it can no longer show what the app offers.
+pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
+    let c = &surface.chrome;
+    if let Some(popup) = c.popup.borrow_mut().as_mut().filter(|p| p.tray) {
+        popup.items = items.clone();
+    }
+    let mut open = c.tray_menu.borrow_mut();
+    let Some(open) = open.as_mut() else { return };
+    if menu_shape(items) != open.shape {
+        // SAFETY: ends the menu this thread tracks, the tray's.
+        let _ = unsafe { EndMenu() };
+        return;
+    }
+    let labels = c.labels.borrow();
+    let mut actions = Vec::new();
+    menu_actions(items, &mut actions);
+    for (i, action) in actions.into_iter().enumerate() {
+        let Some(entry) = open.entries.get_mut(i) else {
+            break;
+        };
+        *entry = Entry {
+            id: action.id,
+            role: action.role,
+        };
+        let mut text = item_text(action, &labels);
+        // SAFETY: a menu this thread tracks; its command `i + 1` is one
+        // [`append`] numbered, wherever its submenu is. The text lives
+        // through the call, which copies it.
+        unsafe {
+            let mut info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(open.menu, i as u32 + 1, false, &mut info).is_err() {
+                continue;
+            }
+            // The highlight and the default item stay as they are.
+            let mut state = info.fState.0 & !(MFS_CHECKED.0 | MFS_DISABLED.0);
+            if !action.enabled {
+                state |= MFS_DISABLED.0;
+            }
+            if action.checked == Some(true) {
+                state |= MFS_CHECKED.0;
+            }
+            let info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE | MIIM_STRING,
+                fState: MENU_ITEM_STATE(state),
+                dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            let _ = SetMenuItemInfoW(open.menu, i as u32 + 1, false, &info);
+        }
+    }
+    #[cfg(feature = "dev")]
+    if let Some(tracked) = c.tracked_popup.borrow_mut().as_mut() {
+        *tracked = items.clone();
+    }
+    // The open menu's windows draw the new labels and states now.
+    // SAFETY: a plain enumeration of this thread's windows; the callback
+    // only reads their class and invalidates them.
+    unsafe {
+        let _ = EnumThreadWindows(
+            windows::Win32::System::Threading::GetCurrentThreadId(),
+            Some(invalidate_menu_window),
+            LPARAM(0),
+        );
+    }
+}
+
+/// The app removed its tray icon: its open menu closes with nothing
+/// chosen, as its items are no longer the app's.
+pub(crate) fn tray_removed(surface: &Surface) {
+    if surface.chrome.tray_menu.borrow().is_some() {
+        // SAFETY: ends the menu this thread tracks, the tray's.
+        let _ = unsafe { EndMenu() };
+    }
+}
+
+/// Invalidates `hwnd` if it is a menu's window (class `#32768`).
+unsafe extern "system" fn invalidate_menu_window(hwnd: HWND, _: LPARAM) -> windows::core::BOOL {
+    let mut class = [0u16; 16];
+    // SAFETY: a window of this thread, a local buffer.
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    let menu_class = "#32768".encode_utf16();
+    if class[..n.max(0) as usize].iter().copied().eq(menu_class) {
+        // SAFETY: as above.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true) };
+    }
+    true.into()
+}
+
+/// The items [`append`] numbers, in its order.
+fn menu_actions<'a>(items: &'a [MenuItem], out: &mut Vec<&'a MenuAction>) {
+    for item in items {
+        match item {
+            MenuItem::Separator => {}
+            MenuItem::Action(action) => {
+                if !unsupported(action.role) {
+                    out.push(action);
+                }
+            }
+            MenuItem::Submenu { items, .. } => menu_actions(items, out),
+        }
+    }
+}
+
+/// The shape of `items` as [`append`] makes them: an item, a submenu's
+/// start and its end, in order (separators aside: commands go by id).
+fn menu_shape(items: &[MenuItem]) -> Vec<u8> {
+    fn walk(items: &[MenuItem], out: &mut Vec<u8>) {
+        for item in items {
+            match item {
+                MenuItem::Separator => {}
+                MenuItem::Action(action) => {
+                    if !unsupported(action.role) {
+                        out.push(0);
+                    }
+                }
+                MenuItem::Submenu { items, .. } => {
+                    out.push(1);
+                    walk(items, out);
+                    out.push(2);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &mut out);
+    out
 }
 
 /// Quits the app, as its `quit` role: the windows close without asking
@@ -1883,6 +2053,9 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
     if crate::window::is_full_screen(hwnd) || attrs.frameless() {
         return Err("the window has no close button (no frame, or full screen)".into());
     }
+    if attrs.hidden_title_bar() && crate::shell::caption_buttons(&attrs).is_empty() {
+        return Err("the window has no close button (the app draws its own)".into());
+    }
     let mut p = POINT::default();
     // SAFETY: queries with local out values on a live window.
     unsafe {
@@ -2689,6 +2862,29 @@ fn close_by_menu(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
+/// Resolves a popup anchor into physical screen coordinates for `TrackPopupMenuEx`.
+fn popup_screen_point(surface: &Surface, hwnd: HWND, at: PopupAnchor) -> POINT {
+    match at {
+        PopupAnchor::Screen(p) => p,
+        PopupAnchor::Client(x, y) => {
+            let scale = scale_of(surface, hwnd);
+            let mut p = POINT {
+                x: (x * scale).round() as i32,
+                y: (y * scale).round() as i32,
+            };
+            // SAFETY: a plain call with a local point.
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p) };
+            p
+        }
+        PopupAnchor::Cursor => {
+            let mut p = POINT::default();
+            // SAFETY: a local out value.
+            let _ = unsafe { GetCursorPos(&mut p) };
+            p
+        }
+    }
+}
+
 /// `WM_NSH_MENU`: shows the context menu asked for.
 pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
     let Some(Popup {
@@ -2699,6 +2895,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         area,
         awaited,
         edit_menu,
+        tray,
     }) = surface.chrome.popup.borrow_mut().take()
     else {
         return;
@@ -2721,18 +2918,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         // goes on them while the menu is open.
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         surface.chrome.popup_icons.borrow_mut().clear();
-        let mut p = POINT::default();
-        match at {
-            Some((x, y)) => {
-                let scale = scale_of(surface, hwnd);
-                p.x = (x * scale).round() as i32;
-                p.y = (y * scale).round() as i32;
-                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
-            }
-            None => {
-                let _ = GetCursorPos(&mut p);
-            }
-        }
+        let p = popup_screen_point(surface, hwnd, at);
         theme_menus(crate::system::dark(surface));
         // The window must be in front for the menu to close when clicking
         // elsewhere; a background app's stays behind (the test agent closes
@@ -2746,6 +2932,16 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         }
         surface.chrome.tracking_app_popup.set(awaited);
         surface.chrome.tracking_edit_menu.set(edit_menu);
+        // One tray menu at a time: one asked for while another is open
+        // does not show, and leaves the open one's state alone.
+        let tracks_tray = tray && surface.chrome.tray_menu.borrow().is_none();
+        if tracks_tray {
+            *surface.chrome.tray_menu.borrow_mut() = Some(TrayMenu {
+                menu,
+                shape: menu_shape(&items),
+                entries: std::mem::take(&mut entries),
+            });
+        }
         let chosen = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD
@@ -2760,6 +2956,9 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         );
         surface.chrome.tracking_app_popup.set(false);
         surface.chrome.tracking_edit_menu.set(false);
+        if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
+            entries = open.entries;
+        }
         drop(loads);
         let _ = DestroyMenu(menu);
         chosen.0 as usize
@@ -3107,6 +3306,7 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
         let label = view(&bar, 4, ViewKind::View, rect(10.0, 5.0, 80.0, 30.0));
         let other = view(&bar, 6, ViewKind::View, rect(100.0, 5.0, 80.0, 30.0));
 
@@ -3132,6 +3332,7 @@ mod tests {
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         let overlay = view(&bar, 8, ViewKind::View, rect(0.0, 0.0, 200.0, 40.0));
         overlay.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &overlay);
         assert!(!delivers_click(
             &label,
             crate::input::drag_view(&surface, 20.0, 15.0)
@@ -3142,12 +3343,14 @@ mod tests {
         // Turning `windowDrag` off before release suppresses the click.
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         bar.state_mut().props.window_drag = Some(false);
+        crate::input::props_changed(&surface, &bar);
         assert!(!delivers_click(
             &label,
             crate::input::drag_view(&surface, 20.0, 15.0)
         ));
         assert!(press_released(&surface, hwnd, (20.0, 15.0)));
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
 
         // Moving past the drag rectangle hands the press to the window move.
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
@@ -3182,6 +3385,7 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
         let hwnd = HWND::default();
 
         // Without an `onContextMenu` listener, fall through to `DefWindowProc`
@@ -3240,12 +3444,71 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let text = |labels: &MenuLabels| String::from_utf16(&item_text(&action, labels)).unwrap();
         assert_eq!(text(&MenuLabels::default()), "Copy\tCtrl+C\0");
         let mut labels = MenuLabels::default();
         labels.roles.insert(MenuRole::Copy, "コピー".into());
         assert_eq!(text(&labels), "コピー\tCtrl+C\0");
+    }
+
+    fn tray_action(id: u32, label: &str, checked: Option<bool>) -> MenuItem {
+        MenuItem::Action(MenuAction {
+            id,
+            label: label.into(),
+            shortcut: None,
+            enabled: true,
+            checked,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+            subtitle: None,
+        })
+    }
+
+    /// A tray menu set again while open (#5106): new labels, states and ids
+    /// keep its shape, so the open menu takes them in place; an item added
+    /// or moved into a submenu changes it, so the open menu closes.
+    #[test]
+    fn a_tray_menu_set_again_keeps_its_shape_unless_its_items_change() {
+        let tick = |n: u32| -> Vec<MenuItem> {
+            vec![
+                tray_action(n * 10 + 1, &format!("Tick {n}"), Some(n.is_multiple_of(2))),
+                MenuItem::Separator,
+                tray_action(n * 10 + 2, "Settings", None),
+            ]
+        };
+        let (old, new) = (tick(1), tick(2));
+        assert_eq!(menu_shape(&old), menu_shape(&new));
+        let mut actions = Vec::new();
+        menu_actions(&new, &mut actions);
+        let ids: Vec<u32> = actions.iter().map(|a| a.id).collect();
+        assert_eq!(ids, [21, 22], "numbered as `append` numbers them");
+
+        // A separator more or less moves no command.
+        let mut fewer = tick(3);
+        fewer.remove(1);
+        assert_eq!(menu_shape(&old), menu_shape(&fewer));
+
+        let mut more = tick(3);
+        more.push(tray_action(99, "Quit", None));
+        assert_ne!(menu_shape(&old), menu_shape(&more));
+
+        let nested = vec![
+            tray_action(1, "Tick", None),
+            MenuItem::Submenu {
+                label: "More".into(),
+                enabled: true,
+                items: vec![tray_action(2, "Settings", None)],
+                icon: None,
+                symbol: None,
+                inline: false,
+            },
+        ];
+        assert_ne!(menu_shape(&old), menu_shape(&nested));
     }
 
     fn selectable_text(surface: &Surface) -> (NshView, NshView) {
@@ -3932,5 +4195,129 @@ mod tests {
         let step = window.send(Mouse::ClientLeave, Some(HTCAPTION));
         assert_eq!(step.heard, Heard::Here);
         assert!(!step.after_hold);
+    }
+
+    #[test]
+    fn tray_popup_keeps_raw_screen_anchor_across_monitors_and_dpi() {
+        use nsh_core::desktop::{MenuAction, MenuItem, Tray};
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut tray = Tray::default();
+        tray.menu = vec![MenuItem::Action(MenuAction {
+            id: 1,
+            label: "Open".into(),
+            subtitle: None,
+            shortcut: None,
+            enabled: true,
+            checked: None,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        })]
+        .into();
+        crate::tray::set(&surface, Some(&tray));
+
+        // Pack negative multi-monitor coordinates into `WM_NSH_TRAY`'s `wparam`
+        // as `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`) delivers them.
+        let anchor = POINT { x: -320, y: 1040 };
+        let wparam = WPARAM(((anchor.y as u16 as usize) << 16) | (anchor.x as u16 as usize));
+        crate::tray::message(
+            &surface,
+            app.hwnd(),
+            wparam,
+            LPARAM(WM_CONTEXTMENU as isize),
+        );
+
+        // Resolve against a second window positioned away from (0, 0) to prove
+        // `PopupAnchor::Screen` is invariant to the focused window's origin/DPI.
+        let other = crate::window::create(&surface, "NSH tray peer", (200, 120), None, false)
+            .expect("second window");
+        // SAFETY: moves this test's own window without activating it.
+        unsafe {
+            let _ = SetWindowPos(
+                other,
+                None,
+                300,
+                250,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        {
+            let queued = surface.chrome.popup.borrow();
+            let queued = queued.as_ref().expect("tray popup queued");
+            assert!(queued.tray);
+            assert_eq!(queued.at, PopupAnchor::Screen(anchor));
+            assert_eq!(popup_screen_point(&surface, other, queued.at), anchor);
+        }
+
+        crate::tray::set(&surface, None);
+        app.stop();
+        // SAFETY: both windows belong to this test thread.
+        unsafe {
+            let _ = DestroyWindow(other);
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn open_edit_menu_in_app_window_resolves_screen_anchor_once() {
+        use nsh_core::{EditAction, ViewKind, desktop::DesktopCommand};
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let window_root = NshView::new(90, ViewKind::Modal);
+        window_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            window_root.id(),
+            Some(&window_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let app_hwnd = crate::app_window::hwnd_of(&surface, window_root.id()).unwrap();
+        // SAFETY: moves this test's own AppWindow to a non-origin screen position.
+        unsafe {
+            let _ = SetWindowPos(
+                app_hwnd,
+                None,
+                260,
+                180,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let field = NshView::new(91, ViewKind::Input);
+        field.insert_before(&window_root, None);
+
+        let bounds = crate::geom::rect(24.0, 36.0, 120.0, 28.0);
+        crate::text_input::open_edit_menu(&surface, &field, bounds, &[EditAction::Copy]);
+
+        let scale = scale_of(&surface, app_hwnd);
+        let mut expected = POINT {
+            x: (bounds.origin.x.0 * scale).round() as i32,
+            y: (bounds.origin.y.0 * scale).round() as i32,
+        };
+        // SAFETY: queries client-to-screen on this test's own window.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(app_hwnd, &mut expected) };
+
+        {
+            let queued = surface.chrome.popup.borrow();
+            let queued = queued.as_ref().expect("edit menu queued");
+            assert!(queued.edit_menu);
+            assert_eq!(queued.at, PopupAnchor::Screen(expected));
+            assert_eq!(popup_screen_point(&surface, app_hwnd, queued.at), expected);
+        }
+
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
     }
 }

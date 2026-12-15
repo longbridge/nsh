@@ -2410,11 +2410,14 @@ pub(crate) fn set(
 }
 
 /// The selection highlight's color: `selectionColor` or the system's
-/// accent blue, at about 30% (as iOS tints selections).
+/// accent blue, a translucent color as written and an opaque one at about
+/// 30% (`nsh_core::selection::highlight_color`).
 fn selection_tint(text: &AttributedText) -> Color {
-    text.selection_color
-        .unwrap_or(Color::rgba(0x35, 0x84, 0xe4, 0xff))
-        .with_alpha(0.3)
+    nsh_core::selection::highlight_color(
+        text.selection_color
+            .unwrap_or(Color::rgba(0x35, 0x84, 0xe4, 0xff)),
+        nsh_core::geometry::percentage(0.3),
+    )
 }
 
 /// A glyph ready to paint: window origin, font, glyph, size, color (`None`
@@ -3435,6 +3438,20 @@ pub(crate) mod tests {
         names
             .iter()
             .any(|n| EMOJI.iter().any(|e| n.eq_ignore_ascii_case(e)))
+    }
+
+    #[test]
+    fn a_translucent_selection_color_is_drawn_as_written() {
+        let tint = |color| {
+            selection_tint(&AttributedText {
+                selection_color: color,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        // An opaque color is a tint, at about 30%.
+        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
+        assert_eq!(tint(None), Color(0x3584_e44d));
     }
 
     fn text(parts: &[(&str, ResolvedTextStyle)]) -> AttributedText {

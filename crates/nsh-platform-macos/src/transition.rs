@@ -31,6 +31,7 @@ use std::rc::Rc;
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Matrix, Points, TransformKind, ViewKind, ViewStyle,
+    canvas::Damage,
     transition::{self, Extra},
 };
 
@@ -103,8 +104,11 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // deadline: the agent of `nsh test` does not wait for them, or no
         // step would end.
         let mut looping = false;
+        // Whether any tick of this run changed hit-test geometry (frame,
+        // transform or clip-path), so settling schedules one coalesced repick.
+        let mut geometry_moved = false;
         surface.add_frame_callback(move |surface, now| {
-            let next = tick(surface, &view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;
                 surface.cosmetic_frame(looping);
@@ -211,8 +215,20 @@ const SUPPORTED_PROPS: nsh_core::TransitionProps =
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
     // The old values show until the first frame of a transition.
-    let restyle =
-        transition::restyle_supported(old, &mut view.state_mut().style, reduce, SUPPORTED_PROPS);
+    let restyle = {
+        let mut s = view.state_mut();
+        if s.style.is_none() && old.animation.is_none() {
+            None
+        } else {
+            let was_none = s.style.is_none();
+            let restyle =
+                transition::restyle_supported(old, s.style_box_mut(), reduce, SUPPORTED_PROPS);
+            if was_none && s.style.as_deref() == Some(crate::view::ViewState::default_style()) {
+                s.style = None;
+            }
+            restyle
+        }
+    };
     let Some(restyle) = restyle else {
         if let Some(live) = view.state_mut().live.as_deref_mut() {
             live.stop_style();
@@ -231,7 +247,7 @@ pub(crate) fn text_changed(
     old: &AttributedText,
     text: &AttributedText,
 ) {
-    let recolor = transition::recolor(old, text, &view.state().style, reduce_motion(surface));
+    let recolor = transition::recolor(old, text, view.state().style(), reduce_motion(surface));
     if recolor.starts() {
         animate(surface, view, |live| live.recolor(recolor));
     } else if let Some(live) = view.state_mut().live.as_deref_mut() {
@@ -252,32 +268,58 @@ fn ancestor_dying(view: &NshView) -> bool {
     false
 }
 
-/// One display frame (`now` in ms) of `view`'s animations: what it has
-/// left, its next end in seconds.
-fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
+/// One frame (`now` in ms, a display frame's or a deadline's) of
+/// `view`'s animations: what it has left, its next end in seconds.
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bool) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let step = {
+    let (step, deadline, repick) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        if s.live.is_none() {
+            return Next::Done;
+        }
+        let old_frame = s.frame;
+        let old_transform = s.transform();
+        let old_clip = s.style().clip_path().copied();
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let had_frame = live.frame_target().is_some();
         if inherited {
             live.leave_with_ancestor();
         }
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let was_none = s.style.is_none();
+        let style = s.style.get_or_insert_with(Box::default);
+        let step = if surface.display_frame() {
+            live.step_frame(now, &mut s.frame, style)
+        } else {
+            live.step(now, &mut s.frame, style)
+        };
+        if was_none && !step.restyled {
+            s.style = None;
+        }
+        let frame_settled = had_frame && live.frame_target().is_none();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        if s.frame != old_frame
+            || s.transform() != old_transform
+            || s.style().clip_path().copied() != old_clip
+        {
+            *geometry_moved = true;
+        }
+        let repick = (step.finished || frame_settled) && *geometry_moved;
+        if repick {
+            *geometry_moved = false;
+        }
+        (step, deadline, repick)
     };
-    let (step, deadline) = step;
 
     if step.removed {
         view.unparent();
@@ -291,10 +333,86 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
     }
+    if repick {
+        // Re-evaluate hover and cursor once animated geometry lands, so views
+        // that slid under (or out from under) a stationary pointer update
+        // without mid-animation hit testing.
+        crate::input::content_moved(surface, None);
+    }
+    // Endless keyframes are cosmetic drawing work. While the view cannot
+    // be seen, park the run without touching its wall-clock start: logical
+    // time continues, no display frame is demanded, and `shown` wakes it at
+    // the true phase when the view is visible again.
+    if deadline.is_none() && !step.finished && !step.removed && !view.shown() {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return Next::Frame;
+        };
+        if mounter.views.get(&view.id()) == Some(view) {
+            if let Some(live) = view.state_mut().live.as_deref_mut() {
+                live.set_ticking(false);
+            }
+            mounter.draw_when_shown(view, Damage::All);
+        } else {
+            // A deleted view leaves the mounter before its removal
+            // animation starts. Once only endless keyframes are left, they
+            // must not keep it (or display frames) alive.
+            view.state_mut().live = None;
+        }
+        return Next::Done;
+    }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         None => Next::Frame,
+    }
+}
+
+/// `view` can be seen again after its endless keyframes were parked while
+/// hidden: step once at the true wall-clock time, paint that phase at once,
+/// and reattach the frame callback.
+pub(crate) fn shown(view: &NshView) {
+    let parked = view
+        .state()
+        .live
+        .as_ref()
+        .is_some_and(|live| !live.ticking() && !live.idle());
+    if !parked {
+        return;
+    }
+    let Some(surface) = view.surface() else {
+        return;
+    };
+    let now = objc2_quartz_core::CACurrentMediaTime() * 1000.0;
+    let step = {
+        let mut state = view.state_mut();
+        let state = &mut *state;
+        let Some(mut live) = state.live.take() else {
+            return;
+        };
+        let was_none = state.style.is_none();
+        let style = state.style.get_or_insert_with(Box::default);
+        let step = live.step(now, &mut state.frame, style);
+        if was_none && !step.restyled {
+            state.style = None;
+        }
+        if !live.idle() {
+            state.live = Some(live);
+        }
+        step
+    };
+    if step.removed {
+        view.unparent();
+        return;
+    }
+    view.moved();
+    if step.resized {
+        crate::shader::resized(&surface, view);
+    }
+    if step.restyled {
+        view.redraw();
+    }
+    if !step.finished {
+        animate(&surface, view, |_| {});
     }
 }
 

@@ -234,7 +234,7 @@ pub(crate) fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Op
         AxRole::Text => Role::Label,
         AxRole::Adjustable => Role::Slider,
         AxRole::Header => Role::Heading,
-        AxRole::Summary => Role::Status,
+        AxRole::Summary | AxRole::Status => Role::Status,
         AxRole::Alert => Role::Alert,
         AxRole::Checkbox => Role::CheckBox,
         AxRole::Combobox => Role::ComboBox,
@@ -1445,6 +1445,7 @@ mod tests {
             (AxRole::Listbox, Role::ListBox),
             (AxRole::Option, Role::ListBoxOption),
             (AxRole::Summary, Role::Status),
+            (AxRole::Status, Role::Status),
             (AxRole::Alert, Role::Alert),
         ] {
             assert_eq!(
@@ -1738,6 +1739,7 @@ mod tests {
                     max: Some(10.0),
                     now: Some(3.0),
                     text: Some("3 of 10".into()),
+                    ..Default::default()
                 }),
                 actions: vec![
                     AccessibilityActionDef {
@@ -2172,6 +2174,7 @@ mod tests {
             max: Some(10.0),
             now: Some(3.0),
             text: Some("3 of 10".into()),
+            ..Default::default()
         };
         let button = Accessibility {
             role: AxRole::Button,

@@ -417,6 +417,23 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * How many times as large as Android's density-independent pixels the
+     * apps are drawn (1, the default), as an interface zoom does: text,
+     * spacing, sizes, radii, borders, images and icons grow together, and the
+     * app lays out in a view that many times smaller (its breakpoints
+     * follow). With {@link #setFontScale} text grows by both. Views keep their
+     * state, focus and scroll positions; it applies at once and to every app
+     * loaded later.
+     *
+     * @param scale the scale, held to 0.5–3; one that is not finite and
+     *     positive is 1
+     */
+    public void setUiScale(float scale) {
+        hostUiScale = scale;
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
      * Insets the host app adds to the safe area, like UIKit's
      * {@code additionalSafeAreaInsets}: for its own UI that floats over this
      * view, such as a tab bar drawn over the content. They add to the parts
@@ -619,6 +636,20 @@ public class NshView extends FrameLayout {
         }
     }
 
+    /** A component's event ({@link NshComponentContext#emit}): any thread, serialized with destroy as {@link #send}. */
+    void componentEvent(int id, String event, String json) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentEvent(handle, id, event, json);
+        }
+    }
+
+    /** A component's own size ({@link NshComponentContext#setSize}): any thread, as {@link #componentEvent}. */
+    void componentSize(int id, float width, float height) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentSize(handle, id, width, height);
+        }
+    }
+
     /**
      * Handles the app's calls ({@code await host.call(name, data)}) and posts
      * ({@code host.post(name, data)}) of {@code name} on the UI thread,
@@ -672,6 +703,20 @@ public class NshView extends FrameLayout {
     public void openUrl(String url) {
         if (url == null || handle == 0) return;
         mounter.eventMap(1, Native.URL_SCHEME, new String[] {"url"}, new Object[] {url});
+    }
+
+    /**
+     * Hands the app text another app shared to it, as its {@code openText} event ({@code Application.on("openText")}):
+     * the text and the subject the sender gave it ({@code ""} for none). Text given before the app listens is kept
+     * until it does. UI thread.
+     *
+     * @param text the shared text
+     * @param subject the sender's subject, {@code ""} for none
+     */
+    public void openText(String text, String subject) {
+        if (text == null || text.isEmpty() || handle == 0) return;
+        mounter.eventMap(1, Native.SHARE_TEXT, new String[] {"text", "subject"},
+                new Object[] {text, subject == null ? "" : subject});
     }
 
     /**
@@ -861,9 +906,13 @@ public class NshView extends FrameLayout {
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
-    /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
+    /**
+     * The host app's locale, text size and UI scale ({@link #setLocale},
+     * {@link #setFontScale}, {@link #setUiScale}).
+     */
     private java.util.Locale hostLocale;
     private float hostFontScale;
+    private float hostUiScale = 1;
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
@@ -991,6 +1040,7 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            hostUiScale,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
@@ -998,7 +1048,13 @@ public class NshView extends FrameLayout {
                 // The system's, whatever the embedding app's language: Android
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
-                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                // `accentColor()`: the dynamic colors' primary in light and
+                // in dark (Material 3's tones 40 and 80), Android 12 on.
+                Build.VERSION.SDK_INT >= 31 ? new int[] {
+                    getContext().getColor(android.R.color.system_accent1_600),
+                    getContext().getColor(android.R.color.system_accent1_200),
+                } : null);
         // What the keyboard covers is measured once the app answered its height.
         if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
@@ -1460,9 +1516,9 @@ public class NshView extends FrameLayout {
     private final android.graphics.Rect sightRect = new android.graphics.Rect();
 
     /**
-     * Which of the shader views {@code ids} can be seen: shown, and not
-     * entirely clipped away by an ancestor (scrolled out of a scroll view).
-     * Called by libnsh on the UI thread during {@link Native#tick}.
+     * Which of the shader or GPU views {@code ids} can be seen: shown, and
+     * not entirely clipped away by an ancestor (scrolled out of a scroll
+     * view). Called by libnsh on the UI thread during {@link Native#tick}.
      */
     boolean[] shadersInSight(int[] ids) {
         boolean[] shown = new boolean[ids.length];
@@ -1501,6 +1557,22 @@ public class NshView extends FrameLayout {
      */
     void requestJsFrame() {
         android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
+    }
+
+    private final Runnable gpuFrames = () -> {
+        if (handle != 0) requestFrames();
+    };
+
+    /**
+     * A GPU view's renderer has frames or events for the UI thread while no
+     * frame is asked for (libnsh's render thread): the next display frame
+     * takes them. Asynchronous, as {@link #requestJsFrame}; a window that
+     * does not show parks it ({@link #requestFrames}).
+     */
+    void gpuReady() {
+        android.os.Message request = android.os.Message.obtain(main, gpuFrames);
         request.setAsynchronous(true);
         main.sendMessage(request);
     }

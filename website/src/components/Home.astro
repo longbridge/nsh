@@ -727,6 +727,9 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   h1, h2, h3, h4 { font-family: var(--font-display); text-wrap: balance; }
   html[lang^="zh"] h2 { letter-spacing: 0; line-height: 1.2; word-break: keep-all; overflow-wrap: anywhere; }
   .head { max-width: 40rem; margin-bottom: 3.25rem; }
+  /* The section's mark: a short citrus rule, the logo's tube in a line. */
+  .head::before { content: ""; display: block; width: 28px; height: 3px; margin-bottom: 1.25rem; border-radius: 2px; background: var(--citrus); }
+  :global(html.light) .head::before { background: #8cc01d; }
   .head--wide { max-width: 48rem; }
   .head h2, .closing h2 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); font-weight: 600; line-height: 1.06; letter-spacing: -0.03em; }
   .head p { margin: 1.1rem 0 0; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; }
@@ -753,10 +756,12 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .hero__readout { min-height: 3em; max-width: 32rem; margin: 0.6rem 0 0; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.5; }
   .hero__lead { max-width: 33rem; margin: 0.75rem 0 0; font-size: 1.08rem; line-height: 1.6; }
   .hero__actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }
-  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 2.25rem; margin: 2rem 0 0; }
+  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 0; margin: 2.25rem 0 0; }
+  .hero__stats div + div { margin-left: 1.75rem; padding-left: 1.75rem; border-left: 1px solid var(--border); }
   .hero__stats div { display: flex; flex-direction: column-reverse; gap: 0.1rem; }
-  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 1.75rem; font-weight: 500; line-height: 1.1; letter-spacing: -0.02em; }
-  .hero__stats dt { color: var(--muted-foreground); font-size: 0.82rem; }
+  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 2rem; font-weight: 500; line-height: 1.05; letter-spacing: -0.025em; }
+  .hero__stats :is(dt, dd) { text-shadow: 0 0 3px var(--background), 0 0 8px var(--background), 0 0 14px var(--background); }
+  .hero__stats dt { margin-top: 0.3rem; color: var(--muted-foreground); font-size: 0.875rem; }
 
   /* The numbers: large, on hairlines, then TSX against Rust. */
   .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem 2rem; margin: 0; }
@@ -766,8 +771,8 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .compare { margin-top: 4rem; overflow-x: auto; }
   .compare table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.95rem; }
   .compare caption { padding-bottom: 1rem; font-family: var(--font-display); font-size: 1.4rem; font-weight: 500; letter-spacing: -0.015em; text-align: left; }
-  .compare th, .compare td { padding: 0.7rem 1rem 0.7rem 0; text-align: left; font-weight: 400; font-variant-numeric: tabular-nums; }
-  .compare thead th { border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: 0.82rem; font-weight: 500; }
+  .compare th, .compare td { padding: 0.7rem 1rem 0.7rem 0; text-align: left; font-weight: 400; }
+  .compare thead th { border-bottom: 1px solid var(--border); color: color-mix(in srgb, var(--foreground) 62%, var(--muted-foreground)); font-size: 0.8125rem; font-weight: 600; }
   .compare tbody tr { border-bottom: 1px solid var(--line); }
   .compare tbody th { color: var(--muted-foreground); }
   .compare td { color: var(--muted-foreground); }
@@ -786,7 +791,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   /* The backends: one table, hairlines, the platform's name large. */
   .stack { overflow-x: auto; }
   .stack table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 0.95rem; }
-  .stack thead th { padding: 0 1rem 0.75rem 0; border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: 0.82rem; font-weight: 500; text-align: left; }
+  .stack thead th { padding: 0 1rem 0.75rem 0; border-bottom: 1px solid var(--border); color: color-mix(in srgb, var(--foreground) 62%, var(--muted-foreground)); font-size: 0.8125rem; font-weight: 600; text-align: left; }
   .stack tbody th { padding: 0.8rem 1rem 0.8rem 0; font-family: var(--font-display); font-size: clamp(1.25rem, 2vw, 1.6rem); font-weight: 500; letter-spacing: -0.015em; text-align: left; white-space: nowrap; }
   .stack td { padding: 0.8rem 1rem 0.8rem 0; color: var(--muted-foreground); }
   .stack td:nth-child(2) { color: var(--foreground); }
@@ -834,7 +839,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   /* The same surface as the code beside it. */
   .field { border: 1px solid var(--border); border-radius: var(--radius-surface); background: var(--code-bg); overflow: hidden; }
   .field__head { display: flex; justify-content: space-between; gap: 1rem; padding: 0.7rem 1rem; border-bottom: 1px solid var(--line); color: var(--muted-foreground); font-size: 0.78rem; }
-  .field__stat { color: var(--faint); font-variant-numeric: tabular-nums; }
+  .field__stat { color: var(--faint); }
   .field__stat.is-on { color: var(--citrus); animation: stat 0.5s cubic-bezier(0.16, 1, 0.3, 1); }
   @keyframes stat { from { opacity: 0; transform: translateY(4px); } }
   .field__canvas { display: block; width: 100%; height: clamp(190px, 22vw, 250px); }

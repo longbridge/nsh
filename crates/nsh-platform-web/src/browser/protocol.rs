@@ -384,6 +384,17 @@ impl<'js> HostInput for Js<'js> {
     fn node(&self) -> Option<NodeId> {
         self.0.node()
     }
+
+    fn json(&self) -> Option<nsh_core::JsonValue> {
+        to_json(&self.0).ok()
+    }
+
+    fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        use nsh_core::element::JsHost;
+        let host =
+            super::REACTIVE.with(|slot| slot.borrow().as_ref().map(|r| r.bindings.clone()))?;
+        host.callback(super::bindings::raw((self.0).0.0))
+    }
 }
 
 /// The op setting prop `name` to `value`: a style, a registered native

@@ -42,35 +42,41 @@ define_class!(
     impl ScrollBar {
         #[unsafe(method_id(accessibilityParent))]
         fn parent(&self) -> Option<Retained<AnyObject>> {
-            self.ivars()
-                .view
-                .load()
-                .map(|v| v.into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                self.ivars()
+                    .view
+                    .load()
+                    .map(|v| v.into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method_id(accessibilityValue))]
         fn value(&self) -> Option<Retained<AnyObject>> {
-            let at = self.ivars().view.load().map_or(0.0, |v| position(&v));
-            Some(NSNumber::new_f64(at).into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                let at = self.ivars().view.load().map_or(0.0, |v| position(&v));
+                Some(NSNumber::new_f64(at).into_super().into_super().into_super())
+            })
         }
 
         // Along the trailing edge of the view (its bottom edge for a
         // horizontal one), where AppKit's scrollers are.
         #[unsafe(method(accessibilityFrame))]
         fn frame(&self) -> NSRect {
-            let Some(view) = self.ivars().view.load() else {
-                return NSRect::ZERO;
-            };
-            let f = view.accessibilityFrame();
-            // Screen coordinates: y grows upwards.
-            if self.ivars().vertical {
-                NSRect::new(
-                    NSPoint::new(f.origin.x + (f.size.width - THICKNESS).max(0.0), f.origin.y),
-                    NSSize::new(THICKNESS.min(f.size.width), f.size.height),
-                )
-            } else {
-                NSRect::new(f.origin, NSSize::new(f.size.width, THICKNESS.min(f.size.height)))
-            }
+            crate::access::on_main(|| {
+                let Some(view) = self.ivars().view.load() else {
+                    return NSRect::ZERO;
+                };
+                let f = view.accessibilityFrame();
+                // Screen coordinates: y grows upwards.
+                if self.ivars().vertical {
+                    NSRect::new(
+                        NSPoint::new(f.origin.x + (f.size.width - THICKNESS).max(0.0), f.origin.y),
+                        NSSize::new(THICKNESS.min(f.size.width), f.size.height),
+                    )
+                } else {
+                    NSRect::new(f.origin, NSSize::new(f.size.width, THICKNESS.min(f.size.height)))
+                }
+            })
         }
     }
 );
@@ -105,9 +111,8 @@ fn position(view: &NSView) -> f64 {
 pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>> {
     let mut s = view.try_state_mut()?;
     let area = s
-        .access
-        .spec
-        .as_ref()
+        .access()
+        .and_then(|a| a.spec.as_ref())
         .is_some_and(|spec| !spec.hidden && spec.role == super::Ax::ScrollArea);
     if !area
         || s.scroll
@@ -117,9 +122,8 @@ pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>>
         return None;
     }
     if let Some(bar) = s
-        .access
-        .scroll_bar
-        .as_ref()
+        .access()
+        .and_then(|a| a.scroll_bar.as_ref())
         .filter(|bar| bar.ivars().vertical == vertical)
     {
         return Some(bar.clone());
@@ -138,7 +142,7 @@ pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>>
     } else {
         NSAccessibilityOrientation::Horizontal
     });
-    s.access.scroll_bar = Some(bar.clone());
+    s.access_mut().scroll_bar = Some(bar.clone());
     Some(bar)
 }
 
@@ -162,7 +166,9 @@ pub(crate) fn with_bar(
 /// Scroll view `view` moved, or its content, size or content insets
 /// changed: a client that has its bar hears that the bar's value changed.
 pub(crate) fn moved(view: &NshView) {
-    let bar = view.try_state().and_then(|s| s.access.scroll_bar.clone());
+    let bar = view
+        .try_state()
+        .and_then(|s| s.access().and_then(|a| a.scroll_bar.clone()));
     if let Some(bar) = bar {
         // SAFETY: an immutable AppKit notification constant, posted for a
         // live element on the main thread.

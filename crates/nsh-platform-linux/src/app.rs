@@ -286,6 +286,15 @@ pub struct AppView {
 impl AppView {
     /// A view with no app yet.
     pub fn new(options: AppOptions) -> Rc<AppView> {
+        Self::new_inner(options, false)
+    }
+
+    /// Creates a view; when `defer_install` is true, initializes the
+    /// synchronous environment fields now and lets the caller invoke
+    /// [`crate::system::finish_watch_environment`] after starting the engine so
+    /// GTK style-sheet installation runs in parallel with the engine's first
+    /// commit.
+    fn new_inner(options: AppOptions, defer_install: bool) -> Rc<AppView> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         let overlay = gtk::Overlay::new();
@@ -309,7 +318,11 @@ impl AppView {
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
-        crate::system::watch_environment(&view.surface);
+        if defer_install {
+            crate::system::init_environment(&view.surface);
+        } else {
+            crate::system::watch_environment(&view.surface);
+        }
         if view.options.borrow().fps || nsh_engine::perf::enabled_by_env() {
             view.surface.enable_fps();
         }
@@ -465,6 +478,24 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -644,7 +675,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         });
     });
     app.connect_shutdown(|_| {
-        release_renderer();
+        release_prepared_renderer();
         crate::session::end();
     });
     if links {
@@ -662,7 +693,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         );
     }
     let args: Vec<String> = if single {
-        std::env::args().collect()
+        // As `links::launch_args`: `args` panics on an argument that is not UTF-8.
+        std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
     } else if links {
         crate::links::launch_args(&options.schemes, &options.file_types)
     } else {
@@ -789,7 +823,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             .default_height(size.1.max(1))
             .build();
         window.add_css_class("nsh-window");
-        let view = AppView::new(options.clone());
+        window.connect_realize(|window| {
+            if window.renderer().is_some() {
+                release_prepared_renderer();
+            }
+        });
+        let view = AppView::new_inner(options.clone(), true);
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
         window.set_child(Some(&view.widget()));
@@ -824,9 +863,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             #[cfg(not(feature = "dev"))]
             Err(_) => {}
         }
-        // The engine builds the first frame on its thread now: the GPU
-        // renderer starts meanwhile, rather than when the first window
-        // shows (the host's, or the app's own).
+        // The engine builds the first frame on its thread now: finish
+        // installing GTK style sheets, environment watchers, and the GPU
+        // renderer in parallel with the engine's first commit.
+        crate::system::finish_watch_environment(&view.surface);
         if !held {
             prepare_renderer();
         }
@@ -911,9 +951,10 @@ fn prepare_renderer() {
     }
 }
 
-/// Lets go of [`prepare_renderer`]'s renderer while the display is still
-/// open, as the app shuts down.
-fn release_renderer() {
+/// Lets go of [`prepare_renderer`]'s surfaceless renderer once the first real
+/// window has realized its own renderer (which holds a reference to the
+/// display's shared GPU device), or on shutdown if no window realized.
+pub(crate) fn release_prepared_renderer() {
     use gtk::prelude::*;
     if let Some(renderer) = PREPARED.take() {
         renderer.unrealize();
@@ -1078,14 +1119,7 @@ fn install_shortcuts(
     // before everything, and an app may bind Ctrl+W itself (`nsh/keymap`,
     // e.g. to close a tab); this one comes last.
     crate::window::close_shortcut(window.upcast_ref());
-    let fullscreen = gtk::gio::SimpleAction::new("fullscreen", None);
-    let weak = window.downgrade();
-    fullscreen.connect_activate(move |_, _| {
-        if let Some(window) = weak.upgrade() {
-            window.set_fullscreened(!window.is_fullscreen());
-        }
-    });
-    window.add_action(&fullscreen);
+    crate::window::fullscreen_action(window.upcast_ref());
     app.set_accels_for_action("win.fullscreen", &["F11"]);
 }
 

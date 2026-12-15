@@ -63,6 +63,7 @@ Every command takes `[ENTRY]`: the app's directory (default `.`) or a TSX entry 
 
 - **`nsh build` does not type check.** Only `nsh check` does. `nsh check` does not see what only the bundler knows: text in a `View`, a capabilities typo, a missing asset. Run both on TSX; see [tsx.md](tsx.md#who-reports-what).
 - `nsh check` downloads TypeScript's native compiler once. Offline, pass `--tsc <path>` or set `NSH_TSC`.
+- `nsh check --format json` prints one JSON document on stdout: read the `code`, `file`, `line` and `column` fields instead of parsing terminal lines.
 - `nsh test PATH` with a directory runs `cargo test` for each crate. With a test file, it runs only that file.
 - `.nsh/` is generated and git-ignored: `types/`, `rust/` (runner sources), `out/` (default output). Cargo keeps `target/` and respects `CARGO_TARGET_DIR`; huacnlee/cargo builds under `~/.cargo/targets/` and still puts the binaries in `target/`.
 - Every command refreshes `.nsh/types` to the `nsh` you run.
@@ -83,7 +84,9 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 - **TSX edits:** a patch of changed modules, about 120 ms. Edited components render again; the others keep their state. Top-level `signal(..)` and `createNavStack(..)` keep their values while the initializer is unchanged.
 - **Full reload instead:** first import of a new NSH module, a `capabilities` change, a host on an older build, or a patch that cannot apply.
 - **`--release`:** minified, no hot updates. Hardening stays off for anything loaded from a dev server. On `nsh run` and `nsh test`, an app with Rust crates also builds its development hosts (and `nsh test`'s headless runner and `cargo test`) in release mode (`--release`).
+- **The host is the app:** on iOS and Android `nsh run` installs the development host under `nsh.json` `id`, with its `name` and `icon`, so its keychain items and data are the app's own. Without an `id` it is the shared `com.longbridge.nsh.host` (NshDev); `nsh test` always uses that one.
 - **Devices:** the server prints LAN URLs. A device needs the port reachable. Android uses `adb reverse`, which `nsh run` sets up.
+- **A physical iPhone or iPad:** `nsh run --target ios --device <name or UDID>` and `nsh test --target ios --device <name or UDID>` take a device `xcrun devicectl list devices` lists as paired, when no simulator has that name. They build the development host for `iphoneos`, sign it with `--sign "Apple Development: …" --profile Dev.mobileprovision` (as `nsh package --target ios` takes them), install it with `devicectl` and launch it. The profile must be a development profile that lists the device and covers the host's bundle id (`nsh.json` `id` for `nsh run`, `com.longbridge.nsh.host` for `nsh test`; a wildcard profile covers both, and a profile for one explicit id signs the host as that id). The device must be paired and trusted, unlocked, with Developer Mode on, and on the same network as the Mac: it reaches the dev server at the Mac's LAN address, and iOS asks once whether the host may use the local network (allow it). The host stays installed afterwards, as the simulator's does. `setColorScheme` needs a simulator.
 - **Keychain on macOS:** the host is signed ad hoc, a signature every build changes, so macOS asks for the keychain password before a rebuilt app reads its items. `nsh run --sign "Apple Development: …"` signs it with the identity `nsh package --sign` takes, a signature that stays the same across builds.
 
 **Reading the terminal:** `✓` done, `→` where to connect, `•` what a device did, `warn` and `error` problems, plain lines the app's own output.
@@ -216,7 +219,7 @@ Declared in `nsh.json`, enforced natively, in development too. They bound TSX, a
 ## Packaging
 
 ```sh
-nsh package --target macos            # ad hoc signed .app
+nsh package --target macos            # unsigned .app (--sign - signs it ad hoc)
 nsh package --target linux            # <Name>/ and <Name>.tar.gz
 nsh package --target windows          # <Name>\ and <Name>.zip
 nsh package --target ios-simulator --run
@@ -230,6 +233,7 @@ nsh package --target web              # static site
 - Output goes to `.nsh/out/`, or `-o`.
 - `nsh.json` gives `name`, `id` (required), `version`, `build`, `icon`. Flags override them: `--name`, `--id`, `--app-version`, `--build`, `--icon`. What NSH cannot read (unknown keys, values of an unknown form) is warned of and left out. A `com.example.` id warns.
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
+- macOS and iOS packages are signed only with `--sign`. Without it, `--target macos` leaves the `.app` unsigned, writes its `macos.entitlements` (and each extension's) next to it as `.entitlements` files, and makes no update archive: sign the app, then archive it. `--sign -` signs it ad hoc; a certificate adds Hardened Runtime and a secure timestamp. Either is verified with `codesign --verify --deep --strict`.
 - A Mac App Store package (`--format pkg`) needs `"com.apple.security.app-sandbox": true` in `macos.entitlements`, `macos.infoPlist.LSApplicationCategoryType` and an `icon`; it leaves out `updater`.
 - Android defaults to the debug key and to `arm64-v8a` and `armeabi-v7a`. `--abi` changes them. `NSH_KEYSTORE_PASSWORD` holds the password.
 - A TSX entry adds its name: `nsh package App.tsx --target ...`. A mixed app is run from its directory the same way, with Cargo building its runner.

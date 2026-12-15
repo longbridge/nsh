@@ -86,7 +86,7 @@ fn more_button() -> impl IntoElement {
 - `anchor` 是一个视图（一个 `ref`）、根视图坐标系中的一个 `Point`（`{ x, y }`），即触摸的 `pageX` / `pageY`（显示在指针位置的菜单），或那里的一个 `Bounds`（`{ origin, size }`）：输入框的光标（`onCaretMove` 的 `pageBounds`），输入内容的候选在那里打开。
 - `placement` 是它所在的一侧：`"top"`、`"bottom"`（默认）、`"left"` 或 `"right"`。这一侧放不下而另一侧放得下时，它会去另一侧；两侧都放不下时，它会去空间更大的一侧。
 - `align` 决定它沿这一侧如何对齐：`"start"`、`"center"`（默认）或 `"end"`。在锚点上方和下方时，start 和 end 跟随布局方向：start 是左边缘，在从右到左的布局中是右边缘。
-- `offset` 是锚点与浮层之间的间距；`margin` 是它与安全区边缘保持的距离，它始终位于安全区之内：放不下时会沿所在一侧滑动。它也在这片区域里排版，比区域更宽的内容（如一段文字）会在其中换行，它的百分比尺寸和 inset（`w-full`、`max-w-[50%]`）也相对这片区域。在桌面平台上，这片区域是窗口所在屏幕除去任务栏、菜单栏或程序坞的部分：带锚点的浮层可以伸出窗口边缘，和系统自己的菜单一样（见平台说明）。
+- `offset` 是锚点与浮层之间的间距；`margin` 是它与安全区边缘保持的距离，它始终位于安全区之内：放不下时会沿所在一侧滑动。它也在这片区域里排版，比区域更宽的内容（如一段文字）会在其中换行，它的百分比尺寸和 inset（`w-full`、`max-w-[50%]`）也相对这片区域。在桌面平台上，这片区域是窗口所在屏幕除去任务栏、菜单栏或程序坞的部分：带锚点的浮层可以伸出窗口边缘，和系统自己的菜单一样（见平台说明）。在 macOS 上，层级在程序坞和菜单栏之上的窗口（`level: "aboveDock"` 或 `"screenSaver"`）会盖住它们，它的浮层也可以伸到它们上面，只避开摄像头所在的那一条。
 
 锚定的浮层会跟随锚点：锚点滚动、移动或改变尺寸时，浮层会在 NSH 布局它的同一帧里随之移动。`onPosition` 告诉你它放在了哪里，这样箭头可以指向锚点，较长的菜单可以限制自己的高度：
 
@@ -109,7 +109,7 @@ fn more_button() -> impl IntoElement {
 浮层报告通常会关闭弹出层的操作，由你来决定是否关闭：
 
 - 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。
-- 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给监听它的最上层浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
+- 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给按键所在窗口中监听它的最上层浮层：应用自己的每个窗口各自关闭自己的浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
 
@@ -136,7 +136,7 @@ fn more_button() -> impl IntoElement {
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onPressOutside` | `.on_press_outside(\|point\| ..)` | 一次按压在它、它的锚点以及它内部的浮层之外按下（`pagePosition`，一个 `Point`）。 |
-| `onCancel` | `.on_cancel(\|\| ..)` | Escape、Android 返回键或 VoiceOver 的退出手势，在它是监听这些操作的最上层浮层时。 |
+| `onCancel` | `.on_cancel(\|\| ..)` | Escape、Android 返回键或 VoiceOver 的退出手势，在它是所在窗口中监听这些操作的最上层浮层时。 |
 | `onPosition` | `.on_position(\|position\| ..)` | NSH 放置了它：`placement`（它所在的一侧）、在根视图中的 `bounds`，以及 `available`（一个 `Size`：这一侧的可用空间）。 |
 
 <a id="platform-notes"></a>

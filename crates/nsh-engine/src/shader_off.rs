@@ -265,6 +265,11 @@ impl ShaderView {
         false
     }
 
+    /// None: there are no frames.
+    pub fn take_first_frame(&mut self) -> Option<u64> {
+        None
+    }
+
     /// No frame and no pipeline refusal: there is no renderer.
     pub fn render_with_refusal(
         &mut self,

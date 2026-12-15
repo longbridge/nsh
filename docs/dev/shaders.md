@@ -130,10 +130,12 @@ uniforms) and the render pipelines by source hash (`None` for one the device ref
 warning). A backend opens it the first time a shader is mounted on a surface (Android: on the `NshView`, kept across
 app loads), so an app without shaders opens no device. `Renderer::new` requests a low-power adapter with WebGL 2's
 downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: Direct3D 12, then every backend at
-once; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
+once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+
+On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
 Neither opening the device nor compiling a pipeline happens on the main thread, where each took tens of
 milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
@@ -164,6 +166,11 @@ pass between them.
 
 - **Rendering never waits for the GPU.** Frames are read back asynchronously; a slow GPU drops frames instead of
   stalling the main thread.
+- **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
+  (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
+  submitting thread), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
+  again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
+  compares only the words it writes: an animated frame's writes allocate nothing as a rule.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
   8 MB and more where the default (`Performance`) takes 128 MB, which a few views' targets and read-back buffers never
   fill. Metal and OpenGL do not read the hints. It asks for room for 65,536 live bindings, not wgpu's million, which
@@ -172,8 +179,10 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts
-  over a running one). Where the device is not Metal's, frames are read back.
+  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
+  `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
+  running one). Where the device is not Metal's, frames are read back.
 - **Frames on shared textures (Windows).** Where the renderer is on Direct3D 12, the backend calls `show_on_surfaces(true)`: a view renders into one of
   three Direct3D 12 textures of its frame's size (`shader_surfaces_windows.rs`, in a shared heap, simultaneous access,
   wrapped for wgpu with `wgpu-hal`'s `texture_from_raw`) instead of reading pixels back. `surface()` gives the
@@ -221,9 +230,10 @@ each platform that draws them does it; the others ignore `MountItem::ShaderTrans
 macOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (`NshView::changed`, `moved`, `redraw_rect`, a scroll view's offset), at most once
 per frame, and only those its program reads (`ShaderState::reads_children`: a screen effect that never calls
-`sample_content` does not picture the surface again when a view in it moves); a transition pictures its children (or its
-running frame) as its `from` when it starts and takes `to` again as its children change. Each picture draws into a
-bitmap context it keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
+`sample_content` does not picture the surface again when a view in it moves; one already due, like an overlay's `Mark`
+already set, takes no walk up from the view that changed); a transition pictures its children (or its running frame) as
+its `from` when it starts and takes `to` again as its children change. Each picture draws into a bitmap context it
+keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
 pictures both sides on its first display frame; its live side (the upper one coming, the lower going) again on the next
 three, while AppKit lays out and draws what navigation just showed, and after that only when a view under its host
 changed (`Mark`, set by `ui_changed`, which looks only at the surface the changed view is in). Its run is the shader's
@@ -245,9 +255,10 @@ leaves the change to its own `animation`.
 iOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (animated values, scrolling, image loads), at most once per frame, and only those
 its program reads (`reads_children`: a screen effect that never calls `sample_content` does not picture the root again
-when a view in it changes); a transition pictures its children (or its running frame) as its `from` when it starts
-and takes `to` again as its children change. Each picture draws into a bitmap context it keeps (`Canvas`), made again
-only when its size changes. `renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
+pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
+Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
+`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
@@ -295,6 +306,23 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   follows calls, so a helper of any name counts and one `shade` never calls does not); a program that reads none
   takes upstream's two bind group layouts, one that reads any the two with the pictures
   (`nsh_engine::shader::layout_index`). The web reads the pictures' sampler uniforms from `GlslProgram::pictures`.
+- **Shared backdrops.** A backdrop is a picture per reader, so N glass controls pictured N times. Where the
+  platform pictures by rendering the window's tree, readers whose backdrops are due in the same frame share one
+  picture of their union and each takes its part, with the pixels its own picture would have:
+  - macOS (`share_backdrops`): readers of one root at one scale, grouped near each other (`layer_reach::cluster`:
+    each area starts on a whole pixel of the union, which covers at most `SHARE_SLACK` (2) times their pixels), each
+    kept only when the layers only the others leave out (`over_reader`) draw nothing in its area
+    (`layer_reach::keep_shareable`, `reaches`; unsure: it takes its own). One `renderInContext:` of the root
+    without all their left-out layers, culled to the union; each part hashed and given as `take_pictures` gives it.
+  - iOS (`Shaders::share_backdrops`): the same groups, the backdrop being the window with the reader at opacity 0:
+    kept when no other reader's tree reaches its area; their layers go to opacity 0 together for one render of the
+    window, which iOS renders whole for every backdrop.
+  - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
+    (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
+    at a reader, its picture is copied out of the union, and painting stops once the set is empty. A reader whose box meets another
+    shader's that draws this frame, such as one inside it, paints its own in its turn, so it has what that one drew.
+  - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
+    they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
   (wgpu refuses a uniform struct whose size is no multiple of 16 where the device lacks
   `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`, as GLES on an arm64 Android emulator does). The vertex stage maps the target
@@ -377,7 +405,8 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   frame. Screen layers are the root's. A backdrop is the surface's views drawn anew up to the view (`skipped`,
   `past`; the widgets views host, as GTK last drew them, up to it too) after the frame clock paints, again when the
   core marks it or a view that draws behind it changes on the UI thread (`NshView::changed`, `moved`; `behind`: an
-  ancestor or a view before it, not one in it or after it; a shader's own frame only `redraw`s), and given to the
+  ancestor or a view before it, not one in it or after it, told by the two children where their branches meet; a reader
+  already marked for the next painted frame is not looked at; a shader's own frame only `redraw`s), and given to the
   shader when its pixels changed. Pages and dialogs: pictures of the host drawn anew without and with the upper side
   (the same way), through a `NavPainter` on the shader's own transition clock (`start_transition`, backwards when it
   goes) in a layer over the stack or the root; the starting side shows until the first frame. Without a GPU device an
@@ -444,7 +473,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
   frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
-  observer on the root for every backdrop shader.
+  observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
+  (`shareBackdrops`, "Shared backdrops" above).
 - **Transitions.** `["sht"]` comes first in its batch: the children as they show (or, when one is running, what it
   draws) become `sample_from` and the shader draws over them at once; the children painted after the batch are
   `sample_to`, and `nsh.progress` runs from 0 to 1 over the duration on animation frames. At the end the canvas is

@@ -60,6 +60,8 @@ use nsh_core::{
     geometry::{Points, size},
     shader::{ShaderInput, ShaderLayer},
 };
+#[cfg(feature = "shader")]
+use nsh_engine::shader::VulkanGuard;
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
 use rustc_hash::FxHashMap;
 
@@ -88,6 +90,9 @@ pub(crate) struct Shaders {
     /// The views asked about each frame ([`out_of_sight`]), kept for the
     /// allocation.
     asked: Vec<i32>,
+    /// Shared Android Vulkan crash guard (`files/nsh/vulkan-guard.json`).
+    #[cfg(feature = "shader")]
+    vulkan_guard: Option<Arc<VulkanGuard>>,
 }
 
 /// A page or a dialog coming or going: when its view's transition clock
@@ -151,10 +156,27 @@ impl Shaders {
         unavailable
     }
 
+    /// Sets the process-wide Android Vulkan crash guard before any device opens.
+    #[cfg(feature = "shader")]
+    pub(crate) fn set_vulkan_guard(&mut self, guard: Option<Arc<VulkanGuard>>) {
+        self.vulkan_guard = guard;
+    }
+
     fn renderer(&mut self) -> Option<&Renderer> {
         // Android's ARGB_8888 is R, G, B, A in memory, premultiplied.
+        #[cfg(feature = "shader")]
+        let guard = self.vulkan_guard.clone();
         self.renderer
-            .get_or_insert_with(|| Renderer::new(PixelFormat::Rgba))
+            .get_or_insert_with(|| {
+                #[cfg(feature = "shader")]
+                {
+                    Renderer::new_with_vulkan_guard(PixelFormat::Rgba, guard)
+                }
+                #[cfg(not(feature = "shader"))]
+                {
+                    Renderer::new(PixelFormat::Rgba)
+                }
+            })
             .as_ref()
     }
 
@@ -346,13 +368,14 @@ impl Shaders {
 
     /// Whether view `id` shows (or showed) a shader: its animated values are
     /// written here, never sent to Java.
+    #[cfg(test)]
     pub(crate) fn contains(&self, id: u32) -> bool {
         self.views.contains_key(&id)
     }
 
-    /// The views, to write their animated slots.
-    pub(crate) fn views_mut(&mut self) -> impl Iterator<Item = (u32, &mut ShaderView)> {
-        self.views.iter_mut().map(|(&id, view)| (id, view))
+    /// One shader view by id, to write its animated slots.
+    pub(crate) fn get_mut(&mut self, id: u32) -> Option<&mut ShaderView> {
+        self.views.get_mut(&id)
     }
 
     /// Whether a view has a frame to render or collect.
@@ -367,7 +390,7 @@ impl Shaders {
     pub(crate) fn render(
         &mut self,
         nsh_view: &JObject<'_>,
-        refusals: &mut Vec<(u32, u64)>,
+        refusals: &mut Vec<(u32, u64, bool)>,
     ) -> bool {
         let Some(Some(renderer)) = &self.renderer else {
             return false;
@@ -417,8 +440,11 @@ impl Shaders {
             told.0 = replaces;
             let fresh = view.wants_frame()
                 && view.render_with_refusal(renderer, now, &mut |revision| {
-                    refusals.push((id, revision));
+                    refusals.push((id, revision, false));
                 });
+            if let Some(revision) = view.take_first_frame() {
+                refusals.push((id, revision, true));
+            }
             // Presented to its window: Java has nothing to copy or draw.
             if (fresh && !view.on_window()) || flipped {
                 let frame = view.frame();
@@ -442,8 +468,9 @@ impl Shaders {
 /// An `ANativeWindow` acquired from a `Surface`, released when dropped.
 pub(crate) struct NativeWindow(std::ptr::NonNull<std::ffi::c_void>);
 
-// SAFETY: an `ANativeWindow` reference may be released on any thread; it is
-// only used on the UI thread.
+// SAFETY: an `ANativeWindow` is reference counted and may be used and
+// released on any thread; a shader view's is used on the UI thread, a GPU
+// view's on the render thread (`crate::gpu`), each by one thread at a time.
 unsafe impl Send for NativeWindow {}
 
 #[cfg(target_os = "android")]
@@ -463,6 +490,11 @@ impl NativeWindow {
         // SAFETY: a live env and a live `Surface` reference.
         let window = unsafe { ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
         std::ptr::NonNull::new(window).map(Self)
+    }
+
+    /// The `ANativeWindow`, valid while this lives.
+    pub(crate) fn as_ptr(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+        self.0
     }
 }
 
@@ -505,8 +537,8 @@ fn pictured(view: &ShaderView) -> bool {
 }
 
 /// The views of `ids` that cannot be seen (`NshView.shadersInSight`): one
-/// call for all of them, each frame.
-fn out_of_sight(nsh_view: &JObject<'_>, ids: &[i32]) -> Vec<u32> {
+/// call for all of them, each frame (GPU views' too, `crate::gpu`).
+pub(crate) fn out_of_sight(nsh_view: &JObject<'_>, ids: &[i32]) -> Vec<u32> {
     if ids.is_empty() {
         return Vec::new();
     }

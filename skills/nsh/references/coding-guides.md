@@ -726,6 +726,10 @@ the useful part of Tailwind's model: named type, spacing and size steps instead 
 Let text containers grow with their text: give them minimum heights and padding rather than fixed heights. A custom
 component that combines scaled text with fixed geometry around it must document why that part should not grow.
 
+An embedding app's interface zoom (`set_ui_scale`) grows the whole interface, lengths and text together, and needs no
+code in the app: lengths stay the app's points and `windowSize()` is the window it lays out in, a smaller one when
+zoomed in. Layouts that follow `windowSize()` and the size classes adapt to it as they adapt to a smaller window.
+
 Treat every arbitrary point value and raw color constructor in app UI as a review finding. Accept it only for a
 documented physical or platform boundary, measured runtime geometry, raster or data color, or the theme definition
 itself. Convenience and matching a screenshot are not valid exceptions.
@@ -800,7 +804,8 @@ Make focus ownership explicit:
 Composite widgets should implement the complete navigation model (arrow movement, Home / End or page movement where
 appropriate, confirmation, cancellation and Tab behavior) rather than a few isolated shortcuts.
 
-Overlays dismiss from the top: Escape and the Android back button go to the top overlay that listens (`onCancel`).
+Overlays dismiss from the top: Escape and the Android back button go to the top overlay that listens (`onCancel`) in the
+window where the key is pressed.
 Handle rapid close and open sequences without acting on an intermediate, already-closing surface.
 
 ## Async work and side effects

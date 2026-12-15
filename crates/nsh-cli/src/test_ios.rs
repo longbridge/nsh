@@ -6,9 +6,14 @@
 //! with touches and keys UIKit takes as the system's
 //! (`nsh-platform-ios`'s `agent.rs`); the host is terminated when the test
 //! closes the app.
+//!
+//! When `--device` names a paired iPhone or iPad instead, the host is built
+//! for `iphoneos`, signed for it and installed there with `devicectl`
+//! ([`crate::ios_device`]); the device reaches the dev server over the
+//! local network.
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,6 +39,14 @@ pub(crate) fn starter(
     device: Option<&str>,
     release: bool,
 ) -> anyhow::Result<StartHost> {
+    // A paired iPhone or iPad `--device` names, rather than a simulator.
+    if let Some(wanted) = device
+        && !crate::run::is_simulator(wanted)?
+        && let Some(device) = crate::ios_device::paired(wanted)?
+    {
+        return device_starter(work, fps, device, release);
+    }
+    crate::ios_device::warn_unused_signing();
     let host = crate::runtime::test_host(crate::runtime::Platform::IphoneSimulator)?;
     // Behind the app the user types in: the touches and keys go to the
     // app in the simulator directly.
@@ -56,8 +69,10 @@ pub(crate) fn starter(
 struct SimulatorHost {
     server: DevServer,
     udid: String,
-    /// The app's data directory, fresh for it and removed after it.
-    data: PathBuf,
+    /// The app's data directory, fresh for it and removed after it: as it
+    /// drops, once `drop` has terminated the host.
+    #[expect(dead_code, reason = "kept for its Drop guard")]
+    data: crate::test_host::DataDir,
     /// The simulator's appearance before the test changed it, to restore.
     appearance: std::sync::Mutex<Option<String>>,
 }
@@ -98,7 +113,6 @@ impl Drop for SimulatorHost {
         {
             let _ = simctl(&["ui", &self.udid, "appearance", &before]);
         }
-        let _ = std::fs::remove_dir_all(&self.data);
     }
 }
 
@@ -120,7 +134,7 @@ fn start(
     let server = crate::test_host::serve(entry, options, release, crate::run::Target::Ios)?;
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     let data = crate::test_host::fresh_data_dir()?;
-    let data_arg = data.to_string_lossy().into_owned();
+    let data_arg = data.path().to_string_lossy().into_owned();
     let mut launch = vec![
         "launch",
         "--terminate-running-process",
@@ -155,3 +169,121 @@ fn start(
         appearance: std::sync::Mutex::new(None),
     })
 }
+
+/// Starts the apps tests open on a paired iPhone or iPad
+/// ([`crate::ios_device`]): the development host built for `iphoneos`,
+/// signed for the device and installed once, then launched for each app on
+/// a dev server listening on the local network, which the device reaches.
+fn device_starter(
+    work: &Path,
+    fps: bool,
+    device: crate::ios_device::Device,
+    release: bool,
+) -> anyhow::Result<StartHost> {
+    let host = crate::runtime::test_host(crate::runtime::Platform::IphoneOs)?;
+    let (app, id) = crate::ios_device::package(
+        &work.join("ios"),
+        &host,
+        &crate::package::AppConfig::default(),
+    )?;
+    let step = crate::ui::Step::start(format!(
+        "installing the development host on {}",
+        device.name
+    ));
+    device.install(&app)?;
+    step.finish();
+    let device = Arc::new(device);
+    Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
+        start_on_device(&device, &id, entry, options, fps, release)
+            .map(|h| Box::new(h) as Box<dyn Host>)
+    }))
+}
+
+/// The development host running one app for a test on a device.
+struct DeviceHost {
+    server: DevServer,
+    device: Arc<crate::ios_device::Device>,
+    pid: Option<u64>,
+}
+
+impl Host for DeviceHost {
+    fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
+        match step {
+            // The simulator's appearance is switched with simctl; a
+            // device's only in its Settings.
+            TestStep::SetColorScheme { .. } => Err(format!(
+                "setColorScheme needs a simulator: {}'s appearance is switched only in its Settings",
+                self.device.name
+            )),
+            step => self.server.step(step, timeout),
+        }
+    }
+}
+
+impl Drop for DeviceHost {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            self.device.terminate(pid);
+        }
+    }
+}
+
+/// [`start`] on a device: the dev server listens on the local network, and
+/// the app's data directory is a fresh one in the host's own temporary
+/// directory (a relative `--data-dir`), which iOS clears.
+fn start_on_device(
+    device: &Arc<crate::ios_device::Device>,
+    id: &str,
+    entry: &Path,
+    options: &HostOptions,
+    fps: bool,
+    release: bool,
+) -> Result<DeviceHost, String> {
+    let server = crate::test_host::serve_on(
+        "0.0.0.0:0".parse().expect("an address"),
+        entry,
+        options,
+        release,
+        crate::run::Target::Ios,
+    )?;
+    let url = crate::ios_device::dev_server_url(server.local_addr().port())
+        .map_err(|e| format!("{e:#}"))?;
+    let data = format!(
+        "nsh-test-{}-{}",
+        std::process::id(),
+        NEXT_APP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let mut args = vec![
+        "--dev-server".to_owned(),
+        url,
+        "--data-dir".to_owned(),
+        data,
+    ];
+    if fps {
+        args.push("--fps".to_owned());
+    }
+    let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
+    let pid = device
+        .launch(id, &args, &config)
+        .map_err(|e| format!("cannot launch the development host: {e:#}"))?;
+    let host = DeviceHost {
+        server,
+        device: device.clone(),
+        pid,
+    };
+    let deadline = Instant::now() + CONNECT;
+    while !host.server.has_tester() {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the development host did not connect in {} s: is {} on this Mac's network, and may the host use the local network (Settings › Privacy & Security › Local Network)?",
+                CONNECT.as_secs(),
+                device.name
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(host)
+}
+
+/// The apps started on a device so far: each gets a data directory of its own.
+static NEXT_APP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

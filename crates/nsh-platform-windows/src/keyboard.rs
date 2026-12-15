@@ -583,6 +583,14 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
     })
 }
 
+/// Whether `event` is a shortcut, which does not show the focus
+/// ([`nsh_core::keymap::Modifiers::holds_shortcut`]): Ctrl, Alt or the
+/// Windows key is held and the key does not type AltGr's character.
+pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    (m.ctrl || m.alt || m.meta) && !(m.ctrl && m.alt && !m.meta && alt_graph(event))
+}
+
 /// Whether `event` types its character from the layout's AltGr level, as
 /// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
 /// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
@@ -900,6 +908,7 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key.modifiers.alt_graph = alt_graph(event);
     key.repeat = down && event.repeat;
     key.default_prevented = default_prevented;
+    key.is_composing = event.vk == crate::keymap::VK_PROCESSKEY;
     key
 }
 
@@ -916,6 +925,7 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, true, captured);
+    key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
@@ -995,37 +1005,29 @@ pub(crate) fn context_menu(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> 
         let at = field
             .to_root()
             .and_then(|m| m.map(corner.x.0, corner.y.0))
-            .map(|at| in_main_window(surface, &field, at));
+            .map(|at| screen_point(surface, &field, at));
         crate::text_input::context_menu(surface, &field, at);
     }
     true
 }
 
-/// `at`, a point in the window `view` shows in (the window's points), in
-/// the main window's points, where the platform's menus are placed from:
-/// the app's own windows are top-level windows of their own.
-pub(crate) fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
-    use windows::Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::{ClientToScreen, ScreenToClient},
-    };
+/// Converts `(x, y)` (in the points of the window showing `view`) into
+/// physical screen pixels using that window's actual DPI and screen origin.
+pub(crate) fn screen_point(
+    surface: &Surface,
+    view: &NshView,
+    (x, y): (f32, f32),
+) -> windows::Win32::Foundation::POINT {
+    use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
     let window = crate::app_window::hwnd_showing(surface, view);
-    let main = surface.hwnd();
-    if window == main {
-        return (x, y);
-    }
-    let scale = surface.scale();
+    let scale = crate::chrome::scale_of(surface, window);
     let mut p = POINT {
         x: (x * scale).round() as i32,
         y: (y * scale).round() as i32,
     };
-    // SAFETY: plain coordinate queries on windows of this thread, with a
-    // local point.
-    unsafe {
-        let _ = ClientToScreen(window, &mut p);
-        let _ = ScreenToClient(main, &mut p);
-    }
-    (p.x as f32 / scale, p.y as f32 / scale)
+    // SAFETY: plain coordinate query on a window of this thread, with a local point.
+    let _ = unsafe { ClientToScreen(window, &mut p) };
+    p
 }
 
 /// Whether key down `event` asks for a context menu: the Menu key
@@ -1066,6 +1068,7 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, false, captured);
+    key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyUp, EventPayload::Key(key));
 }
@@ -1132,12 +1135,11 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
 mod tests {
     use nsh_core::{
         EventMask, MountItem, ROOT_ID, ViewProps,
-        keymap::{Keystroke, Modifiers as CoreModifiers},
+        keymap::{Key, Keystroke, Modifiers as CoreModifiers},
     };
 
     use super::*;
     use crate::{geom::rect, input::Modifiers};
-    use nsh_core::keymap::Key;
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
         for item in items {
@@ -1618,6 +1620,9 @@ mod tests {
         assert_eq!(reported.key.as_str(), "Escape");
         assert_eq!(reported.code, "");
         assert!(reported.default_prevented);
+        assert!(!reported.is_composing);
+        let composing = core_event(&key(crate::keymap::VK_PROCESSKEY), true, false);
+        assert!(composing.is_composing);
         // An unrelated sibling portal has no such ancestor: nothing is
         // heard or captured, and a key there is not consumed.
         let sibling = under(&surface, ROOT_ID, 8, false);

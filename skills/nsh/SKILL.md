@@ -77,6 +77,9 @@ directory. Read only the mode and topic pages needed for the task.
 
 - **Existing project:** inspect `nsh.json`, the entry and, for Rust, `Cargo.toml`.
   Keep its structure, dependency sources and mode. Use the project’s CLI version.
+- **Upgrading a project to a newer NSH:** read the Breaking Changes of every release
+  after the project’s version, collected at `https://nsh.dev/releases/upgrade`
+  (or `gh release view vX.Y.Z -R longbridge/nsh`), and apply their replacements.
 - **First app:** run `nsh --version`. For mixed or Rust, also check `cargo --version`.
   If a tool is missing, read [tooling.md](references/tooling.md#first-run-setup)
   for setup and the prerequisites of the requested target.

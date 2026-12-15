@@ -9,7 +9,7 @@ use nsh_core::{
     Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform, TransformKind, ViewKind,
     ViewStyle,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -26,6 +26,14 @@ impl Views {
     /// The view of node `id`.
     pub(crate) fn get(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow().get(&id).cloned()
+    }
+
+    /// The view of node `id`, `None` outer while the tree is borrowed.
+    pub(crate) fn try_get(&self, id: NodeId) -> Option<Option<NshView>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .map(|views| views.get(&id).cloned())
     }
 
     /// The live shader views (including the root for a screen effect) at
@@ -69,6 +77,9 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// Scroll views whose children or sticky list changed in this batch and
+    /// need [`crate::scroll::front_sticky`] once the batch is applied.
+    dirty_sticky: FxHashSet<NodeId>,
 }
 
 impl Mounter {
@@ -81,6 +92,7 @@ impl Mounter {
             layout_animation: None,
             rtl: false,
             stale_values: Vec::new(),
+            dirty_sticky: FxHashSet::default(),
         }
     }
 
@@ -103,10 +115,18 @@ impl Mounter {
         }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.dirty_sticky.clear();
     }
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
+        if !self.dirty_sticky.is_empty() {
+            for id in self.dirty_sticky.drain() {
+                if let Some(view) = self.views.get(id) {
+                    crate::scroll::front_sticky(&view);
+                }
+            }
+        }
         self.layout_animation = None;
         self.stale_values.clear();
         crate::selectable_view::end_batch(surface);
@@ -162,7 +182,8 @@ impl Mounter {
                 child,
                 before,
             } => {
-                let (Some(parent), Some(child)) = (&self.get(*parent), &self.get(*child)) else {
+                let parent_id = *parent;
+                let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
                 match child.kind() {
@@ -183,8 +204,8 @@ impl Mounter {
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
                 }
-                if parent.kind() == ViewKind::Scroll {
-                    crate::scroll::child_inserted(parent);
+                if parent.kind() == ViewKind::Scroll && crate::scroll::has_sticky(parent) {
+                    self.dirty_sticky.insert(parent_id);
                 }
             }
             MountItem::Remove { id } => {
@@ -204,6 +225,7 @@ impl Mounter {
                     crate::navigation::removing(surface, &view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
+                    crate::gpu_view::deleted(surface, &view);
                     crate::navigation::deleted(surface, &view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
@@ -241,6 +263,7 @@ impl Mounter {
                     view.moved_translation_only();
                 } else {
                     view.moved();
+                    crate::scroll::resized(surface, view);
                 }
                 crate::transition::frame_changed(
                     surface,
@@ -258,7 +281,10 @@ impl Mounter {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);
                     }
-                    _ => crate::shader::resized(view),
+                    _ => {
+                        crate::shader::resized(view);
+                        crate::gpu_view::resized(surface, view);
+                    }
                 }
             }
             MountItem::ViewStyle { id, style } => {
@@ -357,8 +383,10 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::scroll::sticky(surface, view, cells.clone());
+                if let Some(view) = &self.get(*id)
+                    && crate::scroll::sticky(surface, view, cells.clone())
+                {
+                    self.dirty_sticky.insert(*id);
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {
@@ -376,9 +404,11 @@ impl Mounter {
                     crate::canvas::set(surface, view, drawing.clone());
                 }
             }
-            // GPU views draw nothing on this backend yet
-            // (`docs/dev/gpu-views.md`).
-            MountItem::GpuView { .. } => {}
+            MountItem::GpuView { id, source } => {
+                if let Some(view) = &self.get(*id) {
+                    crate::gpu_view::set(surface, view, source.clone());
+                }
+            }
             MountItem::Shader { id, layer } => {
                 if let Some(view) = &self.get(*id) {
                     crate::shader::set(surface, view, layer.clone());
@@ -444,7 +474,9 @@ impl Mounter {
                 }
             }
             MountItem::ComponentProps { id, props } => {
-                if let Some(view) = &self.get(*id) {
+                if let Some(view) = &self.get(*id)
+                    && !crate::gpu_view::props(surface, view, props)
+                {
                     crate::native::component_props(surface, view, props);
                 }
             }

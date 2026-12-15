@@ -407,9 +407,10 @@ pub fn mark_rules(schema: &Schema, name: &str) -> Vec<InputRule> {
     if name == "code" {
         // Tiptap's finder: the backticks alone (the character before
         // stays), not after another backtick.
+        let code_re = regex("`([^`]+)`$");
         return vec![
-            mark_input_rule(regex("`([^`]+)`$"), ty, None).with_finder(|text| {
-                let captures = regex("`([^`]+)`$").captures(text)?;
+            mark_input_rule(code_re.clone(), ty, None).with_finder(move |text| {
+                let captures = code_re.captures(text)?;
                 let start = captures.get(0)?.start();
                 if text[..start].ends_with('`') {
                     return None;

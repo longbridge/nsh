@@ -138,6 +138,10 @@ pub(crate) struct Dt {
     /// than the viewport's by the column a terminal's bar takes.
     pub(crate) rows_width: Signal<Option<Points>>,
     pub(crate) hover: Signal<Option<usize>>,
+    /// The cursor the app's views in the hovered custom cell set, which
+    /// the hit layer shows: the platforms pick the cursor from the hit
+    /// layer, over the body that takes no pointer (#4971).
+    pub(crate) cell_cursor: Signal<Cursor>,
     pub(crate) focused: Signal<bool>,
     /// Whether Tab and Shift+Tab have no cell to move to (`Nav::tab`), so
     /// they are left unbound and move the focus out of the table.
@@ -165,6 +169,10 @@ pub(crate) struct Dt {
     /// The column whose handle was last pressed without a drag, and when:
     /// a second press within `DOUBLE_PRESS` fits the column.
     handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
+    /// What the last press of a row, cell or title hit, and its clicks as
+    /// reported: the platform counts presses in a row wherever they land,
+    /// so a press of another target starts over at one ([`Dt::clicks_on`]).
+    last_press: Rc<Cell<Option<(Hit, u32)>>>,
     /// The cells `renderCell` draws, which the hit layer passes presses
     /// on to ([`Dt::press_with`]).
     pub(crate) custom_cells: Rc<RefCell<CustomCells>>,
@@ -240,7 +248,10 @@ fn spec_of(column: &DataTableColumn) -> Spec {
     let min = column.min_width.map_or(MIN_WIDTH, |w| w.0).max(0.0);
     let max = column.max_width.map_or(MAX_WIDTH, |w| w.0).max(min);
     Spec {
-        width: column.width.map_or(DEFAULT_WIDTH, |w| w.0),
+        width: column
+            .width
+            .filter(|w| !w.0.is_nan())
+            .map_or(DEFAULT_WIDTH, |w| w.0),
         min,
         max,
         fixed: column.fixed,
@@ -281,6 +292,7 @@ impl Dt {
             viewport: signal(Size::default()),
             rows_width: signal(None),
             hover: signal(None),
+            cell_cursor: signal(Cursor::Auto),
             focused: signal(false),
             tab_edges: signal((true, true)),
             hit: element_ref(),
@@ -305,6 +317,7 @@ impl Dt {
             cols_window: RowWindow::following(1),
             resizing: Rc::default(),
             handle_tap: Rc::default(),
+            last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
             cell_classes,
@@ -458,25 +471,21 @@ impl Dt {
         if self.row_count() == 0 || self.props.data.with_untracked(|d| d.is_empty()) {
             return;
         }
-        let pending: Vec<usize> = {
+        // Measuring uses the visible rows and cell contents, independent
+        // of the other columns' widths. Lay out once after the last fit.
+        let fits: Vec<_> = {
             let st = self.st.borrow();
-            (0..st.defs.len())
-                .filter(|&def| st.defs[def].auto_fit && !st.columns.fitted(def))
+            st.defs
+                .iter()
+                .enumerate()
+                .filter(|(def, column)| column.auto_fit && !st.columns.fitted(*def))
+                .filter_map(|(def, _)| {
+                    let (width, any) = self.measure(def)?;
+                    any.then_some((def, width))
+                })
                 .collect()
         };
-        if pending.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        for def in pending {
-            let Some((width, true)) = self.measure(def) else {
-                continue;
-            };
-            let mut st = self.st.borrow_mut();
-            st.columns.mark_fitted(def);
-            changed |= st.columns.set_base(def, width);
-        }
-        if changed {
+        if self.st.borrow_mut().columns.apply_fits(&fits) {
             self.bump_layout();
         }
     }
@@ -882,7 +891,6 @@ impl Dt {
         };
         if changed {
             self.bump_data();
-            self.update_tab_edges();
             if report {
                 self.cx
                     .emit(DataTableEvent::SelectionChange(to_public(next)));
@@ -958,7 +966,7 @@ impl Dt {
     fn tab_nav<'a>(&self, columns: &'a [usize]) -> Nav<'a> {
         Nav {
             selectable: untracked(|| self.selectable_kinds()),
-            rows: self.row_count(),
+            rows: untracked(|| self.row_count()),
             columns,
             page: 1,
             wrap: self.props.loop_selection.get_untracked(),
@@ -1055,6 +1063,20 @@ impl Dt {
 
     fn bind_keys(&self) {
         let dt = self.clone();
+        // Keep `tab_edges` up to date whenever rows, columns, selection or
+        // `cellSelectable` change while focused, without rebinding keys
+        // unless an edge flips.
+        effect(move || {
+            if !dt.focused.get() {
+                return;
+            }
+            dt.props.cell_selectable.get();
+            dt.row_count();
+            dt.layout_rev.get();
+            dt.data_rev.get();
+            untracked(|| dt.update_tab_edges());
+        });
+        let dt = self.clone();
         // Tab moves between the cells everywhere, a terminal included, as
         // a spreadsheet's does (along the row, then on to the next), when
         // cells select; past the last cell, before the first, and when cells
@@ -1065,7 +1087,6 @@ impl Dt {
             if !dt.focused.get() {
                 return;
             }
-            let _ = dt.props.cell_selectable.get();
             untracked(|| dt.update_tab_edges());
             let (tab_end, tab_start) = dt.tab_edges.get();
             let moves = [
@@ -1610,7 +1631,9 @@ impl Dt {
     /// pointer); else it presses the row or cell.
     pub(crate) fn press_with(&self, press: &PressEvent) {
         let hit = self.target_at(press.position);
-        let (clicks, modifiers) = (press.clicks, press.modifiers);
+        // Counted before a cell of the app's takes it, so a press there
+        // breaks a streak on another target too.
+        let (clicks, modifiers) = (self.clicks_on(hit, press.clicks), press.modifiers);
         let cell = match (hit.row, hit.column) {
             (Some(row), Some(def)) if !hit.header => self.custom_cells.borrow().showing(row, def),
             _ => None,
@@ -1642,7 +1665,7 @@ impl Dt {
         modifiers: Modifiers,
     ) {
         let hit = self.row_hit(row, region, x);
-        self.press_hit(hit, clicks, modifiers);
+        self.press_hit(hit, self.clicks_on(hit, clicks), modifiers);
     }
 
     /// A context menu asked for at `x` in row `row`'s `region`, at `page`
@@ -1770,6 +1793,20 @@ impl Dt {
         }
     }
 
+    /// The clicks of a press of `hit` that the platform counted `clicks`:
+    /// a streak counts only presses of the same target (as native tables'
+    /// double click), so a quick press of another row, cell or title is a
+    /// first press.
+    fn clicks_on(&self, hit: Hit, clicks: u32) -> u32 {
+        if clicks == 0 {
+            // Not from a pointer (assistive technologies): no streak.
+            return 0;
+        }
+        let counted = streak_clicks(self.last_press.get(), hit, clicks);
+        self.last_press.set(Some((hit, counted)));
+        counted
+    }
+
     /// The context menu's mark (the ref's `menuTarget`).
     pub(crate) fn menu_target(&self) -> Option<DataTableTarget> {
         self.st
@@ -1835,10 +1872,29 @@ impl Dt {
         if let Some((key, view)) = before
             && cell.is_none_or(|(k, _)| k != key)
         {
-            view.hover_at(None);
+            drop(view.hover_at(None));
         }
-        if let Some((_, view)) = cell {
-            view.hover_at(Some(*mouse));
+        match cell {
+            Some((key, view)) => {
+                let cursor = view.hover_at(Some(*mouse));
+                let dt = self.clone();
+                spawn(async move {
+                    let cursor = cursor.await;
+                    // Only while the pointer is still over that cell.
+                    if dt.hovered_cell.get().is_some_and(|(k, _)| k == key)
+                        && dt.cell_cursor.get_untracked() != cursor
+                    {
+                        dt.cell_cursor.set(cursor);
+                    }
+                });
+            }
+            None => self.set_cell_cursor(Cursor::Auto),
+        }
+    }
+
+    fn set_cell_cursor(&self, cursor: Cursor) {
+        if self.cell_cursor.get_untracked() != cursor {
+            self.cell_cursor.set(cursor);
         }
     }
 
@@ -1847,8 +1903,9 @@ impl Dt {
         if self.hover.get_untracked().is_some() {
             self.hover.set(None);
         }
+        self.set_cell_cursor(Cursor::Auto);
         if let Some((_, view)) = self.hovered_cell.take() {
-            view.hover_at(None);
+            drop(view.hover_at(None));
         }
     }
 
@@ -1857,6 +1914,12 @@ impl Dt {
     /// (`selectOnModifierPress`). Sorting is the sort button's. The press
     /// is reported either way (`onColumnPress`).
     pub(crate) fn header_press(&self, def: usize, clicks: u32, modifiers: Modifiers) {
+        let title = Hit {
+            row: None,
+            column: Some(def),
+            header: true,
+        };
+        let clicks = self.clicks_on(title, clicks);
         self.set_focus(true);
         if self.props.column_selectable.get_untracked()
             && self.selectable(def)
@@ -2262,8 +2325,18 @@ pub(crate) enum PressRegion {
     },
 }
 
+/// The clicks of a press of `hit` the platform counted `clicks` (one or
+/// more), after the last press `last` (its target and counted clicks): a
+/// press of the same target goes on the streak, another starts over.
+fn streak_clicks(last: Option<(Hit, u32)>, hit: Hit, clicks: u32) -> u32 {
+    match last {
+        Some((last, n)) if clicks > 1 && last == hit => (n + 1).min(clicks),
+        _ => 1,
+    }
+}
+
 /// What a press landed on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Hit {
     row: Option<usize>,
     /// The column's definition index.
@@ -2345,6 +2418,33 @@ fn settle(
 mod tests {
     use super::*;
 
+    /// #5858: the platform counts presses in a row wherever they land; a
+    /// quick press of another row (or cell, or title) is a first press.
+    #[test]
+    fn a_click_streak_counts_presses_of_one_target() {
+        let at = |row, column| Hit {
+            row,
+            column,
+            header: false,
+        };
+        let (r3, r4) = (at(Some(3), Some(0)), at(Some(4), Some(0)));
+        let first = streak_clicks(None, r3, 1);
+        assert_eq!(first, 1);
+        assert_eq!(streak_clicks(Some((r3, first)), r4, 2), 1);
+        assert_eq!(streak_clicks(Some((r3, first)), at(Some(3), Some(1)), 2), 1);
+        assert_eq!(streak_clicks(Some((r3, first)), r3, 2), 2);
+        assert_eq!(streak_clicks(Some((r3, 2)), r3, 3), 3);
+        // Row 3, row 4, row 4: the third press is row 4's second.
+        assert_eq!(streak_clicks(Some((r4, 1)), r4, 3), 2);
+        // A title and the row header of no row differ.
+        let title = Hit {
+            row: None,
+            column: Some(0),
+            header: true,
+        };
+        assert_eq!(streak_clicks(Some((title, 1)), at(None, Some(0)), 2), 1);
+    }
+
     #[test]
     fn selections_convert_both_ways() {
         for s in [
@@ -2368,6 +2468,17 @@ mod tests {
         };
         let spec = spec_of(&column);
         assert!(spec.max >= spec.min);
+    }
+
+    #[test]
+    fn a_column_width_that_is_not_a_number_is_the_default() {
+        let column = DataTableColumn {
+            width: Some(Points(f32::NAN)),
+            ..Default::default()
+        };
+        assert_eq!(spec_of(&column).width, DEFAULT_WIDTH);
+        let columns = Columns::new(vec![spec_of(&column)]);
+        assert!(columns.total().is_finite());
     }
 
     #[test]

@@ -334,7 +334,9 @@ pub(crate) fn released(
     let Some(view) = view else {
         return;
     };
-    if !listens(surface, view) || native_owns(view) {
+    if !listens(surface, view)
+        || (native_owns(view) && !crate::key_focus::field_passes(view, keyval, state))
+    {
         return;
     }
     // The view focused now hears the release, even when the press went to
@@ -343,6 +345,7 @@ pub(crate) fn released(
     let mut event = key_event(surface, keyval, keycode, state, KeyPhase::Up);
     event.timestamp = time;
     event.default_prevented = captures(surface, view, &event, keycode, state, group);
+    event.is_composing = crate::text_input::is_composing(view);
     notify(surface, view, EventKind::KeyUp, event);
 }
 

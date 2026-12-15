@@ -102,7 +102,8 @@ With `anchor`, NSH places it next to the anchor:
   content wider than it, such as a paragraph, wraps to fit, and its percentage sizes and insets (`w-full`,
   `max-w-[50%]`) are against that room. On the desktops the room is the screen the window is on, less the taskbar,
   the menu bar or the Dock: an anchored overlay reaches past the window's edges, as the system's own menus do (see
-  the platform notes).
+  the platform notes). On macOS a window above the Dock and the menu bar (`level: "aboveDock"` or `"screenSaver"`) is
+  drawn over them, and its overlays reach over them too, short of the camera housing.
 
 An anchored overlay follows its anchor: when the anchor scrolls, moves or changes size, the overlay moves with it in
 the same frame NSH lays it out. `onPosition` tells where it went, so an arrow can point at the anchor or a long menu can
@@ -127,9 +128,10 @@ An overlay reports what usually closes a popup and leaves the decision to you:
 
 - `onPressOutside` fires when a finger or a mouse button goes down outside the overlay, its anchor and the overlays
   inside it. The press goes on to what is under it.
-- `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that listens to it only. It takes them
-  before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first; the overlay
-  hears them again once no dialog is open above it.
+- `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that
+  listens to it only, in the window where the key is pressed: each window of the app's own closes its own overlays. It
+  takes them before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first;
+  the overlay hears them again once no dialog is open above it.
 
 To block the screen behind a popup, put a second overlay under it with `class="inset-0"` and an `onPress` that closes
 both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./popover.md) work.
@@ -153,7 +155,7 @@ It also takes the [common props](./index.md#common-props) of a view.
 | Event | Rust | Description |
 |---|---|---|
 | `onPressOutside` | `.on_press_outside(\|point\| ..)` | A press went down outside it, its anchor and the overlays inside it (`pagePosition`, a `Point`). |
-| `onCancel` | `.on_cancel(\|\| ..)` | Escape, the Android back button or VoiceOver's escape gesture, while it is the top overlay listening. |
+| `onCancel` | `.on_cancel(\|\| ..)` | Escape, the Android back button or VoiceOver's escape gesture, while it is the top overlay listening in its window. |
 | `onPosition` | `.on_position(\|position\| ..)` | NSH placed it: `placement` (the side it went on), `bounds` in the root view, and `available` (a `Size`: the room on that side). |
 
 ## Platform notes

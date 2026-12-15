@@ -6,7 +6,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -23,6 +23,14 @@ impl Views {
     /// The view of node `id`.
     pub(crate) fn get(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow().get(&id).cloned()
+    }
+
+    /// The view of node `id`, `None` outer while the tree is borrowed.
+    pub(crate) fn try_get(&self, id: NodeId) -> Option<Option<NshView>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .map(|views| views.get(&id).cloned())
     }
 
     fn insert(&self, id: NodeId, view: NshView) {
@@ -53,6 +61,9 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// Scroll views whose children or sticky list changed in this batch and
+    /// need [`crate::scroll::front_sticky`] once the batch is applied.
+    dirty_sticky: FxHashSet<NodeId>,
 }
 
 impl Mounter {
@@ -65,6 +76,7 @@ impl Mounter {
             layout_animation: None,
             rtl: false,
             stale_values: Vec::new(),
+            dirty_sticky: FxHashSet::default(),
         }
     }
 
@@ -81,10 +93,18 @@ impl Mounter {
         }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.dirty_sticky.clear();
     }
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
+        if !self.dirty_sticky.is_empty() {
+            for id in self.dirty_sticky.drain() {
+                if let Some(view) = self.views.get(id) {
+                    crate::scroll::front_sticky(&view);
+                }
+            }
+        }
         self.layout_animation = None;
         self.stale_values.clear();
         for view in crate::navigation::take_deferred(surface) {
@@ -128,7 +148,8 @@ impl Mounter {
                 child,
                 before,
             } => {
-                let (Some(parent), Some(child)) = (&self.get(*parent), &self.get(*child)) else {
+                let parent_id = *parent;
+                let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
                 match child.kind() {
@@ -149,8 +170,8 @@ impl Mounter {
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
                 }
-                if parent.kind() == ViewKind::Scroll {
-                    crate::scroll::child_inserted(parent);
+                if parent.kind() == ViewKind::Scroll && crate::scroll::has_sticky(parent) {
+                    self.dirty_sticky.insert(parent_id);
                 }
             }
             MountItem::Remove { id } => {
@@ -310,8 +331,10 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::scroll::sticky(surface, view, cells.clone());
+                if let Some(view) = &self.get(*id)
+                    && crate::scroll::sticky(surface, view, cells.clone())
+                {
+                    self.dirty_sticky.insert(*id);
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {

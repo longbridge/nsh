@@ -101,9 +101,8 @@ impl Minibuffer {
             .tree
             .views
             .iter()
-            .enumerate()
             .filter_map(|(index, view)| {
-                let scroll = view.as_ref()?.scroll.as_ref()?;
+                let scroll = view.scroll.as_ref()?;
                 Some((index as NodeId, Point::new(scroll.x, scroll.y)))
             })
             .collect();
@@ -140,7 +139,11 @@ impl Minibuffer {
             }
             Command::Insert(character) => {
                 session.record();
-                session.query.push(character);
+                session.query.push(if character.is_control() {
+                    ' '
+                } else {
+                    character
+                });
                 session.find(false, scene);
             }
             Command::Undo => session.undo(scene),
