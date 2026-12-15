@@ -621,21 +621,13 @@ mod tests {
         write(&dir.join("root.secret"), root.to_base64().as_bytes()).unwrap();
         let cert =
             Certificate::from_json(&fs::read_to_string(dir.join("release.cert")).unwrap()).unwrap();
-        let contents = Contents {
-            app: App {
-                id: "com.example.demo".into(),
-                name: "Demo".into(),
-                version: "1.0.0".into(),
-                build: 1,
-            },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: None,
-            extension: None,
+        let app = App {
+            id: "com.example.demo".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: 1,
         };
+        let contents = Contents::new(app, "1");
         let package = build(&contents, &key, &cert).unwrap();
         let list = dir.join("revoked.json");
         let sign_list = |keys: &[String], packages: &[String]| {
