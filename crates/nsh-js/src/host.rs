@@ -734,7 +734,10 @@ impl Host {
                 };
                 let result = payload.and_then(|payload| {
                     grant_user_files(raw, event, payload_in);
-                    f.call::<_, ()>((payload,))
+                    // One batch per event, as for Rust listeners.
+                    nsh_core::reactive::batch(crate::reactive::Js(raw), || {
+                        f.call::<_, ()>((payload,))
+                    })
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -2466,6 +2469,80 @@ report(`${{loading()}} ${{state()}}`);"#
                 "ready 42 | refreshing first | errored Error: no",
                 "true refreshing"
             ]
+        );
+    }
+
+    #[test]
+    fn linked_signals_follow_their_source_until_set() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ effect, linkedSignal, signal }} from "nsh";
+const options = signal(["a", "b"]);
+globalThis.options = options;
+const selected = linkedSignal(() => options()[0]);
+globalThis.selected = selected;
+globalThis.report = report;
+effect(() => report(selected()));"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["a"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Set here: visible on return, and holds.
+        assert_eq!(
+            step(r#"selected.set("b"); report(`read ${selected()}`);"#),
+            ["b", "read b"]
+        );
+        assert_eq!(step(r#"selected.update((v) => v + "!");"#), ["b!"]);
+        // The source changes: the derived value again, even when equal to before.
+        assert_eq!(step(r#"options.set(["a", "c"]);"#), ["a"]);
+        assert_eq!(step(r#"selected.set("c"); options.set(["c"]);"#), ["c"]);
+        assert!(step(r#"selected.set("c");"#).is_empty());
+    }
+
+    #[test]
+    fn async_computeds_are_resources_tracking_their_reads() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ computed, effect, signal }} from "nsh";
+const id = signal(1);
+const loads = [];
+globalThis.id = id;
+globalThis.loads = loads;
+globalThis.user = computed(async (info) => {{
+  const n = id();
+  report(`load ${{n}} ${{info.refetching}}`);
+  info.signal.addEventListener("abort", () => report(`aborted ${{n}}`));
+  return await new Promise((resolve) => loads.push(resolve));
+}});
+// Chained: what it reads after an await is not tracked; a resource read before is.
+globalThis.greeting = computed(async () => `hi ${{user() ?? "-"}}`);
+effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{greeting()}}`));"#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["load 1 false", "pending||undefined", "pending||hi -"]
+        );
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // A new read value supersedes the running load; the old one ending changes nothing.
+        assert_eq!(step("id.set(2);"), ["aborted 1", "load 2 false"]);
+        assert!(step(r#"loads[0]("one");"#).is_empty());
+        assert_eq!(
+            step(r#"loads[1]("two");"#),
+            ["ready|two|hi -", "ready|two|hi two"]
+        );
+        // Loading again keeps the value.
+        assert_eq!(
+            step("user.refetch();"),
+            ["load 2 true", "refreshing|two|hi two"]
         );
     }
 

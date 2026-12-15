@@ -23603,7 +23603,9 @@ mod components {
             ],
         );
         let mut shown = texts(&c.commit().unwrap());
-        shown.extend(run_until(&mut c, |s| s.iter().any(|t| t == "Ready|user 2|20")));
+        shown.extend(run_until(&mut c, |s| {
+            s.iter().any(|t| t == "Ready|user 2|20")
+        }));
         // Whether a commit falls between the load's end and the local set
         // is up to the threads.
         shown.retain(|t| t != "Ready|user 1|10");
@@ -85112,8 +85114,14 @@ fn an_overlay_closing_from_js_passes_escape_back_and_presses_outside_through() {
 
     apply(&mut c, vec![Op::SetProp { id: 4, prop: on }]);
     c.commit();
-    assert!(!c.closes_on_press_outside(4), "presses outside pass through");
-    assert!(!c.overlay_cancel(ROOT_ID, true), "Escape and back pass through");
+    assert!(
+        !c.closes_on_press_outside(4),
+        "presses outside pass through"
+    );
+    assert!(
+        !c.overlay_cancel(ROOT_ID, true),
+        "Escape and back pass through"
+    );
     assert!(js_events(&mut c).is_empty());
 
     apply(&mut c, vec![Op::SetProp { id: 4, prop: off }]);
