@@ -27,6 +27,10 @@ apps that never use it.
 - **Grow nshm, not NSH.** Complex extensions are written in Rust as nshm. When an extension is hard to build,
   the fix is to improve nshm and the extension points it uses, so apps can build it themselves, rather than to
   move the feature into NSH.
+- **Single-platform features face a higher bar.** A feature that works on only one platform (iOS only, macOS
+  only and so on) is reviewed with extra care. It must close a real gap that apps cannot fill with an nshm, and
+  the PR must explain how other platforms behave. NSH does not become a framework that accepts every feature;
+  platform-only capabilities normally belong in an nshm.
 
 Apps extend NSH in Rust. An app's own crate can export Rust components, modules and classes to its TSX, register
 native components, and call any platform API directly ([Building with Rust](website/docs/rust.md),
