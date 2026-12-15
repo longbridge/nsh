@@ -3759,6 +3759,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A native module the app loads only with a literal `import()` stays
+    /// a dynamic import once bundled, split or not; the others are static.
+    #[test]
+    fn native_use_tells_static_imports_from_import_calls() {
+        let dir = single(
+            "dynamic",
+            "import { mount, Text } from \"nsh\";\n\
+             const zlib = () => import(\"zlib\");\n\
+             mount(() => <Text>{String(zlib)}</Text>);\n",
+        );
+        for split in [false, true] {
+            let bundle = bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: true,
+                split,
+                ui_sets: Vec::new(),
+                ..Default::default()
+            })
+            .unwrap();
+            let uses = &bundle.native_use;
+            assert!(uses.imports.contains_key("zlib"), "{}", bundle.code);
+            assert!(uses.static_imports.contains("nsh"), "{}", bundle.code);
+            assert!(!uses.static_imports.contains("zlib"), "{}", bundle.code);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// An app that reads an export off a namespace, so that shells without
     /// it still run it, uses that export only: once bundled and minified.
     #[test]

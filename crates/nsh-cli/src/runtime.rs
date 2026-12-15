@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! runtime/ios/iphoneos/nsh-ios-app           release runner (device)
+//! runtime/ios/iphoneos/nsh-ios-host          development host (device)
 //! runtime/ios/iphonesimulator/nsh-ios-app    release runner (simulator)
 //! runtime/ios/iphonesimulator/nsh-ios-host   development host (simulator)
 //! runtime/ios/maccatalyst/nsh-ios-host       development host (Mac Catalyst)

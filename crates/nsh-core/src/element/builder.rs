@@ -215,6 +215,7 @@ impl<E: Event> AnyEvent for E {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RareAttrs {
     pub(crate) accessible: Option<bool>,
+    pub(crate) fallback_image_button: Option<Arc<str>>,
     pub(crate) hint: Option<SharedString>,
     pub(crate) description: Option<SharedString>,
     pub(crate) value: Option<AccessibilityValue>,
@@ -264,6 +265,7 @@ pub(crate) struct RareAttrs {
 impl RareAttrs {
     pub(crate) fn is_empty(&self) -> bool {
         self.accessible.is_none()
+            && self.fallback_image_button.is_none()
             && self.hint.is_none()
             && self.description.is_none()
             && self.value.is_none()
@@ -3001,6 +3003,15 @@ impl Interactive for View {}
 impl ParentElement for View {}
 
 impl View {
+    /// A pressable wrapper for a rendered image. The core gives it the
+    /// image button's role, label and focus stop only while its content
+    /// has no controls of its own. Internal to TextView.
+    #[doc(hidden)]
+    pub fn __fallback_image_button(mut self, alt: &str) -> Self {
+        self.0.attrs.rare_mut().fallback_image_button = Some(Arc::from(alt));
+        self
+    }
+
     /// Its frame follows the element carrying `target` (a tab list's
     /// indicator on the selected tab): along the main axis of its parent
     /// (vertical in a flex column, else horizontal) it spans that element's

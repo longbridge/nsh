@@ -81,7 +81,7 @@ mod window_close;
 mod window_state;
 
 pub use nsh_core::{
-    Cursor, file_type,
+    Cursor, FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{
@@ -89,6 +89,8 @@ pub use nsh_engine::{
 };
 pub use windows;
 
+#[cfg(feature = "js")]
+pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{

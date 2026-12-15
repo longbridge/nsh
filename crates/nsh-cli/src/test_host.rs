@@ -323,6 +323,24 @@ pub(crate) fn serve(
     release: bool,
     target: Target,
 ) -> Result<DevServer, String> {
+    serve_on(
+        "127.0.0.1:0".parse().expect("an address"),
+        entry,
+        options,
+        release,
+        target,
+    )
+}
+
+/// [`serve`] listening on `addr`: every interface for a physical iOS
+/// device, which reaches this machine over the local network.
+pub(crate) fn serve_on(
+    addr: std::net::SocketAddr,
+    entry: &Path,
+    options: &HostOptions,
+    release: bool,
+    target: Target,
+) -> Result<DevServer, String> {
     let entry = &resolve(entry)?;
     let android_id = if target == Target::Android {
         let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
@@ -349,7 +367,7 @@ pub(crate) fn serve(
         .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
     let trace = options.trace.clone();
     let server = DevServer::start(
-        "127.0.0.1:0".parse().expect("an address"),
+        addr,
         nsh_js::BYTECODE_VERSION,
         Some(dir),
         move |event| match event {

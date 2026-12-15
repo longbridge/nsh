@@ -1103,6 +1103,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             }
         }
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
+        DesktopCommand::SetDockMenu(items) => crate::dock::set(surface, items.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, shortcut)
         }
@@ -1764,6 +1765,7 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
         *surface.chrome.menu_icons.borrow_mut() = loads;
     }
     crate::tray::relabel(surface);
+    crate::dock::relabel(surface);
 }
 
 /// A shortcut as a key equivalent and its modifiers.

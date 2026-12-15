@@ -204,9 +204,10 @@ fn pick_paths(surface: &Rc<Surface>, id: u32, request: &OpenDialog) {
     }
 }
 
-/// `Picker.pickFiles`: the open panel for `request`; the files picked are
-/// read on a thread of their own and answer pick `id` as a root `Pick`
-/// event.
+/// `Picker.pickFiles` and `Picker.pickFolder`: the open panel for
+/// `request` ([`FilePickRequest::dialog`]); the files picked, or those in
+/// the folder picked, are read on a thread of their own and answer pick
+/// `id` as a root `Pick` event.
 pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickRequest) {
     let Some(control) = control(surface) else {
         return;

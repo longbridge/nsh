@@ -971,6 +971,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
             nsh_core::platform::LocaleSettings::parse(locale.unwrap_or(env.locale.as_str()));
         let preferences = &mut env.locale_settings;
         preferences.hour_cycle = parsed.hour_cycle;
+        preferences.short_date_pattern = parsed.short_date_pattern;
         preferences.first_day_of_week = parsed.first_day_of_week;
         preferences.measurement_system = parsed.measurement_system;
         preferences.temperature_unit = parsed.temperature_unit;
@@ -1920,6 +1921,24 @@ pub unsafe extern "C" fn nsh_picked_too_large(
             Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(last_modified as u64));
     }
     PICKED.with_borrow_mut(|files| files.push(file));
+}
+
+/// The path in the folder picked (`Picker.pickFolder`: the input's
+/// `File.webkitRelativePath`) of the file [`nsh_picked_file`] or
+/// [`nsh_picked_too_large`] gave last.
+///
+/// # Safety
+///
+/// The range is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_picked_relative_path(path: *const u8, path_len: usize) {
+    // SAFETY: guaranteed by the caller.
+    let path = unsafe { string(path, path_len) };
+    PICKED.with_borrow_mut(|files| {
+        if let Some(file) = files.last_mut() {
+            file.relative_path = path;
+        }
+    });
 }
 
 /// Answers pick `request` with the files [`nsh_picked_file`] and

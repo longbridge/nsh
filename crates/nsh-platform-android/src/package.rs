@@ -134,7 +134,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustOpenPackage(
             let bytes =
                 std::fs::read(&path).map_err(|err| format!("cannot read package {path}: {err}"))?;
             let mut store = trust.store.lock().expect("trust");
-            nsh_engine::load_package(&mut store, &bytes, &trust.packages)
+            let host = nsh_engine::host_profile(&crate::ui_sets());
+            nsh_engine::load_package(&mut store, &bytes, &trust.packages, &host)
                 .map_err(|err| format!("refused package: {err}"))
         });
     // `info`: the error, or the app's id, name, version and build.
@@ -203,6 +204,7 @@ pub(crate) fn downloaded(
         shipped,
         Some(updater.into_bytes()),
         host.support_dir.as_deref(),
+        &nsh_engine::host_profile(&crate::ui_sets()),
     )?;
     // Before the engine starts: it may read assets (fonts) at once.
     let set = env

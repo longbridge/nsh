@@ -110,8 +110,9 @@ fn dialog(
     dialog
 }
 
-/// `Picker.pickFiles`: GTK's file dialog for `request`; the files picked are
-/// read on a thread of their own and answer pick `id` as a root `Pick` event.
+/// `Picker.pickFiles` and `Picker.pickFolder`: GTK's file dialog for
+/// `request`; the files picked, or those in the folder picked, are read on
+/// a thread of their own and answer pick `id` as a root `Pick` event.
 pub(crate) fn pick_files(
     surface: &Rc<Surface>,
     id: u32,

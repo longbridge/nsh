@@ -81,6 +81,42 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
         .unwrap();
 }
 
+/// The hit slop the platforms last got for the code block action
+/// Export, with the app on `os`.
+fn code_action_slop(os: nsh_core::platform::Os) -> nsh_core::EdgeInsets {
+    let seen: Arc<Mutex<Vec<nsh_core::MountItem>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AnnotatedCode>());
+    config.environment.os = os;
+    let mut app = Headless::start(config).unwrap();
+    let log = seen.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        log.lock().unwrap().extend(batch.items.iter().cloned());
+    });
+    app.wait_for("prefix 日本語 suffix").unwrap();
+    let id = app
+        .screen()
+        .press_target("label:Export >> nth=0")
+        .unwrap()
+        .expect("the action is pressable");
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            nsh_core::MountItem::ViewProps { id: of, props } if *of == id => Some(props.hit_slop),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_code_block_action_presses_past_its_24_point_frame() {
+    use nsh_core::{EdgeInsets, platform::Os};
+    // 24 x 24 drawn: 28 x 28 for a pointer, 44 x 44 on touch.
+    assert_eq!(code_action_slop(Os::MacOs), EdgeInsets::all(px(2.0)));
+    assert_eq!(code_action_slop(Os::Ios), EdgeInsets::all(px(10.0)));
+}
+
 #[test]
 fn code_content_that_does_not_spell_the_code_is_ignored() {
     let mut app = Headless::start(EngineConfig::new(
@@ -842,6 +878,112 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
     let inline = bounds_of(&app, "card:Inline");
     assert_eq!(inline.size.width, px(20.0), "{inline:?}");
     assert_eq!(inline.size.height, px(10.0), "{inline:?}");
+}
+
+/// A named control as mounted for the platform, including its press handler.
+fn image_control(
+    batch: &nsh_core::MountBatch,
+    label: &str,
+    role: AccessibilityRole,
+) -> nsh_core::NodeId {
+    let (id, props) = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.label.as_deref() == Some(label) =>
+            {
+                Some((*id, props))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing label: {label}"));
+    assert_eq!(props.accessibility.role, role, "{label}");
+    assert_ne!(props.accessibility.accessible, Some(false), "{label}");
+    assert!(!props.accessibility.hidden);
+    assert!(props.focus_stop(true));
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::Events { id: target, events } if *target == id && events.contains(EventKind::Press)
+    )));
+    id
+}
+
+#[test]
+fn plain_custom_images_keep_their_image_buttons_and_links() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<WideCustomImages>());
+    let batch = core.commit().expect("initial batch");
+    image_control(&batch, "Alone", AccessibilityRole::ImageButton);
+    image_control(&batch, "Inline", AccessibilityRole::ImageButton);
+    image_control(&batch, "Linked", AccessibilityRole::Link);
+}
+
+/// A press on a plain picture reveals the renderer's own control.
+#[component]
+fn ImageWithControls() -> impl IntoElement {
+    use nsh_base::{TextViewImageContext, text_view::Image};
+
+    let controls = signal(false);
+    text_view()
+        .markdown("![Photo](https://example.com/photo.png)")
+        .on_image_press(move |image: &Image| {
+            assert_eq!(image.alt, "Photo");
+            controls.set(true);
+        })
+        .render_image(
+            move |InContext(image, _): &InContext<Image, TextViewImageContext>| {
+                view()
+                    .child(
+                        nsh_core::element::image(image.src.clone())
+                            .w(px(80.))
+                            .h(px(60.)),
+                    )
+                    .child(when(controls, move || {
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label("Close")
+                            .on_press(move |_: &PressEvent| controls.set(false))
+                            .child(text("Close"))
+                    }))
+            },
+        )
+}
+
+#[test]
+fn custom_image_labels_do_not_group_the_renderers_controls() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<ImageWithControls>());
+    let batch = core.commit().expect("plain image");
+    let wrapper = image_control(&batch, "Photo", AccessibilityRole::ImageButton);
+    assert!(core.component_event(wrapper, EventKind::Press, &EventPayload::None));
+
+    let batch = core.commit().expect("ImagePress revealed the control");
+    let close = image_control(&batch, "Close", AccessibilityRole::Button);
+    assert_ne!(wrapper, close);
+    let props = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == wrapper => Some(props),
+            _ => None,
+        })
+        .expect("the wrapper yielded to its control");
+    assert_eq!(props.accessibility.role, AccessibilityRole::None);
+    assert_eq!(props.accessibility.label, None);
+    assert_eq!(props.accessibility.accessible, Some(false));
+    assert!(!props.accessibility.hidden);
+    assert!(!props.focus_stop(true));
+
+    assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
+    let batch = core.commit().expect("the plain image is a button again");
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::ViewProps { id, props } if *id == wrapper
+            && props.accessibility.role == AccessibilityRole::ImageButton
+            && props.accessibility.label.as_deref() == Some("Photo")
+            && props.accessibility.accessible != Some(false)
+            && props.focus_stop(true)
+    )));
 }
 
 #[test]
@@ -3272,7 +3414,9 @@ fn DynamicLinkMenu() -> impl IntoElement {
                 .on_press(move |_: &PressEvent| mode.set(2))
                 .child(text("restore menu")),
         )
-        .child(text(move || format!("Mode: {} Outer: {}", mode.get(), outer_hits.get())))
+        .child(text(move || {
+            format!("Mode: {} Outer: {}", mode.get(), outer_hits.get())
+        }))
         .child(text(move || format!("Heard: {}", heard.get().join(", "))))
 }
 

@@ -29,9 +29,11 @@
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
-  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed ad hoc
-  (`codesign -s -`) by default or with `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime) and
-  verified with `codesign --verify --deep --strict`; `--run` opens it. `--profile <file.provisionprofile>` embeds the
+  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed only
+  with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
+  `codesign --verify --deep --strict`. Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
+  `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
   `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
@@ -167,6 +169,16 @@
   the box is empty, so a component can size itself. Content masks are
   rectangles: rounded corners do not cut a component (videos follow them).
   `crates/gpui/nsh-platform-gpui/examples/embed.rs` runs `examples/embedded` with its badge as a GPUI element.
+- **Native component keyboard focus** (#5404): the Rust `NativeComponent` traits of Windows, macOS, iOS, Android
+  and Linux have `focus(nsh_core::FocusDirection) -> bool` and `blur()`, and `ComponentContext` has `focus_next()` /
+  `focus_previous()`. A component is a Tab stop only when its element is `focusable` (`ViewProps::focus_stop`;
+  components declare nothing by default, so existing ones are unchanged). When NSH's keyboard focus comes to its view
+  the backend calls `focus` with `Forward` (Tab), `Backward` (Shift + Tab) or `Programmatic` (`ref.focus()`, a press);
+  a component with native controls of its own focuses the first, last or current one and returns true. Leaving the
+  view calls `blur`. While its own control has the keys, the component calls `focus_next` / `focus_previous` when
+  Tab leaves its last or first control: the backend moves NSH's focus to the stop after or before the component's
+  view, as Tab from it would (WinUI `TakeFocusRequested` / `NavigateFocus`, AppKit's key view loop, Android
+  `focusSearch`). GPUI keeps its own `focus_handle`.
 - **Watched scroll views** (`NshView.watchScroll`, `NshScrollHandle`): native UI of the host that moves with the
   app's content in every frame (a sheet the end of the content pulls up) follows a `<Scroll>` by its `nativeID`, on
   the UI thread, in the frame of the scroll: `onScroll` through JS would be a frame late. `nativeID` (not `testID`,
@@ -294,8 +306,8 @@
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets
   every pick's `PickRequest` and returns a future of `PickedFile`s (bytes as `ImageData`, which may come from any
   thread), and the core resolves the pick with them (cut to the limit, sizes, types and extensions filled in from the
-  bytes), sending no `Command::PickImages`. `PickerBackend::pick_files` answers `Picker.pickFiles` the same way (a
-  backend that does not implement it cancels those picks; the platform's picker is still not shown). The capability check comes first, so a pick the app is not granted never
+  bytes), sending no `Command::PickImages`. `PickerBackend::pick_files` answers `Picker.pickFiles` and, with the request's `folder` set,
+  `Picker.pickFolder` the same way (a backend that does not implement it cancels those picks; the platform's picker is still not shown). The capability check comes first, so a pick the app is not granted never
   reaches it. Where no backend is set, the platform's picker shows (`images.md` "Picked images"): on iOS and Android it
   needs nothing of the embedding app (PhotosUI is loaded on first use; Android's result comes to a headless fragment of
   the view's activity).

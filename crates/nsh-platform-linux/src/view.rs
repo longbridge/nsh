@@ -860,6 +860,11 @@ mod imp {
             {
                 return false;
             }
+            match crate::native::traverse(&view, direction) {
+                crate::native::Traversal::Default => {}
+                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Done(moved) => return moved,
+            }
             crate::key_focus::offer(&view);
             let moved = self.parent_focus(direction);
             crate::key_focus::offered(&view);

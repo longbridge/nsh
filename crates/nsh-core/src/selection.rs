@@ -1309,7 +1309,20 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
             point.x.clamp(frame.left(), frame.right().max(frame.left())),
             point.y.clamp(frame.top(), frame.bottom().max(frame.top())),
         );
-        clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)))
+        let pos = clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)));
+        // A text the next one continues (a long line's wrapped part) ends in
+        // the whitespace it wrapped at, which the platforms leave out of its
+        // box (it hangs past the edge, as a browser's does): past the box's
+        // end that whitespace is taken too, as on any line, so the selection
+        // runs up to the next part with nothing left out between them.
+        if point.x > frame.right() && continues(texts, i + 1) {
+            let content = texts.content(i);
+            let rest = &content[byte_offset(content, pos.offset)..];
+            if !rest.is_empty() && rest.chars().all(|c| c.is_whitespace() && c != '\n') {
+                return TextPosition::new(i, utf16_len(content));
+            }
+        }
+        pos
     };
     let end_of = |i: usize| TextPosition::new(i, utf16_len(texts.content(i)));
     let start_of = |i: usize| TextPosition::new(i, 0);
@@ -3358,6 +3371,40 @@ mod tests {
         fn continues(&self, i: usize) -> bool {
             self.1[i]
         }
+    }
+
+    /// A wrapped part that ends in the space it wrapped at: the platforms
+    /// measure it without that space (it hangs past the box), so a drag
+    /// past the box's end takes the space too, and a copy across the wrap
+    /// keeps it (#6110).
+    #[test]
+    fn a_drag_past_a_wrapped_part_takes_the_space_it_wrapped_at() {
+        // `time zone ` is 10 characters, its box 9 wide (8pt each).
+        let texts = Wrapped(
+            Fake::new(&[
+                ("time zone ", (0.0, 0.0, 72.0, 20.0)),
+                ("DEFAULT now()", (0.0, 20.0, 104.0, 20.0)),
+            ]),
+            vec![false, true],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(8.0, 5.0), 1, false);
+        model.drag(&texts, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 10)));
+        assert_eq!(model.ranges(&texts), vec![(0, 1..10)]);
+        assert_eq!(model.text(&texts), "ime zone ");
+        // On into the next part: the line as written.
+        model.drag(&texts, at(56.0, 25.0));
+        assert_eq!(model.text(&texts), "ime zone DEFAULT");
+        // A text no part continues keeps its box's end.
+        let alone = Wrapped(
+            Fake::new(&[("time zone ", (0.0, 0.0, 72.0, 20.0))]),
+            vec![false],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&alone, at(8.0, 5.0), 1, false);
+        model.drag(&alone, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 9)));
     }
 
     /// `first line` alone, then `a long li` + `ne wrapped` (one line in two

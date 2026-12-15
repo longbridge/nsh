@@ -22,6 +22,7 @@ pub mod gpu;
 #[cfg(feature = "shader")]
 mod frames;
 mod host_channel;
+mod host_profile;
 mod local_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
@@ -66,10 +67,16 @@ use std::{
 
 pub use app_directory::app_dir_name;
 use crossbeam_channel::{Receiver, Sender};
+pub use host_profile::HOST_PARTS;
+#[cfg(feature = "js-core")]
+pub use host_profile::host_profile;
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine, element::JsEvent, platform::content_type, time::Instant,
+    PayloadValue, TextEngine,
+    element::{JsEvent, header::MenuLifetime},
+    platform::content_type,
+    time::Instant,
 };
 pub use nsh_core::{
     JsonValue,
@@ -79,9 +86,9 @@ pub use nsh_core::{
     js::{HostLimits, Limits},
     main_thread::MainThreadTask,
     platform::{
-        ColorScheme, Environment, FetchEvent, FetchOp, HostEnvironment, HourCycle, HttpBody,
-        HttpCache, HttpHead, HttpRequest, Idiom, Languages, Lifecycle, Locale, LocaleSettings,
-        MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
+        ColorScheme, DatePattern, Environment, FetchEvent, FetchOp, HostEnvironment, HourCycle,
+        HttpBody, HttpCache, HttpHead, HttpRequest, Idiom, Languages, Lifecycle, Locale,
+        LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
     },
     storage::{StorageBackend, StorageChange},
     time::Clock,
@@ -316,6 +323,11 @@ pub struct Bundle {
     /// them.
     #[cfg(feature = "js-core")]
     pub unloaded_extensions: Vec<UnloadedExtension>,
+    /// The requirements of the signed package the bundle came from
+    /// ([`Bundle::from_package`]): an engine whose UI sets do not meet them
+    /// ([`host_profile()`]) runs none of its code and reports why.
+    #[cfg(feature = "js-core")]
+    pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
 }
@@ -551,6 +563,8 @@ impl Bundle {
             extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             unloaded_extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            requirements: None,
         }
     }
 
@@ -577,6 +591,8 @@ impl Bundle {
             extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             unloaded_extensions: Vec::new(),
+            #[cfg(feature = "js-core")]
+            requirements: None,
         }
     }
 
@@ -810,6 +826,7 @@ impl Bundle {
             bundle.policy.declared = Some(declared);
         }
         bundle.app_id = Some(package.app.id.clone());
+        bundle.requirements = Some(Arc::new(package.requirements.clone()));
         bundle.package = Some(Arc::new(PackageInfo {
             id: package.app.id.clone(),
             name: package.app.name.clone(),
@@ -841,38 +858,56 @@ pub struct LoadedPackage {
     pub receipt: nsh_package::PackageReceipt,
 }
 
-/// Verifies the package `bytes` with `trust`, writes its assets under
-/// `assets_root` (`<root>/<app id>/<package hash>/`, once per package) and
-/// records its build (older builds of the app are refused from now on):
-/// [`verify_package`], then [`accept_package`].
+/// Verifies the package `bytes` with `trust` for a host that offers `host`
+/// (its [`host_profile()`]), writes its assets under `assets_root`
+/// (`<root>/<app id>/<package hash>/`, once per package) and records its
+/// build (older builds of the app are refused from now on):
+/// [`verify_package`], then [`accept_package`]. A package whose
+/// requirements `host` does not meet is refused before anything is written
+/// or accepted, its message naming every unmet one.
 #[cfg(feature = "js-core")]
 pub fn load_package(
     trust: &mut nsh_package::TrustStore,
     bytes: &[u8],
     assets_root: &std::path::Path,
+    host: &nsh_package::HostProfile,
 ) -> Result<LoadedPackage, String> {
-    let package = verify_package(trust, bytes, assets_root)?;
+    let package = verify_package(trust, bytes, assets_root, host)?;
     accept_package(trust, &package)?;
     Ok(package)
 }
 
 /// [`load_package`] without recording the build: the package is verified as
-/// strictly (signature, certificate, revocations, hashes, and its build not
-/// older than the highest accepted) and its assets written, but the builds
-/// accepted before keep verifying. An embedding app runs it, and once it
-/// decided the package is healthy (its first frame drawn, no fatal error for
-/// a while) calls [`accept_package`]; if it fails before, the app can go
-/// back to the package it ran before, which still verifies.
+/// strictly (signature, certificate, revocations, hashes, its build not
+/// older than the highest accepted, and its requirements against `host`)
+/// and its assets written, but the builds accepted before keep verifying.
+/// An embedding app runs it, and once it decided the package is healthy
+/// (its first frame drawn, no fatal error for a while) calls
+/// [`accept_package`]; if it fails before, the app can go back to the
+/// package it ran before, which still verifies.
 #[cfg(feature = "js-core")]
 pub fn verify_package(
     trust: &nsh_package::TrustStore,
     bytes: &[u8],
     assets_root: &std::path::Path,
+    host: &nsh_package::HostProfile,
 ) -> Result<LoadedPackage, String> {
     let package = trust
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
+    runs_on(&package, host).map_err(|e| e.to_string())?;
     unpack_verified_package(package, assets_root)
+}
+
+/// Whether `host` meets `package`'s requirements. Its minimum runtime was
+/// checked when it was verified (with its own message), so only the nshm
+/// and the parts can be unmet here.
+#[cfg(feature = "js-core")]
+pub(crate) fn runs_on(
+    package: &nsh_package::VerifiedPackage,
+    host: &nsh_package::HostProfile,
+) -> Result<(), nsh_package::Unsatisfied> {
+    host.check(&package.requirements)
 }
 
 /// Writes the assets of `package`, already verified, under `assets_root`
@@ -1108,6 +1143,10 @@ struct UpdaterOverNetwork {
         allow(dead_code)
     )]
     policy: Option<Policy>,
+    /// What the app offers packages ([`host_profile()`] of its engine's UI
+    /// sets): a download needing more is refused.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    host: nsh_package::HostProfile,
 }
 
 /// The extensions of a run and how they stand (`nsh/extensions`'
@@ -1158,10 +1197,13 @@ impl UpdaterOverNetwork {
         assets: Option<Arc<dyn Assets>>,
         bundle: &Bundle,
         extensions: ExtensionStates,
+        ui_sets: &[nsh_core::element::Registry],
     ) -> Option<Arc<dyn nsh_core::runtime::UpdaterHost>> {
         if assets.is_none() && bundle.updater_config.is_none() {
             return None;
         }
+        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        let _ = ui_sets;
         Some(Arc::new(UpdaterOverNetwork {
             network: network?,
             assets,
@@ -1169,6 +1211,8 @@ impl UpdaterOverNetwork {
             running: bundle.package.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: host_profile(ui_sets),
         }))
     }
 }
@@ -1186,6 +1230,9 @@ impl UpdaterOverNetwork {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            // A Rust app takes no packages of its code.
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: host_profile(&[]),
         }))
     }
 }
@@ -1220,7 +1267,7 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
         roots: &[String],
         newer_than: u64,
     ) -> Result<nsh_core::runtime::PackageVersion, String> {
-        let app = updates::verify_download(file, updates, app_id, roots, newer_than)?;
+        let app = updates::verify_download(file, updates, app_id, roots, newer_than, &self.host)?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
         version.build = app.build;
@@ -1247,12 +1294,17 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
             .ok_or("the app has no update configuration")?;
         let policy = self.policy.as_ref().ok_or("the app runs no extensions")?;
         let app = updates::verify_extension_download(
-            file, updates, id, &config, policy, roots, newer_than,
+            file, updates, id, &config, policy, roots, newer_than, &self.host,
         )?;
         let mut version = nsh_core::runtime::PackageVersion::default();
         version.version = app.version;
         version.build = app.build;
         Ok(version)
+    }
+
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    fn host_profile(&self) -> Option<nsh_package::HostProfile> {
+        Some(self.host.clone())
     }
 
     fn get(
@@ -1894,7 +1946,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
-    Event(NodeId, EventKind, EventPayload),
+    Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -2119,13 +2171,34 @@ pub struct EngineControl {
 impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
+        self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Retain the originating menu until the script has handled its selection.
+    #[doc(hidden)]
+    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.enqueue_event(
+            nsh_core::ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            lifetime,
+        );
+    }
+
+    fn enqueue_event(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+        lifetime: Option<Arc<MenuLifetime>>,
+    ) {
         // A download's stop acknowledgement is recorded with the cleanup
         // sink before it is queued: the engine may stop after the send but
         // before it consumes the event, and that fact must not be lost.
         // While the core lives the sink only records (the core publishes);
         // once the core is gone the sink cleans.
         self.downloads.dispatch(id, event, &payload);
-        let _ = self.tx.send(Message::Event(id, event, payload));
+        let _ = self.tx.send(Message::Event(id, event, payload, lifetime));
     }
 
     /// Reports the content offset of a scroll view or list, and how many
@@ -2936,7 +3009,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
                 _ => false,
             };
             self.driver
-                .handle(Message::Event(id, kind, payload), &self.rx);
+                .handle(Message::Event(id, kind, payload, None), &self.rx);
             prevented
         })
     }
@@ -3214,6 +3287,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 config.assets.clone(),
                 bundle,
                 extension_states(bundle),
+                &config.ui_sets,
             ),
             App::Rust(_) => UpdaterOverNetwork::of(config.network.clone(), config.assets.clone()),
         });
@@ -3340,7 +3414,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     core.set_displays(list.clone());
                     displays = list;
                 }
-                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
+                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload, _) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
                     early_events_handled += 1;
                 }
@@ -3450,6 +3524,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                             config.assets.clone(),
                             bundle,
                             extensions.clone(),
+                            &config.ui_sets,
                         ),
                         extensions,
                         app_url: app_url.clone(),
@@ -4153,6 +4228,33 @@ impl ScrollEvent {
     fn due(&self) -> Option<Instant> {
         self.last?.checked_add(self.throttle?)
     }
+
+    fn dispatch<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        id: NodeId,
+        now: Instant,
+    ) {
+        self.pending = false;
+        self.last = Some(now);
+        let n = |v: f32| PayloadValue::Number(v as f64);
+        let payload = EventPayload::Map(vec![
+            (
+                "offset",
+                PayloadValue::Point(geometry::point(Points(self.x), Points(self.y))),
+            ),
+            ("contentSize", PayloadValue::Size(self.content)),
+            ("size", PayloadValue::Size(self.viewport)),
+            ("zoomScale", n(self.zoom)),
+        ]);
+        // A Rust component's scroll view is the component's.
+        if !core.component_event(id, EventKind::Scroll, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Scroll, &payload);
+        }
+    }
 }
 
 /// A scroll event throttle in milliseconds as a duration. Non-positive and
@@ -4266,8 +4368,7 @@ struct State<M: TextEngine> {
     net: Net,
     /// Development updates to apply.
     hot: Vec<HotUpdate>,
-    /// `onScroll` events: the latest offset per scroll view, sent once per
-    /// frame at most (and not more often than the view's throttle).
+    /// Latest offset per scroll view, coalesced within a scroll phase.
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
@@ -4918,24 +5019,7 @@ impl<M: TextEngine> State<M> {
             if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
-            e.pending = false;
-            e.last = Some(now);
-            let n = |v: f32| PayloadValue::Number(v as f64);
-            let payload = EventPayload::Map(vec![
-                (
-                    "offset",
-                    PayloadValue::Point(geometry::point(Points(e.x), Points(e.y))),
-                ),
-                ("contentSize", PayloadValue::Size(e.content)),
-                ("size", PayloadValue::Size(e.viewport)),
-                ("zoomScale", n(e.zoom)),
-            ]);
-            // A Rust component's scroll view is the component's.
-            if !self.core.component_event(id, EventKind::Scroll, &payload)
-                && let Some(script) = script
-            {
-                script.dispatch_event(id, EventKind::Scroll, &payload);
-            }
+            e.dispatch(script, &mut self.core, id, now);
         }
     }
 
@@ -5590,7 +5674,7 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         return;
     }
     match message {
-        Message::Event(_, _, payload) => payload.unscale(s),
+        Message::Event(_, _, payload, _) => payload.unscale(s),
         Message::Scroll(_, offset, _) => point(offset),
         Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
         Message::InputScroll(_, offset, content, viewport) => {
@@ -5704,7 +5788,7 @@ fn handle<M: TextEngine>(
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
-        Message::Event(id, event, mut payload) => {
+        Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
             // hear it (the app decides which window to open or focus).
@@ -5733,6 +5817,22 @@ fn handle<M: TextEngine>(
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
+            }
+            // A listener must see the old phase's last offset before it changes phase,
+            // even if the throttle would hold that offset until a later turn.
+            if matches!(
+                event,
+                EventKind::ScrollDragStart
+                    | EventKind::ScrollDragEnd
+                    | EventKind::MomentumStart
+                    | EventKind::MomentumEnd
+                    | EventKind::ScrollEnd
+            ) && let Some(scroll) = state.scroll_events.get_mut(&id)
+                && scroll.pending
+                && state.core.listens(id, event)
+                && state.core.listens(id, EventKind::Scroll)
+            {
+                scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
@@ -6829,6 +6929,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         (net, host)
     }
@@ -6882,6 +6984,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         let mut body = Vec::new();
         let err = host
@@ -7154,6 +7258,8 @@ mod updater_range_tests {
             running: None,
             extensions: ExtensionStates::default(),
             policy: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         let url = format!("http://127.0.0.1:{redirect_port}/latest/app.tar.gz");
 

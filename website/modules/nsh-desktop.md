@@ -637,6 +637,28 @@ NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
 
+#### Opening folders
+
+An app that opens folders (an editor that opens a project, a file browser) adds a type for them: `contentTypes`
+`public.folder` (macOS) and `mimeTypes` `inode/directory` (Linux); Windows takes either. A folder comes to `openFiles`
+like a file, as its absolute path, and the app tells the two apart itself. Without such a type, Linux and Windows drop
+folders; macOS hands the app whatever Launch Services opens it with (`open -a`), and its folder paths may end in `/`.
+
+```json
+{
+  "fileTypes": [
+    { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }
+  ]
+}
+```
+
+| Platform | How the app opens folders |
+| --- | --- |
+| macOS | `public.folder` in `LSItemContentTypes`: a folder dropped on the app's icon in the Dock, or `open -a <App> <folder>` |
+| Windows | An `Open with <name>` entry on folders' context menu in File Explorer (`HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\<app id>`, written at startup and removed when the app stops declaring folders; on Windows 11 under "Show more options"), and a folder given as an argument. MSIX packages do not declare it |
+| Linux | `inode/directory` in the desktop entry's `MimeType`: the file manager's Open With, and a folder given as an argument |
+| iOS, Android | Not supported: the systems hand apps no folders |
+
 ### Shared text
 
 Text another app shares comes to `Application.on("openText")`: what the user selected in a browser, a message, a note.
@@ -1011,6 +1033,7 @@ The desktops report the windows' state and the displays. On iOS, Android and the
 ```ts
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
+  setDockMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
   perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
@@ -1020,6 +1043,7 @@ const Menu: {
 | Member | Description |
 |---|---|
 | `setApplicationMenu(items)` | Sets the application menu: one submenu per top-level item (`File`, `Edit`, ...). On macOS it is the menu bar, whose first menu is the app menu (AppKit titles it with the app's name). On Windows it is the menu bar of each normal window (not of dialogs, panels, popups or overlays), except while the window's title bar is hidden or it is in full screen, and window roles such as `close` act on the window whose menu, or whose shortcut, was used. Window model v2 does not yet show it on Linux: there the menu goes to the app host, so draw the app's own controls (a `⋯` button opening `Menu.popup`) and bind their shortcuts with `keymap`. `null` restores the platform's default menu. |
+| `setDockMenu(items)` | Sets the menu of the app's Dock icon on macOS, shown above the items the system adds (Options, Show All Windows, Hide, Quit): a "New Window" item for a multi-window app, say. Items are those of the application menu, and a chosen item's `onSelect` runs in the running app. `null` removes it. Other platforms have no such menu, so it does nothing there. Rust: `set_dock_menu(items)`. |
 | `setMenuBar(mode)` | On Windows and Linux in GPUI apps, where the window draws the application menu as a bar above the app: `"shown"` (the default) shows it always; `"autoHide"` shows it after Alt is pressed and released alone, until Alt alone hides it again, as in Windows and GNOME apps. F10 and Alt with a menu's initial open a menu either way, and the bar shows while it is open. macOS's menu bar is the system's. Rust: `set_menu_bar(mode)`. |
 | `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window, and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
 | `popup(items, at?)` | Shows a context menu with its top left corner at `at` (the window's coordinates, in points: an `onContextMenu`'s `e.pagePosition`), or at the pointer. The promise resolves once the menu closes, whether an item was chosen or not: a button that opened it can stay pressed until then. |

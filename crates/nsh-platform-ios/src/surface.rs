@@ -1593,8 +1593,9 @@ fn preferred_languages() -> nsh_engine::Languages {
 /// The user's locale settings (`localeSettings()`): the preferred
 /// languages, the time zone, and Settings' time format (the hours of
 /// `NSDateFormatter`'s format for the `j` template, which 24-hour time
-/// changes), `NSCalendar`'s first weekday, `NSLocale`'s measurement system
-/// and the locale identifier's temperature unit override.
+/// changes), its short date style (`nsh_platform_apple::locale`),
+/// `NSCalendar`'s first weekday, `NSLocale`'s measurement system and the
+/// locale identifier's temperature unit override.
 fn locale_settings() -> nsh_engine::LocaleSettings {
     use nsh_engine::{HourCycle, MeasurementSystem, Weekday};
     use objc2_foundation::{
@@ -1609,6 +1610,9 @@ fn locale_settings() -> nsh_engine::LocaleSettings {
         NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
     if let Some(cycle) = hours.and_then(|format| HourCycle::of_pattern(&format.to_string())) {
         preferences.hour_cycle = cycle;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
