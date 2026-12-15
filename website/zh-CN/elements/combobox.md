@@ -12,6 +12,8 @@ demo: el-combobox
 - 在桌面平台和桌面浏览器上，是输入框下方的弹出层，和输入框所在的字段一样宽（应用的 `popupStyle` / `popupClass` 设置宽度时用它的），高度随条目增加，最多到字段旁边剩余的空间。
 - 在手机和平板上，是屏幕底部、覆盖在背景层之上的 sheet。
 
+`presentation` 可以在任何设备上指定其中一种，供惯例与设备不同的宿主使用：`"popover"` 在手机和平板上也把列表锚定在触发元素处（例如沿用网页下拉列表习惯的移动网页），`"sheet"` 在桌面平台上也以 sheet 打开。默认的 `"auto"` 就是上面的方式。
+
 组合框负责行为：值（应用的，或它自己的）、展开状态、键盘、搜索、分组、高亮的行，以及屏幕阅读器听到的内容。在 `multiple` 时，一次选择会把该条目加入或移出值，列表保持打开，所以可以一次选好多个。外观由应用决定：应用为字段、弹出层、列表、行、分组标题、输入框和底部区域设置样式，或者自己绘制行。
 
 ```tsx tabs
@@ -180,7 +182,8 @@ fn tag_picker() -> impl IntoElement {
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭，不接受按压和键盘焦点。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 这次选择是关于什么的，供屏幕阅读器使用。 |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述输入框的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
-| `placement`、`align`、`offset`、`margin` | `.placement(..)` 等 | 同 `Select` | `"bottom"`、`"start"`、0、0 | 桌面平台：弹出层相对字段的位置。 |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | 列表的呈现方式：`"auto"` 在桌面平台上是弹出层、在手机和平板上是 sheet，`"popover"` 始终是触发元素处的弹出层，`"sheet"` 始终是底部 sheet 加背景层，与 [Menu](./menu.md) 的相同。打开时改变它，下次打开时生效。 |
+| `placement`、`align`、`offset`、`margin` | `.placement(..)` 等 | 同 `Select` | `"bottom"`、`"start"`、0、0 | 作为弹出层时：弹出层相对字段的位置。 |
 | `popupClass`、`popupStyle` | `.popup_class(..)`、`.popup_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层（桌面平台）或 sheet（触屏设备）。 |
 | `popupStartingClass`、`popupStartingStyle` | `.popup_starting_class(..)`、`.popup_starting_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |
 | `popupEndingClass`、`popupEndingStyle` | `.popup_ending_class(..)`、`.popup_ending_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层关闭后的外观，叠加在它自己的外观之上：过渡播放期间它会保留。 |
@@ -190,6 +193,7 @@ fn tag_picker() -> impl IntoElement {
 | `groupClass`、`groupStyle` | `.group_class(..)`、`.group_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个分组的标题。 |
 | `inputClass`、`inputStyle` | `.input_class(..)`、`.input_style(..)` | `string`、`StyleProp<InputStyle>` | 无 | 输入框：编辑时应用 `focus:`，组合框禁用时应用 `disabled:`。 |
 | `inputTestID` | `.input_test_id(..)` | `string` | 无 | UI 测试查找输入框所用的 id（`nsh/test` 的 `id:`），与 `testID` 指向组合框自己的视图一样。 |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | false | 显示后输入框立即取得键盘焦点（同 `Input` 的 `autoFocus`），用于桌面端：表单对话框的第一个字段往往就是组合框。在手机上聚焦输入框会像点击那样打开列表、并叠在软键盘之上，手机上请保持未设置。 |
 | `footerClass`、`footerStyle` | `.footer_class(..)`、`.footer_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 行下方的底部区域。 |
 | `clearButtonClass`、`clearButtonStyle` | `.clear_button_class(..)`、`.clear_button_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 清除按钮（`cleanable`）。 |
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | 无 | 清除按钮的内容。 |
@@ -217,6 +221,13 @@ fn tag_picker() -> impl IntoElement {
 | `onCancel` | `.on_cancel(..)` | 用户没有通过会关闭列表的选择而关闭了它（Escape 或返回、在外面或背景层上按压）。 |
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表关闭时是 `onConfirm`，列表显示或消失之后是 `onOpen` 或 `onClose`。
+
+## Ref 方法
+
+| 方法 | Rust | 说明 |
+|---|---|---|
+| `focus()` | `focus()`（`ComboboxApi`） | 让输入框获得键盘焦点并弹出软键盘，与按下 `Input` 相同。列表保持原样，在触屏上也是如此（触屏上点按输入框获得焦点会打开列表）。禁用的组合框不会获得焦点。 |
+| `node` | `node()`（`ComponentRef`） | 组合框的宿主视图，即它有方法之前 `ref` 给出的 `ViewRef`。 |
 
 <a id="parts"></a>
 

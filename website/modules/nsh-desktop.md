@@ -638,9 +638,10 @@ With [`singleInstance`](#single-instance) a second launch also reports `secondIn
 ### Local files
 
 `openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
-manager (Finder, File Explorer, the desktop's file manager), and `pickSavePath(options)` shows the system's save dialog
-and resolves with the absolute path the user chose, or `null` when they cancelled. They are imported from `nsh/desktop`;
-Rust code awaits `open_path`, `reveal_path` and `pick_save_path` of `nsh_core::prelude`, which they call.
+manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
+on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
+chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
+`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
 
 ```tsx
 import { openPath, pickSavePath, revealPath } from "nsh/desktop";
@@ -660,8 +661,11 @@ if (path) {
 or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
 not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
 no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
-the file manager does, so grant `fs.read` only to folders the app means to open from. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android
-and the web.
+the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
+so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
+count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
+itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
+web.
 
 | Option of `pickSavePath` | Description |
 | --- | --- |
@@ -1026,7 +1030,7 @@ type MenuItem =
 | `disabled` | `true` grays the item out (default `false`). |
 | `checked` | Set (to `true` or `false`) for an item with a check mark. |
 | `icon` | The image beside its label, as `<Image>`'s `src` takes it (an imported file or a URL). Fitted to the menu's icon size; see the TypeScript declaration for platform notes. For an SF Symbol name in iOS header menus, use `symbol` instead. |
-| `symbol` | An SF Symbol name beside its label in iOS header menus; ignored elsewhere (including macOS). Takes the place of `icon` when both are set. |
+| `symbol` | An SF Symbol name beside its label in iOS header menus and in macOS menus (an unknown name shows `icon`, if any); ignored elsewhere. Takes the place of `icon` when both are set. |
 | `destructive` | `true` marks a destructive action: iOS draws it red (`UIMenuElementAttributesDestructive`). The desktops ignore it. |
 | `submenu` | Makes the item a submenu (it needs a `label`). With `inline: true`, an inline section: on iOS, `UIMenuOptions.displayInline` with `label` as the section title; on the desktops, its items between separators, its label not shown. |
 | `inline` | An inline section when `submenu` is set (see `submenu`). |

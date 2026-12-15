@@ -651,7 +651,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
-    shared::key_scroll(&Host::new(surface, &view), m, horizontal);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }
 

@@ -2848,7 +2848,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let buttons = &dialog.buttons[..];
     let styles: Vec<DialogButtonStyle> = buttons.iter().map(|b| b.style).collect();
     let cancel = styles.iter().position(|s| *s == DialogButtonStyle::Cancel);
-    let fs = surface.environment.get().font_scale;
+    let fs = surface.font_scale();
     let sheet = dialog.sheet;
     let (title_size, title_weight, text_align) = if sheet {
         (13.0, 400.0, TextAlign::Center)

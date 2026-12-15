@@ -1557,6 +1557,7 @@ fn default_mac_menu(title: &str) -> Arc<[MenuItem]> {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let submenu = |label: &str, items: Vec<MenuItem>| MenuItem::Submenu {

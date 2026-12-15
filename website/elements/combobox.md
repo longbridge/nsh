@@ -15,6 +15,10 @@ combobox does. It is [Select](./select.md)'s sibling and shares its list, presen
   to the room beside it.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
+`presentation` picks one of the two on any device, for a host whose conventions differ from the device's:
+`"popover"` anchors the list at the trigger on phones and tablets too (a mobile web page that follows the web's
+drop-down lists), `"sheet"` opens it as a sheet on the desktops too. `"auto"`, the default, is the way above.
+
 The combobox owns the behavior: the value (the app's, or its own), the open state, the keyboard, search, sections,
 the highlighted row and what screen readers hear. With `multiple`, a choice toggles the item in the value and the
 list stays open, so several are picked in one go. The look is the app's: it styles the field, the popup, the list,
@@ -202,7 +206,8 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed and takes no presses or keyboard focus. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What the choice is about, for screen readers. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the field (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
-| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | Desktops: where the popup goes against the field. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the list presents itself: `"auto"` a popup on the desktops and a sheet on phones and tablets, `"popover"` always a popup at the trigger, `"sheet"` always a sheet at the bottom over a backdrop, as [Menu](./menu.md)'s. A change while it is open applies at its next opening. |
+| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | As a popup: where the popup goes against the field. |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens). |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look once closed, over its own: it stays while its transitions run. |
@@ -212,6 +217,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `groupClass`, `groupStyle` | `.group_class(..)`, `.group_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Each section's header. |
 | `inputClass`, `inputStyle` | `.input_class(..)`, `.input_style(..)` | `string`, `StyleProp<InputStyle>` | none | The input: `focus:` while it edits, `disabled:` with the combobox. |
 | `inputTestID` | `.input_test_id(..)` | `string` | none | The id UI tests find the input by (`id:` in `nsh/test`), as `testID` names the combobox's own view. |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | false | The input takes the keyboard focus once shown (`Input`'s), on the desktops: a form dialog's first field is often a combobox. On a phone, focusing the input opens the list as a tap does, over the software keyboard, so leave it unset there. |
 | `footerClass`, `footerStyle` | `.footer_class(..)`, `.footer_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The footer, below the rows. |
 | `clearButtonClass`, `clearButtonStyle` | `.clear_button_class(..)`, `.clear_button_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The clear button (`cleanable`). |
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | none | The content of the clear button. |
@@ -238,6 +244,13 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
 `onConfirm` as the list closes, then `onOpen` or `onClose` once the list is shown or gone.
+
+## Ref methods
+
+| Method | Rust | Description |
+|---|---|---|
+| `focus()` | `focus()` (`ComboboxApi`) | Takes the keyboard focus into the input and shows the software keyboard, as a press on an `Input` does. The list stays as it is, on touch screens too, where a tap that focuses the input opens it. A disabled combobox stays unfocused. |
+| `node` | `node()` (`ComponentRef`) | The combobox's host view, the `ViewRef` its `ref` gave before it had methods. |
 
 ## Parts
 

@@ -85,7 +85,7 @@ Imported from `nsh` in TSX, from `nsh_core::prelude` in Rust.
 
 | Element | Rust | Native view (iOS / Android) | Page |
 |---|---|---|---|
-| `<View>` | `view()` | UIView / ViewGroup; with `selectable`, the texts inside it select together | [View](./view.md), [Text selection](./text-selection.md) |
+| `<View>` | `view()` | UIView / ViewGroup; with `selectable`, the texts inside it select together | [View](./view.md), [Text selection](./text-selection.md), [Drag and drop](./drag-and-drop.md) |
 | `<Text>` | `text(content)` | CoreText view / StaticLayout view | [Text](./text.md) |
 | `<Image>` | `image(src)` | a view with an image layer / an image view | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
@@ -384,10 +384,10 @@ touch's. In Rust `delta` is a `Percentage` and `phase` a `PinchPhase`.
 
 `tooltip` gives any element a hint, shown above it on the desktops (macOS, Windows, Linux, the GPUI backend and
 desktop browsers) once the pointer has rested on it for half a second, until the pointer leaves or presses it (at
-once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it), and on
-every device once the keyboard moves the focus to it, until the focus leaves (a click or a tap that focuses it leaves
-the hint to the pointer). The hint never takes the pointer, presses or keys, so the element works exactly as it does
-without it.
+once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it).
+On platforms other than macOS and iOS, and in terminals, keyboard focus also shows the hint until focus leaves.
+A click or tap that focuses the element leaves the hint to the pointer. The hint lets pointer input and keys
+such as Escape reach the rest of the app.
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|

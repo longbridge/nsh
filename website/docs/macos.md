@@ -309,7 +309,8 @@ cache directory and 256 MiB of images by default).
 
 The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
 window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows
-of your window and move with it.
+of your window, at its level, and move with it. They stay clear of the menu bar and the Dock, unless your window is
+above them: then they reach over them too.
 
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
@@ -350,6 +351,9 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 [Device and environment](./device-and-environment.md).
 
 Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
+A view with a `grabbing` pressed style shows the closed hand as soon as the mouse button is held, even before the pointer moves.
+A native pan whose view switches to `cursor: "grabbing"` when the pan starts (from `onPanStart`) shows the closed hand
+until the button is released, wherever the pointer goes; the release shows the cursor of what is underneath.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the
 closed hand while the button is held. When the drag ends and that view is removed, the cursor refreshes
 for what is underneath.

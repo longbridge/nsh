@@ -820,6 +820,7 @@ impl Session {
                 reserved_regions: nsh_core::platform::ReservedRegions::new(
                     launch.reserved_regions.iter().flatten().copied(),
                 ),
+                keyboard_height: launch.keyboard_height.unwrap_or_default(),
                 color_scheme: launch.color_scheme.unwrap_or_default().into(),
                 locale: locale.unwrap_or(Locale::EN_US),
                 // The locale's (it alone as the languages, its region's
@@ -1138,6 +1139,12 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
         return unsupported(
             "reservedRegions",
             "the device reports the regions it reserves: run the test without --target",
+        );
+    }
+    if launch.keyboard_height.is_some_and(|height| height.0 != 0.0) {
+        return unsupported(
+            "keyboardHeight",
+            "the device shows its own software keyboard: run the test without --target",
         );
     }
     let Some(target) = target else {
@@ -1556,6 +1563,7 @@ mod tests {
             height: None,
             safe_area: None,
             reserved_regions: None,
+            keyboard_height: None,
             clipboard: None,
             color_scheme: None,
             locale: None,
@@ -1637,6 +1645,20 @@ mod tests {
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));
+
+        // The software keyboard: the device shows its own, the test's is
+        // headless only. A height of 0 asks for none, which a device has.
+        let mut typing = launch();
+        typing.keyboard_height = Some(Points(336.0));
+        let error = check(&typing, &ios).unwrap_err();
+        assert!(
+            error.contains("`keyboardHeight` is unsupported on --target ios"),
+            "{error}"
+        );
+        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        let mut no_keyboard = launch();
+        no_keyboard.keyboard_height = Some(Points(0.0));
+        assert_eq!(check(&no_keyboard, &ios), Ok(()));
 
         // A size: a desktop's window takes it, a device's screen does not.
         let mut sized = launch();

@@ -296,6 +296,15 @@ interface Theme {
     dark?: Record<string, string | number>;
   };
 }
+
+// Each section may also hold `syntax`, the colors of code (see Theme tokens):
+// { comment?: SyntaxStyle; keyword?: SyntaxStyle; string?: SyntaxStyle; number?: SyntaxStyle;
+//   title?: SyntaxStyle; attribute?: SyntaxStyle; type?: SyntaxStyle; operator?: SyntaxStyle }
+interface SyntaxStyle {
+  color?: string;
+  font_style?: "italic" | "normal";
+  font_weight?: number;
+}
 ```
 
 在应用运行时把 `theme` 设为应用的主题，取代 `nsh.json` 的 `"theme"`：格式与它相同，也和它一样叠加在 shadcn/ui 的令牌之上。
@@ -978,13 +987,13 @@ view()
 设备 API 向应用提供设备及其环境的信息。Rust 代码调用 `nsh_core::prelude` 中的函数（`window()`、`dark()`、`font_scale()`、`locale()`、`locale_settings()`、`lifecycle()`、`os()`、`idiom()`、`pixel_ratio()`、`set_color_scheme()` 等）；TSX 从 `nsh` 导入它们。窗口尺寸、配色方案、字体缩放、像素密度、区域设置、语言与地区设置和应用状态是响应式的：在绑定（Rust 中传给元素的闭包，TSX 中的 JSX）、`computed` 或 `effect` 中读取它们，平台报告变化（旋转、窗口缩放、切换深色模式、修改文字大小、语言或地区设置、移到另一个时区、移到另一种像素密度的屏幕、离开应用再回来）时，读取它们的地方会随之更新。
 
 ```tsx tabs
-import { accentColor, colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
+import { accentColor, colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, setFontScale, windowSize } from "nsh";
 ```
 
 ```rust tabs
 use nsh_core::{
     platform::{Appearance, HourCycle, Idiom, Lifecycle, LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday},
-    prelude::*, // window、dark、font_scale、locale、locale_settings、lifecycle、os、idiom、pixel_ratio、set_color_scheme……
+    prelude::*, // window、dark、font_scale、locale、locale_settings、lifecycle、os、idiom、pixel_ratio、set_color_scheme、set_font_scale……
 };
 ```
 
@@ -1077,7 +1086,7 @@ view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::r
 const fontScale: Accessor<number>;
 ```
 
-用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。
+用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小；应用设置了自己的文字大小时为应用的值（[`setFontScale`](#setfontscale)）。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。
 
 ### locale
 
@@ -1192,6 +1201,14 @@ function setColorScheme(scheme: "light" | "dark" | "system"): void;
 
 无论系统外观如何，立即以 `scheme` 显示应用：`colorScheme()`、`dark:` 类、组件的主题和平台控件（警告框、状态栏的默认样式）都随之变化；`"system"` 重新跟随系统。`nsh.json` 的 `"appearance"` 从启动时就设置它。Rust：`set_color_scheme(Appearance::Dark)`（`Appearance::Light`、`Appearance::System`）。
 
+### setFontScale
+
+```ts
+function setFontScale(scale: number | "system"): void;
+```
+
+无论用户的文字大小设置如何，立即让应用的文字按 `scale` 倍显示：`fontScale()` 读到这个值，所有允许字体缩放的文字重新排版，和用户修改设置时一样；长度和 `rem` 保持不变。系统设置变化时它保持不变，也优先于宿主应用设置的文字大小；`"system"` 恢复跟随它们。桌面应用用它给用户提供自己的文字大小设置（在 macOS 上，不设置它时 `fontScale()` 为 1）。传入的值不是大于 0 的有限数时抛出 `TypeError`。Rust：`set_font_scale(Some(1.3))`（`None` 表示跟随系统）。
+
 ### fpsEnabled 和 setFpsEnabled
 
 ```ts
@@ -1240,7 +1257,7 @@ interface PerfStats {
 const inputModality: Accessor<"keyboard" | "pointer" | null>;
 ```
 
-用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
+用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算，按住 Command、Control 或 Alt 的快捷键也不算，与浏览器判断 `:focus-visible` 一致：用鼠标选中文字后按 Cmd+C 仍是 `"pointer"`），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
 
 在手机和平板上，手指是 `"pointer"`，硬件键盘的按键是 `"keyboard"`。屏幕键盘的按键算不算由平台决定（Web 上每个 `keydown` 都算），所以依赖它的选择应来自按压和按键，而不是在屏幕键盘上打字。
 
@@ -1563,7 +1580,7 @@ type PanHandler<R = void> = (e: GestureResponderEvent, gestureState: PanResponde
 | `onPanResponderRelease` | `.on_responder_release(…)` | | 最后一根手指抬起：手势结束。 |
 | `onPanResponderTerminate` | `.on_responder_terminate(…)` | | 另一个视图（或原生手势，比如滚动视图）接管了触摸。 |
 | `onPanResponderTerminationRequest` | `.keep_touches(true)` 保留触摸 | `boolean` | 另一个视图想要接管触摸：返回 `false` 以保留（默认 `true`）。 |
-| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | 响应期间是否阻止原生滚动视图接管触摸（默认 `true`）。 |
+| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | 响应期间是否阻止原生滚动视图和外层的拖动手势接管触摸（默认 `true`）。 |
 
 ### PanResponderGestureState
 
@@ -1595,7 +1612,7 @@ Rust：`PanGesture`，位置为 `Point<Points>`。
 
 ### 在滚动视图中
 
-当 pan responder 作为响应者时，外层的原生滚动视图不会滚动（`onShouldBlockNativeResponder` 默认为 `true`）。如果要让横向滑动与纵向滚动共存，只在横向移动时成为响应者：
+当 pan responder 作为响应者时，外层的原生滚动视图不会滚动、外层的拖动手势（如底部弹层的下拉关闭）也不会开始（`onShouldBlockNativeResponder` 默认为 `true`）。如果要让横向滑动与纵向滚动共存，只在横向移动时成为响应者：
 
 ```tsx tabs
 const swipe = PanResponder.create({
@@ -2607,7 +2624,9 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json`（`~/.local/share/…`） |
 | Web | 浏览器的 `localStorage`，键以 app id 命名（`nsh:com.example.todo:…`） |
 
-损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`，应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖。
+`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、以及应用退出时，才会重写文件。备份或迁移时请两个文件一起。
+
+损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖。
 
 在 Web 上，应用的多个标签页共用同一份存储：其中一个标签页设置、删除或清空的内容，其他标签页随后都能读到，并会收到 [`change`](#storageon)。桌面应用的多个窗口也同样共用。浏览器拒绝保存的值（浏览器自身的配额用尽，或用户禁止了网站保存数据）会像超过 5 MB 的值一样被拒绝。
 
@@ -3528,7 +3547,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Linux、macOS 和 iOS 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
 
 ## Accessibility
 

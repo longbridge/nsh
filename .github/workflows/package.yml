@@ -186,8 +186,10 @@ jobs:
           cd "$RUNNER_TEMP/out"
           ls -la . Counter
           test -f Counter/Counter.exe
-          unzip -l Counter.zip | tee zip.txt
-          grep -q 'Counter/Counter.exe' zip.txt
-          unzip -l Counter.msix | tee msix.txt
+          # Some Windows runner images ship Git Bash without unzip; 7-Zip is on
+          # all of them. It lists a zip's paths with Windows separators.
+          7z l Counter.zip | tee zip.txt
+          grep -qE 'Counter[/\\]Counter\.exe' zip.txt
+          7z l Counter.msix | tee msix.txt
           grep -q AppxManifest.xml msix.txt
           grep -q Counter.exe msix.txt

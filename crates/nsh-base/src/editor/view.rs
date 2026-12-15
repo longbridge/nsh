@@ -1483,13 +1483,17 @@ fn label_box(
             .font_family(font.family)
             .text_size(Length::from(font.size));
     }
-    outer
+    outer = outer
         .align_middle()
         .line_height(nsh_core::LineHeight::Multiple(1.0))
         .pointer_events(PointerEvents::None)
-        .copy_text(SharedString::from(source.clone()))
-        .accessible(true)
-        .label(SharedString::from(source))
+        .copy_text(SharedString::from(source.clone()));
+    // Empty-range labels (inline hints) carry no source text and emit no
+    // accessible node, so screen readers skip them (matching Monaco).
+    if !source.is_empty() {
+        outer = outer.accessible(true).label(SharedString::from(source));
+    }
+    outer
         .on_layout(move |b: &Bounds<Points>| width_ed.set_label_width(item, key, b.size.width))
         .child(
             view()
@@ -1737,7 +1741,11 @@ fn sink(ed: Ed) -> impl IntoElement {
         .on_selection_change(move |selection: &nsh_core::element::Selection| {
             moved.sink_selection(selection)
         })
-        .on_composition_change(move |c: &Composition| composition.composition(c.composing, &c.text))
+        .on(EventKind::CompositionChange, move |p: &EventPayload| {
+            if let Some((composing, text, start)) = crate::sink_text::sink_composition(p) {
+                composition.composition(composing, text, start);
+            }
+        })
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_focus(move || focus.focus_changed(true))

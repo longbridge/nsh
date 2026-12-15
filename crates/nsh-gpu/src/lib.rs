@@ -56,6 +56,9 @@ use nsh_core::{
 };
 pub use wgpu;
 
+#[cfg(target_arch = "wasm32")]
+mod web;
+
 /// What a GPU view draws: the app's own wgpu code, run on the surface's
 /// render thread.
 pub trait GpuRenderer: Send + 'static {
@@ -105,18 +108,67 @@ pub trait GpuRenderer: Send + 'static {
     fn render(&mut self, frame: &mut GpuFrame<'_>);
 }
 
+/// Handle for requesting a frame from outside the render thread (for example,
+/// when a media clock advances or an off-screen producer finishes a frame).
+/// Calling [`Self::wake`] marks the view dirty and wakes the host's frame
+/// clock without keeping [`GpuRenderer::animating`] continuously enabled.
+///
+/// If the view is currently out of sight, rendering is deferred until it is
+/// shown again. Once the renderer is replaced or the view is removed, calls to
+/// [`Self::wake`] become no-ops.
+#[derive(Clone)]
+pub struct GpuWaker(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for GpuWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuWaker").finish_non_exhaustive()
+    }
+}
+
+impl GpuWaker {
+    /// Creates a waker backed by `wake` (runtime internal).
+    #[doc(hidden)]
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wake))
+    }
+
+    fn noop() -> Self {
+        Self(Arc::new(|| {}))
+    }
+
+    /// Marks the view dirty and notifies the host so a frame is rendered when
+    /// the view is visible. Calling this after the renderer is replaced or the
+    /// view is removed is a no-op.
+    pub fn wake(&self) {
+        (self.0)();
+    }
+}
+
 /// The device a renderer prepares with ([`GpuRenderer::prepare`]).
 #[non_exhaustive]
 pub struct GpuContext<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
+    waker: GpuWaker,
 }
 
 impl<'a> GpuContext<'a> {
     /// The context of `device` and its `queue` (made by the runtime that
     /// runs renderers: NSH's engine, a test).
     pub fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> Self {
-        Self { device, queue }
+        Self {
+            device,
+            queue,
+            waker: GpuWaker::noop(),
+        }
+    }
+
+    /// Attaches a [`GpuWaker`] that wakes this view's frame clock on demand
+    /// (runtime internal).
+    #[doc(hidden)]
+    pub fn with_waker(mut self, waker: GpuWaker) -> Self {
+        self.waker = waker;
+        self
     }
 
     /// The device, shared by the GPU views of the surface.
@@ -127,6 +179,11 @@ impl<'a> GpuContext<'a> {
     /// The device's queue.
     pub fn queue(&self) -> &wgpu::Queue {
         self.queue
+    }
+
+    /// A cloneable handle that schedules a frame for this view from any thread.
+    pub fn waker(&self) -> GpuWaker {
+        self.waker.clone()
     }
 }
 
@@ -154,6 +211,7 @@ pub struct GpuFrame<'a> {
     time: Duration,
     encoder: &'a mut wgpu::CommandEncoder,
     events: &'a mut Vec<GpuEvent>,
+    on_gpu_done: Vec<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 /// What a frame is made of ([`GpuFrame::new`]).
@@ -236,7 +294,30 @@ impl<'a> GpuFrame<'a> {
             time,
             encoder,
             events,
+            on_gpu_done: Vec::new(),
         }
+    }
+
+    /// Registers a callback to run once the GPU finishes executing the command
+    /// buffer submitted for this frame (for example, to keep external GPU
+    /// texture handles alive until sampling completes).
+    ///
+    /// The callback may run on either the render thread or the main thread
+    /// (whichever polls the device next), so keep it lightweight and
+    /// non-blocking. If the frame is aborted before submission (for example,
+    /// due to a panic in [`GpuRenderer::render`]) or the frame is constructed
+    /// outside NSH's runtime without calling [`Self::take_on_gpu_done`], the
+    /// callback is dropped without being invoked; moving owned RAII handles
+    /// into the closure ensures they are still released cleanly in both cases.
+    pub fn on_gpu_done(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.on_gpu_done.push(Box::new(f));
+    }
+
+    /// Takes the callbacks registered via [`Self::on_gpu_done`] (runtime
+    /// internal).
+    #[doc(hidden)]
+    pub fn take_on_gpu_done(&mut self) -> Vec<Box<dyn FnOnce() + Send + 'static>> {
+        std::mem::take(&mut self.on_gpu_done)
     }
 
     /// The device.
@@ -309,6 +390,10 @@ type Make = Arc<dyn Fn() -> Box<dyn GpuRenderer> + Send + Sync>;
 
 /// The source of renderers `make` makes: a view mounted with it makes one.
 pub fn renderer_source<R: GpuRenderer>(make: impl Fn() -> R + Send + Sync + 'static) -> GpuSource {
+    // The web runs renderers on the page's main thread, through a runtime
+    // only apps that make renderers link.
+    #[cfg(target_arch = "wasm32")]
+    web::install();
     let make: Make = Arc::new(move || Box::new(make()));
     GpuSource::new(make)
 }
@@ -381,5 +466,11 @@ mod tests {
             .expect("registered");
         assert!(make_renderer(source).is_some());
         assert!(registry.registered_gpu_renderer("test/other").is_none());
+    }
+
+    #[test]
+    fn gpu_waker_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GpuWaker>();
     }
 }

@@ -51,6 +51,17 @@ pub trait HostInput: Sized {
     fn node(&self) -> Option<crate::NodeId> {
         None
     }
+    /// The value as JSON (`JSON.stringify`'s view of it): a drag's value
+    /// (`dragValue`). `None` where the host reads no JSON.
+    fn json(&self) -> Option<crate::JsonValue> {
+        None
+    }
+    /// The function this value is, kept for Rust to call later (a drop
+    /// destination's `canDrop`). `None` for another value, and where the
+    /// host keeps no functions.
+    fn callback(&self) -> Option<std::rc::Rc<dyn crate::element::CallbackHandle>> {
+        None
+    }
     /// The native animation node this value is (`AnimatedNode.__av`).
     fn animated_node(&self) -> Option<crate::animation::NodeId> {
         self.field("__av")
@@ -865,6 +876,30 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "Local file URLs or web links dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend). On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty. `links` holds the `http:` and `https:` links dropped (a link or an image dragged out of a web page), never in `uris`; an item also offered as a file arrives as that file only.",
     ),
     (
+        EventKind::DragEnter,
+        on::ALL,
+        "(e: { value: unknown }) => void",
+        "A drag this drop destination takes (`canDrop`) came over it; `data-drag-over:` styles it until it leaves.",
+    ),
+    (
+        EventKind::DragOver,
+        on::ALL,
+        "(e: { value: unknown; x: number; y: number; width: number; height: number }) => void",
+        "A drag this drop destination takes moved over it, and as it came: `x`, `y`, the pointer in logical points from the destination's top left corner as laid out (scrolling counted, its transforms not), in a box `width` by `height` (an insertion line goes before it while `y < height / 2`).",
+    ),
+    (
+        EventKind::DragLeave,
+        on::ALL,
+        "(e: { value: unknown }) => void",
+        "The drag left this drop destination without dropping on it: it moved away, ended elsewhere or was cancelled.",
+    ),
+    (
+        EventKind::Drop,
+        on::ALL,
+        "(e: { value: unknown; x: number; y: number; width: number; height: number }) => void",
+        "A drag this view takes was let go over it, with where (as `onDragOver`'s). Listening makes the view a drop destination; of nested destinations the innermost under the pointer that takes the value gets the drag.",
+    ),
+    (
         EventKind::Layout,
         on::ALL,
         "(e: { bounds: Bounds }) => void",
@@ -1120,6 +1155,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The size of the text (at the input's width when `multiline`; one empty line's while it is empty, whatever its placeholder): grow a multiline input with it.",
     ),
     (
+        EventKind::ContentSizeChange,
+        on::LIST,
+        "(e: { size: Size }) => void",
+        "The list's laid-out content size changed (in points): reported at most once per commit without requiring a scroll, after visible rows finish measuring.",
+    ),
+    (
         EventKind::Message,
         on::WEBVIEW,
         "(e: { data: string }) => void",
@@ -1161,6 +1202,24 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::MODAL,
         "(e: { detent: SheetDetent }) => void",
         "The user moved an iOS sheet to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader): set `detent` to it to keep the app's value in step.",
+    ),
+    (
+        EventKind::TransitionStart,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The page started to come in (`closing` false: pushed) or go (`closing` true: popped, or a back gesture began). Followed by `onTransitionEnd`, or `onGestureCancel` when the user lets a back gesture go; a page that changes at once hears both together.",
+    ),
+    (
+        EventKind::TransitionEnd,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The page finished coming in or going: its motion ended (`onDismiss` says its route is gone).",
+    ),
+    (
+        EventKind::GestureCancel,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The user let a back gesture go without popping the page, which stays.",
     ),
     (
         EventKind::Position,

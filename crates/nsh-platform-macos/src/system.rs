@@ -276,6 +276,9 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
+        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+            crate::popup::set_appearance(surface, None);
+        }
         update(surface);
     }
 }
@@ -532,20 +535,28 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces,
+/// cached canvas shadows and the bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
-    nsh_core::image::budget().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    for surface in surfaces() {
+        crate::shader::trim(&surface.shaders);
+    }
+    // Last, so the memory it hands back (`Budget::clear`) includes what the
+    // trims above freed (as on iOS, #5117).
+    nsh_core::image::budget().clear();
 }
 
 /// Releases rebuildable caches under OS memory pressure
 /// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
-/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
-/// surfaces.
+/// (L4), encoded image bytes and cached failures (L3), idle text-raster
+/// surfaces and cached canvas shadows.
 fn trim_on_memory_pressure() {
-    nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
 }
 
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
@@ -1105,15 +1116,17 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 }
 
 /// Gives AppKit the surface's appearance: its root view (the AppKit views
-/// it hosts, the dialogs, which take the root's), the app's own windows
-/// and, in the standalone runner, the application. The application's is
-/// what AppKit draws the UI it owns in (the dimming behind a sheet, a
-/// window it opens itself); an embedded `AppView` leaves its host app's
-/// alone. `System` clears them all: they follow the system's again.
+/// it hosts, the dialogs, which take the root's), the app's own windows,
+/// open popup panels and, in the standalone runner, the application. The
+/// application's is what AppKit draws the UI it owns in (the dimming behind
+/// a sheet, a window it opens itself); an embedded `AppView` leaves its host
+/// app's alone. `System` clears them all: they follow the host window's or
+/// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
     let appearance = ns_appearance(surface.appearance.get());
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
+    crate::popup::set_appearance(surface, appearance.as_deref());
     if surface.standalone.get() {
         NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
     }
@@ -1734,16 +1747,20 @@ fn paste_item(item: &objc2_app_kit::NSPasteboardItem, paste: &mut nsh_core::Past
         // the file when this item offers a possible image fallback.
         if types.containsObject(ns_string!("com.apple.finder.node"))
             || types.containsObject(ns_string!("com.apple.finder.noderef"))
-            || !IMAGE_TYPES
-                .iter()
-                .any(|(_, kind)| types.containsObject(&NSString::from_str(kind)))
+            || !IMAGE_TYPES.iter().any(|(mime, kind)| {
+                *mime != "image/tiff" && types.containsObject(&NSString::from_str(kind))
+            })
             || nsh_core::access::file_url_path(uri).is_none_or(|path| prefer_file_url(&path))
         {
             paste.uris.push(uri.clone());
             return;
         }
     }
+    let allow_tiff = uri.is_none();
     let image = IMAGE_TYPES.iter().find_map(|(mime, kind)| {
+        if !allow_tiff && *mime == "image/tiff" {
+            return None;
+        }
         item.dataForType(&NSString::from_str(kind))
             .filter(|data| data.length() > 0)
             .map(|data| (*mime, data.to_vec()))
@@ -1969,15 +1986,17 @@ fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
 mod tests {
     use std::cell::Cell;
 
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::NSPasteboard;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
     use objc2_foundation::{
-        NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+        NSArray, NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+        NSURL,
     };
 
     use super::{
         MemoryPressureWatcher, Shows, answered_index, has_pasted_types, next_alone,
-        on_memory_pressure, paste_item, pasted_html, sync_background_trim, trim_background_caches,
+        on_memory_pressure, paste_item, pasted, pasted_html, sync_background_trim,
+        trim_background_caches,
     };
 
     #[test]
@@ -2141,6 +2160,59 @@ mod tests {
     fn no_formatted_content() {
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
+    }
+
+    #[test]
+    fn pasted_falls_back_to_inline_image_when_file_url_is_unreadable() {
+        let board_of = |entries: &[(&str, &[u8])]| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            board.clearContents();
+            let item = NSPasteboardItem::new();
+            for (kind, bytes) in entries {
+                let _ = item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
+            }
+            let objects = NSArray::from_retained_slice(&[
+                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item),
+            ]);
+            let _ = board.writeObjects(&objects);
+            board
+        };
+        let uri_of = |path: &std::path::Path| {
+            NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()))
+                .absoluteString()
+                .unwrap()
+                .to_string()
+        };
+
+        let existing =
+            std::env::temp_dir().join(format!("nsh-paste-ok-{}.png", std::process::id()));
+        std::fs::write(&existing, b"png").unwrap();
+        let existing_uri = uri_of(&existing);
+        let missing_uri = uri_of(&std::env::temp_dir().join("nsh-paste-missing-image.png"));
+
+        let ok = pasted(&board_of(&[
+            ("public.file-url", existing_uri.as_bytes()),
+            ("public.png", b"inline"),
+        ]));
+        assert_eq!(ok.uris, vec![existing_uri]);
+        assert!(ok.files.is_empty());
+
+        let fallback = pasted(&board_of(&[
+            ("public.file-url", missing_uri.as_bytes()),
+            ("public.png", b"inline"),
+        ]));
+        assert!(fallback.uris.is_empty());
+        assert_eq!(fallback.files.len(), 1);
+        assert_eq!(fallback.files[0].data, b"inline");
+
+        let icon_only = pasted(&board_of(&[
+            ("public.file-url", missing_uri.as_bytes()),
+            ("public.tiff", b"icon"),
+        ]));
+        assert_eq!(icon_only.uris, vec![missing_uri]);
+        assert!(icon_only.files.is_empty());
+
+        let _ = std::fs::remove_file(existing);
     }
 
     #[test]

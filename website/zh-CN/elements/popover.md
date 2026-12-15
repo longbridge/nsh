@@ -76,7 +76,7 @@ const open = signal(false);
 </Popover>
 ```
 
-`closeOnEscape={false}` 让它在 Escape 和返回键时保持打开（`onCancel` 仍会收到它们，可以先询问用户）；`closeOnPressOutside={false}` 让它在外部按压时保持打开。
+`closeOnEscape={false}` 让它在 Escape 和返回键时保持打开（`onCancel` 仍会收到它们，可以先询问用户）；`closeOnPressOutside={false}` 让它在外部按压时保持打开（`onCancel` 仍会收到它们），这时在桌面平台上于它外面右键会打开这次单击要的菜单，而不是只把弹层收起。
 
 <a id="keyboard-focus"></a>
 

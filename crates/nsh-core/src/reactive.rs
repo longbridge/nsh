@@ -477,11 +477,10 @@ impl<H: Host> Graph<H> {
         self.nodes[id as usize].generation
     }
 
-    /// The owner of node `id` (for a root, the slot it was made under: an
-    /// owner that re-makes its root in place, as a region does, is found
-    /// through it again).
+    /// The live owner of node `id`, or [`NONE`] once the slot it named
+    /// was freed or reused by another generation.
     pub fn parent(&self, id: u32) -> u32 {
-        self.nodes[id as usize].owner
+        self.owner_of(id)
     }
 
     /// Node `id`'s owner for `runTop`, or [`NONE`] once the slot it named
@@ -494,7 +493,10 @@ impl<H: Host> Graph<H> {
         if !is_node(owner) {
             return owner;
         }
-        let o = &self.nodes[owner as usize];
+        // `compact` pops trailing free slots, so a freed owner may be gone.
+        let Some(o) = self.nodes.get(owner as usize) else {
+            return NONE;
+        };
         if o.kind == Kind::Free || o.generation != n.owner_generation {
             NONE
         } else {

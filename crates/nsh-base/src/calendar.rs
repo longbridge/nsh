@@ -957,11 +957,18 @@ impl Grid {
         self.config.number_of_months.get().max(1)
     }
 
+    /// The effective `[start, end)` year range, falling back to the default
+    /// 100-year span when unset or degenerate (`start >= end`) so callers can
+    /// rely on `start < end` and `end > i32::MIN`.
     fn years(self) -> YearRange {
-        self.config.year_range.get().unwrap_or(YearRange {
-            start: self.today.year() - 50,
-            end: self.today.year() + 50,
-        })
+        self.config
+            .year_range
+            .get()
+            .filter(|r| r.start < r.end)
+            .unwrap_or(YearRange {
+                start: self.today.year() - 50,
+                end: self.today.year() + 50,
+            })
     }
 
     /// Whether `date` cannot be picked (tracked).
@@ -1372,18 +1379,54 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
     let config = grid.config;
     grid.bind_keys(changed.clone());
     grid.bind_pick_keys();
-    // A change of view takes the months' or the years' items away, and an
-    // item taken away hears no blur: the keyboard leaves that view here,
-    // its keys unbound, or they would stay bound over the next view.
+    // A change of view tears down the previous view's items without firing
+    // `on_blur`: release both grids' focus state here so their shortcuts
+    // unbind. Keep a pending `focus_to` when entering the day view (set before
+    // mount by `DatePicker` or by `choose`), clearing it when leaving.
     effect(move || {
-        let _ = grid.view.get();
+        let view = grid.view.get();
         untracked(|| {
             grid.picker_cell.replace(None);
             grid.picker_moving.replace(false);
+            grid.focused_cell.replace(None);
+            grid.moving.replace(false);
             batch(|| {
                 grid.pick_focus_to.set(None);
                 grid.picker_focused.set(false);
+                if view != Mode::Day {
+                    grid.focus_to.set(None);
+                }
+                grid.days_focused.set(false);
             });
+        });
+    });
+    // Shrinking `number_of_months` drops trailing months' day cells without
+    // firing `on_blur`, while earlier months reconcile in place and keep their
+    // focus: release day-grid focus only if the focused cell belonged to a
+    // dropped month, and drop any pending `focus_to` outside the shown months.
+    effect(move || {
+        let months = grid.months() as usize;
+        untracked(|| {
+            let limit = months.saturating_mul(CELLS);
+            let dropped_focus = grid.focused_cell.get().is_some_and(|id| id >= limit);
+            let dropped_target = grid
+                .focus_to
+                .get_untracked()
+                .is_some_and(|day| !grid.shows(day));
+            if dropped_focus {
+                grid.focused_cell.replace(None);
+                grid.moving.replace(false);
+            }
+            if dropped_focus || dropped_target {
+                batch(|| {
+                    if dropped_target {
+                        grid.focus_to.set(None);
+                    }
+                    if dropped_focus {
+                        grid.days_focused.set(false);
+                    }
+                });
+            }
         });
     });
     // Leaving the months or the years forgets where the keyboard was

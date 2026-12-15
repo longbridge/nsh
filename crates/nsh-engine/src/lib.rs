@@ -41,6 +41,8 @@ mod storage;
 mod symbolicate;
 #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
 pub mod updates;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 // The typed API check (docs/dev/geometry.md, "Typed API"): the scan is
 // nsh-core's; this crate's lists are `unitless.txt` and `untyped.txt`.
@@ -957,6 +959,23 @@ pub trait MountSink: Send + 'static {
     /// Called once per commit, in order.
     fn submit(&self, batch: MountBatch);
 
+    /// Platforms drawing their own text need the app's overrides from
+    /// this batch, including changes requested in the same turn. Only
+    /// sinks that requested content height receive it (`Some(None)` when
+    /// the root has left the flow).
+    #[doc(hidden)]
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        _app: &HostEnvironment,
+        height: Option<Option<Points>>,
+    ) {
+        match height {
+            Some(height) => self.submit_with_content_height(batch, height),
+            None => self.submit(batch),
+        }
+    }
+
     /// Include the settled logical in-flow content height with mount batches.
     fn needs_content_height(&self) -> bool {
         false
@@ -1444,12 +1463,14 @@ fn updater_redirect_allowed(from: &str, to: &str) -> bool {
     if is_updater_url(to) {
         return true;
     }
-    let origin = |url| {
-        nsh_core::access::parse_url(url)
-            .filter(|parts| parts.scheme == "http")
-            .map(|parts| (parts.host, parts.port.unwrap_or(80)))
-    };
-    origin(from).is_some_and(|from| origin(to) == Some(from))
+    // Same origin as WHATWG reads it (an empty port is the default one), so
+    // that `to` cannot name a host or port other than the one that loads.
+    from.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        && to
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        && nsh_core::access::is_same_origin(from, to)
 }
 
 /// The platform's HTTP stack, used by JS `fetch`.
@@ -2111,10 +2132,9 @@ impl EngineControl {
         let _ = self.tx.send(Message::Scroll(id, offset, applied));
     }
 
-    /// Reports that a scroll key moved scroll view `id` by `key_move`. Sent
-    /// after the platform started its own key scroll, for every key move
-    /// and not End alone: the core takes a list on to its real end from
-    /// End and lets go of it on the others (`Core::key_scrolled`).
+    /// A scroll key for `id`. Native desktops delegate vertical Home and
+    /// End before moving, so the destination mounts with the offset. Other
+    /// keys report the host's move (`Core::key_scrolled`).
     pub fn key_scrolled(&self, id: NodeId, key_move: nsh_core::scroll::KeyMove) {
         let _ = self.tx.send(Message::KeyScrolled(id, key_move));
     }
@@ -2648,6 +2668,8 @@ const QUIT_GRACE: Duration = Duration::from_millis(20);
 
 /// A resize this soon after the last is one of a burst, a window being
 /// dragged; this long after the last the burst is over ([`Core::set_resizing`]).
+/// So is a burst of commits that lay text out at other widths, whatever
+/// changed them ([`note_text_kept`]).
 const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3040,7 +3062,7 @@ struct Driver<M: TextEngine + 'static> {
     clock_held: Option<bool>,
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
-    _host: host_channel::HostAttachment,
+    host_attachment: host_channel::HostAttachment,
     /// [`Bundle::trial`], told the app is healthy when the engine stops
     /// after its first frame. Only the native engine thread ([`run`]) stops
     /// that way; WebAssembly has no such stop.
@@ -3295,6 +3317,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // and the link that launched the app, which its first `url()` reads
         // (the core keeps it for the first `open` listener too).
         let mut early = Vec::new();
+        let mut early_events_handled = 0u64;
         let mut displays: Arc<[nsh_core::desktop::Display]> = Arc::from(Vec::new());
         while let Ok(message) = rx.try_recv() {
             match message {
@@ -3310,6 +3333,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
+                    early_events_handled += 1;
                 }
                 message => early.push(message),
             }
@@ -3343,16 +3367,17 @@ impl<M: TextEngine + 'static> Driver<M> {
             resized: None,
             roots_resized: Vec::new(),
             resize_burst_ends: None,
+            text_kept_until: None,
             window_state: WindowStateReport {
                 shown: config.environment.window_state,
                 ..WindowStateReport::default()
             },
-            events_handled: 0,
+            events_handled: early_events_handled,
             events_reported: 0,
             pinned: config.pinned,
             environment: config.environment,
             shaders_unavailable: false,
-            app_locale: None,
+            app_environment: HostEnvironment::default(),
             host: config.host.clone(),
             url_opens: Vec::new(),
             host_requests: Vec::new(),
@@ -3390,7 +3415,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             context: config.context.clone(),
             last_frame: None,
             clock_held: None,
-            _host: config.host.attach(host_tx, rx.clone()),
+            host_attachment: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             trial: trial.clone(),
             quit_listeners: Arc::default(),
@@ -3519,10 +3544,16 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn deadline(&self) -> Option<Instant> {
         let gc_deadline =
             (self.script.is_some() && self.state.nodes_changed_since_gc).then(|| self.next_gc());
+        // The text kept for the next width only lets go of memory when it
+        // comes due, which changes nothing a test waits for: it wakes the
+        // loop, but is not part of `due` (a flush's report).
         let due = if self.clock.is_manual() {
             None
         } else {
-            self.due()
+            [self.due(), self.state.text_kept_until]
+                .into_iter()
+                .flatten()
+                .min()
         };
         [due, gc_deadline, self.state.perf_stats_at]
             .into_iter()
@@ -3596,6 +3627,16 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
+            // A flush or clock move inside `quit` drains the same queue;
+            // what it takes belongs to the next app exactly as what `quit`
+            // takes itself.
+            message @ Message::HostEvent(..) if self.quitting => {
+                self.host_attachment.keep(message);
+                true
+            }
+            // The quit is already a shutdown's doing; one repeated while it
+            // runs (the dropping engine's final interrupt) is not a new one.
+            Message::Shutdown if self.quitting => true,
             Message::ShaderPipelineRefused(id, revision)
             | Message::ShaderFirstFrame(id, revision) => {
                 let ready = matches!(message, Message::ShaderFirstFrame(..));
@@ -3851,6 +3892,19 @@ impl<M: TextEngine + 'static> Driver<M> {
             state.resize_burst_ends = None;
             state.core.set_resizing(false);
         }
+        if let Some(until) = state.text_kept_until
+            && until <= nsh_core::time::now()
+        {
+            match state.resize_burst_ends {
+                // A window's burst of resizes under way re-breaks the kept
+                // texts at its widths: they go when it ends.
+                Some(ends) => state.text_kept_until = Some(ends),
+                None => {
+                    state.text_kept_until = None;
+                    state.core.release_kept_text();
+                }
+            }
+        }
         if state
             .window_state
             .settles
@@ -3947,7 +4001,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         let deadline = Instant::now() + QUIT_TIMEOUT;
         self.quitting = true;
         with_autorelease_pool(|| self.state.core.start_quit());
-        let mut kept = Vec::new();
         loop {
             let done = with_autorelease_pool(|| {
                 self.turn();
@@ -3959,7 +4012,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             let wake = self.deadline().map_or(deadline, |at| at.min(deadline));
             match rx.recv_deadline(wake) {
                 Ok(Message::Shutdown) => {}
-                Ok(message @ Message::HostEvent(..)) => kept.push(message),
+                Ok(message @ Message::HostEvent(..)) => self.host_attachment.keep(message),
                 Ok(message) => {
                     with_autorelease_pool(|| {
                         self.handle(message, rx);
@@ -3975,9 +4028,6 @@ impl<M: TextEngine + 'static> Driver<M> {
                 );
                 break;
             }
-        }
-        for message in kept {
-            let _ = self.state.net.tx.send(message);
         }
     }
 
@@ -4076,10 +4126,30 @@ struct ScrollEvent {
     viewport: Size<Points>,
     /// The zoom scale.
     zoom: f32,
-    throttle: Duration,
+    /// The throttle, when a `Duration` can hold it (`None`: never due).
+    throttle: Option<Duration>,
     last: Option<Instant>,
     /// An offset not reported yet.
     pending: bool,
+}
+
+impl ScrollEvent {
+    /// When this pending event is due; `None` when its throttle or deadline
+    /// is unrepresentable, a time that never comes.
+    fn due(&self) -> Option<Instant> {
+        self.last?.checked_add(self.throttle?)
+    }
+}
+
+/// A scroll event throttle in milliseconds as a duration. Non-positive and
+/// non-finite values count as none, as the core's prop sanitizes them;
+/// finite values keep their exact length unless no `Duration` can hold
+/// them, in which case no later event comes due.
+fn scroll_throttle(ms: f32) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f32(ms / 1000.0).ok()
 }
 
 /// Fonts the engine registered for the app that waited for a web runtime's
@@ -4128,13 +4198,16 @@ struct State<M: TextEngine> {
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
-    /// The environment given last, before the app's language is applied.
+    /// The environment given last, before the app's language and text size
+    /// are applied.
     environment: Environment,
     /// The platform found no GPU for shader views
     /// ([`EngineControl::shaders_unavailable`]).
     shaders_unavailable: bool,
-    /// The language the app shows in whatever the user's (`setLocale`).
-    app_locale: Option<nsh_core::platform::Locale>,
+    /// The language and the text size the app shows in whatever the
+    /// user's (`setLocale`, `setFontScale`), written over the platform's
+    /// as an embedding app's own are.
+    app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
     /// Commits in a row that ended with work left over
@@ -4203,6 +4276,9 @@ struct State<M: TextEngine> {
     /// A resize before this time continues a burst of them
     /// ([`RESIZE_BURST_GAP`]).
     resize_burst_ends: Option<Instant>,
+    /// When the typesetting state texts kept for the next width goes
+    /// ([`note_text_kept`]).
+    text_kept_until: Option<Instant>,
     /// The window's bounds as the app reads them, held back while the
     /// window moves.
     window_state: WindowStateReport,
@@ -4804,7 +4880,7 @@ impl<M: TextEngine> State<M> {
         self.scroll_events
             .values()
             .filter(|e| e.pending)
-            .filter_map(|e| e.last.map(|t| t + e.throttle))
+            .filter_map(|e| e.due())
             .min()
     }
 
@@ -4819,7 +4895,10 @@ impl<M: TextEngine> State<M> {
         self.scroll_events
             .retain(|&id, _| core.scroll_listener(id).is_some());
         for (&id, e) in &mut self.scroll_events {
-            if !e.pending || e.last.is_some_and(|t| now < t + e.throttle) {
+            if !e.pending {
+                continue;
+            }
+            if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
             e.pending = false;
@@ -5135,16 +5214,14 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
-            // A language the app asked for reaches the core and JS, whose
-            // views follow it in another round.
-            let relocale = match self.core.take_locale_request() {
-                Some(locale) => {
-                    self.app_locale = locale;
-                    apply_environment(script, self, self.environment);
-                    true
-                }
-                None => false,
-            };
+            // A language or a text size the app asked for reaches the core
+            // and JS, whose views follow it in another round.
+            let reapplied = self
+                .core
+                .apply_environment_requests(&mut self.app_environment);
+            if reapplied {
+                apply_environment(script, self, self.environment);
+            }
             // Only a display frame binds overscan (the loop above), so a
             // turn between frames does not go round for it.
             let more_paced =
@@ -5157,7 +5234,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
-                && !relocale
+                && !reapplied
                 && !more_paced
                 && !urls
                 && !host
@@ -5176,6 +5253,7 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
+        note_text_kept(self, nsh_core::time::now());
         let mut phases = self.core.take_commit_phases();
         phases.apply = apply;
         if let Some(start) = start
@@ -5223,12 +5301,16 @@ impl<M: TextEngine> State<M> {
         if sink.needs_content_height() {
             let height = self.core.content_height();
             if batch.is_some() || height != self.published_content_height {
-                sink.submit_with_content_height(batch.unwrap_or_default(), height);
+                sink.submit_with_app_environment(
+                    batch.unwrap_or_default(),
+                    &self.app_environment,
+                    Some(height),
+                );
                 self.published_content_height = height;
                 return true;
             }
         } else if let Some(batch) = batch {
-            sink.submit(batch);
+            sink.submit_with_app_environment(batch, &self.app_environment, None);
             return true;
         }
         false
@@ -5257,6 +5339,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
+        keyboard_cues: env.keyboard_cues,
         rtl: env.rtl,
         pixel_ratio: env.pixel_ratio,
         os: env.os,
@@ -5385,11 +5468,14 @@ fn apply_environment<M: TextEngine>(
 ) {
     state.environment = env;
     let mut env = env;
-    // The app's language (`set_locale`) over the platform's, as an
-    // embedding app's own is.
-    if let Some(locale) = state.app_locale {
-        env.locale = locale;
-        env.locale_settings.languages = env.locale_settings.languages.preferring(locale);
+    // The app's language and text size (`set_locale`, `set_font_scale`)
+    // over the platform's, an embedding app's included.
+    state.app_environment.apply(&mut env);
+    // The language the app picked lays it out in its direction, as the
+    // user's own would. An embedding app's language does not: the direction
+    // stays the system's there.
+    if let Some(locale) = state.app_environment.locale {
+        env.rtl = locale.right_to_left();
     }
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
@@ -5456,6 +5542,24 @@ fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
         state.core.set_resizing(true);
     }
     state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
+}
+
+/// A commit that laid text out at another width kept its typesetting state
+/// for the next width ([`Core::take_text_kept`]), as a window's drag, a
+/// sidebar's or an animated width give one after another: it lasts until
+/// [`RESIZE_BURST_GAP`] passes with no width change, and is let go then
+/// (`Driver::turn`), or when a window's burst of resizes under way ends.
+///
+/// It is timed apart from that burst ([`note_resize_burst`]): a width the
+/// app changes starts none, so a lone resize after it is laid out whole.
+/// Keeping the state changes no layout, so it holds on a manual clock too,
+/// and ends in the turn after that clock passes the gap.
+fn note_text_kept<M: TextEngine>(state: &mut State<M>, now: Instant) {
+    if !state.core.take_text_kept() {
+        return;
+    }
+    let until = now + RESIZE_BURST_GAP;
+    state.text_kept_until = Some(state.text_kept_until.map_or(until, |u| u.max(until)));
 }
 
 /// Returns false on shutdown.
@@ -5585,13 +5689,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     content,
                     viewport,
                     zoom,
-                    throttle: Duration::from_secs_f32(throttle_ms / 1000.0),
+                    throttle: scroll_throttle(throttle_ms),
                     last: None,
                     pending: true,
                 });
                 (event.x, event.y, event.content, event.viewport, event.zoom) =
                     (x, y, content, viewport, zoom);
-                event.throttle = Duration::from_secs_f32(throttle_ms / 1000.0);
+                event.throttle = scroll_throttle(throttle_ms);
                 event.pending = true;
             }
         }
@@ -6492,6 +6596,7 @@ mod updater_range_tests {
         assert!(is_updater_url("http://[::1]:8080/a.tar.gz"));
         assert!(!is_updater_url("http://example.com/a.tar.gz"));
         assert!(!is_updater_url("http://localhost.evil.dev/a.tar.gz"));
+        assert!(!is_updater_url("http://[::1]evil.com/a.tar.gz"));
         assert!(!is_updater_url("file:///etc/passwd"));
     }
 
@@ -6519,6 +6624,24 @@ mod updater_range_tests {
             "http://10.0.0.3:8080/latest.json"
         ));
         assert!(!updater_redirect_allowed(feed, "file:///etc/passwd"));
+        let blob_redirects = [
+            updater_redirect_allowed("http://10.0.0.2/a", "blob:http://10.0.0.2/uuid"),
+            updater_redirect_allowed("http://10.0.0.2/a", "BLOB:http://10.0.0.2/uuid"),
+        ];
+        assert_eq!(blob_redirects, [false, false]);
+        // An empty port is the scheme's default one.
+        assert!(updater_redirect_allowed(
+            "http://10.0.0.2/a",
+            "http://10.0.0.2:/b"
+        ));
+        assert!(updater_redirect_allowed(
+            "http://10.0.0.2:/a",
+            "http://10.0.0.2/b"
+        ));
+        assert!(updater_redirect_allowed(
+            "http://[::1]/a",
+            "http://[::1]:/b"
+        ));
         // Never from HTTPS down to plain HTTP, even on the same host.
         assert!(!updater_redirect_allowed(
             "https://10.0.0.2/latest.json",
@@ -7690,12 +7813,255 @@ mount(App);
         std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
         engine.pump();
         assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "offscreen wrapping text catches up once the burst clears"
+        );
+        assert!(
             engine.driver.state.resize_burst_ends.is_none(),
             "resize burst ends after RESIZE_BURST_GAP"
         );
+        // Catching up laid the held text out at its new width, which keeps
+        // its typesetting state one more gap ([`note_text_kept`]), without
+        // making the next resize one of a burst.
+        assert!(engine.driver.state.text_kept_until.is_some());
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(engine.driver.state.text_kept_until.is_none());
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+    }
+
+    /// A width the app changes itself (a sidebar's drag) keeps the
+    /// typesetting state of the texts it reflows from one width to the next,
+    /// as a window's resize does, and lets it go once the widths settle.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn texts_keep_their_typesetting_across_an_app_width_change() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, TextEngine, TextLayout, prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink, RESIZE_BURST_GAP};
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            prepares: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.prepares.fetch_add(1, Ordering::SeqCst);
+                self.inner.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.inner.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(prepared, size)
+            }
+        }
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        #[component]
+        fn Pane() -> impl IntoElement {
+            view().w_full().child(text(
+                "a paragraph long enough to wrap at every width the pane is dragged to",
+            ))
+        }
+
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Pane>()));
+        config.viewport = Size::new(Points(300.0), Points(400.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                prepares: prepares.clone(),
+            },
+            NoopSink,
+        )
+        .expect("engine starts");
+        engine.pump();
+        assert!(engine.driver.state.text_kept_until.is_none());
+
+        // Each move of the drag is a commit at another width that no
+        // resize message announced, as the app's own change makes one.
+        let drag = |engine: &mut LocalEngine<CountingText>, width: f32| {
+            let core = &mut engine.driver.state.core;
+            core.set_viewport(Size::new(Points(width), Points(400.0)));
+            engine.driver.state.commit(None);
+        };
+        drag(&mut engine, 280.0);
+        let after_first = prepares.load(Ordering::SeqCst);
+        assert!(engine.driver.state.text_kept_until.is_some());
+        for width in [260.0, 240.0, 220.0, 200.0] {
+            drag(&mut engine, width);
+        }
+        // It is no window's burst of resizes.
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+        assert_eq!(
+            prepares.load(Ordering::SeqCst),
+            after_first,
+            "the next widths re-break the text from the state it kept"
+        );
+
+        // The widths settled: the state goes, and the next width prepares
+        // the text again.
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(engine.driver.state.text_kept_until.is_none());
+        drag(&mut engine, 180.0);
+        assert_eq!(prepares.load(Ordering::SeqCst), after_first + 1);
+    }
+
+    /// A lone resize just after the app changed a width itself is laid out
+    /// whole: the typesetting state the app's change kept does not make the
+    /// resize one of a window's burst, which would hold far text at its old
+    /// height.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_resize_after_an_app_width_change_is_laid_out_whole() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, MountItem, TextEngine, TextLayout,
+            prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink};
+
+        const FAR: &str =
+            "offscreen wrapping paragraph a screen and more below the drag and resize";
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            far_measures: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = (bool, <ApproxTextEngine as TextEngine>::Prepared);
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                (text.text == FAR, self.inner.prepare(text))
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                if prepared.0 {
+                    self.far_measures.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.measure(&prepared.1, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(&prepared.1, size)
+            }
+        }
+
+        /// The heights of the frames a batch sets below the spacer: the
+        /// far text's.
+        fn far_heights(batch: &MountBatch) -> Vec<f32> {
+            batch
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MountItem::Frame { frame, .. } if frame.origin.y.0 >= 2000.0 => {
+                        Some(frame.size.height.0)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        struct Batches(Arc<Mutex<Vec<f32>>>);
+        impl MountSink for Batches {
+            fn submit(&self, batch: MountBatch) {
+                self.0.lock().unwrap().extend(far_heights(&batch));
+            }
+        }
+
+        #[component]
+        fn TallPage() -> impl IntoElement {
+            view().w_full().child(view().h(px(2000.0))).child(text(FAR))
+        }
+
+        let far_measures = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<TallPage>()));
+        config.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                far_measures: far_measures.clone(),
+            },
+            Batches(submitted.clone()),
+        )
+        .expect("engine starts");
+        engine.pump();
+
+        // The app narrows the page itself: its texts keep their state.
+        engine
+            .driver
+            .state
+            .core
+            .set_viewport(Size::new(Points(300.0), Points(200.0)));
+        let batch = engine.driver.state.commit(None).expect("width commit");
+        let at_app_width = far_heights(&batch);
+        assert_eq!(at_app_width.len(), 1, "the far text was laid out again");
+        assert!(engine.driver.state.text_kept_until.is_some());
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+
+        // A window's resize right after it is the first of its burst: the
+        // far text is measured and laid out at the new width at once.
+        far_measures.store(0, Ordering::SeqCst);
+        submitted.lock().unwrap().clear();
+        engine
+            .control()
+            .resize(Size::new(Points(150.0), Points(200.0)));
+        engine.pump();
         assert!(
-            offscreen_measures.load(Ordering::SeqCst) > 0,
-            "offscreen wrapping text catches up once the burst clears"
+            far_measures.load(Ordering::SeqCst) > 0,
+            "the far text is not held"
+        );
+        let at_window_width = submitted.lock().unwrap().clone();
+        assert_eq!(
+            at_window_width.len(),
+            1,
+            "the far text takes its height at the new width"
+        );
+        assert!(
+            at_window_width[0] > at_app_width[0],
+            "narrower, it wraps to more lines: {at_window_width:?} after {at_app_width:?}"
+        );
+        assert!(
+            engine.driver.state.resize_burst_ends.is_some(),
+            "the resize armed a burst of its own"
         );
     }
 }

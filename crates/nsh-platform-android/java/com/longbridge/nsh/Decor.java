@@ -29,6 +29,19 @@ final class Decor extends Drawable {
     final float[] borderWidths = new float[4];
     /** Top, right, bottom, left. */
     final int[] borderColors = new int[4];
+    /**
+     * A border or outline width snapped to whole device pixels, as browsers
+     * paint them (CSS Values 4, "snap as a border width"): at least one
+     * pixel when not zero, otherwise rounded down. A 1 dp border at density
+     * 2.625 is two clean rows instead of two rows and a 63 % third.
+     */
+    static float snapWidth(float px) {
+        if (!(px > 0)) return 0;
+        // The epsilon keeps a width given as n / density (2 / 2.625 dp) at
+        // n px despite float rounding.
+        return Math.max(1, (float) Math.floor(px + 1e-3f));
+    }
+
     /** 0 solid, 1 dashed, 2 dotted. */
     int borderStyle;
     /**
@@ -155,26 +168,22 @@ final class Decor extends Drawable {
 
     /**
      * Runs {@code draw} (a view's whole `draw`: its background, shadows,
-     * content and children) clipped to the view's clip path, if any, and to
-     * its rounded shape where its outline does not clip it.
+     * content and children) under `maskImage`, clipped to the view's clip
+     * path and to its rounded shape where its outline does not clip it.
      */
     void drawClipped(Canvas canvas, View v, Runnable draw) {
         // The outline clips (`clip`) only as a property of the view's render node. A backdrop
         // draws the views behind it without that node: on a software canvas (its picture),
         // where every view draws without one, or with `View.draw` for the views it draws itself.
         boolean outline = v.getClipToOutline() && (!canvas.isHardwareAccelerated() || v == drawnWithoutNode);
-        if (clipPath == null && !outline) {
-            draw.run();
-            return;
-        }
-        int save = canvas.save();
+        int save = clipPath != null || outline ? canvas.save() : -1;
         if (clipPath != null) canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
         if (outline) {
             if (rounded()) canvas.clipPath(shape(new Rect(0, 0, v.getWidth(), v.getHeight()), 0, outlineShape()));
             else canvas.clipRect(0, 0, v.getWidth(), v.getHeight());
         }
-        draw.run();
-        canvas.restoreToCount(save);
+        drawMasked(canvas, v, draw);
+        if (save >= 0) canvas.restoreToCount(save);
     }
 
     private Paint paint;
@@ -226,6 +235,11 @@ final class Decor extends Drawable {
             if (boxShadows[n * 5 + 4] == 0 && Color.alpha(boxShadowColors[n]) > 0) return true;
         }
         return false;
+    }
+
+    /** Whether this decoration draws only inside its view's bounds: no outer box shadow, no outline. */
+    boolean drawsInside() {
+        return !hasOuterShadows() && !(outlineWidth > 0 && Color.alpha(outlineColor) > 0);
     }
 
     /** Whether this decoration draws anything of its own. */
@@ -393,6 +407,7 @@ final class Decor extends Drawable {
     /** `maskImage`, top layer first. */
     Gradient[] masks = new Gradient[0];
     private Paint maskPaint;
+    private Rect maskBounds;
     // `outline*` (px): width (0: none), color, style (0 solid, 1 dashed, 2
     // dotted), offset.
     float outlineWidth, outlineOffset;
@@ -1138,7 +1153,9 @@ final class Decor extends Drawable {
             maskPaint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN));
         }
         maskPaint.setShader(shader(masks[0], b));
-        canvas.drawRect(b, maskPaint);
+        // Fill the whole clipped layer (not only rect `b`) so rotated views
+        // cannot leak anti-aliased outlines or outer shadows outside `b`.
+        canvas.drawPaint(maskPaint);
         maskPaint.setShader(null);
     }
 
@@ -1146,13 +1163,19 @@ final class Decor extends Drawable {
      * Draws the view through `draw` under `maskImage`, in a layer of its own
      * so the mask covers all of it, its backdrop included.
      */
-    void drawMasked(Canvas canvas, android.view.View view, Runnable draw) {
+    private void drawMasked(Canvas canvas, View view, Runnable draw) {
         if (masks.length == 0) {
             draw.run();
             return;
         }
-        Rect b = new Rect(0, 0, view.getWidth(), view.getHeight());
-        int save = canvas.saveLayer(0, 0, b.right, b.bottom, null);
+        // Android translates the canvas by the view's negative scroll offset before draw().
+        // ScrollBox and InputBox scroll a child, so their own drawing rect stays put.
+        Rect b = maskBounds;
+        if (b == null) maskBounds = b = new Rect();
+        view.getDrawingRect(b);
+        if (b.isEmpty()) return;
+        int save = canvas.saveLayer(b.left, b.top, b.right, b.bottom, null);
+        canvas.clipRect(b);
         draw.run();
         drawMask(canvas, b);
         canvas.restoreToCount(save);

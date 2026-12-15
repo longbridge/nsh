@@ -7,7 +7,8 @@
 //! overlay is no longer among. The field showed neither its text nor its
 //! caret and took no press. The pad belongs next to the overlay in the
 //! panel (or back in its input once the entrance ends), where it draws in
-//! the box and takes presses there.
+//! the box and takes presses there. Tab reaches that editor between the
+//! trigger and the next control in the main window, in both directions.
 //!
 //! A field the app focuses as the popover opens (`on_open`) is edited in
 //! the main window's field editor until its overlay moves to the panel.
@@ -17,7 +18,10 @@
 //! the window's focus, so the keyboard stayed with the main window and
 //! typing reached nothing, and `dismiss_keyboard()` found no field editing
 //! (#5397). The field keeps the focus, its caret and the keyboard in the
-//! panel. A process started from a terminal may never be the active app
+//! panel. With `auto_focus` the panel can already have a field editor by
+//! the first draw, but still needs to take the keyboard from its owner.
+//!
+//! A process started from a terminal may never be the active app
 //! (activation is cooperative), so the key window is checked only when it
 //! is; the focus the panel holds shows in `dismiss_keyboard()` either way.
 
@@ -67,18 +71,28 @@ fn page(entering: bool) -> impl IntoElement {
     } else {
         pop.popup_style(|s| s.translate_y(px(SHIFT)))
     };
-    view().size_full().p(px(20.0)).items_end().child(
-        pop.child(
-            view().p(px(12.0)).bg(rgb(0xffffff)).child(
-                input()
-                    .test_id("field")
-                    .default_value("Prefilled")
-                    .w(px(200.0))
-                    .h(px(30.0))
-                    .p(px(6.0)),
-            ),
+    let popup = pop.child(
+        view().p(px(12.0)).bg(rgb(0xffffff)).child(
+            input()
+                .test_id("field")
+                .default_value("Prefilled")
+                .w(px(200.0))
+                .h(px(30.0))
+                .p(px(6.0)),
         ),
-    )
+    );
+    view()
+        .size_full()
+        .p(px(20.0))
+        .items_end()
+        .child(popup)
+        .child(
+            view()
+                .test_id("after")
+                .focusable(true)
+                .w(px(80.0))
+                .h(px(24.0)),
+        )
 }
 
 #[component]
@@ -100,9 +114,18 @@ static DISMISS: AtomicBool = AtomicBool::new(false);
 /// The blurs the focused popover's field reported.
 static FIND_BLURS: AtomicUsize = AtomicUsize::new(0);
 
-/// A popover the test opens, whose field the app focuses as it opens.
+/// Focus the field in the opening batch or on the first draw in its panel.
 #[component]
 fn Focused() -> impl IntoElement {
+    focused_page(false)
+}
+
+#[component]
+fn AutoFocused() -> impl IntoElement {
+    focused_page(true)
+}
+
+fn focused_page(auto: bool) -> impl IntoElement {
     let open = signal(false);
     let find = element_ref();
     set_interval(Duration::from_millis(5), move || {
@@ -118,12 +141,13 @@ fn Focused() -> impl IntoElement {
         popover()
             .open(move || Some(open.get()))
             .placement(Placement::Bottom)
-            .on_open(move || find.focus())
+            .when(!auto, |pop| pop.on_open(move || find.focus()))
             .trigger(view().w(px(80.0)).h(px(24.0)).child(text("Find")))
             .child(
                 view().p(px(12.0)).bg(rgb(0xffffff)).child(
                     input()
                         .element_ref(&find)
+                        .auto_focus(auto)
                         .test_id("find")
                         .default_value("Find")
                         .w(px(200.0))
@@ -294,25 +318,47 @@ fn check(case: &str, failures: &mut Vec<String>) {
     if field.stringValue().to_string() != "Prefilled" {
         failures.push(format!("{case}: the field holds `{}`", field.stringValue()));
     }
+
+    // The field is in another window, with its own key view loop. Go
+    // back to the trigger, then through the panel and back into it.
+    let trigger = view_with_id("trigger").expect("the trigger");
+    let after = view_with_id("after").expect("the next stop");
+    let main = trigger.window().unwrap();
+    let focused = |view: &NSView| {
+        main.firstResponder()
+            .is_some_and(|r| r.downcast_ref::<NSView>() == Some(view))
+    };
+    let tab = |window: &NSWindow| send_key(window, "\t", 48, NSEventModifierFlags::empty());
+    let backtab = |window: &NSWindow| send_key(window, "\u{19}", 48, NSEventModifierFlags::Shift);
+    backtab(&window);
+    until("Shift+Tab to the trigger", || focused(&trigger));
+    tab(&main);
+    until("Tab into the popup", || field.currentEditor().is_some());
+    tab(&window);
+    until("Tab past the popup", || focused(&after));
+    backtab(&main);
+    until("Shift+Tab into the popup", || {
+        field.currentEditor().is_some()
+    });
 }
 
-/// Types `g` into `window`: through the application while it is the key
+/// Sends a key to `window` through the application while it is the key
 /// window (as the keyboard does), else to the window itself.
-fn type_g(window: &NSWindow) {
+fn send_key(window: &NSWindow, chars: &str, code: u16, flags: NSEventModifierFlags) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    let s = NSString::from_str("g");
+    let s = NSString::from_str(chars);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             kind,
             NSPoint::new(0.0, 0.0),
-            NSEventModifierFlags::empty(),
+            flags,
             objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
             window.windowNumber(),
             None,
             &s,
             &s,
             false,
-            5,
+            code,
         )
         .expect("a key event");
         if window.isKeyWindow() {
@@ -340,8 +386,8 @@ fn within(mut done: impl FnMut() -> bool) -> bool {
 /// at the end, the panel holds the window's focus (the keyboard, when the
 /// app is active), a typed key reaches the field and `dismiss_keyboard()`
 /// ends its editing.
-fn check_focused(round: u32, main: &NSWindow, failures: &mut Vec<String>) {
-    let case = format!("focused popup, opening {round}");
+fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<String>) {
+    let case = format!("{mode} popup, opening {round}");
     FIND_TEXT.lock().unwrap().clear();
     FIND_BLURS.store(0, Ordering::SeqCst);
     FIND_OPEN.store(true, Ordering::SeqCst);
@@ -385,7 +431,7 @@ fn check_focused(round: u32, main: &NSWindow, failures: &mut Vec<String>) {
         ));
     }
     // Typed at the end of the text, not over a selection of all of it.
-    type_g(&panel);
+    send_key(&panel, "g", 5, NSEventModifierFlags::empty());
     if !within(|| FIND_TEXT.lock().unwrap().as_str() == "Findg") {
         failures.push(format!(
             "{case}: typing `g` made `{}` (the field holds `{}`), not `Findg`",
@@ -446,10 +492,15 @@ pub(super) fn run() {
     pump(100);
     check("entering popup", &mut failures);
 
-    surface.load(platform::App::Rust(platform::Root::of::<Focused>()));
-    pump(100);
-    for round in 1..=2 {
-        check_focused(round, &window, &mut failures);
+    for (mode, root) in [
+        ("onOpen", platform::Root::of::<Focused>()),
+        ("autoFocus", platform::Root::of::<AutoFocused>()),
+    ] {
+        surface.load(platform::App::Rust(root));
+        pump(100);
+        for round in 1..=2 {
+            check_focused(mode, round, &window, &mut failures);
+        }
     }
 
     surface.stop();

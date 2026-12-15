@@ -954,12 +954,15 @@ pub struct MenuAction {
     pub when: When,
     /// What it shows beside its label, the app's own image ([`menu_icon`]).
     pub icon: Option<ImageSource>,
-    /// An SF Symbol name beside its label in iOS header menus; ignored
-    /// elsewhere (including macOS). Prefer this over putting a symbol name
+    /// An SF Symbol name beside its label in iOS header menus and macOS
+    /// menus; ignored elsewhere. Prefer this over putting a symbol name
     /// in [`Self::icon`], which is an image source.
     pub symbol: Option<String>,
     /// Shown as a destructive action on iOS (red); the desktops ignore it.
     pub destructive: bool,
+    /// A second line under its label, on macOS 14.4 and later
+    /// (`NSMenuItem.subtitle`); the other desktops show the label alone.
+    pub subtitle: Option<String>,
 }
 
 impl MenuAction {
@@ -995,8 +998,8 @@ pub enum MenuItem {
         /// What it shows beside its label ([`menu_icon`]), but for the
         /// top-level menus of a menu bar, which show their titles alone.
         icon: Option<ImageSource>,
-        /// An SF Symbol name beside its label in iOS header menus; ignored
-        /// elsewhere (including macOS).
+        /// An SF Symbol name beside its label in iOS header menus and macOS
+        /// menus; ignored elsewhere.
         symbol: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between
@@ -1282,6 +1285,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let menu = |label: &str, roles: &[Option<MenuRole>]| MenuItem::Submenu {
@@ -1651,6 +1655,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         vec![MenuItem::Submenu {
@@ -1876,6 +1881,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let sub = |items: Vec<MenuItem>| MenuItem::Submenu {
@@ -2059,6 +2065,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let menu = vec![MenuItem::Submenu {
@@ -2091,6 +2098,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let fires = |shortcut, when| item(shortcut, when).fires_while_editing();
         assert!(fires("ctrl+z", When::Always));
@@ -2119,6 +2127,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let items = [
@@ -2254,6 +2263,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let section = |enabled: bool| MenuItem::Submenu {

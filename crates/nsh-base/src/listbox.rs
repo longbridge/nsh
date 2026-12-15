@@ -577,22 +577,33 @@ impl Listbox {
             listbox: element_ref(),
         };
         // Other items (or rows): the highlight follows its value while it
-        // is shown and enabled, else goes to the first enabled item.
+        // is shown and enabled, else goes to the first enabled item. With
+        // no highlight it stays none (a press opened the list, the pointer
+        // left its row), unless no item was enabled before: items that
+        // come to a list with none (a query that matched nothing until the
+        // app's search answered) highlight the first.
+        let was_empty = stored(None::<bool>);
         effect(move || {
             lb.items.with(|_| ());
             lb.shown.with(|_| ());
             untracked(|| {
-                let Some(value) = lb.highlighted.get() else {
+                let empty = lb.shown.with(|shown| shown.enabled.is_empty());
+                let value = lb.highlighted.get();
+                let was = was_empty.replace(Some(empty));
+                if value.is_none() && was != Some(true) {
                     return;
-                };
+                }
                 let next = lb.items.with(|items| {
                     lb.shown.with(|shown| {
+                        let Some(value) = &value else {
+                            return shown.step(None, Move::First);
+                        };
                         let here = lb
                             .highlight
                             .get_untracked()
                             .filter(|&i| shown.is_enabled(i))
-                            .filter(|&i| items[i].value == value);
-                        here.or_else(|| shown.follow(items, &value))
+                            .filter(|&i| items[i].value == *value);
+                        here.or_else(|| shown.follow(items, value))
                     })
                 });
                 if next != lb.highlight.get_untracked() {

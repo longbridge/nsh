@@ -152,7 +152,9 @@ pub struct HostInfo {
     pub attach: bool,
     /// It asks the developer before applying a build
     /// ([`DevEvent::UpdateReady`]): the client keeps each build after the
-    /// first until [`DevClient::reload`]. A test session's builds, and the
+    /// first until [`DevClient::reload`]. A test session's builds, a
+    /// session's run with `nsh run --auto-reload` ([`ServerMessage::Hello`]'s
+    /// `auto_reload`), and the
     /// ones before an attached session's steps, apply as they come.
     pub reload_prompt: bool,
 }
@@ -452,7 +454,8 @@ fn session(
     }
     let mut pending: Option<Pending> = None;
     let mut server_session = 0;
-    // A test session applies each build as it comes.
+    // A test session, or one run with `--auto-reload`, applies each build
+    // as it comes.
     let mut asks = reload_prompt;
     let mut held = Held::default();
     // Requests from before this connection apply to nothing it holds.
@@ -491,9 +494,14 @@ fn session(
                     session,
                     test,
                     attach: attachable,
+                    auto_reload,
                     ..
                 }) => {
                     server_session = session;
+                    // The developer asked for every build as it comes.
+                    if auto_reload {
+                        asks = false;
+                    }
                     if test {
                         asks = false;
                         on_event(DevEvent::Testing);

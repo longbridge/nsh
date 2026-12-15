@@ -58,6 +58,8 @@ use crate::frames::{FrameTarget, Submission, Writes, texture_format};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
 pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
+#[doc(hidden)]
+pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGuard};
 
 /// This build links the renderer: a platform reports
 /// `Environment::shaders` from it as it starts (`false` without the
@@ -142,6 +144,8 @@ pub struct Renderer {
     instance: wgpu::Instance,
     #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
+    /// Android Vulkan crash guard when the opened device uses Vulkan.
+    vulkan_guard: Option<Arc<VulkanGuard>>,
 }
 
 /// Work for the submitting thread ([`Renderer::submitter`]).
@@ -193,11 +197,25 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
 /// from the last entry, which offers every backend, so that a hardware
 /// adapter of another one sorts ahead of it. On Android never one whose
-/// Vulkan driver crashes ([`broken_vulkan`]): OpenGL ES is next.
-pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
+/// Vulkan driver is known to crash ([`broken_vulkan`]) or crashed in a
+/// previous launch (`guard`): OpenGL ES is next.
+pub(crate) fn takes(
+    adapter: &wgpu::AdapterInfo,
+    last_entry: bool,
+    guard: Option<&VulkanGuard>,
+) -> bool {
     if cfg!(target_os = "android") && broken_vulkan(adapter) {
         log::info!(
             "shaders: passing over the Vulkan driver of {}; trying OpenGL ES",
+            adapter.name
+        );
+        return false;
+    }
+    if let Some(guard) = guard
+        && guard.is_blocked(adapter)
+    {
+        log::info!(
+            "shaders: passing over the Vulkan driver of {} (previous driver crash); trying OpenGL ES",
             adapter.name
         );
         return false;
@@ -208,19 +226,22 @@ pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
 /// Imagination's PCI vendor id.
 const IMAGINATION: u32 = 0x1010;
 
-/// Whether `adapter` is Vulkan on one of the low-end PowerVR Rogue GE8xxx
-/// GPUs (GE8300, GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35
-/// and their kin), whose driver opens a device fine and then dereferences
-/// a null pointer inside `vkQueueSubmit`, taking the app's main thread
-/// with it (#5057; Unity, Flutter and Godot route around the same parts).
-/// A crash in the driver leaves nothing to fall back from, so the adapter
-/// is passed over before its device opens. Matched by name, not vendor:
-/// later Imagination GPUs (the PowerVR D-Series of the Pixel 10) share the
-/// vendor id and run Vulkan well.
+/// Whether `adapter` is Vulkan on a PowerVR GPU whose driver opens a device
+/// fine and then dereferences a null pointer inside `vkQueueSubmit`, taking
+/// the app's main thread with it: the low-end Rogue GE8xxx parts (GE8300,
+/// GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35 and their kin;
+/// #5057; Unity, Flutter and Godot route around the same parts) and the
+/// B-Series BXM-8-256 of MediaTek's MT6855 (Dimensity 930 / 7020 / 7025),
+/// which older drivers name `PowerVR BXM-8-256` and newer ones
+/// `PowerVR B-Series BXM-8-256`. A crash in the driver leaves nothing to
+/// fall back from, so the adapter is passed over before its device opens.
+/// Matched by name, not vendor: other Imagination GPUs (the PowerVR D-Series
+/// of the Pixel 10) share the vendor id and run Vulkan well, and stay on it
+/// until a crash report covers them.
 fn broken_vulkan(adapter: &wgpu::AdapterInfo) -> bool {
     adapter.backend == wgpu::Backend::Vulkan
         && adapter.vendor == IMAGINATION
-        && adapter.name.contains("PowerVR Rogue GE8")
+        && (adapter.name.contains("PowerVR Rogue GE8") || adapter.name.contains("BXM-8-256"))
 }
 
 impl Renderer {
@@ -229,6 +250,15 @@ impl Renderer {
     /// says. The platform then tells its engine
     /// ([`crate::EngineControl::shaders_unavailable`]).
     pub fn new(format: PixelFormat) -> Option<Renderer> {
+        Self::new_with_vulkan_guard(format, None)
+    }
+
+    /// As [`Self::new`], consulting and updating Android's Vulkan crash guard.
+    #[doc(hidden)]
+    pub fn new_with_vulkan_guard(
+        format: PixelFormat,
+        vulkan_guard: Option<Arc<VulkanGuard>>,
+    ) -> Option<Renderer> {
         // The first backend that gives a device: an adapter found may still
         // refuse its device, and the next backend then gets its turn.
         let mut opened = None;
@@ -259,11 +289,16 @@ impl Renderer {
                         continue;
                     }
                 };
-            if !takes(&adapter.get_info(), i + 1 == order.len()) {
+            let info = adapter.get_info();
+            if !takes(&info, i + 1 == order.len(), vulkan_guard.as_deref()) {
                 log::debug!(
                     "shaders: passing over the adapter on {backends:?}; trying the next backends"
                 );
                 continue;
+            }
+            let trying_vulkan = info.backend == wgpu::Backend::Vulkan;
+            if trying_vulkan && let Some(guard) = &vulkan_guard {
+                guard.begin_vulkan(&info);
             }
             // Direct3D 12 allocates a descriptor heap this large when the
             // device opens (default: a million); other backends ignore it.
@@ -281,11 +316,14 @@ impl Renderer {
                 ..Default::default()
             })) {
                 Ok((device, queue)) => {
-                    opened = Some((instance, adapter, device, queue));
+                    opened = Some((instance, adapter, device, queue, trying_vulkan));
                     break;
                 }
                 Err(e) => {
-                    let backend = adapter.get_info().backend;
+                    if trying_vulkan && let Some(guard) = &vulkan_guard {
+                        guard.cancel_vulkan();
+                    }
+                    let backend = info.backend;
                     log::debug!(
                         "shaders: no GPU device on {backend} ({e}); trying the next backend"
                     );
@@ -293,7 +331,7 @@ impl Renderer {
                 }
             }
         }
-        let Some((_instance, adapter, device, queue)) = opened else {
+        let Some((_instance, adapter, device, queue, using_vulkan)) = opened else {
             let e = last.unwrap_or_default();
             log::warn!("shaders: {e}; shader views draw nothing");
             NO_GPU.store(true, Ordering::Relaxed);
@@ -379,6 +417,7 @@ impl Renderer {
             instance: _instance,
             #[cfg(target_os = "android")]
             adapter,
+            vulkan_guard: using_vulkan.then_some(vulkan_guard).flatten(),
         })
     }
 
@@ -628,7 +667,10 @@ impl Renderer {
                 mapped_at_creation: true,
             });
             {
-                let mut mapped = buffer.slice(..).get_mapped_range_mut();
+                let mut mapped = buffer
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .expect("a buffer mapped at creation maps its whole range");
                 let start = y as usize * stride as usize;
                 if stride == pitch {
                     mapped.copy_from_slice(&pixels[start..start + bytes as usize]);
@@ -1353,7 +1395,11 @@ impl ShaderView {
             return self.frames.clear_frame();
         }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
-        self.frames.collect()
+        let collected = self.frames.collect();
+        if collected && let Some(guard) = &renderer.vulkan_guard {
+            guard.note_frame_succeeded();
+        }
+        collected
     }
 
     /// Renders a frame if one is due and collects one that came back;
@@ -1479,6 +1525,12 @@ impl ShaderView {
             encoder,
             writes,
         );
+        #[cfg(target_os = "android")]
+        if self.on_window()
+            && let Some(guard) = &renderer.vulkan_guard
+        {
+            guard.note_frame_succeeded();
+        }
         self.dirty = false;
         let revision = layer.source_revision;
         if revision != 0 && self.drawn_revision != revision {
@@ -1486,7 +1538,11 @@ impl ShaderView {
             self.first_frame = Some(revision);
         }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
-        self.frames.collect() || collected
+        let after_submit = self.frames.collect();
+        if after_submit && let Some(guard) = &renderer.vulkan_guard {
+            guard.note_frame_succeeded();
+        }
+        after_submit || collected
     }
 
     /// The source revision whose first frame [`Self::render`] drew since the
@@ -1940,6 +1996,44 @@ mod tests {
     }
 
     #[test]
+    fn clearing_retires_pending_readback_before_rebinding() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        let source = "struct Uniforms { color: vec4f }\nfn shade(uv: vec2f) -> vec4f { return uniforms.color; }";
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0xff0000ff)))],
+        )));
+        let first = frame(&mut view, &renderer);
+        assert_eq!(pixel(&first, 0, 0), [255, 0, 0, 255]);
+
+        // Remap the real rendered pixels without polling, so clearing always
+        // precedes collection regardless of how quickly the GPU renders.
+        let completion = view.frames.remap_readback_for_test();
+        assert!(view.pending());
+        view.set_layer(None);
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(!FrameTarget::is_readback_mapping(&completion));
+        assert!(!view.render(&renderer, Instant::now()));
+        assert!(view.frame().pixels.is_empty());
+        assert_eq!((view.frame().width, view.frame().height), (0, 0));
+        assert!(!view.wants_frame());
+
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0x00ff00ff)))],
+        )));
+        let rebound = frame(&mut view, &renderer);
+        assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);
+        assert!(rebound.serial > first.serial);
+        assert!(!view.wants_frame());
+    }
+
+    #[test]
     fn time_runs_and_pauses() {
         let Some(renderer) = Renderer::new(PixelFormat::Bgra) else {
             eprintln!("no GPU: skipped");
@@ -2245,6 +2339,74 @@ mod tests {
             view.surface().is_none(),
             "a zero-sized shader has no surface"
         );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_resized_view_keeps_its_previous_surface_until_the_new_size_has_one() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba)
+            .filter(|renderer| crate::shader_surfaces::is_metal(&renderer.queue))
+        else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.show_on_surfaces(true);
+        view.set_size(size(px(4.0), px(2.0)), 1.0);
+        let solid = |r: f32| {
+            layer(
+                "struct Uniforms { r: f32 }\n\
+                 fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.r, 0.0, 0.0, 1.0); }",
+                &[("r", UniformValue::Number(r))],
+            )
+        };
+        view.set_layer(Some(solid(0.5)));
+        surface_frame(&mut view, &renderer);
+        let shown = view.surface().expect("initial surface");
+        assert_eq!((shown.width(), shown.height()), (4, 2));
+
+        // Submit another 4x2 frame and let it finish on Metal without
+        // collecting it yet, then resize to 8x4 while pausing the submitter so
+        // the 8x4 frame stays in flight. render() collects the completed 4x2
+        // frame (returning true) and immediately swaps the pool to 8x4 in the
+        // same call. Without keeping the previous pool, view.surface() became
+        // None while render() returned true, causing Apple backends'
+        // display_frame to clear layer contents.
+        view.set_layer(Some(solid(1.0)));
+        let _ = view.render(&renderer, Instant::now());
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(renderer.when_done(move || {
+            let _ = done_tx.send(());
+        }));
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second 4x2 frame finished on Metal");
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+
+        let pause = pause_submitter(&renderer);
+        view.set_size(size(px(8.0), px(4.0)), 1.0);
+        let showed = view.render(&renderer, Instant::now());
+        assert!(
+            showed,
+            "the finished 4x2 frame was collected on the resize tick"
+        );
+        let during_resize = view
+            .surface()
+            .expect("the previous surface must stay available when render() returns true");
+        assert_eq!((during_resize.width(), during_resize.height()), (4, 2));
+        assert!(
+            view.set_input_from_frame(&renderer, ShaderInput::Content),
+            "mid-resize transitions still capture the shown surface"
+        );
+        drop(pause);
+
+        let rows = surface_frame(&mut view, &renderer);
+        assert_eq!((rows[0].len(), rows.len()), (8, 4));
+        let resized = view.surface().expect("the new size's surface shows");
+        assert_eq!((resized.width(), resized.height()), (8, 4));
     }
 
     #[test]
@@ -2699,8 +2861,8 @@ mod tests {
     #[test]
     fn a_software_adapter_is_tried_only_from_the_last_backends() {
         let cpu = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", wgpu::DeviceType::Cpu);
-        assert_eq!(takes(&cpu, false), !cfg!(windows));
-        assert!(takes(&cpu, true));
+        assert_eq!(takes(&cpu, false, None), !cfg!(windows));
+        assert!(takes(&cpu, true, None));
         for hardware in [
             wgpu::DeviceType::DiscreteGpu,
             wgpu::DeviceType::IntegratedGpu,
@@ -2708,7 +2870,7 @@ mod tests {
             wgpu::DeviceType::Other,
         ] {
             let info = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", hardware);
-            assert!(takes(&info, false), "{hardware:?}");
+            assert!(takes(&info, false, None), "{hardware:?}");
         }
         if cfg!(windows) {
             assert_eq!(
@@ -2736,12 +2898,13 @@ mod tests {
             backend,
             subgroup_min_size: wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
             subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
         }
     }
 
     #[test]
-    fn only_the_vulkan_driver_of_powervr_rogue_ge8_parts_is_passed_over() {
+    fn only_the_vulkan_driver_of_crashing_powervr_parts_is_passed_over() {
         let integrated = wgpu::DeviceType::IntegratedGpu;
         let info = |backend, vendor, name| adapter_info(backend, vendor, name, integrated);
         use wgpu::Backend::{Gl, Vulkan};
@@ -2749,6 +2912,8 @@ mod tests {
             "PowerVR Rogue GE8320",
             "PowerVR Rogue GE8322",
             "PowerVR Rogue GE8300",
+            "PowerVR BXM-8-256",
+            "PowerVR B-Series BXM-8-256",
         ] {
             assert!(broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
             assert!(
@@ -2759,14 +2924,18 @@ mod tests {
         for name in [
             // The Pixel 10's: same vendor, a working driver.
             "PowerVR D-Series DXT-48-1536",
-            "PowerVR B-Series BXM-8-256",
+            "PowerVR B-Series BXM-4-64 MC1",
             "PowerVR Rogue GM9446",
         ] {
             assert!(!broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
         }
         assert!(!broken_vulkan(&info(Vulkan, 0x13b5, "Mali-G57")));
         assert_eq!(
-            takes(&info(Vulkan, IMAGINATION, "PowerVR Rogue GE8320"), true),
+            takes(
+                &info(Vulkan, IMAGINATION, "PowerVR Rogue GE8320"),
+                true,
+                None
+            ),
             !cfg!(target_os = "android")
         );
         if cfg!(target_os = "android") {
@@ -2776,6 +2945,38 @@ mod tests {
                 "OpenGL ES alone comes after a passed-over Vulkan adapter"
             );
         }
+    }
+
+    #[test]
+    fn vulkan_guard_passes_over_blocked_vulkan_adapter_and_keeps_gles() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-shader-takes-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vk = adapter_info(
+            wgpu::Backend::Vulkan,
+            IMAGINATION,
+            "PowerVR B-Series BXM-8-256",
+            wgpu::DeviceType::IntegratedGpu,
+        );
+        let gl = adapter_info(
+            wgpu::Backend::Gl,
+            IMAGINATION,
+            "PowerVR B-Series BXM-8-256",
+            wgpu::DeviceType::IntegratedGpu,
+        );
+
+        let (g1, _) = VulkanGuard::open(dir.clone(), "fp/1".into(), 101, 29);
+        assert!(takes(&vk, false, Some(&g1)));
+        g1.begin_vulkan(&vk);
+        drop(g1);
+
+        let (g2, _) = VulkanGuard::open(dir.clone(), "fp/1".into(), 102, 29);
+        assert!(!takes(&vk, true, Some(&g2)));
+        assert!(takes(&gl, true, Some(&g2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Windows: renders until a frame shows on a shared texture; its pixels
@@ -2813,7 +3014,10 @@ mod tests {
                 renderer.queue.submit([encoder.finish()]);
                 buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
                 let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
-                let data = buffer.slice(..).get_mapped_range();
+                let data = buffer
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped readback");
                 return (0..height as usize)
                     .map(|y| {
                         (0..width as usize)

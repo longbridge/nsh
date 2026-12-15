@@ -118,7 +118,9 @@ nsh update nsh-omarchy     # 只更新这一个
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
-每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。Rust 只来自 nshm 的应用，会在 `~/.nsh/builds` 中以优化方式构建一次，所有用到相同 nshm 的应用共用：第一次 `nsh run` 之后，再启动不再编译，直到 nshm 或 nsh 有更新。30 天没有应用用到的构建会被移除。
+每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。
+
+如果某个目标平台的 Rust 依赖全部来自已安装的 nshm，框架会在 `~/.nsh/builds` 中以优化方式构建一次，供使用相同 nshm 的应用共享。第一次 `nsh run` 之后，直到 nshm 或 nsh 有更新才需要重新编译。切换到这个平台时，其他平台链接应用自有 crate 所用的本地 Cargo 工作区会保留。共享构建连续 30 天未使用后会被清理。
 
 应用有自己的 crate 时，Rust nshm 还会加入该 crate 的 `[dependencies]`，应用的 Rust 代码可以直接使用。只要应用的 nshm 里有 Rust nshm，nsh 就会像对带 crate 的应用一样用它构建宿主，因此开发机和 CI 需要 Rust 工具链（[用 Rust 开发](./rust.md)）。nshm 全是 TSX 的应用只需 `nsh` 即可构建。
 
@@ -828,6 +830,36 @@ Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports
 ### 依赖
 
 nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写法与应用相同：来自 crates.io 或 Git，版本要求尽量宽到它能工作的范围，这样应用和它用到的其他 nshm 才能协调出同一个版本。已发布的 nshm 不能依赖本地目录，也不能写 `"targets"`：链接到哪些 target 由应用决定（[使用 nshm](#使用-nshm)）。某个包从哪里来由应用自己的条目决定：应用可以从 fork 或本地目录取它的 nshm 所依赖的 nshm，而这些 nshm 的版本要求依然有效。
+
+### 构建脚本
+
+当应用的 crate 或它使用的 nshm 要求的 NSH 版本与正在构建它的 `nsh` 不同时，nsh 会以*重定向*（retarget）方式构建它：在构建自己的工作区中生成一份清单副本，源代码、构建脚本和 features 都不变，只把 NSH 依赖换成当前版本。此时 Cargo 交给构建脚本的 `CARGO_MANIFEST_DIR` 是这个生成的文件夹，而不是 crate 自己的文件夹，Cargo 也没有任何设置可以改变这一点。按 crate 相对路径读取文件的构建脚本（`Cargo.toml` 旁的文件、用于读取版本的工作区根清单）可以从生成的清单旁的 `nsh-source-dir` 文件中找到自己的文件夹：其中是 UTF-8 编码的绝对路径。只有重定向构建才有这个文件，因此脚本应回退到 `CARGO_MANIFEST_DIR`：
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
+    // …
+}
+```
+
+脚本只在 `nsh-source-dir` 存在时才监视它：Cargo 会把不存在的被监视文件视为已更改，导致每次构建都重新运行脚本并重新编译 crate。构建脚本一旦输出任何 `cargo:rerun-if-changed`，Cargo 就不再在包内任意文件变化时重新运行它，只在列出的文件变化时运行：请列出脚本读取的每一个文件。以 crate 为基准的相对路径传给 `cargo:rerun-if-changed` 时同样会按 `CARGO_MANIFEST_DIR` 解析：请用 `crate_dir()` 得到的绝对路径。crate 源代码中的 `include_str!` 和 `include_bytes!` 相对于源文件，无需处理。
 
 ## 平台 nshm
 

@@ -81,7 +81,8 @@ const open = signal(false);
 ```
 
 `closeOnEscape={false}` keeps it open on Escape and back (`onCancel` still hears them, to ask first);
-`closeOnPressOutside={false}` keeps it open on presses outside.
+`closeOnPressOutside={false}` keeps it open on presses outside (`onCancel` still hears them), and on the desktops a
+secondary click outside it then opens the menu it asks for rather than only closing the popover.
 
 ## Keyboard focus
 

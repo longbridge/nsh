@@ -34,6 +34,7 @@ import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
+import BaseNavTransition from "./base-nav-transition";
 import BaseNavHeaderItems from "./base-nav-header-items";
 import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
@@ -76,6 +77,7 @@ import BaseDataTableProps from "./base-data-table-props";
 import BaseDataTableRows from "./base-data-table-rows";
 import BaseTerminalProps from "./base-terminal-props";
 import BaseDiffProps from "./base-diff-props";
+import BaseDiffDecorations from "./base-diff-decorations";
 import BaseCommand from "./base-command";
 import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
@@ -95,6 +97,7 @@ import BaseTabsOrientation from "./base-tabs-orientation";
 import BaseTextView from "./base-text-view";
 import BaseTimeField from "./base-time-field";
 import BaseToast from "./base-toast";
+import BaseTextViewSearch from "./base-text-view-search";
 import BaseToggle from "./base-toggle";
 import BaseTitleBar from "./base-title-bar";
 import BaseToolbar from "./base-toolbar";
@@ -102,9 +105,12 @@ import BaseTree from "./base-tree";
 import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
+import BaseTokenSteps from "./base-token-steps";
+import BaseTokenLineHeights from "./base-token-line-heights";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 import BaseMenuPresentation from "./base-menu-presentation";
+import BaseDropdownPresentation from "./base-dropdown-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -133,6 +139,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-host-props": BaseHostProps,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
+  "base-nav-transition": BaseNavTransition,
   "base-nav-header-items": BaseNavHeaderItems,
   "base-nav-stack": BaseNavStack,
   "base-nav-stack-change": BaseNavStackChange,
@@ -168,6 +175,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-table-full-width": BaseRichEditorTableFullWidth,
   "base-tabs": BaseTabs,
   "base-tabs-orientation": BaseTabsOrientation,
+  "base-text-view-search": BaseTextViewSearch,
   "base-toggle": BaseToggle,
   "base-title-bar": BaseTitleBar,
   "base-toolbar": BaseToolbar,
@@ -188,6 +196,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-data-table-rows": BaseDataTableRows,
   "base-terminal-props": BaseTerminalProps,
   "base-diff-props": BaseDiffProps,
+  "base-diff-decorations": BaseDiffDecorations,
   "base-command": BaseCommand,
   "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,
@@ -205,9 +214,12 @@ const cases: Record<string, () => JSX.Element> = {
   "base-toast": BaseToast,
   "base-token": BaseToken,
   "base-set-theme": BaseSetTheme,
+  "base-token-steps": BaseTokenSteps,
+  "base-token-line-heights": BaseTokenLineHeights,
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
   "base-menu-presentation": BaseMenuPresentation,
+  "base-dropdown-presentation": BaseDropdownPresentation,
 };
 const shown = signal("");
 

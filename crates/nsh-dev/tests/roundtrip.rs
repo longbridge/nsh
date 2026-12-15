@@ -1646,3 +1646,43 @@ fn a_test_session_applies_each_build_at_once() {
     publish(&server, 2, None);
     assert_eq!(bundle(&rx), 2);
 }
+
+/// A session run with `--auto-reload`: a host that asks before reloading
+/// applies each build as it comes and shows no update prompt, and the
+/// server counts no prompting host, so a change to the app's Rust code
+/// starts the session again without waiting for one (#5606).
+#[test]
+fn auto_reload_applies_each_build_without_a_prompt() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.set_auto_reload(true);
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+    assert_eq!(server.prompting_clients(), 0);
+    publish(&server, 2, Some("patch v2"));
+    match next_non_status(&rx) {
+        DevEvent::Patch { version, base, .. } => assert_eq!((version, base), (2, 1)),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 2, .. }
+    ));
+    // Without a prompting host the session restarts at once; the server
+    // sends no restart prompt either.
+    server.restart_ready();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+}

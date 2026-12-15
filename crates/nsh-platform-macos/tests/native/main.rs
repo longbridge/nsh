@@ -113,9 +113,13 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod overlay_above_dock;
+#[cfg(target_os = "macos")]
 mod pan_input;
 #[cfg(target_os = "macos")]
 mod popover_input;
+#[cfg(target_os = "macos")]
+mod popup_key_appearance;
 #[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
@@ -128,6 +132,8 @@ mod raised_input_tab;
 mod raised_input_unmount;
 #[cfg(target_os = "macos")]
 mod refresh_dismiss;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
 #[cfg(target_os = "macos")]
@@ -138,6 +144,8 @@ mod scroll_hover;
 mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
+#[cfg(target_os = "macos")]
+mod scroll_thumb_cursor;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
 #[cfg(target_os = "macos")]
@@ -226,6 +234,14 @@ fn main() {
             } else if std::env::var_os("NSH_IMPLICIT_QUIT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+            } else if std::env::var_os("NSH_RELOAD_PROMPT_CASE").is_some() {
+                #[cfg(feature = "dev")]
+                reload_prompt::run_case();
+            } else if std::env::var_os("NSH_RELOAD_PROMPT_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                reload_prompt::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("reload_prompt needs --features dev");
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
             } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
@@ -301,6 +317,8 @@ fn main() {
                 input_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
                 scroll_thumb_press::run();
+            } else if std::env::var_os("NSH_SCROLL_THUMB_CURSOR_CHECK_ONLY").is_some() {
+                scroll_thumb_cursor::run();
             } else if std::env::var_os("NSH_SCROLLBAR_PINNING_CHECK_ONLY").is_some() {
                 scrollbar_pinning::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
@@ -333,6 +351,10 @@ fn main() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
                 popover_input::run();
+            } else if std::env::var_os("NSH_POPUP_KEY_APPEARANCE_CHECK_ONLY").is_some() {
+                popup_key_appearance::run();
+            } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
+                overlay_above_dock::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -429,6 +451,8 @@ fn main() {
                 window_press::run();
                 window_hover::run();
                 title_bar::run();
+                #[cfg(feature = "dev")]
+                reload_prompt::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();
@@ -477,6 +501,7 @@ fn main() {
                 input_restyle::run();
                 input_press::run();
                 scroll_thumb_press::run();
+                scroll_thumb_cursor::run();
                 scrollbar_pinning::run();
                 removed_focus::run();
                 blur_focus::run();
@@ -487,6 +512,8 @@ fn main() {
                 shake_input::run();
                 pan_input::run();
                 popover_input::run();
+                popup_key_appearance::run();
+                overlay_above_dock::run();
                 zoom::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]

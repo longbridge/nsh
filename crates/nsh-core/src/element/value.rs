@@ -221,7 +221,7 @@ pub trait PropEnum: JsValue {
 /// functions can have: how it converts from and to JS values (directly,
 /// in the JS call or when JS receives it) and its TypeScript type.
 /// `#[derive(PropEnum)]` implements it for enums of unit variants,
-/// `#[derive(JsObject)]` for structs.
+/// `#[derive(JsObject)]` for structs and internally tagged enums.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot cross to JS",
     note = "a `#[class]` / `#[module]` member returning `Later<T>` (or `Result<Later<T>, E>`) must spell that type out: the macro reads the signature's tokens and does not see through a type alias"
@@ -589,6 +589,67 @@ impl JsValue for super::ImageSrc {
         if !self.scales.is_empty() {
             let scales: Vec<f32> = self.scales.iter().collect();
             host.set_field(object, "scales", scales.to_js(host)?.into_raw())?;
+        }
+        Ok(owned)
+    }
+}
+
+/// An element's state for screen readers, as a view's `accessibilityState`
+/// takes it: a component taking it as its own prop (`Button`) decodes it as
+/// the view does, so the two take the same values.
+impl JsValue for crate::AccessibilityState {
+    fn ts_type(types: &mut TsTypes) -> String {
+        <Self as crate::js::host::HostValue>::ts_type(types)
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        use crate::js::host::{HostCx, HostValue};
+        let json = value.to_json()?;
+        let input = super::animated::JsonInput(Some(&json));
+        Self::decode(&input, &mut HostCx::default())
+            .ok_or_else(|| value.expected("an accessibility state"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        use crate::Checked;
+        let tristate = |c: Checked| match c {
+            Checked::True => true.to_js(host),
+            Checked::False => false.to_js(host),
+            Checked::Mixed => Ok(JsOwned::new(host, host.new_string("mixed")?)),
+        };
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        for (key, on) in [
+            ("disabled", self.disabled),
+            ("selected", self.selected),
+            ("busy", self.busy),
+            ("hasPopup", self.has_popup),
+            ("invalid", self.invalid),
+        ] {
+            if on {
+                host.set_field(object, key, true.to_js(host)?.into_raw())?;
+            }
+        }
+        if let Some(c) = self.checked {
+            host.set_field(object, "checked", tristate(c)?.into_raw())?;
+        }
+        if let Some(c) = self.pressed {
+            host.set_field(object, "pressed", tristate(c)?.into_raw())?;
+        }
+        if let Some(e) = self.expanded {
+            host.set_field(object, "expanded", e.to_js(host)?.into_raw())?;
+        }
+        if let Some(current) = self.current {
+            use crate::AccessibilityCurrent as C;
+            let value = match current {
+                C::True => true.to_js(host)?,
+                C::Page => JsOwned::new(host, host.new_string("page")?),
+                C::Step => JsOwned::new(host, host.new_string("step")?),
+                C::Location => JsOwned::new(host, host.new_string("location")?),
+                C::Date => JsOwned::new(host, host.new_string("date")?),
+                C::Time => JsOwned::new(host, host.new_string("time")?),
+            };
+            host.set_field(object, "current", value.into_raw())?;
         }
         Ok(owned)
     }
@@ -1211,5 +1272,322 @@ mod tests {
         assert_eq!(percent("50px"), None);
         assert_eq!(percent("%"), None);
         assert_eq!(percent("NaN%"), None);
+    }
+
+    /// A change applied to a row.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "kind", exact)]
+    enum RowChange {
+        /// Updates fields on a row.
+        #[prop(alias = "edit")]
+        UpdateRow {
+            id: u64,
+            #[prop(skip_none)]
+            note: Option<String>,
+            #[prop(default = 1)]
+            version: u32,
+            #[prop(rename = "nested_obj")]
+            nested: Option<ObjectFields>,
+        },
+        Delete {
+            id: u64,
+        },
+        Reset,
+    }
+
+    /// A typed cell value using named-field variants.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "type", exact)]
+    enum CellValue {
+        Int { value: i64 },
+        Text { value: String },
+        Null,
+    }
+
+    /// A recursive tree node.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "type")]
+    enum TreeNode {
+        Leaf { label: String },
+        Branch { children: Vec<TreeNode> },
+    }
+
+    #[test]
+    fn tagged_enum_round_trips_and_declares_union() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        let mut types = TsTypes::default();
+        assert_eq!(RowChange::ts_type(&mut types), "RowChange");
+        let decls = types.declarations().collect::<Vec<_>>().join("\n");
+        assert!(
+            decls.contains("export interface ObjectFields {"),
+            "nested JsObject should be registered: {decls}"
+        );
+        assert!(
+            decls.contains(
+                concat!(
+                    "/** A change applied to a row. */\n",
+                    "export type RowChange =\n",
+                    "  /** Updates fields on a row. */\n",
+                    "  | { kind: \"updateRow\" | \"edit\"; id: number; note?: string | null; version?: number; nested_obj?: ObjectFields | null }\n",
+                    "  | { kind: \"delete\"; id: number }\n",
+                    "  | { kind: \"reset\" };",
+                )
+            ),
+            "{decls}"
+        );
+
+        let update = RowChange::UpdateRow {
+            id: 7,
+            note: None,
+            version: 2,
+            nested: None,
+        };
+        let json = to_json(&update).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "kind": "updateRow", "id": 7, "version": 2, "nested_obj": null })
+        );
+        assert_eq!(from_json::<RowChange>(&json).unwrap(), update);
+
+        // Alias + defaulted field + skip_none present.
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "edit", "id": 9, "note": "ok" }))
+                .unwrap(),
+            RowChange::UpdateRow {
+                id: 9,
+                note: Some("ok".into()),
+                version: 1,
+                nested: None,
+            }
+        );
+
+        // Unit variant.
+        let reset = to_json(&RowChange::Reset).unwrap();
+        assert_eq!(reset, serde_json::json!({ "kind": "reset" }));
+        assert_eq!(from_json::<RowChange>(&reset).unwrap(), RowChange::Reset);
+
+        // CellValue-style named payload variants.
+        let mut cell_types = TsTypes::default();
+        assert_eq!(CellValue::ts_type(&mut cell_types), "CellValue");
+        let cell_decl = cell_types.declarations().collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            cell_decl,
+            concat!(
+                "/** A typed cell value using named-field variants. */\n",
+                "export type CellValue =\n",
+                "  | { type: \"int\"; value: number }\n",
+                "  | { type: \"text\"; value: string }\n",
+                "  | { type: \"null\" };",
+            )
+        );
+        let int_json = to_json(&CellValue::Int { value: -42 }).unwrap();
+        assert_eq!(int_json, serde_json::json!({ "type": "int", "value": -42 }));
+        assert_eq!(
+            from_json::<CellValue>(&int_json).unwrap(),
+            CellValue::Int { value: -42 }
+        );
+        assert_eq!(
+            from_json::<CellValue>(&serde_json::json!({ "type": "null" })).unwrap(),
+            CellValue::Null
+        );
+
+        // Error paths.
+        assert!(
+            from_json::<RowChange>(&serde_json::json!("reset"))
+                .unwrap_err()
+                .0
+                .contains("an object")
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "id": 1 }))
+                .unwrap_err()
+                .0,
+            "`kind` is missing"
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": null }))
+                .unwrap_err()
+                .0,
+            "`kind` is missing"
+        );
+        let non_str = from_json::<RowChange>(&serde_json::json!({ "kind": 42 }))
+            .unwrap_err()
+            .0;
+        assert!(non_str.starts_with("`kind`: "), "{non_str}");
+        let unknown = from_json::<RowChange>(&serde_json::json!({ "kind": "nope" }))
+            .unwrap_err()
+            .0;
+        assert!(
+            unknown.starts_with("`kind`: ") && unknown.contains("\"updateRow\""),
+            "{unknown}"
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete" }))
+                .unwrap_err()
+                .0,
+            "`id` is missing"
+        );
+        assert!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete", "id": "bad" }))
+                .unwrap_err()
+                .0
+                .starts_with("`id`: ")
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "reset", "extra": 1 }))
+                .unwrap_err()
+                .0,
+            "unknown field `extra`"
+        );
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete", "id": 1, "extra": 1 }))
+                .unwrap_err()
+                .0,
+            "unknown field `extra`"
+        );
+    }
+
+    #[test]
+    fn recursive_tagged_enum_round_trips_and_declares_once() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        let mut types = TsTypes::default();
+        assert_eq!(TreeNode::ts_type(&mut types), "TreeNode");
+        let decl = types.declarations().collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            decl,
+            concat!(
+                "/** A recursive tree node. */\n",
+                "export type TreeNode =\n",
+                "  | { type: \"leaf\"; label: string }\n",
+                "  | { type: \"branch\"; children: (TreeNode)[] };",
+            )
+        );
+
+        let tree = TreeNode::Branch {
+            children: vec![TreeNode::Leaf { label: "a".into() }],
+        };
+        let json = to_json(&tree).unwrap();
+        assert_eq!(from_json::<TreeNode>(&json).unwrap(), tree);
+    }
+
+    /// Pure unit tagged enum (verifies no unused `types` warning).
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "status")]
+    enum UnitOnlyStatus {
+        Ready,
+        #[prop(rename = "in_progress")]
+        InProgress,
+    }
+
+    /// Edge-case tagged enum: hygiene (`host`, `object`), raw ident (`r#type`),
+    /// empty named variant, bare `#[prop(default)]`, non-exact extra keys,
+    /// non-identifier tag/field names, and `*/` inside doc comments.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "@type")]
+    enum EdgeCaseUnion {
+        /// Contains a comment closer `*/` that must be escaped.
+        #[prop(rename = "with-fields")]
+        WithFields {
+            host: String,
+            object: u32,
+            r#type: String,
+            #[prop(default)]
+            count: u32,
+            #[prop(rename = "foo-bar")]
+            foo_bar: Option<String>,
+        },
+        Empty {},
+    }
+
+    #[test]
+    fn tagged_enum_edge_cases_hygiene_quoting_and_non_exact() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        // Unit-only enum + variant rename.
+        let mut unit_types = TsTypes::default();
+        assert_eq!(UnitOnlyStatus::ts_type(&mut unit_types), "UnitOnlyStatus");
+        let unit_decl = unit_types.declarations().collect::<Vec<_>>().join("\n");
+        assert!(
+            unit_decl.contains("| { status: \"in_progress\" }"),
+            "{unit_decl}"
+        );
+        assert_eq!(
+            to_json(&UnitOnlyStatus::InProgress).unwrap(),
+            serde_json::json!({ "status": "in_progress" })
+        );
+        assert_eq!(
+            from_json::<UnitOnlyStatus>(&serde_json::json!({ "status": "in_progress" })).unwrap(),
+            UnitOnlyStatus::InProgress
+        );
+
+        // `exact` rejects fields belonging to another variant.
+        assert_eq!(
+            from_json::<RowChange>(&serde_json::json!({ "kind": "delete", "id": 1, "version": 2 }))
+                .unwrap_err()
+                .0,
+            "unknown field `version`"
+        );
+
+        // Edge-case enum: hygiene, quoting, JSDoc escaping, bare default, non-exact, empty named.
+        let mut edge_types = TsTypes::default();
+        assert_eq!(EdgeCaseUnion::ts_type(&mut edge_types), "EdgeCaseUnion");
+        let edge_decl = edge_types.declarations().collect::<Vec<_>>().join("\n");
+        assert!(
+            edge_decl.contains(r"*\/"),
+            "escaped JSDoc closer: {edge_decl}"
+        );
+        assert!(
+            edge_decl.contains(
+                r#"| { "@type": "with-fields"; host: string; object: number; type: string; count?: number; "foo-bar"?: string | null }"#
+            ),
+            "{edge_decl}"
+        );
+        assert!(
+            edge_decl.contains(r#"| { "@type": "empty" }"#),
+            "{edge_decl}"
+        );
+
+        // Non-exact ignores extra keys, bare #[prop(default)] yields 0.
+        let decoded: EdgeCaseUnion = from_json(&serde_json::json!({
+            "@type": "with-fields",
+            "host": "a",
+            "object": 3,
+            "type": "raw",
+            "foo-bar": "baz",
+            "ignoredExtra": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            decoded,
+            EdgeCaseUnion::WithFields {
+                host: "a".into(),
+                object: 3,
+                r#type: "raw".into(),
+                count: 0,
+                foo_bar: Some("baz".into()),
+            }
+        );
+        let round_trip = to_json(&decoded).unwrap();
+        assert_eq!(
+            round_trip,
+            serde_json::json!({
+                "@type": "with-fields",
+                "host": "a",
+                "object": 3,
+                "type": "raw",
+                "count": 0,
+                "foo-bar": "baz",
+            })
+        );
+        assert_eq!(from_json::<EdgeCaseUnion>(&round_trip).unwrap(), decoded);
+
+        let empty_json = to_json(&EdgeCaseUnion::Empty {}).unwrap();
+        assert_eq!(empty_json, serde_json::json!({ "@type": "empty" }));
+        assert_eq!(
+            from_json::<EdgeCaseUnion>(&empty_json).unwrap(),
+            EdgeCaseUnion::Empty {}
+        );
     }
 }

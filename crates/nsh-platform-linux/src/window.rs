@@ -325,6 +325,8 @@ pub(crate) struct AppWindow {
     /// The window buttons at the start and the end, while the title bar is
     /// hidden.
     controls: Option<(gtk::WindowControls, gtk::WindowControls)>,
+    /// Follows `gtk-decoration-layout` while the title bar is hidden.
+    decoration_watch: Option<DecorationLayoutWatch>,
     tracker: Tracker,
     /// It was active since it last showed (losing the focus closes it with
     /// `closeOnBlur` only then).
@@ -600,6 +602,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let window = gtk::Window::new();
     window.add_css_class("nsh-window");
     crate::surface::reveal_on_frames(window.upcast_ref());
+    crate::gpu::reveal_on_frames(window.upcast_ref(), surface);
     let main = main_window(surface);
     if let Some(app) = main.as_ref().and_then(|w| w.application()) {
         window.set_application(Some(&app));
@@ -649,6 +652,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             focus_on_show: false,
             header: Header::System,
             controls: None,
+            decoration_watch: None,
             tracker: Tracker::default(),
             active_once: false,
             no_input: false,
@@ -803,6 +807,11 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
+        // Frames asked for while no window showed wait on a clock that does
+        // not tick: move them to this window's (`tick_root`).
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
@@ -811,7 +820,14 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             }
         });
     });
-    window.connect_unmap(|_| crate::system::lifecycle_changed());
+    let weak = Rc::downgrade(surface);
+    window.connect_unmap(move |_| {
+        crate::system::lifecycle_changed();
+        // Its clock stops: frames move to a window that still shows.
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
+    });
     let weak = Rc::downgrade(surface);
     window.connect_close_request(move |_| {
         let Some(surface) = weak.upgrade() else {
@@ -831,6 +847,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     });
     window.add_controller(keys);
     close_shortcut(window);
+    fullscreen_action(window);
     // The main window takes its windows with it.
     if let Some(main) = main_window(surface) {
         let weak = window.downgrade();
@@ -876,6 +893,28 @@ fn window_key(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, state: gdk::Modi
         policy_close(surface, id, WindowCloseCause::Escape);
     }
     escape
+}
+
+/// `win.fullscreen`, which the app's F11 accelerator names
+/// ([`crate::app`]), toggling `window`'s full screen: on the host window
+/// and on each of the app's own, which are plain GTK windows with no `win`
+/// actions of their own.
+pub(crate) fn fullscreen_action(window: &gtk::Window) {
+    let fullscreen = gio::SimpleAction::new("fullscreen", None);
+    let weak = window.downgrade();
+    fullscreen.connect_activate(move |_, _| {
+        if let Some(window) = weak.upgrade() {
+            window.set_fullscreened(!window.is_fullscreen());
+        }
+    });
+    match window.downcast_ref::<gtk::ApplicationWindow>() {
+        Some(window) => window.add_action(&fullscreen),
+        None => {
+            let group = gio::SimpleActionGroup::new();
+            group.add_action(&fullscreen);
+            window.insert_action_group("win", Some(&group));
+        }
+    }
 }
 
 /// Ctrl+W closes `window` as a press of the close key (a bubble-phase
@@ -1209,14 +1248,10 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
     }) else {
         return;
     };
+    let settings = gtk::Settings::for_display(&WidgetExt::display(&window));
+    let system = system_layout_from(&settings);
     let title_bar = a.title_bar.unwrap_or_default();
     let allowed = Allowed::of(&a);
-    let layout = decoration_layout(
-        &system_layout(),
-        allowed.minimizable,
-        allowed.maximizable,
-        a.closable != Some(false),
-    );
     let want = if title_bar.style == TitleBarStyle::Hidden {
         Header::Hidden
     } else if !allowed.minimizable || !allowed.maximizable {
@@ -1241,9 +1276,21 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         }
     }
     if let Some(bar) = window.titlebar().and_downcast::<gtk::HeaderBar>() {
+        let layout = decoration_layout(
+            &system,
+            allowed.minimizable,
+            allowed.maximizable,
+            a.closable != Some(false),
+        );
         bar.set_decoration_layout(Some(&layout));
     }
     let controls = if want == Header::Hidden {
+        let layout = hidden_decoration_layout(
+            &system,
+            allowed.minimizable,
+            allowed.maximizable,
+            a.closable != Some(false),
+        );
         let existing = surface
             .windows
             .borrow()
@@ -1286,10 +1333,38 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         }
         None
     };
+    let next_watch = if want == Header::Hidden {
+        let keep = surface.windows.borrow().get(&id).is_some_and(|w| {
+            w.decoration_watch
+                .as_ref()
+                .is_some_and(|watch| watch.is_for(&settings))
+        });
+        if keep {
+            None
+        } else {
+            let weak = Rc::downgrade(surface);
+            Some(DecorationLayoutWatch::connect(&settings, move |_| {
+                if let Some(surface) = weak.upgrade() {
+                    update_header(&surface, id);
+                }
+            }))
+        }
+    } else {
+        None
+    };
+    let mut old_watch = None;
     if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
         w.header = want;
         w.controls = controls;
+        if want == Header::Hidden {
+            if let Some(watch) = next_watch {
+                old_watch = w.decoration_watch.replace(watch);
+            }
+        } else {
+            old_watch = w.decoration_watch.take();
+        }
     }
+    drop(old_watch);
     title_bar_changed(surface, id);
     // Again once the buttons are styled (their sizes come from the theme).
     let weak = Rc::downgrade(surface);
@@ -1374,25 +1449,84 @@ fn place_controls(controls: &(gtk::WindowControls, gtk::WindowControls), bar: Ti
     }
 }
 
-/// The desktop's window buttons (`gtk-decoration-layout`).
-fn system_layout() -> String {
-    gtk::Settings::default()
-        .and_then(|s| s.gtk_decoration_layout())
+/// Watches a display's `gtk-decoration-layout` setting and disconnects when
+/// dropped, so closed windows and dropped surfaces leave no handler on GTK's
+/// settings singleton.
+pub(crate) struct DecorationLayoutWatch {
+    settings: gtk::Settings,
+    handler: Option<glib::SignalHandlerId>,
+}
+
+impl DecorationLayoutWatch {
+    pub(crate) fn connect(settings: &gtk::Settings, f: impl Fn(&gtk::Settings) + 'static) -> Self {
+        let handler = settings.connect_gtk_decoration_layout_notify(f);
+        Self {
+            settings: settings.clone(),
+            handler: Some(handler),
+        }
+    }
+
+    pub(crate) fn is_for(&self, settings: &gtk::Settings) -> bool {
+        self.settings == *settings
+    }
+}
+
+impl Drop for DecorationLayoutWatch {
+    fn drop(&mut self) {
+        if let Some(handler) = self.handler.take() {
+            self.settings.disconnect(handler);
+        }
+    }
+}
+
+/// The desktop's window buttons (`gtk-decoration-layout`) on `settings`.
+pub(crate) fn system_layout_from(settings: &gtk::Settings) -> String {
+    settings
+        .gtk_decoration_layout()
         .map_or_else(|| ":minimize,maximize,close".to_owned(), |l| l.to_string())
 }
 
 /// `layout` (GTK's `start:end` lists of buttons) without the buttons the
 /// window does not allow.
 fn decoration_layout(layout: &str, minimize: bool, maximize: bool, close: bool) -> String {
+    filter_decoration_layout(layout, minimize, maximize, close, true)
+}
+
+/// `layout` (GTK's `start:end` lists of buttons) keeping only the window
+/// action buttons (`minimize`, `maximize`, `close`) the window allows.
+///
+/// For `TitleBarStyle::Hidden`, where `GtkWindowControls` sit over the app's
+/// own title bar and must omit non-action items (`icon`, `menu`, `appmenu`).
+pub(crate) fn hidden_decoration_layout(
+    layout: &str,
+    minimize: bool,
+    maximize: bool,
+    close: bool,
+) -> String {
+    filter_decoration_layout(layout, minimize, maximize, close, false)
+}
+
+fn filter_decoration_layout(
+    layout: &str,
+    minimize: bool,
+    maximize: bool,
+    close: bool,
+    keep_other: bool,
+) -> String {
     layout
         .split(':')
         .map(|side| {
             side.split(',')
-                .filter(|item| match item.trim() {
-                    "minimize" => minimize,
-                    "maximize" => maximize,
-                    "close" => close,
-                    _ => true,
+                .filter_map(|item| {
+                    let trimmed = item.trim();
+                    let keep = match trimmed {
+                        "minimize" => minimize,
+                        "maximize" => maximize,
+                        "close" => close,
+                        "" => false,
+                        _ => keep_other,
+                    };
+                    keep.then_some(trimmed)
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -1986,7 +2120,20 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
     // once it hides. Reuse the last reported state with `visible` and `focused`
     // cleared only after the window has reported once, keeping `WindowRef.state()`
     // `null` before its first show.
-    let next = next.or_else(|| w.tracker.last.and_then(|seen| hidden(&window, Some(seen))));
+    // A window shown again has no allocation until GTK lays it out (and one
+    // shown at its old size may get no resize): it is back where it was left.
+    let next = next.or_else(|| {
+        w.tracker.last.and_then(|seen| {
+            hidden(&window, Some(seen)).or_else(|| {
+                window.is_mapped().then(|| {
+                    let mut state = seen;
+                    state.visible = !state.minimized;
+                    state.focused = is_focused(&window);
+                    state
+                })
+            })
+        })
+    });
     let Some(next) = next else {
         return;
     };
@@ -2967,6 +3114,73 @@ mod tests {
     }
 
     #[test]
+    fn opened_windows_only_report_their_own_layout_size() {
+        use std::sync::Mutex;
+
+        use nsh_core::{
+            element::desktop::{open_window, window},
+            prelude::*,
+        };
+
+        const WINDOWS: [(&str, f32, f32); 2] = [("small", 400.0, 300.0), ("tall", 260.0, 520.0)];
+        static LAYOUTS: Mutex<Vec<(&str, f32, f32)>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn Opener() -> impl IntoElement {
+            request_animation_frame(|_| {
+                for (name, w, h) in WINDOWS {
+                    open_window(window().id(name).default_size(size(px(w), px(h))).content(
+                        move || {
+                            view()
+                                .flex_1()
+                                .on_layout(move |b: &Bounds<Points>| {
+                                    LAYOUTS.lock().unwrap().push((
+                                        name,
+                                        b.size.width.0,
+                                        b.size.height.0,
+                                    ));
+                                })
+                                .child(text(name))
+                        },
+                    ));
+                }
+            });
+            view().size_full().child(text("main"))
+        }
+
+        crate::gtk_test::run(|| {
+            let surface = crate::AppView::new(crate::AppOptions {
+                size: (900, 700),
+                ..Default::default()
+            });
+            let host = gtk::Window::new();
+            host.set_default_size(900, 700);
+            host.set_child(Some(&surface.widget()));
+            host.present();
+            surface.load(nsh_engine::App::Rust(nsh_engine::Root::of::<Opener>()));
+            let laid_out = crate::gtk_test::wait_until(|| {
+                let seen = LAYOUTS.lock().unwrap();
+                WINDOWS
+                    .iter()
+                    .all(|(name, ..)| seen.iter().any(|(n, ..)| n == name))
+            });
+            // Keep dispatching frames after the first correct layout: an
+            // intervening host-sized callback can be followed by a correct one.
+            let until = Instant::now() + Duration::from_millis(300);
+            crate::gtk_test::wait_until(|| Instant::now() >= until);
+            surface.stop();
+            host.destroy();
+            let seen = std::mem::take(&mut *LAYOUTS.lock().unwrap());
+            println!("window_layout: {seen:?}");
+            assert!(laid_out, "the windows never laid out: {seen:?}");
+            assert!(
+                seen.iter().all(|layout| WINDOWS.contains(layout)),
+                "a window was laid out at another window's size: {seen:?}"
+            );
+        });
+    }
+
+    #[test]
     fn hiding_a_shown_app_window_updates_state() {
         crate::gtk_test::run(|| {
             let surface = crate::gtk_test::surface();
@@ -3036,6 +3250,175 @@ mod tests {
             decoration_layout("appmenu:close", false, false, true),
             "appmenu:close"
         );
+    }
+
+    #[test]
+    fn hidden_title_bar_layouts_keep_only_window_action_buttons() {
+        assert_eq!(
+            hidden_decoration_layout("icon:minimize,maximize,close", true, true, true),
+            ":minimize,maximize,close"
+        );
+        assert_eq!(
+            hidden_decoration_layout("menu:minimize,maximize,close", true, true, true),
+            ":minimize,maximize,close"
+        );
+        assert_eq!(
+            hidden_decoration_layout("appmenu:close", true, true, true),
+            ":close"
+        );
+        assert_eq!(
+            hidden_decoration_layout("close,minimize,maximize:menu", true, true, true),
+            "close,minimize,maximize:"
+        );
+        assert_eq!(
+            hidden_decoration_layout("close:minimize,maximize", true, true, true),
+            "close:minimize,maximize"
+        );
+        assert_eq!(
+            hidden_decoration_layout("icon,close:minimize,maximize", true, true, true),
+            "close:minimize,maximize"
+        );
+        assert_eq!(
+            hidden_decoration_layout("icon,menu:appmenu", true, true, true),
+            ":"
+        );
+        assert_eq!(
+            hidden_decoration_layout("icon:minimize,maximize,close", false, false, true),
+            ":close"
+        );
+        assert_eq!(
+            hidden_decoration_layout("close,minimize:", false, true, false),
+            ":"
+        );
+        assert_eq!(
+            hidden_decoration_layout(" icon : minimize , maximize , close ", true, true, true),
+            ":minimize,maximize,close"
+        );
+        assert_eq!(hidden_decoration_layout(":", true, true, true), ":");
+        assert_eq!(hidden_decoration_layout("", true, true, true), "");
+    }
+
+    /// Restores `gtk-decoration-layout` on drop so tests on the shared GTK
+    /// thread do not leak a modified setting.
+    struct RestoreDecorationLayout {
+        settings: gtk::Settings,
+        previous: Option<glib::GString>,
+    }
+
+    impl RestoreDecorationLayout {
+        fn set(layout: &str) -> Self {
+            let settings = gtk::Settings::default().expect("GTK settings");
+            let previous = settings.gtk_decoration_layout();
+            settings.set_gtk_decoration_layout(Some(layout));
+            Self { settings, previous }
+        }
+    }
+
+    impl Drop for RestoreDecorationLayout {
+        fn drop(&mut self) {
+            self.settings
+                .set_gtk_decoration_layout(self.previous.as_deref());
+        }
+    }
+
+    #[test]
+    fn hidden_title_bar_controls_omit_icon_and_follow_layout_changes() {
+        crate::gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set("icon:minimize,maximize,close");
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            let mut open_opts = OpenWindow::default();
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            bar.height = Some(Points(51.0));
+            open_opts.options.attributes.title_bar = Some(bar);
+            open(&surface, &view, &open_opts);
+            let window = gtk_window(&surface, 40).expect("window");
+            window.set_icon_name(Some("application-x-executable"));
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert!(crate::gtk_test::wait_until(|| {
+                title_bar_area(&surface, 40).right > Points(0.0)
+            }));
+
+            let (start, end) = surface.windows.borrow()[&40]
+                .controls
+                .clone()
+                .expect("hidden title bar controls");
+            assert_eq!(
+                start.decoration_layout().as_deref(),
+                Some(":minimize,maximize,close")
+            );
+            assert_eq!(
+                end.decoration_layout().as_deref(),
+                Some(":minimize,maximize,close")
+            );
+            assert!(start.is_empty(), "start controls must omit the app icon");
+            assert!(!start.is_visible());
+            assert!(!end.is_empty());
+            assert!(end.is_visible());
+            let initial = title_bar_area(&surface, 40);
+            assert_eq!(initial.left, Points(0.0));
+            assert!(initial.right > Points(0.0));
+
+            // Dynamic gtk-decoration-layout update: controls move to the left
+            // and trailing `menu` on the right is omitted.
+            restore
+                .settings
+                .set_gtk_decoration_layout(Some("close,minimize,maximize:menu"));
+            assert!(crate::gtk_test::wait_until(|| {
+                let area = title_bar_area(&surface, 40);
+                area.left > Points(0.0) && area.right == Points(0.0)
+            }));
+            assert_eq!(
+                start.decoration_layout().as_deref(),
+                Some("close,minimize,maximize:")
+            );
+            assert!(!start.is_empty());
+            assert!(end.is_empty());
+
+            // Split layout keeps both sides' action buttons.
+            restore
+                .settings
+                .set_gtk_decoration_layout(Some("close:minimize,maximize"));
+            assert!(crate::gtk_test::wait_until(|| {
+                let area = title_bar_area(&surface, 40);
+                area.left > Points(0.0) && area.right > Points(0.0)
+            }));
+
+            // `appmenu:close` omits `appmenu` on the left and keeps `close` on the right.
+            restore
+                .settings
+                .set_gtk_decoration_layout(Some("appmenu:close"));
+            assert!(crate::gtk_test::wait_until(|| {
+                let area = title_bar_area(&surface, 40);
+                area.left == Points(0.0) && area.right > Points(0.0)
+            }));
+            assert!(start.is_empty());
+            assert!(!end.is_empty());
+
+            // `TitleBarStyle::Default` (native HeaderBar) keeps its original layout items.
+            restore
+                .settings
+                .set_gtk_decoration_layout(Some("icon:minimize,maximize,close"));
+            let mut default_diff = WindowAttributes::default();
+            default_diff.title_bar = Some(TitleBarOptions::default());
+            default_diff.minimizable = Some(false);
+            set_attributes(&surface, 40, &default_diff);
+            let bar = window
+                .titlebar()
+                .and_downcast::<gtk::HeaderBar>()
+                .expect("native header bar for default title bar");
+            assert_eq!(
+                bar.decoration_layout().as_deref(),
+                Some("icon:maximize,close")
+            );
+            assert!(surface.windows.borrow()[&40].decoration_watch.is_none());
+
+            assert!(removed(&surface, &view));
+            drop(restore);
+        });
     }
 
     #[test]
@@ -3152,6 +3535,21 @@ mod tests {
     /// A window of the app's own is opening until the commit after the one
     /// that opened it is mounted, or the engine laid it out at its size,
     /// or until its wait for that runs out.
+    /// The app's F11 accelerator names `win.fullscreen`: each of the app's
+    /// windows has it, not only the host window that never shows.
+    #[test]
+    fn an_app_window_has_the_fullscreen_action() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = gtk_window(&surface, 40).expect("the app's window");
+            let found = window.activate_action("win.fullscreen", None).is_ok();
+            window.destroy();
+            assert!(found, "F11's action is in the app's window");
+        });
+    }
+
     #[test]
     fn a_new_window_is_opening_until_its_first_frame() {
         crate::gtk_test::run(|| {
@@ -3402,6 +3800,98 @@ mod tests {
             // Closing the last one leaves the app in the background.
             assert!(removed(&surface, &view));
             assert_eq!(reported(), Lifecycle::Background);
+        });
+    }
+
+    /// A frame JS asks for while no window shows waits on the hidden host's
+    /// clock, which never ticks: it runs once a window of the app's own
+    /// shows.
+    #[test]
+    fn a_frame_asked_for_before_a_window_shows_runs_when_it_does() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            assert!(!surface.root.is_mapped(), "the host never shows");
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&40].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the host's clock"
+            );
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    /// The window whose clock a frame waits on hides: the frame runs on the
+    /// clock of the one that still shows. Hidden and shown again before it
+    /// ticks, a window runs one tick callback, not two.
+    #[test]
+    fn a_frame_moves_to_a_window_that_still_shows() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let first = NshView::new(40, nsh_core::ViewKind::View);
+            let second = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &first, &OpenWindow::default());
+            open(&surface, &second, &OpenWindow::default());
+            let window = |id| surface.windows.borrow()[&id].window.clone();
+            let (first_window, second_window) = (window(40), window(41));
+            first_window.present();
+            second_window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                first_window.is_mapped() && second_window.is_mapped()
+            }));
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            let (hidden, shown, view) = if surface.ticking_or_root() == first {
+                (&first_window, &second_window, &second)
+            } else {
+                assert_eq!(surface.ticking_or_root(), second);
+                (&second_window, &first_window, &first)
+            };
+            hidden.set_visible(false);
+            assert!(!hidden.is_mapped());
+            assert_eq!(&surface.ticking_or_root(), view);
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the hidden window's clock"
+            );
+            // Only `shown` shows: frames tick on its clock. It hides (they
+            // move to the host's, which never ticks) and shows again.
+            let counters = Rc::new(RefCell::new(Vec::new()));
+            surface.add_frame_callback({
+                let counters = counters.clone();
+                let (shown, view) = (shown.clone(), view.clone());
+                move |_, _| {
+                    if shown.is_mapped() {
+                        let clock = view.frame_clock().expect("a shown view has a clock");
+                        counters.borrow_mut().push(clock.frame_counter());
+                    }
+                    if counters.borrow().len() < 12 {
+                        crate::surface::Next::Frame
+                    } else {
+                        crate::surface::Next::Done
+                    }
+                }
+            });
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 2));
+            shown.set_visible(false);
+            assert!(!shown.is_mapped());
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            shown.present();
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 12));
+            let counters = counters.borrow();
+            assert!(
+                counters.windows(2).all(|pair| pair[0] < pair[1]),
+                "a frame ran twice on one tick: {counters:?}"
+            );
+            drop(counters);
+            assert!(removed(&surface, &first));
+            assert!(removed(&surface, &second));
         });
     }
 

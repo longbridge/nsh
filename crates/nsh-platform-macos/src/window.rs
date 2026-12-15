@@ -545,6 +545,26 @@ pub(crate) fn visible_container(surface: &Surface) -> Option<Retained<NSView>> {
         .map(|w| w.container.clone())
 }
 
+/// How far a hidden title bar reaches down `container` (a container of
+/// [`visible_container`] or the main window's), in points: the strip where
+/// a press drags the window (`input::window_drag`). Zero under the
+/// system's title bar.
+#[cfg(feature = "dev")]
+pub(crate) fn title_bar_top(surface: &Surface, container: &NSView) -> f64 {
+    if let Ok(windows) = surface.windows.try_borrow()
+        && let Some(w) = windows
+            .values()
+            .find(|w| std::ptr::eq(&*w.container, container))
+    {
+        return f64::from(
+            crate::chrome::title_bar_area(&w.held.title_bar, &w.window)
+                .top
+                .0,
+        );
+    }
+    f64::from(surface.environment.get().title_bar.top.0)
+}
+
 /// The state of window `id` (the main window's for the root) as it is now;
 /// `None` when no such window is open.
 #[cfg(feature = "dev")]

@@ -172,7 +172,8 @@ Geometry (`geometry.rs`): maps document positions to laid-out coordinates and ba
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
 internally), so the caret, selection boxes, inline leaves, and hit tests follow the app's real fonts, mixed styles,
 attachments, and padding without re-shaping. A position at a wrap shows at the upper line's end with
-`Affinity::Upstream`.
+`Affinity::Upstream`. `TextGeometry::line_boundary` supplies both edges; the editor skips trailing break
+spaces only on a soft wrap. The platform still places the caret and draws the selection.
 The view reports `contentSizeChange({ contentSize })` (as `Input`'s `onContentSizeChange`) when the laid-out
 document's size changes, at most once per engine frame. `contentSize` is the full flow extent in points, including
 offscreen blocks and independent of the viewport's minimum height; it excludes the `content` part's padding.
@@ -193,7 +194,14 @@ Selection reveal uses the preceding block's end, where a node selection's head c
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
-(`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
+(`focusable(false)`), and a press in it focuses the sink. For screen readers the sink is the editor's text box and the
+content box is no element (`accessible(false)`): every platform makes a view that takes presses a button, which VoiceOver
+on iOS read before the text box, named by the text drawn in it. The drawn text (each textblock's text view, a list's
+markers, with the inline images, node views and mark views drawn in that text) is hidden from accessibility, since the
+sink's value reads it: an inline image as its `alt`, an inline node view as its node's `render_text` (what a node view's
+own elements would say is not read). What else the box holds is reached on its own: a task's checkbox, a `details`
+marker, a block image's `alt`, the app's block node views and `content_layer`. Without an `accessibility_label`, the `placeholder` names the
+sink, as a text box's names it on the web. The keyboard is the sink's, so the editor's
 `input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize.
 Neither applies in a code block (a textblock whose spec is `code`): a memo over the selection, which it watches only
 while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
@@ -212,8 +220,9 @@ character it holds is a line of it, and the candidates open where its text ends.
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
-the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
+shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
+further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
 `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
 the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
@@ -257,7 +266,9 @@ menu of a read-only editor offers no Paste. A hardware Return is a bound key too
 reports. A change that replaces sink text (autocorrect, a picked suggestion) reports again. Keys: the view binds, while focused, every keystroke a keymap could use (`keys.rs`)
 and offers each as a `KeyEvent` to the selected node's view, the plugins' `handle_key_down`, the base keymap, then
 copy / cut / select all and the caret movement (graphemes, words, line ends, lines and pages by geometry, keeping the
-goal x, the document's ends). Left or Right onto a selectable inline atom a node view draws selects it as a node
+goal x, the document's ends). A hard line ends after its spaces and before the break (both units of a CRLF).
+On an empty line its end is its start, with downstream affinity, so moving to the end and deleting back to the
+start stays on that line. Left or Right onto a selectable inline atom a node view draws selects it as a node
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
@@ -397,6 +408,14 @@ regardless of reactive flush order between `doc_blocks` and `controls` / `active
 `line_selection`, `stretched`, and `table_vertical` all read `TableData` (falling back to `EditorState::table_map` for
 unmounted tables), and `Rv::selected_cells` memoizes the active `CellSelection`'s block ids so keystrokes outside a
 cell selection wake zero cells.
+
+Screen readers get the editor as its sink's text box (`render.rs` `DocText`, nsh#5292): the sink's accessibility value
+is the document as it shows, each leaf read as it is drawn (a one-character `leaf_text` such as a line break's, else
+the type's `render_text`, a mention's `@name`, else an inline image's `alt`, `read_leaf`) and each textblock, or block
+leaf with text, a line of its own
+(`Fragment::text_between_with` with a `"\n"` separator), with the selection as UTF-16 offsets of it
+(`DocText::offset`). The text is kept per top-level block and read again only for the blocks a change replaced; the
+break before a block depends on a block before it taking a line, so a block leaf without text (a rule) takes none.
 
 ## The JS API (`rich_editor/js/`)
 
@@ -659,6 +678,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `endOfTextblock`, `arrow` / `shift_arrow` check that the cursor is at its textblock's first or last position and
   in the cell's first or last block; the view, which knows visual lines, may call them for Up / Down on the first or
   last line too.
+  Its `handle_paste` is prosemirror-tables' `handlePaste` (`copypaste.rs`, its `pastedCells`, `clipCells` and
+  `insertCells`): cells pasted (a slice of rows or cells, or a table) with the caret in a cell overwrite the cells
+  from that one right and down, the table growing to fit and spanning cells split at the edges, and select them;
+  over a cell selection, the pasted cells (other content as one cell) are repeated or cut to fill it. Without it a
+  slice of cells would go in after the caret's cell, leaving that cell as it was and widening its row.
 - Commands (`commands.rs`), by Tiptap's names in the built-in registry (`table_command_factories`), so every editor
   resolves them: prosemirror-tables' `addColumnBefore` / `After`, `deleteColumn`, `addRowBefore` / `After`,
   `deleteRow` (both refuse to delete every column / row), `mergeCells`, `splitCell` (`split_cell_with_type`),

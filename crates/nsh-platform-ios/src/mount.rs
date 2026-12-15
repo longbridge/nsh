@@ -457,6 +457,7 @@ impl KeyboardMotion {
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
             layer.addAnimation_forKey(&copy, Some(&key));
         }
+        crate::native_view::sync_scroll_mask(view);
     }
 }
 
@@ -807,6 +808,10 @@ pub(crate) struct Mounter {
     keyboard_pending: bool,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// The longest of the current batch's layout animations, in seconds
+    /// with its delay: a shared-element page change lasts as long as the
+    /// moves the core sent with it ([`StackHost::reconcile`]).
+    batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
     /// The inputs whose value from JS the current batch dropped as stale:
@@ -939,16 +944,18 @@ impl Mounter {
     pub(crate) fn new(
         mtm: MainThreadMarker,
         root: Retained<UIView>,
-        control: EngineControl,
+        engine: &nsh_engine::Engine,
         shared: SharedMounter,
         asset_base: Option<AssetBase>,
         access: std::sync::Arc<nsh_engine::Access>,
         components: crate::component::Components,
     ) -> Self {
+        let control = engine.control();
         let scrolls = crate::scroll_watch::SurfaceScrolls::default();
         let target = EventTarget::new(mtm, control.clone(), shared.clone(), scrolls.clone());
         let target_for_link = target.clone();
         let shaders = crate::shader::Shaders::new(&target_for_link, &shared);
+        let gpu = crate::gpu::SurfaceGpu::new(&target_for_link, &shared);
         let mut views = IdTable::new();
         root.setTag(nsh_core::ROOT_ID as isize);
         let mounted_viewport = viewport_size(root.bounds().size);
@@ -983,6 +990,8 @@ impl Mounter {
                     })
                 },
                 access.clone(),
+                engine.media_files(),
+                engine.image_cache(),
             ),
             offscreen: Default::default(),
             audio: Default::default(),
@@ -1001,6 +1010,7 @@ impl Mounter {
             panned: None,
             keyboard_pending: false,
             layout_animation: None,
+            batch_motion: 0.0,
             created: Vec::new(),
             stale_values: Vec::new(),
             disappearing: Default::default(),
@@ -1008,7 +1018,7 @@ impl Mounter {
             frame_link: crate::animation::frame_link(&target_for_link),
             frame_requested: Cell::new(false),
             shaders,
-            gpu: crate::gpu::SurfaceGpu::new(&target_for_link),
+            gpu,
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -1103,6 +1113,7 @@ impl Mounter {
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
+        self.batch_motion = 0.0;
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -1507,7 +1518,7 @@ impl Mounter {
                         self.asset_base.clone(),
                     ))),
                     ViewKind::Scroll => {
-                        let scroll = UIScrollView::new(self.mtm);
+                        let scroll = crate::native_view::scroll_view(self.mtm);
                         // Layout already accounts for safe areas.
                         scroll.setContentInsetAdjustmentBehavior(
                             UIScrollViewContentInsetAdjustmentBehavior::Never,
@@ -1557,7 +1568,9 @@ impl Mounter {
                     && let Some(c) = self.views.get_mut(child as usize)
                 {
                     // Back before its removal finished animating.
-                    c.native.view().layer().removeAllAnimations();
+                    let view = c.native.view();
+                    view.layer().removeAllAnimations();
+                    crate::native_view::sync_scroll_mask(view);
                     if apply_dynamic(c, &self.animator, true).1 {
                         self.untransformed.push(child);
                     }
@@ -2185,7 +2198,15 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => self.set_view_props(id, *props),
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
-            MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
+            MountItem::LayoutAnimation(animation) => {
+                let longest = [animation.create, animation.update, animation.delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|t| (t.delay_ms.max(0.0) + t.run_ms()) as f64 / 1000.0)
+                    .fold(0.0, f64::max);
+                self.batch_motion = self.batch_motion.max(longest);
+                self.layout_animation = Some(animation);
+            }
             MountItem::ScreenConfig { id, config } => {
                 // Found before the screen is borrowed; it lives on a page
                 // below, already mounted.
@@ -3261,8 +3282,8 @@ impl Mounter {
     }
 
     /// A JS responder took the touches on `id`: with `block`, the scroll
-    /// views around it stop scrolling and the stacks around it take no
-    /// swipe back until it lets go, and the presses of the views around it
+    /// views and the pans (`pan_values`, a sheet's swipe to close) around it
+    /// stop and the stacks around it take no swipe back until it lets go, and the presses of the views around it
     /// end without a press (the finger is the responder's: a drag of a
     /// selection handle is no tap on the text).
     fn set_js_responder(&mut self, id: NodeId, block: bool) {
@@ -3290,7 +3311,14 @@ impl Mounter {
                 .and_then(|r| r.downcast::<UINavigationController>().ok())
                 .map(|nav| crate::navigation::back_swipes(&nav))
                 .unwrap_or_default();
-            for gesture in scroll.into_iter().chain(swipes) {
+            // The view's own pan: a drag on a list's index inside a sheet
+            // is no drag of the sheet.
+            let pan = self
+                .slot(v.tag() as NodeId)
+                .and_then(|s| s.gestures.pan.as_ref())
+                .filter(|pan| pan.view().is_some_and(|on| std::ptr::eq(&*on, &*v)))
+                .map(|pan| Retained::into_super(pan.clone()));
+            for gesture in scroll.into_iter().chain(pan).chain(swipes) {
                 if gesture.isEnabled() {
                     // Turning it off also cancels a gesture that began.
                     gesture.setEnabled(false);
@@ -4042,14 +4070,9 @@ impl Mounter {
     }
 
     /// What the image loader reports.
-    /// The disk cache the images it loads go through.
     /// The scroll views the embedding app watches ([`crate::AppView::watch_scroll`]).
     pub(crate) fn watch_scrolls(&mut self, watchers: crate::ScrollWatchers) {
         self.scroll_watchers = watchers;
-    }
-
-    pub(crate) fn set_image_cache(&mut self, cache: Option<nsh_core::image::DiskCache>) {
-        self.images.set_disk_cache(cache);
     }
 
     /// The images kept only to show them faster, for the surface to trim
@@ -4734,6 +4757,7 @@ impl Mounter {
                 )
             };
             let scale = self.display_scale();
+            let motion = self.batch_motion;
             let Some(Slot {
                 native: Native::Stack(stack),
                 ..
@@ -4743,7 +4767,7 @@ impl Mounter {
             };
             let overlays = &mut self.shaders;
             // Pictured before the change, which then happens at once.
-            stack.reconcile(&screens, leaving, shaders, |view, shader, pops| {
+            stack.reconcile(&screens, leaving, shaders, motion, |view, shader, pops| {
                 let Some(window) = view.window() else {
                     return false;
                 };
@@ -5386,6 +5410,7 @@ impl Mounter {
         };
         let controller = split.controller_for_columns(self.mtm, id, &self.shared);
         split.contain();
+        split.apply_widths();
         // The columns: each the navigation controller of its stack.
         let wanted = self.split_column_stacks(id, split.triple);
         for column in 0..3 {
@@ -5690,10 +5715,11 @@ impl Mounter {
             )
         };
         let scale = self.display_scale();
+        let motion = self.batch_motion;
         let overlays = &mut self.shaders;
         split
             .compact
-            .reconcile(&screens, leaving, shaders, |view, shader, pops| {
+            .reconcile(&screens, leaving, shaders, motion, |view, shader, pops| {
                 let Some(window) = view.window() else {
                     return false;
                 };
@@ -6544,6 +6570,17 @@ impl Mounter {
         self.gpu.frame(&self.control);
     }
 
+    /// A GPU view woke from outside the display link ([`nsh_engine::gpu::GpuViews::on_ready`]).
+    pub(crate) fn gpu_ready(&mut self) {
+        self.gpu.ready(&self.control);
+    }
+
+    /// The app went to the background: the shaders let go of their
+    /// picture canvases ([`crate::shader::Shaders::trim`]).
+    pub(crate) fn trim_shaders(&mut self) {
+        self.shaders.trim();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -6641,6 +6678,7 @@ impl Mounter {
             let view = s.native.view();
             view.removeFromSuperview();
             view.layer().removeAllAnimations();
+            crate::native_view::sync_scroll_mask(view);
             apply_dynamic(s, &self.animator, true);
         }
     }
@@ -8052,7 +8090,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             root,
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -8217,7 +8255,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             root.clone(),
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -8461,7 +8499,7 @@ mod tests {
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),
-            engine.control(),
+            &engine,
             shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
@@ -8513,5 +8551,77 @@ mod tests {
         assert_eq!(held, 1 + ROW as usize);
         assert!(pages <= 3, "{pages} pages hold {held} views");
         assert!(found, "a view shown or the root is missing");
+    }
+
+    /// The background trim reaches the shaders of a mounter registered as
+    /// its app starts, which let go of their canvases; a mounter borrowed
+    /// then (mounting while UIKit posts) keeps them, without a panic.
+    #[test]
+    fn the_background_trim_reaches_the_registered_mounters_shaders() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and views are made, used and dropped on
+        // this test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        crate::system::observe_shaders(&shared);
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let host = UIView::new(mtm);
+        mounter.shaders.hold_canvases_for_tests(10, &host);
+        *shared.get(mtm).borrow_mut() = Some(mounter);
+        let held = || {
+            shared
+                .get(mtm)
+                .borrow()
+                .as_ref()
+                .map(|m| m.shaders.canvases_for_tests())
+        };
+
+        let before = held();
+        let borrowed = shared.get(mtm).borrow_mut();
+        crate::system::trim_shaders(mtm);
+        drop(borrowed);
+        let mounting = held();
+        crate::system::trim_shaders(mtm);
+        let after = held();
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(shared.get(mtm).borrow_mut().take());
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(before, Some(3), "the shared canvas and the view's two");
+        assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
+        assert_eq!(after, Some(0));
     }
 }

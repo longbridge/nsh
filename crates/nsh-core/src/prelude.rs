@@ -29,6 +29,8 @@ pub use crate::element::{
     BoxShadow,
     CallCx,
     Callback,
+    // Typed events.
+    CanDrop,
     CanvasView,
     CaretEvent,
     Child,
@@ -54,6 +56,8 @@ pub use crate::element::{
     DialogCloser,
     DialogReply,
     DiffClamp,
+    DragEvent,
+    DragValue,
     EaseMode,
     // Native animation values.
     Easing,
@@ -68,7 +72,6 @@ pub use crate::element::{
     EventKind,
     EventPayload,
     Extrapolate,
-    // Typed events.
     FileDragEvent,
     FileDropEvent,
     FluentBuilder,
@@ -300,11 +303,12 @@ pub use crate::{
         request_animation_frame, request_notification_permission, reserved_regions, resource,
         resource_with_value, reveal_path, round_to_nearest_pixel, run_on_main_thread, safe_area,
         screen_reader, set_app_url, set_app_url_with, set_badge, set_clipboard_image,
-        set_clipboard_item, set_clipboard_text, set_color_scheme, set_fps_enabled, set_fps_mode,
-        set_interval, set_timeout, set_tokens, shaders_available, show_notification, signal,
-        signal_with, spawn, stored, text_metrics, timer, timer_until, tokens, try_apple_keys,
-        try_global, try_os, untracked, use_context, vertical_size_class, wake_count, watch_scroll,
-        web_evaluate_available, web_input_available, web_view_available, when, window,
+        set_clipboard_item, set_clipboard_text, set_color_scheme, set_font_scale, set_fps_enabled,
+        set_fps_mode, set_interval, set_timeout, set_tokens, shaders_available, show_notification,
+        signal, signal_with, spawn, stored, text_metrics, timer, timer_until, tokens,
+        try_apple_keys, try_global, try_os, untracked, use_context, vertical_size_class,
+        wake_count, watch_scroll, web_evaluate_available, web_input_available, web_view_available,
+        when, window,
     },
     host_channel::{HostCallOptions, HostError},
 };
