@@ -780,6 +780,20 @@ fn apply_props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
     }
 }
 
+/// Whether a web view's node background is opaque, so the `WKWebView`
+/// draws its own background (#6196).
+fn opaque_background(color: nsh_core::Color) -> bool {
+    color.0 & 0xff == 0xff
+}
+
+/// The node of `view` changed its style: a web view follows its
+/// background ([`WebHost::sync_background`]).
+pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
+    if let Some(Host::Web(web)) = surface.native.hosts.borrow().get(&view.id()) {
+        web.sync_background();
+    }
+}
+
 /// `Component`.
 pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) {
     let factory = surface.native.components.borrow().factory(name);
@@ -2522,6 +2536,7 @@ impl WebHost {
         }
         self.config = Some(spare.config);
         self.web = Some(spare.web);
+        self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
         spare_web_later(self.surface);
         true
@@ -2613,6 +2628,60 @@ impl WebHost {
         });
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
+        self.sync_background();
+    }
+
+    /// Lets the `WKWebView` draw its own backing when its node's
+    /// `backgroundColor` is opaque, in that color, as on Linux and Windows:
+    /// an opaque web view composites as an opaque layer (#6196). Any other
+    /// background keeps it transparent, showing the node's view behind.
+    fn sync_background(&self) {
+        let (Some(web), Some(view)) = (
+            &self.web,
+            self.holder.load().and_then(|v| NshView::from_ns(&v)),
+        ) else {
+            return;
+        };
+        let color = view.state().style().background_color;
+        let opaque = opaque_background(color);
+        // SAFETY: WebKit's documented API (`drawsBackground` by key, as
+        // when the web view is made; `underPageBackgroundColor` since
+        // macOS 12).
+        unsafe {
+            let draws: bool = {
+                let v: Retained<AnyObject> =
+                    msg_send![web, valueForKey: &*NSString::from_str("drawsBackground")];
+                msg_send![&v, boolValue]
+            };
+            if draws != opaque {
+                let Some(number) = class(c"NSNumber") else {
+                    return;
+                };
+                let flag: Retained<AnyObject> = msg_send![number, numberWithBool: opaque];
+                let _: () = msg_send![
+                    web,
+                    setValue: &*flag,
+                    forKey: &*NSString::from_str("drawsBackground")
+                ];
+            }
+            if opaque {
+                let responds: bool = msg_send![
+                    web,
+                    respondsToSelector: objc2::sel!(setUnderPageBackgroundColor:)
+                ];
+                if responds {
+                    let c = color.0;
+                    let f = |shift: u32| f64::from((c >> shift) & 0xff) / 255.0;
+                    let ns = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+                        f(24),
+                        f(16),
+                        f(8),
+                        1.0,
+                    );
+                    let _: () = msg_send![web, setUnderPageBackgroundColor: &*ns];
+                }
+            }
+        }
     }
 
     /// Whether `view` is its `WKWebView`.
@@ -2638,6 +2707,7 @@ impl WebHost {
             self.make(p);
         }
         let Some(web) = &self.web else { return };
+        self.sync_background();
         if !p.javascript_enabled {
             self.handler.ivars().evaluations.scripts_disabled();
         }
@@ -3026,6 +3096,15 @@ fn key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_draws_background_only_when_opaque() {
+        assert!(opaque_background(nsh_core::Color(0xffffffff)));
+        assert!(opaque_background(nsh_core::Color(0x123456ff)));
+        assert!(!opaque_background(nsh_core::Color(0xffffff00)));
+        assert!(!opaque_background(nsh_core::Color(0xffffff80)));
+        assert!(!opaque_background(nsh_core::Color(0)));
+    }
 
     #[test]
     fn locates_sources() {
