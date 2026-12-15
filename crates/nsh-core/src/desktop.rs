@@ -165,6 +165,21 @@ pub enum TitleBarStyle {
     Hidden,
 }
 
+/// Who draws a window's buttons ([`TitleBarOptions::controls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum TitleBarControls {
+    /// The system's: macOS's traffic lights, Windows' caption buttons,
+    /// GTK's window buttons.
+    #[default]
+    System,
+    /// The app's own, drawn with `windowControl` views: the platform draws
+    /// none and the environment's `title_bar` reports zero `left` and
+    /// `right` widths. `closable`, `minimizable` and `maximizable` keep
+    /// their meaning, and on Linux the client-side frame keeps its shadow,
+    /// rounded corners and resize edges.
+    App,
+}
+
 /// When the window's menu bar shows (`Menu.setMenuBar`), where the app's
 /// window draws one (the GPUI backend on Windows and Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]

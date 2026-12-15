@@ -27,6 +27,17 @@ pub(crate) trait Driver: Send {
     /// Presses `selector` at `at` in the view it names (its top left
     /// corner), else where a tap lands.
     fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String>;
+    /// Presses `selector` as `press` places it, with the mouse's `button`
+    /// (middle, back or forward) instead of the primary one.
+    fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        let _ = (selector, at, button);
+        Err(headless_only("press with a `button`"))
+    }
     fn long_press(&mut self, selector: &str) -> Result<(), String>;
     fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String>;
     fn submit(&mut self, selector: &str) -> Result<(), String>;
@@ -352,6 +363,14 @@ impl Driver for Headless {
     }
     fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
         Headless::wheel(self, selector, delta)
+    }
+    fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        Headless::press_button(self, selector, at, button)
     }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
         Headless::right_click(self, selector)

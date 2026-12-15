@@ -1040,6 +1040,15 @@ fn a_list_s_sticky_cells_stay_pinned_as_it_scrolls() {
 }
 
 #[test]
+fn a_test_presses_with_the_middle_and_side_buttons() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/press-button");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 6);
+}
+
+#[test]
 fn a_test_turns_a_mouse_wheel_with_the_keys_it_holds() {
     let run = TestRun {
         compile: compiler(vec![nsh_base::registry()]),

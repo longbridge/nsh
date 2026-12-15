@@ -1427,6 +1427,30 @@ mod tests {
     }
 
     #[test]
+    fn editor_sink_exposes_unicode_document_without_help_text() {
+        let sink = Accessibility {
+            role: Role::Textbox,
+            hint: Some("Code".into()),
+            value: Some(AccessibilityValue {
+                text: Some("aé中😀z".into()),
+                text_selection: Some((2, 5)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(help_of(&sink, Some(Control::Edit)).as_deref(), Some("Code"));
+        let view = view(2, ViewKind::Input, Accessibility::default());
+        assert!(!is_editor_sink(&view.state()));
+        assert_eq!(editor_text(&view.state()), None);
+        view.state_mut().props.accessibility = sink;
+        assert!(is_editor_sink(&view.state()));
+        assert_eq!(
+            editor_text(&view.state()),
+            Some((Arc::from("aé中😀z"), (2, 5)))
+        );
+    }
+
+    #[test]
     fn help_and_ranges() {
         let value = AccessibilityValue {
             min: Some(0.0),

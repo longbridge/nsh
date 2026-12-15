@@ -99,6 +99,86 @@ impl Headless {
         self.done()
     }
 
+    /// The step `press(<selector>, { button })`: the mouse's middle, back
+    /// or forward `button` pressed and released over what `selector` names
+    /// (at `at` in it, else its middle), on a desktop or the web. As the
+    /// hosts report it, the view and every view around it listening hear
+    /// `onMouseUp` with that `button`, and nothing hears a press; the back
+    /// button goes back as well, as browsers do. A terminal reports the
+    /// middle button alone.
+    pub fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<nsh_core::geometry::Point<nsh_core::geometry::Points>>,
+        button: MouseButton,
+    ) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(match at {
+            Some(at) => format!(
+                "press({selector}, {}, {}, {})",
+                at.x.0,
+                at.y.0,
+                button.name()
+            ),
+            None => format!("press({selector}, {})", button.name()),
+        });
+        self.input_with(nsh_core::platform::InputModality::Pointer);
+        if !self.environment.desktop() {
+            return Err(format!(
+                "a phone has no mouse to press its {} button: open the app as a desktop \
+                 (`platform`)",
+                button.name()
+            ));
+        }
+        if self.environment.idiom == Idiom::Terminal && button != MouseButton::Middle {
+            return Err(format!(
+                "a terminal reports no {} button: only the middle one",
+                button.name()
+            ));
+        }
+        let pick = self.screen.view(&parsed);
+        let target = self.picked(pick, selector, "view")?;
+        let bounds = self
+            .screen
+            .bounds_in_root(target)
+            .ok_or_else(|| format!("`{selector}` is not on screen"))?;
+        let page = match at {
+            Some(at) => self
+                .screen
+                .point_in_root(target, at)
+                .unwrap_or(bounds.origin + at),
+            // The part of the view that is visible, as a press lands.
+            None => match self.screen.visible_bounds_in_root(target) {
+                Some(visible) if !visible.contains(&bounds.center()) => visible.center(),
+                _ => bounds.center(),
+            },
+        };
+        self.activate_window_of(target);
+        // The back button goes back, as browsers do: on the desktops' hosts
+        // as it goes down, on the web the page's history when it has one.
+        if button == MouseButton::Back {
+            if self.environment.os == Os::Web && self.history.is_some() {
+                let _ = self.browser().back();
+            } else {
+                self.go_back(true);
+            }
+        }
+        for id in self.screen.mouse_up_targets(target) {
+            let origin = self
+                .screen
+                .bounds_in_root(id)
+                .map_or(Default::default(), |b| b.origin);
+            let event = MouseEvent::released(
+                point(page.x - origin.x, page.y - origin.y),
+                page,
+                self.held,
+                button,
+            );
+            self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
+        }
+        self.done()
+    }
+
     /// Whether a right click goes where macOS, Windows and Linux send it
     /// ([`crate::screen::Screen::right_click_target`]): outside an open menu
     /// it only closes it. The web and a terminal send it to the nearest

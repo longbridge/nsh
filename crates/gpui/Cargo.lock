@@ -5629,8 +5629,13 @@ dependencies = [
 name = "nsh-gpu"
 version = "0.9.0"
 dependencies = [
+ "js-sys",
+ "log",
  "nsh-core",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
 ]
 
