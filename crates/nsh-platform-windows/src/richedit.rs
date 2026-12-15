@@ -421,6 +421,9 @@ struct Host {
     visual_dirty: Cell<bool>,
     /// Cached `text_units().is_empty()`, cleared when text may have changed.
     text_empty: Cell<Option<bool>>,
+    /// Monotonic revision bumped whenever the control's text may have changed,
+    /// used by UI Automation to reuse cached UTF-16 text across range queries.
+    text_revision: Cell<u64>,
     /// Asks the field to draw again.
     invalidate: Box<dyn Fn()>,
     /// Called after a timer's message, which may have changed the
@@ -435,6 +438,14 @@ struct Host {
     /// Test-only probe set to `true` when `Host` is dropped.
     #[cfg(test)]
     drop_probe: RefCell<Option<std::rc::Rc<Cell<bool>>>>,
+}
+
+impl Host {
+    fn bump_text(&self) {
+        self.text_empty.set(None);
+        self.text_revision
+            .set(self.text_revision.get().wrapping_add(1));
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +522,7 @@ impl Editor {
             drawing: Cell::new(false),
             visual_dirty: Cell::new(true),
             text_empty: Cell::new(Some(true)),
+            text_revision: Cell::new(1),
             invalidate,
             after_timer,
             #[cfg(test)]
@@ -695,7 +707,12 @@ impl Editor {
 
     /// Marks the cached emptiness unknown (e.g. after editing notifications).
     pub(crate) fn invalidate_empty(&self) {
-        self.host().text_empty.set(None);
+        self.host().bump_text();
+    }
+
+    /// Monotonic revision bumped whenever the control's text may have changed.
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.host().text_revision.get()
     }
 
     /// Whether the control currently holds no text (cached across frames).
@@ -937,7 +954,7 @@ impl Editor {
             return false;
         }
         self.host().visual_dirty.set(true);
-        self.host().text_empty.set(None);
+        self.host().bump_text();
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated string that outlives the call.
         let ok = unsafe { self.services.TxSetText(PCWSTR(wide.as_ptr())) }.is_ok();
@@ -1867,7 +1884,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         EN_CHANGE => {
             notes.changed = true;
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
         }
         EN_SELCHANGE => {
             notes.selection = true;
@@ -1875,7 +1892,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         }
         EN_STARTCOMPOSITION => {
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
             let services = host.services.get();
             if !services.is_null() {
                 host.en_composing.set(true);
@@ -1902,7 +1919,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         EN_ENDCOMPOSITION => {
             host.en_composing.set(false);
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
             if let Some(start) = host.active_comp_start.take() {
                 let services = host.services.get();
                 if !services.is_null() {

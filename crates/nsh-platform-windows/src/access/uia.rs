@@ -1087,9 +1087,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_IsOffscreenPropertyId => {
                 Var::bool(!placement(view).is_some_and(|(_, shown)| shown))
             }
-            UIA_IsPasswordPropertyId => {
-                Var::bool(crate::text_input::accessible_value(view).is_some_and(|v| v.password))
-            }
+            UIA_IsPasswordPropertyId => Var::bool(
+                crate::text_input::accessible_flags(view).is_some_and(|(_, password)| password),
+            ),
             UIA_ItemStatusPropertyId if view.state().props.accessibility.state.busy => {
                 Var::str("busy")
             }
@@ -1312,14 +1312,17 @@ impl IValueProvider_Impl for Element_Impl {
 
     fn Value(&self) -> Result<BSTR> {
         let t = self.target()?;
-        let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
-        Ok(BSTR::from(v.text))
+        let text = crate::text_input::accessible_utf16(&t.view)
+            .map(|(w, _)| BSTR::from_wide(&w))
+            .unwrap_or_default();
+        Ok(text)
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
         let t = self.target()?;
-        let v = crate::text_input::accessible_value(&t.view);
-        Ok(v.is_none_or(|v| v.read_only).into())
+        let read_only =
+            crate::text_input::accessible_flags(&t.view).is_none_or(|(read_only, _)| read_only);
+        Ok(read_only.into())
     }
 }
 

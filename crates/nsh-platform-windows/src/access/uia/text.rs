@@ -5,13 +5,16 @@
 //! Lines are the text's own (split at line breaks), not the field's
 //! wrapped rows; a secure field exposes no text.
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 use windows::{
     Win32::{
         Foundation::E_OUTOFMEMORY,
-        System::{Com::SAFEARRAY, Ole::SafeArrayCreateVector, Variant::VARIANT},
-        System::{Ole::SafeArrayPutElement, Variant::VT_R8},
+        System::{
+            Com::SAFEARRAY,
+            Ole::{SafeArrayCreateVector, SafeArrayPutElement},
+            Variant::{VARIANT, VT_R8},
+        },
         UI::Accessibility::*,
     },
     core::{AsImpl, BOOL, BSTR, Error, Interface, Ref, Result, implement},
@@ -19,13 +22,9 @@ use windows::{
 
 use super::{Target, Var, none, not_supported, simple, target};
 
-/// The field's text (UTF-16) and selection.
-fn content(t: &Target) -> (Vec<u16>, (u32, u32)) {
-    let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
-    let text: Vec<u16> = v.text.encode_utf16().collect();
-    let len = text.len() as u32;
-    let (a, b) = v.selection;
-    (text, (a.min(len), b.min(len)))
+/// The field's cached text (UTF-16) and clamped selection.
+fn content(t: &Target) -> (Arc<[u16]>, (u32, u32)) {
+    crate::text_input::accessible_utf16(&t.view).unwrap_or_else(|| (Arc::from([]), (0, 0)))
 }
 
 /// Whether offset `i` starts a `unit` in `w` (0 and the end always do).
@@ -198,7 +197,7 @@ fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
 }
 
 impl Range_Impl {
-    fn text(&self) -> Result<(Target, Vec<u16>)> {
+    fn text(&self) -> Result<(Target, Arc<[u16]>)> {
         let t = target(self.key, self.id)?;
         let (w, _) = content(&t);
         // The text may have changed under the range.
@@ -269,33 +268,41 @@ impl ITextRangeProvider_Impl for Range_Impl {
     ) -> Result<ITextRangeProvider> {
         let (_, w) = self.text()?;
         let (s, e) = (self.start.get() as usize, self.end.get() as usize);
-        let fold = |c: u16| {
-            if ignore_case.as_bool() {
-                char::from_u32(c.into())
-                    .map(|c| c.to_lowercase().next().unwrap_or(c) as u32 as u16)
-                    .unwrap_or(c)
-            } else {
-                c
-            }
-        };
-        let hay: Vec<u16> = w[s..e].iter().copied().map(fold).collect();
-        let needle: Vec<u16> = text.to_string().encode_utf16().map(fold).collect();
-        if needle.is_empty() || needle.len() > hay.len() {
+        let raw_needle: &[u16] = text;
+        if raw_needle.is_empty() || raw_needle.len() > e.saturating_sub(s) {
             return none();
         }
-        let mut at =
-            (0..=hay.len() - needle.len()).filter(|&i| hay[i..i + needle.len()] == needle[..]);
-        let found = if backward.as_bool() {
-            at.next_back()
+        let fold = |c: u16| {
+            char::from_u32(c.into())
+                .map(|c| c.to_lowercase().next().unwrap_or(c) as u32 as u16)
+                .unwrap_or(c)
+        };
+        let found = if ignore_case.as_bool() {
+            let hay: Vec<u16> = w[s..e].iter().copied().map(fold).collect();
+            let needle: Vec<u16> = raw_needle.iter().copied().map(fold).collect();
+            let mut at =
+                (0..=hay.len() - needle.len()).filter(|&i| hay[i..i + needle.len()] == needle[..]);
+            if backward.as_bool() {
+                at.next_back()
+            } else {
+                at.next()
+            }
         } else {
-            at.next()
+            let hay = &w[s..e];
+            let mut at = (0..=hay.len() - raw_needle.len())
+                .filter(|&i| hay[i..i + raw_needle.len()] == *raw_needle);
+            if backward.as_bool() {
+                at.next_back()
+            } else {
+                at.next()
+            }
         };
         match found {
             Some(i) => Ok(range(
                 self.key,
                 self.id,
                 (s + i) as u32,
-                (s + i + needle.len()) as u32,
+                (s + i + raw_needle.len()) as u32,
             )),
             None => none(),
         }
@@ -304,8 +311,9 @@ impl ITextRangeProvider_Impl for Range_Impl {
     fn GetAttributeValue(&self, id: UIA_TEXTATTRIBUTE_ID) -> Result<VARIANT> {
         let t = target(self.key, self.id)?;
         let var = if id == UIA_IsReadOnlyAttributeId {
-            let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
-            Var::bool(v.read_only)
+            let read_only = crate::text_input::accessible_flags(&t.view)
+                .is_some_and(|(read_only, _)| read_only);
+            Var::bool(read_only)
         } else {
             // SAFETY: plain call.
             let unknown = unsafe { UiaGetReservedNotSupportedValue()? };

@@ -70,8 +70,8 @@ pub(crate) struct Applied {
     spec: Option<Box<Spec>>,
     /// The text a text view's name was taken from.
     text: Option<Arc<AttributedText>>,
-    /// The document and selection an editor's keyboard sink stood for.
-    editor: Option<(Arc<str>, (u32, u32))>,
+    /// The document, its UTF-16 length, and selection an editor's keyboard sink stood for.
+    editor: Option<(Arc<str>, u32, (u32, u32))>,
 }
 
 /// Whether `s` is an editor's keyboard sink ([`editor_text`]), without
@@ -84,14 +84,21 @@ pub(crate) fn is_editor_sink(s: &ViewState) -> bool {
         .is_some_and(|v| v.text_selection.is_some())
 }
 
+/// The unclamped document text and selection (UTF-16 offsets) an editor's
+/// keyboard sink stands for, without scanning the string to count UTF-16 units.
+pub(crate) fn editor_raw_text(s: &ViewState) -> Option<(Arc<str>, (u32, u32))> {
+    let v = s.props.accessibility.value.as_ref()?;
+    let sel = v.text_selection?;
+    let text = v.text.clone().unwrap_or_else(|| Arc::from(""));
+    Some((text, sel))
+}
+
 /// The document text and selection (UTF-16 offsets) an editor's keyboard
 /// sink stands for (`AccessibilityValue::text_selection`, nsh#5292): the
 /// sink's own text is the keyboard's context, so UI Automation reads the
 /// document instead, through the sink's Text and Value patterns.
 pub(crate) fn editor_text(s: &ViewState) -> Option<(Arc<str>, (u32, u32))> {
-    let v = s.props.accessibility.value.as_ref()?;
-    let (a, b) = v.text_selection?;
-    let text = v.text.clone().unwrap_or_else(|| Arc::from(""));
+    let (text, (a, b)) = editor_raw_text(s)?;
     let len = text.encode_utf16().count() as u32;
     Some((text, (a.min(len), b.min(len))))
 }
@@ -744,10 +751,22 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
     let (editor, rest) = {
         let mut s = view.state_mut();
         let s = &mut *s;
-        let doc = editor_text(s);
+        let doc = editor_raw_text(s).map(|(text, (a, b))| {
+            let len = match &s.access.editor {
+                Some((was, was_len, _)) if Arc::ptr_eq(was, &text) => *was_len,
+                _ => text.encode_utf16().count() as u32,
+            };
+            (text, len, (a.min(len), b.min(len)))
+        });
         let editor = match (&s.access.editor, &doc) {
-            (Some(was), Some(now)) if was != now => {
-                Some((now.clone(), was.0 != now.0, was.1 != now.1))
+            (Some((was_text, _, was_sel)), Some((now_text, _, now_sel))) => {
+                let text_changed = !Arc::ptr_eq(was_text, now_text) && was_text != now_text;
+                let sel_changed = was_sel != now_sel;
+                if text_changed || sel_changed {
+                    Some(((now_text.clone(), *now_sel), text_changed, sel_changed))
+                } else {
+                    None
+                }
             }
             _ => None,
         };
