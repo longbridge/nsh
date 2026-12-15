@@ -3013,9 +3013,9 @@ impl IntoReactive<Option<crate::WindowsBackdrop>> for crate::WindowsBackdrop {
     }
 }
 
-/// A platform's view props as a JS object: each field it knows decoded as a
-/// view's own prop of that name is (`HostValue`), what it does not take
-/// logged and left out, `undefined` and `null` none.
+/// A platform's view props as a JS object: each key it knows decoded as a
+/// view's own prop of that name is (`HostValue`, whose warnings are
+/// logged), other keys left out; `undefined` and `null` none.
 fn platform_view_props<T>(
     value: super::JsIn<'_>,
     what: &str,
