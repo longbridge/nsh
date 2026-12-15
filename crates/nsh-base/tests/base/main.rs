@@ -17,6 +17,7 @@ mod data_table;
 mod date_picker;
 mod dialog;
 mod diff;
+mod diff_decorations;
 mod diff_highlight;
 mod dock;
 mod drag_and_drop;

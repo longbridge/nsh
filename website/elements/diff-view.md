@@ -174,6 +174,80 @@ lines and counts no change.
 <DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
+## Your own highlighting
+
+`decorations` color ranges of either side's text with the app's own highlighter: a TextMate or VS Code theme's colors,
+a language server's semantic tokens, a symbol the app marks. A decoration is the [`Editor`](./editor.md#decorations)'s
+with a `side`, `"old"` or `"new"`: the text its `range` counts in. Lines count from 0 and columns in UTF-16 code units,
+as JS strings and the `Editor` count them. A decoration's `class` and `style` style its range's text. Its `lineClass`
+and `lineStyle` style the rows of its lines on its side, over the change's tint and behind the text. Its `token` colors
+the text as the built-in highlighting colors that kind of token (`comment`, `keyword`, `string`, `number`, `title`,
+`attr`, `built`, `deletion`). `highlighting={false}` turns the built-in highlighter off: the texts are not parsed, and
+the decorations color them alone.
+
+```tsx tabs
+import { DiffView, type DiffDecoration } from "nsh/base";
+
+// `highlight` stands for the app's highlighter: each token's line, columns and color.
+function colored(side: "old" | "new", text: string): DiffDecoration[] {
+  return highlight(text).map((t) => ({
+    side,
+    range: { start: { line: t.line, column: t.start }, end: { line: t.line, column: t.end } },
+    style: { color: t.color },
+  }));
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={[...colored("old", OLD), ...colored("new", NEW)]}
+  class="flex-1"
+/>
+```
+
+```rust tabs
+use nsh_base::{
+    DiffDecoration, DiffSide, diff_view,
+    editor::{EditorPosition, EditorRange},
+};
+use nsh_core::{element::StyleRefinement, prelude::*};
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    // `fn` on the new side's first line, in purple.
+    let range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 2));
+    let keyword = DiffDecoration::new(DiffSide::New, range)
+        .style(StyleRefinement::default().text_color(rgb(0xc678dd)));
+    diff_view()
+        .old_value(OLD)
+        .new_value(NEW)
+        .highlighting(false)
+        .decorations(vec![keyword])
+        .flex_1()
+}
+```
+
+- **Overlaps.** Where decorations overlap, the innermost one wins: the later starting, then the shorter, then the later
+  in the list. Its `token` applies, and its classes and style go over the others'.
+- **Changed words** keep their tint (`wordAdded`, `wordDeleted`) under a decoration's colors. A decoration's `bg-*`
+  covers the tint.
+- **Unified layout.** A deleted line shows the old side's decorations. Every other line shows the new side's, since an
+  unchanged line shows the new text.
+- **Lines and columns, not text.** Collapsing and expanding lines keeps the decorations. When the texts change, they
+  style the same lines and columns of the new texts, so give decorations for the new texts with them.
+- **Out of range.** A column past its line's end stops there, and a range past the last line styles nothing. A range
+  that ends at column 0 of a later line ends with the line before, as in the `Editor`.
+- **Patches.** With a `patch`, a decoration names its file in `path` (a `path` that `files()` gives). Its `range` then
+  counts in that file's lines: line `n` is the line numbered `n + 1`. The view shows only the lines of the file's
+  hunks, so a decoration on another line styles nothing. A decoration without `path` styles nothing in a patch. With
+  two texts, `path` is not read.
+- **Rows keep their size.** `DiffView` measures its rows in columns of one font, so a decoration sets no font and no
+  label, and it has no gutter or overview ruler mark: these fields of the `Editor`'s decorations are not part of
+  `DiffDecoration`.
+
 ## Collapsed lines
 
 Around each change `contextLines` unchanged lines show (3 by default); the unchanged lines between changes, and those
@@ -589,6 +663,8 @@ and the rows and sides grow with it.
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | Draws an annotation under its line. |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | The app's control to add an annotation, beside the hovered line and the last selected one. |
 | `renderFileHeader` | `.render_file_header(..)` | `(file: DiffFile) => JSX.Element` | | Draws the header of each file of a patch, one row tall. |
+| `decorations` | `.decorations(..)` | `DiffDecoration[]` | `[]` | Ranges of either side's text the app styles: `{ side, range, path?, class?, style?, token?, lineClass?, lineStyle? }` ([Your own highlighting](#your-own-highlighting)). |
+| `highlighting` | `.highlighting(..)` | `boolean` | `true` | The built-in syntax highlighting; off, the texts are not parsed ([Your own highlighting](#your-own-highlighting)). |
 | `classes` | `.classes(..)` | `DiffViewClasses` | `{}` | Tailwind classes by part. |
 | `styles` | `.styles(..)` | `DiffViewStyles` | `{}` | Inline styles by part, over the classes. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | | The view's box. |

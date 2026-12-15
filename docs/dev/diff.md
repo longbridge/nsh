@@ -10,13 +10,13 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffFile` (`JsObject`s) |
+| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffFile` (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
 | `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each file's highlighting (`Segment`), the default file header |
 | `patch.rs` | Unified diffs: `parse_patch` into `FilePatch`es and `PatchHunk`s, the texts a view shows of a file (`FilePatch::texts`), applying a patch (`FilePatch::apply`) |
-| `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
+| `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering, the app's decorations as `Piece`s), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
 | `highlight.rs` | Exact edits to a side's rope and cached syntax tokens |
 | `geometry.rs` | `Geometry`: each row's top and height (its wrapped lines, the annotations under it), finding the rows at a height; `wrap_starts`: where a line wraps at a column count |
 | `review.rs` | What a reviewer does: line selection on the numbers (press, Shift-press, mouse drag), hover and the app's add control, annotations' heights, navigation between changes, the scroll position and the changes' bounds (an overview ruler's), the split sides' horizontal sync |
@@ -189,6 +189,25 @@ those between edits. The parser revisits the changed lines and converges on the 
 line can show the colors of its retained text until the parser reaches it. Guesses are tied to the text they read,
 and the component owns the syntax loading and parsing tasks across prop updates. In a patch, an unchanged segment
 at the same index keeps its colors and any parser job.
+
+## Decorations
+
+`decorations` (`DiffDecoration`: the `Editor`'s decoration fields that style text and rows, plus `side` and, for a
+patch, `path`) are resolved once, when they or the texts change (`State::resolve_decorations`), into each side's
+`Piece`s: one per line a decoration covers, in that side's bytes, sorted by line and on a line outer ones first. A
+cell takes its line's pieces with two binary searches, so a decoration per token on a long file costs the rows in view
+only. A UTF-16 column becomes a byte through a table of the line last looked up (none for an ASCII line), as the
+`Editor`'s `diagnostics::resolve` does. With a patch, a decoration's file lines map onto the joined text through the
+file's hunks (`Files::lines` and the side's `numbers`); lines outside its hunks have no pieces. Decorations are not
+the `Editor`'s type: `EditorDecoration` has no side, and its fonts, labels and gutter and ruler marks would change rows
+`DiffView` measures in columns of one font.
+
+`controller::decorated_spans` cuts a line where tokens, inline changes or pieces begin or end (the sorted merge of the
+first two when a line has no pieces). The innermost piece with a `token` replaces the highlighter's; the classes and
+styles of the pieces over a span join into its `Look`, outer first. A row's `lineClass` / `lineStyle` draw in a view
+behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so only the cells in view are made again.
+`highlighting={false}` drops the highlighter's tokens from the cells and stops `load_syntaxes` and
+`schedule_highlight`: the texts are not parsed while it is off.
 
 ## Parts and their defaults
 
