@@ -162,7 +162,7 @@ fn show(container: &UIView) -> AppView {
 
 视图随父视图调整大小。`AppView::run` 替换正在运行的内容；`AppView::load` 则运行 TSX bundle（`Bundle::source`，或对应用包内的
 `bundle.nshc` 使用 `unsafe { Bundle::bytecode(bytes) }`）。`SurfaceOptions` 包含限制、授予的能力、数据目录和原生组件，与下文
-`NshAppView` 的成员对应；`AppView::set_locale`、`set_font_scale` 和 `set_error_handler` 对应 `locale`、`fontScale` 和 `onError`。
+`NshAppView` 的成员对应；`AppView::set_locale`、`set_font_scale`、`set_ui_scale` 和 `set_error_handler` 对应 `locale`、`fontScale`、`uiScale` 和 `onError`。
 `nsh package --target ios` 会为你构建这种应用，并挂载好根组件。
 
 不调用 `set_ui_sets` 时，`AppView` 提供 `nsh/base` 的核心部分（`Button`、`Checkbox`、`Switch`、`Tabs`、`Slider`、`AlertDialog`、
@@ -289,6 +289,7 @@ final class EmbedController: UIViewController {
 | `grantCapabilities(_ json: String?) throws` | 此后加载的应用最多能做什么，JSON 格式与 `nsh.json` 的 `capabilities` 相同；`nil` 表示授予每个应用所声明的能力。JSON 无效时抛出 `NshError`。 |
 | `locale: Locale?` | 代替用户设置的语言和地区：`Intl`、`locale()` 和组件立即跟随，此后加载的应用也从它开始。`nil` 跟随系统。 |
 | `fontScale: CGFloat?` | 代替动态字体的文字大小（1 为默认）：文字和输入框按它重新排版，`fontScale()` 读到它，立即生效，此后加载的应用也一样；长度保持原样。`nil` 跟随系统。 |
+| `uiScale: CGFloat` | 界面缩放（1 为默认，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的视图中布局，立即生效，此后加载的应用也一样（[界面缩放](./device-and-environment.md#界面缩放)）。 |
 | `setThemeOverrides(_ json: String?) throws` | 把宿主的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件。其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变。立即生效，并作用于之后加载的应用；`nil` 恢复应用自己的主题。文件无法解析时抛出 `NshError`。 |
 | `registerFont(_ data: Data) throws` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `NshError`。 |
 | `storageDirectory: URL?` | 此后加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`nil`：`Library/Application Support/nsh/<app id>`，按应用自己的 id。 |

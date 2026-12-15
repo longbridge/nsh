@@ -287,10 +287,11 @@ pub use crate::{
 #[cfg(feature = "editor")]
 pub use crate::{
     diff::{
-        DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
-        DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffStatsOptions, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement,
-        DiffViewEvent, DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffFileStatus, DiffHunk,
+        DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
+        DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView, DiffViewApi,
+        DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
+        DiffViewStyles, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,

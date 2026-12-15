@@ -294,7 +294,7 @@ pub use crate::{
         horizontal_size_class, idiom, image_size, input_modality, is_catalyst, is_desktop,
         key_label, keyboard_duration, keyboard_height, keystroke_label, lifecycle, locale,
         locale_settings, log_file, measure_text, motion, move_to_trash, network,
-        next_app_url_change, next_frame, next_notification_press, next_open_files,
+        next_app_url_change, next_frame, next_notification_press, next_open_files, next_open_text,
         next_second_instance, next_url_scheme_open, next_url_scheme_open_for,
         notification_permission, on_back_press, on_back_progress, on_key, on_key_char, on_key_with,
         open_path, open_url, os, os_version, perf_stats, pick_files, pick_images, pick_paths,

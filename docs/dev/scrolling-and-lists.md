@@ -20,8 +20,9 @@
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
-  (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; at most once per engine turn), `onScrollDragStart` /
-  `EndDrag`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
+  (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; coalesced per turn, with
+  pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
+  `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
   (default true) is UIKit's: a tap at the top of the window scrolls the scroll view under it to its top; `false` turns
   that off for it (a chat thread that keeps the reader's place). iOS and Mac Catalyst only. `scrollbarInset` keeps
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
@@ -95,6 +96,14 @@
   draws, hit tests and exposes to UI Automation through the same matrix (`ViewState::child_place`); two fingers, a
   precision touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the pointer. Zoom
   reports go to the core (`EngineControl::zoom`).
+- **Nested horizontal scroll views on iOS** (a table's columns in a page of a pager, `scroll_handoff.rs`, the rules in
+  `nsh_core::scroll::handoff`): a drag on the inner view moves it while it can; one that reaches its edge moves the
+  nearest horizontal scroll view around by the rest, and turning back moves that one back to where it was first, then
+  the inner one again. Without room around, the inner view keeps the drag and rubber-bands. On release the outer view
+  animates to where its own fling would end (`ScrollBehavior::snap_target`: its page) and reports the drag as its own
+  (`onScrollDragStart` when it first moves, `onScrollDragEnd`, `onMomentumStart`, `onMomentumEnd`, `onScrollEnd`).
+  Android does the same in `ScrollBox.claim`, for vertical nesting too. iOS leaves vertical nesting to UIKit, and the
+  desktops and the web keep a gesture on the view it started on, as their systems do.
 - **List** props: `each`, `estimatedItemSize`, `numColumns` (both may change while the list shows: the first visible item keeps its place, `ListState::visible_anchor`; a change of columns remembers it in `columns_anchor`, so resizing back and forth does not drift), `inverted` (chat: item 0 at the bottom, starts at the end and keeps its
   distance from the end as content changes; with `onLoadMoreAtStart`, only while at it, the visible rows when scrolled away), `maintainVisibleContentPosition` (`autoscrollToBottomThreshold`: a list
   that is not inverted follows its end while within that distance of it, `ListState::anchor_end`; scrolled up, growth

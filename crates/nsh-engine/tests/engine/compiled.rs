@@ -1865,7 +1865,7 @@ mount(() => (
 /// Trailing `ios.headerRightItems` reach the platform in the screen's
 /// config; presses and menu selections report the root's `Menu` event
 /// with the items' ids. Re-binding (same keys) assigns new ids; stale
-/// ones no longer run.
+/// press ids no longer run.
 #[test]
 fn pages_report_trailing_header_item_presses_and_menu_selections() {
     let (engine, rx) = start_app(PAGE_HEADER_ITEMS);
@@ -1952,7 +1952,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
     };
     assert_ne!(new_edit_id, edit_id);
     assert_ne!(reinstate_id, suspend_id);
-    // Stale ids from the previous binding do nothing.
+    // The previous press target is stale even while its menu is retained.
     control.dispatch_event(
         nsh_core::ROOT_ID,
         EventKind::Menu,
@@ -1988,6 +1988,59 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         "{:?}",
         texts(&batch)
     );
+}
+
+#[test]
+fn presented_header_menu_survives_rebindings_only_through_delivery() {
+    let (engine, rx) = start_app(
+        r##"import { mount, signal, Text, View } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+const nav = createNavStack(["home"]);
+const log = signal("log ");
+const revision = signal(0);
+const items = (n: number) => [
+  { symbol: "plus", onPress: () => revision.set(n + 1) },
+  { symbol: "folder", menu: [{ label: String(n), onSelect: () => log.update(s => s + n) }] },
+];
+mount(() => <View style={{ flex: 1 }}>
+  <Text>{log()}</Text>
+  <NavStack state={nav} style={{ flex: 1 }}>
+    {() => <NavPage title="page" ios={{ headerLeftItems: items(revision()) }}><Text>page</Text></NavPage>}
+  </NavStack>
+</View>);
+"##,
+    );
+    let control = engine.control();
+    let header = || {
+        let batch = next(&rx, |b| {
+            b.items.iter().any(|i| matches!(i, MountItem::ScreenConfig { config, .. } if !config.left_items.is_empty()))
+        });
+        let items = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } if !config.left_items.is_empty() => {
+                    Some(&config.left_items)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let nsh_core::desktop::MenuItem::Action(action) = &items[1].menu.as_ref().unwrap()[0]
+        else {
+            panic!("expected action")
+        };
+        (items[0].press_id, action.id, items[1].menu_lifetime.clone())
+    };
+    let (press, original, presented) = header();
+    control.dispatch_header_action(press, None);
+    control.dispatch_header_action(header().0, None);
+    let (_, current, live) = header();
+    control.dispatch_header_action(original, presented);
+    next(&rx, |b| log_of(b).as_deref() == Some("log 0"));
+    control.dispatch_header_action(original, None);
+    control.dispatch_header_action(current, live);
+    next(&rx, |b| log_of(b).as_deref() == Some("log 02"));
 }
 
 const SELECTION_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";

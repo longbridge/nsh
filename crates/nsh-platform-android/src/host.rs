@@ -91,10 +91,12 @@ pub(crate) struct Host {
     access: Mutex<Arc<nsh_engine::Access>>,
     /// The embedding app's theme overrides (`NshView.setThemeOverrides`).
     host_tokens: Mutex<Option<nsh_engine::Tokens>>,
-    /// Links the system opened the app with (`NshView.openUrl`) before an
-    /// engine started: the next one applies them before the app's code
-    /// first runs (`UrlScheme.url()`).
-    url_schemes: Mutex<Vec<EventPayload>>,
+    /// What the system handed the app before an engine started: the links
+    /// it opened it with (`NshView.openUrl`, the app's address when its
+    /// code first runs) and the text another app shared to it
+    /// (`Application.on("openText")`). The next engine applies them before
+    /// the app's code first runs.
+    early_events: Mutex<Vec<(EventKind, EventPayload)>>,
     /// Font files the embedding app registers (`NshView.registerFont`),
     /// applied to the running app and to every app loaded later.
     fonts: Mutex<Vec<Vec<u8>>>,
@@ -301,7 +303,7 @@ impl Host {
         // the links that came before are the app's address when its code
         // first runs.
         let tokens = self.host_tokens.lock().expect("tokens").clone();
-        let links = std::mem::take(&mut *self.url_schemes.lock().expect("links"));
+        let early = std::mem::take(&mut *self.early_events.lock().expect("early events"));
         let fonts = self.fonts.lock().expect("fonts").clone();
         let components_host = Arc::clone(self);
         let setup = move |control: &EngineControl| {
@@ -316,8 +318,8 @@ impl Host {
             for font in fonts {
                 control.register_font(font);
             }
-            for payload in links {
-                control.dispatch_event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload);
+            for (kind, payload) in early {
+                control.dispatch_event(nsh_core::ROOT_ID, kind, payload);
             }
         };
         match Engine::start_with(
@@ -765,7 +767,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         storage: Mutex::new(None),
         access: Mutex::new(Arc::default()),
         host_tokens: Mutex::new(None),
-        url_schemes: Mutex::default(),
+        early_events: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
         flattener: Arc::default(),
@@ -1531,7 +1533,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 18];
+    let mut v = [0f32; 19];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1577,6 +1579,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     })
     .expensive(v[16] != 0.0)
     .constrained(v[17] != 0.0);
+    // `NshView.setUiScale` (the engine holds it to its range).
+    environment.ui_scale = v[18];
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }
@@ -2237,6 +2241,9 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "error" => "error",
         "text" => "text",
         "dragging" => "dragging",
+        // `ApplicationOpenText`'s subject (`nsh-core`'s
+        // `share_text::SUBJECT`).
+        "subject" => "subject",
         "has" => "has",
         // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
         "phase" => "phase",
@@ -2407,15 +2414,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
     }
     match host.control() {
         Some(control) => control.dispatch_event(id as NodeId, kind, payload),
-        // A link before the app runs (the launch intent's): the engine
-        // that starts next applies it.
-        None if kind == EventKind::UrlScheme => {
-            let mut links = host.url_schemes.lock().expect("links");
-            // As many as the core keeps for a listener, the oldest dropped.
-            if links.len() == nsh_core::url_scheme::MAX_PENDING {
-                links.remove(0);
+        // A link or a share before the app runs (the launch intent's): the
+        // engine that starts next applies it.
+        None if matches!(kind, EventKind::UrlScheme | EventKind::ShareText) => {
+            let mut early = host.early_events.lock().expect("early events");
+            // As many of each kind as the core keeps for a listener, the
+            // oldest of that kind dropped: links never push out a share.
+            let max = match kind {
+                EventKind::ShareText => nsh_core::share_text::MAX_PENDING,
+                _ => nsh_core::url_scheme::MAX_PENDING,
+            };
+            if early.iter().filter(|(k, _)| *k == kind).count() == max
+                && let Some(oldest) = early.iter().position(|(k, _)| *k == kind)
+            {
+                early.remove(oldest);
             }
-            links.push(payload);
+            early.push((kind, payload));
         }
         None => {}
     }

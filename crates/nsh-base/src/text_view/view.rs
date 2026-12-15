@@ -10,7 +10,7 @@ use nsh_core::{
         InContext, Reactive, Renderer, StyleRefinement,
         desktop::{MenuItem, popup_menu_at},
     },
-    geometry::{DefiniteLength, Length},
+    geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
     prelude::*,
 };
@@ -2130,11 +2130,16 @@ impl Cx {
         let id = action.id.clone();
         let hovered = theme().foreground.opacity(0.08);
         let pressed = theme().foreground.opacity(0.14);
+        // The button looks 24 x 24; its press area reaches the
+        // accessibility floor around it: 44 points on touch, 28 for a
+        // pointer. Slop never takes a press from a neighbor's frame.
+        let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
             .min_w(px(24.0))
             .h(px(24.0))
             .px(px(5.0))
             .rounded(px(6.0))
+            .hit_slop(Edges::all(slop))
             .items_center()
             .justify_center()
             .hover(|s| s.bg(hovered))
@@ -2915,10 +2920,15 @@ impl Cx {
         };
         if let Some(render) = &self.render_image {
             let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
-            return match press {
-                Some(press) => view()
+            let wrapper = if is_link {
+                view()
                     .role(role)
                     .label(SharedString::from(image.alt.clone()))
+            } else {
+                view().__fallback_image_button(&image.alt)
+            };
+            return match press {
+                Some(press) => wrapper
                     .on_press(press)
                     .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                     // On its own, as wide as the text: the app's image

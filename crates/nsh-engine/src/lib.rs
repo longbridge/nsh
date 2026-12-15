@@ -69,7 +69,10 @@ use crossbeam_channel::{Receiver, Sender};
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine, element::JsEvent, platform::content_type, time::Instant,
+    PayloadValue, TextEngine,
+    element::{JsEvent, header::MenuLifetime},
+    platform::content_type,
+    time::Instant,
 };
 pub use nsh_core::{
     JsonValue,
@@ -1645,6 +1648,8 @@ pub struct EnvironmentPins {
     pub reduce_motion: Option<bool>,
     /// The text size relative to the default (`Environment::font_scale`).
     pub font_scale: Option<f32>,
+    /// The embedding app's interface zoom (`Environment::ui_scale`).
+    pub ui_scale: Option<f32>,
     /// The safe area insets (`Environment::safe_area`).
     pub safe_area: Option<nsh_core::geometry::Edges<Points>>,
 }
@@ -1676,6 +1681,9 @@ impl EnvironmentPins {
         }
         if let Some(reduce_motion) = self.reduce_motion {
             environment.reduce_motion = reduce_motion;
+        }
+        if let Some(scale) = self.ui_scale {
+            environment.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             environment.font_scale = scale;
@@ -1889,7 +1897,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
-    Event(NodeId, EventKind, EventPayload),
+    Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -2114,13 +2122,34 @@ pub struct EngineControl {
 impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
+        self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Retain the originating menu until the script has handled its selection.
+    #[doc(hidden)]
+    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.enqueue_event(
+            nsh_core::ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            lifetime,
+        );
+    }
+
+    fn enqueue_event(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+        lifetime: Option<Arc<MenuLifetime>>,
+    ) {
         // A download's stop acknowledgement is recorded with the cleanup
         // sink before it is queued: the engine may stop after the send but
         // before it consumes the event, and that fact must not be lost.
         // While the core lives the sink only records (the core publishes);
         // once the core is gone the sink cleans.
         self.downloads.dispatch(id, event, &payload);
-        let _ = self.tx.send(Message::Event(id, event, payload));
+        let _ = self.tx.send(Message::Event(id, event, payload, lifetime));
     }
 
     /// Reports the content offset of a scroll view or list, and how many
@@ -2931,7 +2960,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
                 _ => false,
             };
             self.driver
-                .handle(Message::Event(id, kind, payload), &self.rx);
+                .handle(Message::Event(id, kind, payload, None), &self.rx);
             prevented
         })
     }
@@ -3132,7 +3161,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         let host_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
         let access = resources.access;
-        let mut core = Core::new(text_engine.clone(), config.viewport);
+        // The app is laid out in its own points: the platform's divided by
+        // the UI scale (`Core::set_ui_scale`).
+        let app_env = config.environment.at_ui_scale();
+        let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
+        core.set_ui_scale(app_env.ui_scale);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
         // while a plain root's implicit main window quits on close unless the
@@ -3218,11 +3251,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scale(config.environment.font_scale);
-        core.set_class_environment(class_environment(&config.environment));
+        core.set_font_scale(app_env.font_scale);
+        core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
-        core.set_safe_area(insets(&config.environment));
-        core.set_environment(ui_environment(&config.environment, config.viewport));
+        core.set_safe_area(insets(&app_env));
+        core.set_environment(ui_environment(&app_env, config.viewport / app_env.ui_scale));
         // After the environment: a surface without a window takes no
         // attributes.
         if let Some(window) = config.app.main_window() {
@@ -3331,7 +3364,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     core.set_displays(list.clone());
                     displays = list;
                 }
-                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
+                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload, _) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
                     early_events_handled += 1;
                 }
@@ -3366,6 +3399,10 @@ impl<M: TextEngine + 'static> Driver<M> {
             sets_seen: FxHashMap::default(),
             resized: None,
             roots_resized: Vec::new(),
+            screen: ScreenLengths {
+                viewport: config.viewport,
+                ..ScreenLengths::default()
+            },
             resize_burst_ends: None,
             text_kept_until: None,
             window_state: WindowStateReport {
@@ -3399,6 +3436,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 
         let mut environment = config.environment;
         environment.window = config.viewport;
+        let environment = environment.at_ui_scale();
         let start = Instant::now();
         let mut driver = Driver {
             state,
@@ -4139,6 +4177,33 @@ impl ScrollEvent {
     fn due(&self) -> Option<Instant> {
         self.last?.checked_add(self.throttle?)
     }
+
+    fn dispatch<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        id: NodeId,
+        now: Instant,
+    ) {
+        self.pending = false;
+        self.last = Some(now);
+        let n = |v: f32| PayloadValue::Number(v as f64);
+        let payload = EventPayload::Map(vec![
+            (
+                "offset",
+                PayloadValue::Point(geometry::point(Points(self.x), Points(self.y))),
+            ),
+            ("contentSize", PayloadValue::Size(self.content)),
+            ("size", PayloadValue::Size(self.viewport)),
+            ("zoomScale", n(self.zoom)),
+        ]);
+        // A Rust component's scroll view is the component's.
+        if !core.component_event(id, EventKind::Scroll, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Scroll, &payload);
+        }
+    }
 }
 
 /// A scroll event throttle in milliseconds as a duration. Non-positive and
@@ -4252,8 +4317,7 @@ struct State<M: TextEngine> {
     net: Net,
     /// Development updates to apply.
     hot: Vec<HotUpdate>,
-    /// `onScroll` events: the latest offset per scroll view, sent once per
-    /// frame at most (and not more often than the view's throttle).
+    /// Latest offset per scroll view, coalesced within a scroll phase.
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
@@ -4273,6 +4337,9 @@ struct State<M: TextEngine> {
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
     /// with its latest size ([`MountSink::root_resized`]).
     roots_resized: Vec<(NodeId, Size<Points>)>,
+    /// The sizes and areas the platform last reported, in its points: the
+    /// core gets them again in the app's when the UI scale changes.
+    screen: ScreenLengths,
     /// A resize before this time continues a burst of them
     /// ([`RESIZE_BURST_GAP`]).
     resize_burst_ends: Option<Instant>,
@@ -4901,24 +4968,7 @@ impl<M: TextEngine> State<M> {
             if e.last.is_some() && e.due().is_none_or(|due| now < due) {
                 continue;
             }
-            e.pending = false;
-            e.last = Some(now);
-            let n = |v: f32| PayloadValue::Number(v as f64);
-            let payload = EventPayload::Map(vec![
-                (
-                    "offset",
-                    PayloadValue::Point(geometry::point(Points(e.x), Points(e.y))),
-                ),
-                ("contentSize", PayloadValue::Size(e.content)),
-                ("size", PayloadValue::Size(e.viewport)),
-                ("zoomScale", n(e.zoom)),
-            ]);
-            // A Rust component's scroll view is the component's.
-            if !self.core.component_event(id, EventKind::Scroll, &payload)
-                && let Some(script) = script
-            {
-                script.dispatch_event(id, EventKind::Scroll, &payload);
-            }
+            e.dispatch(script, &mut self.core, id, now);
         }
     }
 
@@ -5299,7 +5349,9 @@ impl<M: TextEngine> State<M> {
     /// Publishes the settled turn, even when only its content height changed.
     fn submit_mount(&mut self, sink: &dyn MountSink, batch: Option<MountBatch>) -> bool {
         if sink.needs_content_height() {
-            let height = self.core.content_height();
+            // In the platform's points, as the batch's frames.
+            let scale = self.core.ui_scale();
+            let height = self.core.content_height().map(|h| h * scale);
             if batch.is_some() || height != self.published_content_height {
                 sink.submit_with_app_environment(
                     batch.unwrap_or_default(),
@@ -5477,6 +5529,9 @@ fn apply_environment<M: TextEngine>(
     if let Some(locale) = state.app_environment.locale {
         env.rtl = locale.right_to_left();
     }
+    // The app's points: the platform's divided by the UI scale.
+    let env = env.at_ui_scale();
+    set_ui_scale(state, env.ui_scale);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
@@ -5484,6 +5539,117 @@ fn apply_environment<M: TextEngine>(
     state.core.set_environment(ui_environment(&env, window));
     if let Some(script) = script {
         script.set_environment(&env);
+    }
+}
+
+/// The sizes and areas the platform last reported, in its own points, which
+/// the core gets again in the app's when the UI scale changes
+/// ([`set_ui_scale`]).
+#[derive(Default)]
+struct ScreenLengths {
+    /// The surface's size ([`EngineControl::resize`]).
+    viewport: Size<Points>,
+    /// The sizes of the other roots ([`EngineControl::set_root_size`]).
+    roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
+    /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
+    overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
+    /// The other roots' overlay areas and rooms.
+    root_overlays: Vec<RootOverlay>,
+}
+
+/// A root's overlay area and room, as the platform reported them.
+type RootOverlay = (
+    NodeId,
+    Option<nsh_core::Bounds<Points>>,
+    Option<Size<Points>>,
+);
+
+/// Draws the surface at UI scale `scale` ([`Core::set_ui_scale`]): the
+/// core lays out again in a viewport of the app's points, and gets what
+/// the platform reported in them.
+fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) {
+    if scale == state.core.ui_scale() {
+        return;
+    }
+    state.core.set_ui_scale(scale);
+    let screen = &state.screen;
+    state.core.set_viewport(screen.viewport / scale);
+    for &(id, size, insets) in &screen.roots {
+        state
+            .core
+            .set_root_size(id, size / scale, insets.map(|i| *i / scale));
+    }
+    if let Some(area) = screen.overlay_area {
+        state.core.set_overlay_area(area.map(|a| a / scale));
+    }
+    for &(id, area, room) in &screen.root_overlays {
+        state
+            .core
+            .set_root_overlay_area(id, area.map(|a| a / scale));
+        state
+            .core
+            .set_root_overlay_room(id, room.map(|r| r / scale));
+    }
+}
+
+/// Converts what the platform reported in its own points in `message` to
+/// the app's at UI scale `s`, keeping in `screen` what the core needs again
+/// when the scale changes. Messages without lengths of the surface pass as
+/// they are.
+fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
+    let point = |p: &mut Point<Points>| *p = *p / s;
+    match message {
+        Message::Resize(size) => screen.viewport = *size,
+        Message::RootSize(id, size, insets) => match screen.roots.iter_mut().find(|r| r.0 == *id) {
+            Some(root) => *root = (*id, *size, *insets),
+            None => screen.roots.push((*id, *size, *insets)),
+        },
+        Message::OverlayArea(area) => screen.overlay_area = Some(*area),
+        Message::RootOverlayArea(id, area) => {
+            match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
+                Some(root) => root.1 = *area,
+                None => screen.root_overlays.push((*id, *area, None)),
+            }
+        }
+        Message::RootOverlayRoom(id, room) => {
+            match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
+                Some(root) => root.2 = *room,
+                None => screen.root_overlays.push((*id, None, *room)),
+            }
+        }
+        _ => {}
+    }
+    if s == 1.0 {
+        return;
+    }
+    match message {
+        Message::Event(_, _, payload) => payload.unscale(s),
+        Message::Scroll(_, offset, _) => point(offset),
+        Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
+        Message::InputScroll(_, offset, content, viewport) => {
+            point(offset);
+            *content = *content / s;
+            *viewport = *viewport / s;
+        }
+        Message::ComponentSize(_, size) => *size = *size / s,
+        // The platform hears of its own size ([`MountSink::resized`]):
+        // the arms convert the core's copy.
+        Message::Resize(_) | Message::RootSize(..) => {}
+        Message::OverlayArea(area) => *area = area.map(|a| a / s),
+        Message::RootOverlayArea(_, area) => *area = area.map(|a| a / s),
+        Message::RootOverlayRoom(_, room) => *room = room.map(|r| r / s),
+        Message::OverlayPlaced(_, origin, _, size) => {
+            point(origin);
+            *size = *size / s;
+        }
+        Message::PressBeyondRoot(page)
+        | Message::PressBeyondRootOf(_, page)
+        | Message::PressOnNative(_, page) => point(page),
+        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
+        // The environment is converted as a whole ([`apply_environment`]);
+        // displays and windows are in the screen's points; animation
+        // values are the app's.
+        _ => {}
     }
 }
 
@@ -5563,9 +5729,15 @@ fn note_text_kept<M: TextEngine>(state: &mut State<M>, now: Instant) {
 }
 
 /// Returns false on shutdown.
-fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
+fn handle<M: TextEngine>(
+    script: Option<&Script>,
+    state: &mut State<M>,
+    mut message: Message,
+) -> bool {
+    let ui_scale = state.core.ui_scale();
+    to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
-        Message::Event(id, event, mut payload) => {
+        Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
             // hear it (the app decides which window to open or focus).
@@ -5594,6 +5766,22 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
+            }
+            // A listener must see the old phase's last offset before it changes phase,
+            // even if the throttle would hold that offset until a later turn.
+            if matches!(
+                event,
+                EventKind::ScrollDragStart
+                    | EventKind::ScrollDragEnd
+                    | EventKind::MomentumStart
+                    | EventKind::MomentumEnd
+                    | EventKind::ScrollEnd
+            ) && let Some(scroll) = state.scroll_events.get_mut(&id)
+                && scroll.pending
+                && state.core.listens(id, event)
+                && state.core.listens(id, EventKind::Scroll)
+            {
+                scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
@@ -5722,7 +5910,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::Resize(size) => {
             note_resize_burst(state, nsh_core::time::now());
-            state.core.set_viewport(size);
+            state.core.set_viewport(size / ui_scale);
             state.resized = Some(size);
         }
         Message::Wake => {}
@@ -5753,7 +5941,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::RootSize(id, size, insets) => {
             note_resize_burst(state, nsh_core::time::now());
-            state.core.set_root_size(id, size, insets);
+            state
+                .core
+                .set_root_size(id, size / ui_scale, insets.map(|i| *i / ui_scale));
             match state.roots_resized.iter_mut().find(|(i, _)| *i == id) {
                 Some((_, latest)) => *latest = size,
                 None => state.roots_resized.push((id, size)),

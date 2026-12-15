@@ -1713,6 +1713,7 @@ class Player {
 
   constructor(container, options) {
     this.options = options;
+    this.uiScale = options.uiScale ?? 1;
     // The page's URL as the player starts: the runtime's files and the
     // app's relative URLs resolve against it once, so they still load
     // after the address moves to another directory (`history.pushState`
@@ -3007,6 +3008,8 @@ class Player {
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
     this.fileOperations.clear();
+    // Replacing an app skips the individual view deletions.
+    for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
@@ -3015,6 +3018,7 @@ class Player {
     this.frame = 0;
     clearTimeout(this.keeper?.timer);
     this.keeper = null;
+    this.layoutEnds = this.layoutRuns = null;
     this.browserHost?.stop();
     this.storagePrefixes?.clear();
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
@@ -3312,6 +3316,8 @@ class Player {
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,
+      // The page's interface zoom over the app (`uiScale`, `setUiScale`).
+      uiScale: this.uiScale,
       pixelRatio: devicePixelRatio || 1,
       safeArea: this.safeArea(),
       keyboard: this.keyboardHeight(),
@@ -3338,6 +3344,14 @@ class Player {
     if (json === this.reported) return;
     this.reported = json;
     this.call(() => this.withStrings([json], (p, l) => this.wasm.nsh_environment(p, l)));
+  }
+
+  /** Draws the app `scale` times as large (1, the default), as an
+   * interface zoom does; the app lays out in a container that many times
+   * smaller. */
+  setUiScale(scale) {
+    this.uiScale = scale;
+    this.environmentChanged();
   }
 
   setDark(dark) {
@@ -4014,6 +4028,7 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
+    this.dropGpu(el, id);
     this.dropComponent(el);
     this.dropValue(el);
     this.contentChanged(el);
@@ -4251,9 +4266,13 @@ class Player {
       const slot = Number(prop.slice(7));
       const v = isNaN(Number(value)) ? value : Number(value);
       // The animator sends every bound value with each batch: a value
-      // that stayed draws nothing again.
-      if (el._slots[slot] === v) return;
-      el._slots[slot] = v;
+      // that stayed draws nothing again. Only a canvas view creates
+      // `_slots`: a shader view whose layer drew nothing (a runtime
+      // without the shader gate) reaches this branch too, and keeps its
+      // slots nowhere instead of throwing out of the batch.
+      const slots = (el._slots ??= []);
+      if (slots[slot] === v) return;
+      slots[slot] = v;
       this.drawSoon(el);
       return;
     }
@@ -5011,7 +5030,14 @@ class Player {
   // Linux backend does (`transition.rs`). Not for navigation's views, nor
   // with reduced motion.
 
+  // configureNext calls in the same commit share the batch. A batch may
+  // switch phases several times, e.g. to crossfade a shared container.
+  afterLayout(done) {
+    (this.layoutEnds ??= []).push(done);
+  }
+
   op_la([, create, update, del]) {
+    if (this.layoutEnds) this.layoutRuns ??= [];
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
@@ -5030,12 +5056,15 @@ class Player {
   /** Runs `keyframes` on `el` with layout transition `t`. */
   animateLayout(el, keyframes, t, fill = "backwards") {
     const options = { duration: t.duration, delay: t.delay, easing: t.easing, fill };
+    let animation;
     try {
-      return el.animate(keyframes, options);
+      animation = el.animate(keyframes, options);
     } catch {
       // A browser without `linear()` easings (a spring).
-      return el.animate(keyframes, { ...options, easing: "ease-out" });
+      animation = el.animate(keyframes, { ...options, easing: "ease-out" });
     }
+    this.layoutRuns?.push(animation.finished);
+    return animation;
   }
 
   /** The batch is applied: views it created appear, those it removed
@@ -5067,6 +5096,16 @@ class Player {
         continue;
       }
       this.disappear(el, transition);
+    }
+    if (this.layoutRuns) {
+      const ends = this.layoutEnds;
+      const runs = this.layoutRuns;
+      this.layoutEnds = this.layoutRuns = null;
+      // Cancellation rejects finished. It ends that phase too. With
+      // reduced motion or no changed views the batch finishes at once.
+      Promise.allSettled(runs).then(() => {
+        for (const done of ends) queueMicrotask(done);
+      });
     }
   }
 
@@ -5392,6 +5431,82 @@ class Player {
     this.shaderViews.add(el);
     this.watchInputs(el);
     this.shaderDirty(el);
+  }
+
+  /**
+   * A GPU view (`gpu`): while the app's runtime runs its renderer (`drawn`),
+   * a WebGPU canvas first among its children, inheriting its corners, which
+   * the renderer draws into (`nsh-gpu`, `memory.__nshGpuCanvases`). Its
+   * size in device pixels (`devicePixelContentBoxSize` where there is one,
+   * times zoom) and whether it is in sight go back to the runtime, which
+   * renders on its own animation frames.
+   */
+  op_gpu([, id, drawn]) {
+    const el = this.view(id);
+    if (!el) return;
+    if (!drawn) {
+      this.dropGpu(el, id);
+      return;
+    }
+    if (el._gpuCanvas) return;
+    const canvas = document.createElement("canvas");
+    canvas.className = "nsh-fill nsh-shader nsh-gpu";
+    canvas.dataset.nshGpu = String(id);
+    el.insertBefore(canvas, el.firstChild);
+    (this.gpuViews ??= new Set()).add(el);
+    el._gpuCanvas = canvas;
+    // Node ids are local to a player. Its WebAssembly.Memory is shared
+    // with its renderer and stays the same object when its buffer grows.
+    (this.wasm.memory.__nshGpuCanvases ??= new Map()).set(id, canvas);
+    const report = (width, height) => {
+      if (el._gpuCanvas !== canvas) return;
+      const zoom = Math.min(4, this.zoomOf(el));
+      const pw = Math.max(1, Math.round(width * zoom));
+      const ph = Math.max(1, Math.round(height * zoom));
+      // Setting a canvas's size clears it, even to the same size: the runtime
+      // configures it (wgpu) and draws a frame at once (nsh_gpu_size).
+      this.call((w) => { w.nsh_gpu_size(id, pw, ph, (devicePixelRatio || 1) * zoom); });
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      el._gpuResize = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        const device = entry.devicePixelContentBoxSize?.[0];
+        if (device) report(device.inlineSize, device.blockSize);
+        else {
+          const box = entry.contentBoxSize?.[0];
+          const ratio = devicePixelRatio || 1;
+          report((box?.inlineSize ?? canvas.clientWidth) * ratio, (box?.blockSize ?? canvas.clientHeight) * ratio);
+        }
+      });
+      try {
+        el._gpuResize.observe(canvas, { box: "device-pixel-content-box" });
+      } catch {
+        el._gpuResize.observe(canvas);
+      }
+    } else {
+      const ratio = devicePixelRatio || 1;
+      report(canvas.clientWidth * ratio, canvas.clientHeight * ratio);
+    }
+    if (typeof IntersectionObserver !== "undefined") {
+      el._gpuObserver = new IntersectionObserver((entries) => {
+        if (el._gpuCanvas === canvas) this.call((w) => { w.nsh_gpu_visible(id, entries[entries.length - 1].isIntersecting ? 1 : 0); });
+      });
+      el._gpuObserver.observe(el);
+    }
+  }
+
+  /** Takes a GPU view's canvas and watchers away. */
+  dropGpu(el, id) {
+    if (!el._gpuCanvas) return;
+    const canvases = this.wasm.memory.__nshGpuCanvases;
+    if (canvases?.get(id) === el._gpuCanvas) canvases.delete(id);
+    el._gpuCanvas.remove();
+    this.gpuViews.delete(el);
+    el._gpuCanvas = null;
+    el._gpuResize?.disconnect();
+    el._gpuResize = null;
+    el._gpuObserver?.disconnect();
+    el._gpuObserver = null;
   }
 
   /** The element a shader view's pictures and output are of: the view, or the root for a screen's. */

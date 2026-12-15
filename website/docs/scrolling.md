@@ -656,7 +656,7 @@ In Rust, `.scroll_edge_element(Some(list), ScrollEdge::Bottom)` on the floating 
 
 ## Nested scroll views
 
-A horizontal scroll view inside a vertical one works as expected: each takes the drags along its own axis. Two scroll views on the same axis nest too (the inner one scrolls first). Responders that need the finger, such as a drawing canvas inside a scroll view, keep it from the scroll views around them: `.keep_touches(true)` in Rust, `true` returned from `onResponderGrant` in TSX; see [Touch and gestures](./touch-and-gestures.md#the-responder-system).
+A horizontal scroll view inside a vertical one works as expected: each takes the drags along its own axis. Two scroll views on the same axis nest too: the inner one scrolls first, and on touch screens (iOS and Android) a drag that reaches its edge goes on to move the outer one, so a wide table in a page of a horizontal pager scrolls its columns and then turns the page in the same swipe. On the desktops and the web a scroll gesture stays on the view it started on, as their systems do. Responders that need the finger, such as a drawing canvas inside a scroll view, keep it from the scroll views around them: `.keep_touches(true)` in Rust, `true` returned from `onResponderGrant` in TSX; see [Touch and gestures](./touch-and-gestures.md#the-responder-system).
 
 ## Related
 

@@ -18,7 +18,7 @@
 //! Tab moves the keyboard focus between the inputs and the views that are
 //! its stops (those that take presses, and `focusable` ones that take none)
 //! where the platform does (macOS, the web, Linux), Shift+F10 asks it for
-//! its context menu (the web, Linux), the focused input takes the keys that
+//! its context menu (the web, Linux, Windows), the focused input takes the keys that
 //! edit it (on the desktops, the web and in a terminal Escape too: it is
 //! reported and leaves the field, as their fields do, so a dialog around it
 //! closes on the next Escape; on macOS, Linux and the web a field in the
@@ -353,13 +353,14 @@ impl Headless {
                     break 'defaults;
                 }
                 // Shift+F10 asks the focused view for its context menu
-                // where the platform reads the key on a view: the web and
-                // Linux (macOS has no such key; Windows asks through UI
-                // Automation only). The nearest view around it listening
+                // where the platform reads the key on a view: the web,
+                // Linux and Windows (macOS has no such key; Windows also
+                // opens it on the Menu key, which a keystroke cannot name
+                // here). The nearest view around it listening
                 // hears `onContextMenu`, with no pointer, at its
                 // bottom-start corner; a focused input keeps the key for
                 // its own edit menu.
-                if matches!(self.environment.os, Os::Web | Os::Linux)
+                if matches!(self.environment.os, Os::Web | Os::Linux | Os::Windows)
                     && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
                 {
                     if self.screen.focused().is_none()

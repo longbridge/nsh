@@ -1723,6 +1723,10 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     add(IMAGESIZE_GATE.into());
                     // The app's own Rust components may call `nsh_core::element`'s audio API.
                     add(AUDIO_GATE.into());
+                    // They may also mount a shader view of their own, which the
+                    // bundle's code never spells: without the gate its layer
+                    // encodes as `null` and the view draws nothing.
+                    add("nsh_feature_shader".into());
                 }
             }
         }
@@ -3355,6 +3359,8 @@ mod tests {
         );
         assert!(gates.contains(&"nsh_ui_set_app_charts".to_owned()));
         assert!(!gates.contains(&"nsh_ui_set_app_storage".to_owned()));
+        // The set's Rust components may mount a shader view the bundle never spells.
+        assert!(gates.contains(&"nsh_feature_shader".to_owned()));
         // Not known: every set.
         let all = linked_gates_of(None, &sets);
         assert!(all.contains(&"nsh_ui_set_app_charts".to_owned()));

@@ -1545,7 +1545,7 @@ pub(crate) const ACCESSIBILITY_EXPORTS: &[Item] = &[
         "screenReaderEnabled",
         Export::Value(|cx| accessor(cx, Part::ScreenReader)),
         Ts::value(
-            "Whether a screen reader (VoiceOver, TalkBack) runs (reactive).",
+            "Whether a screen reader (VoiceOver, TalkBack, Narrator, NVDA) runs (reactive). On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set; an assistive tool that only reads UI Automation without setting it is not counted.",
             "Accessor<boolean>",
         ),
     ),

@@ -990,7 +990,9 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 ## Accessibility
 
 Screen readers call the editor by its `accessibilityLabel`; its focus is a text input's, so the platform's text
-services (input methods, dictation, soft keyboards) work in it.
+services (input methods, dictation, soft keyboards) work in it. The platform also receives the whole document as the
+editor's text value, with the primary selection's range and bounds, so screen readers can read the text and where the
+selection is.
 
 ## Related
 

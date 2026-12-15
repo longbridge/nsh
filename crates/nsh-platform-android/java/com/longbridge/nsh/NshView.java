@@ -417,6 +417,23 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * How many times as large as Android's density-independent pixels the
+     * apps are drawn (1, the default), as an interface zoom does: text,
+     * spacing, sizes, radii, borders, images and icons grow together, and the
+     * app lays out in a view that many times smaller (its breakpoints
+     * follow). With {@link #setFontScale} text grows by both. Views keep their
+     * state, focus and scroll positions; it applies at once and to every app
+     * loaded later.
+     *
+     * @param scale the scale, held to 0.5–3; one that is not finite and
+     *     positive is 1
+     */
+    public void setUiScale(float scale) {
+        hostUiScale = scale;
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
      * Insets the host app adds to the safe area, like UIKit's
      * {@code additionalSafeAreaInsets}: for its own UI that floats over this
      * view, such as a tab bar drawn over the content. They add to the parts
@@ -689,6 +706,20 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Hands the app text another app shared to it, as its {@code openText} event ({@code Application.on("openText")}):
+     * the text and the subject the sender gave it ({@code ""} for none). Text given before the app listens is kept
+     * until it does. UI thread.
+     *
+     * @param text the shared text
+     * @param subject the sender's subject, {@code ""} for none
+     */
+    public void openText(String text, String subject) {
+        if (text == null || text.isEmpty() || handle == 0) return;
+        mounter.eventMap(1, Native.SHARE_TEXT, new String[] {"text", "subject"},
+                new Object[] {text, subject == null ? "" : subject});
+    }
+
+    /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
      * recreated) and {@code onNewIntent}.
@@ -875,9 +906,13 @@ public class NshView extends FrameLayout {
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
-    /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
+    /**
+     * The host app's locale, text size and UI scale ({@link #setLocale},
+     * {@link #setFontScale}, {@link #setUiScale}).
+     */
     private java.util.Locale hostLocale;
     private float hostFontScale;
+    private float hostUiScale = 1;
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
@@ -1005,6 +1040,7 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            hostUiScale,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.

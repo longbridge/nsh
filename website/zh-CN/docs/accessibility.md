@@ -346,6 +346,8 @@ view()
 
 带标签的容器仍是容器：`"list"`、`"listbox"`、`"group"`、`"toolbar"`、`"radiogroup"`、`"tablist"`、`"navigation"`、`"region"` 或 `"dialog"` 的标签是读屏进入时念出的名字，里面的元素仍然一个个读到。VoiceOver 还会告诉用户列表从哪里开始、到哪里结束。只有要整体朗读时，才把容器设为无障碍元素。
 
+按钮作为一个元素朗读，和网页一样，按钮里的内容只用于呈现。`"button"` 角色的视图（或可按压的视图）把里面的文字读作自己的名字；设置了 `accessibilityLabel` 时，名字就是这个标签，里面的文字不再朗读。嵌套在里面的按钮仍是各自独立的元素。所以在包含其他按钮的可点击卡片上，要么不设标签，让里面的文字作为名字，要么把用户需要听到的内容都写进标签。
+
 隐藏没有信息量的东西：装饰性图片、分隔线、旁边文字已经表达了同样意思的图标。
 
 ```tsx
@@ -360,7 +362,7 @@ view()
 
 | 成员 | 说明 |
 |---|---|
-| `screenReaderEnabled()` | VoiceOver 或 TalkBack 是否在运行（响应式）。 |
+| `screenReaderEnabled()` | 是否有读屏在运行（响应式）：VoiceOver、TalkBack，以及 Windows 上设置了系统读屏标志的读屏（讲述人、NVDA、JAWS）。 |
 | `reduceMotion()` | 用户是否要求减少动态效果（响应式）。 |
 | `announce(message)` | 屏幕阅读器朗读 `message`。 |
 | `setAccessibilityFocus(ref)` | 把屏幕阅读器的焦点移到某个视图。 |

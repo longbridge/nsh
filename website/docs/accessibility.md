@@ -349,6 +349,8 @@ view()
 
 A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"` or `"dialog"` names what the screen reader moves into, and the elements inside are still reached one by one. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
 
+A button is read as one element, as on the web, where a button's content is presentational. A view with the `"button"` role (or one that takes presses) reads the texts inside it as its name; with an `accessibilityLabel`, the label is its name and those texts are not read at all. Buttons nested inside it stay elements of their own. So in a clickable card that holds other buttons, either leave out the label, so its texts name it, or put everything the user needs to hear in the label.
+
 Hide what adds nothing: decorative images, dividers, an icon next to a text that already says the same.
 
 ```tsx
@@ -363,7 +365,7 @@ In Rust, the prelude reports the user's settings and talks to the screen reader:
 
 | Member | Description |
 |---|---|
-| `screenReaderEnabled()` | Whether VoiceOver or TalkBack runs (reactive). |
+| `screenReaderEnabled()` | Whether a screen reader runs (reactive): VoiceOver, TalkBack, and on Windows one that sets the system's screen reader flag (Narrator, NVDA, JAWS). |
 | `reduceMotion()` | Whether the user asked for less motion (reactive). |
 | `announce(message)` | The screen reader reads `message`. |
 | `setAccessibilityFocus(ref)` | Moves the screen reader's focus to a view. |

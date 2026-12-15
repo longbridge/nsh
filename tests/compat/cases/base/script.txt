@@ -552,6 +552,12 @@ prop id:home title Header items
 tap id:case-base-nav-stack-change
 # onChange: not for the first routes, then once per change with the routes after it.
 expect Changes: 0 none
+tap text:Pop
+expect Changes: 0 none
+tap text:Root
+expect Changes: 0 none
+tap text:Remove missing
+expect Changes: 0 none
 tap text:Push
 expect Changes: 1 home>p1
 tap text:Push
@@ -5819,6 +5825,22 @@ covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
 covers [props] contentInset
 covers [props] DiffView.selectLineOnPress
+
+# base-diff-decorations
+tap id:case-base-diff-decorations
+expect let more = 2;
+# The app's decorations: the old side's style, the new side's class and a
+# number token, in the unified layout.
+style span:stale color #ff0000ff
+style span:fresh color #00ff00ff
+style span:more color #953800ff
+# The built-in highlighting is off: once the syntaxes could have loaded,
+# Rust's `let` is still the plain foreground (#8250dfff, the keyword color,
+# with it on).
+wait 1000
+style span:"let more" color #0a0a0aff
+covers [props] DiffView.decorations
+covers [props] DiffView.highlighting
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.

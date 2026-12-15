@@ -72,6 +72,7 @@ mod rust_scrolling;
 mod rust_styles;
 mod rust_touch;
 mod shader;
+mod share_text;
 mod shutdown;
 mod split;
 mod split_view;
@@ -80,6 +81,7 @@ mod storage;
 mod system;
 mod test_ui;
 mod theme;
+mod ui_scale;
 mod url_scheme;
 mod websocket;
 

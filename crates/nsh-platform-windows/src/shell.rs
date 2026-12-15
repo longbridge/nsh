@@ -23,8 +23,8 @@ use std::cell::Cell;
 
 use nsh_core::{
     desktop::{
-        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarOptions, TitleBarStyle,
-        WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
+        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarControls, TitleBarOptions,
+        TitleBarStyle, WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
         WindowPointerEvents, WindowProgress, WindowRequest,
     },
     geometry::{Edges, Points, Size},
@@ -177,8 +177,12 @@ impl Attrs {
 }
 
 /// The caption buttons a hidden title bar draws, from the right: close,
-/// maximize (when it can), minimize (when it can).
+/// maximize (when it can), minimize (when it can); none when the app draws
+/// its own (`controls: "app"`).
 pub(crate) fn caption_buttons(attrs: &Attrs) -> Vec<u32> {
+    if attrs.title_bar.controls == TitleBarControls::App {
+        return Vec::new();
+    }
     let mut buttons = vec![HTCLOSE];
     if attrs.can_maximize() {
         buttons.push(HTMAXBUTTON);
@@ -1485,5 +1489,21 @@ mod tests {
             caption_buttons(&Attrs::default()),
             vec![HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
         );
+    }
+
+    #[test]
+    fn app_drawn_controls_draw_no_caption_buttons() {
+        let shell = Shell::new(WindowKind::Normal);
+        let mut bar = TitleBarOptions::default();
+        bar.style = TitleBarStyle::Hidden;
+        bar.controls = TitleBarControls::App;
+        let mut diff = WindowAttributes::default();
+        diff.title_bar = Some(bar);
+        shell.merge(&diff);
+        let attrs = shell.attrs();
+        assert!(attrs.hidden_title_bar());
+        assert!(caption_buttons(&attrs).is_empty());
+        // The buttons' meaning stays: the app's own close still asks.
+        assert!(attrs.closable && attrs.minimizable && attrs.can_maximize());
     }
 }

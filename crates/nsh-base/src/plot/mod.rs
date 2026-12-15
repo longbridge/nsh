@@ -46,7 +46,7 @@ mod series;
 mod treemap;
 mod tween;
 
-use std::rc::Rc;
+use std::{ops::Deref, rc::Rc};
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
@@ -54,6 +54,7 @@ use nsh_core::{
     element::{Registry, RowAccessor, Rows, Spring, Style, Timing},
     prelude::*,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use self::{
     appear::{
@@ -507,6 +508,9 @@ struct PlotContext {
     /// row, or no bands).
     x_categories: Memo<Option<std::sync::Arc<[SharedString]>>>,
     y_categories: Memo<Option<std::sync::Arc<[SharedString]>>>,
+    /// Category-to-first-index lookups for band axes above the scan limit.
+    x_category_index: Memo<Option<CategoryIndexMap>>,
+    y_category_index: Memo<Option<CategoryIndexMap>>,
     /// The extent of the cells' values.
     cell_extent: Memo<Option<[f64; 2]>>,
 }
@@ -751,6 +755,87 @@ impl PlotContext {
     }
 }
 
+/// Up to this many unique band categories, a linear scan beats hashing.
+const CATEGORY_SCAN_LIMIT: usize = 8;
+
+/// First-occurrence index of each band category for `O(1)` cell lookups.
+type CategoryIndex = FxHashMap<SharedString, usize>;
+
+/// Cached index compared by `Arc::ptr_eq` inside `Memo` (`x_categories` /
+/// `y_categories` already compare slices by value).
+#[derive(Clone)]
+struct CategoryIndexMap(std::sync::Arc<CategoryIndex>);
+
+impl PartialEq for CategoryIndexMap {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for CategoryIndexMap {
+    type Target = CategoryIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// First-occurrence index over `categories` when large enough to beat a scan.
+fn category_index(categories: &[SharedString]) -> Option<std::sync::Arc<CategoryIndex>> {
+    if categories.len() <= CATEGORY_SCAN_LIMIT {
+        return None;
+    }
+    let mut index = FxHashMap::with_capacity_and_hasher(categories.len(), Default::default());
+    for (i, c) in categories.iter().enumerate() {
+        if !c.is_empty() {
+            index.entry(c.clone()).or_insert(i);
+        }
+    }
+    Some(std::sync::Arc::new(index))
+}
+
+fn category_index_memo(
+    categories: Memo<Option<std::sync::Arc<[SharedString]>>>,
+) -> Memo<Option<CategoryIndexMap>> {
+    computed(move || {
+        categories.with(|c| c.as_deref().and_then(category_index).map(CategoryIndexMap))
+    })
+}
+
+/// Appends unseen non-empty categories from `texts` to `met` in first-seen
+/// order, promoting to `seen` past [`CATEGORY_SCAN_LIMIT`].
+fn add_band_categories(
+    met: &mut Vec<SharedString>,
+    seen: &mut Option<FxHashSet<SharedString>>,
+    texts: &[SharedString],
+) {
+    let mut iter = texts.iter();
+    if seen.is_none() {
+        for t in iter.by_ref() {
+            if t.is_empty() || met.contains(t) {
+                continue;
+            }
+            if met.len() < CATEGORY_SCAN_LIMIT {
+                met.push(t.clone());
+                continue;
+            }
+            let mut set = FxHashSet::with_capacity_and_hasher(met.len() + 1, Default::default());
+            set.extend(met.iter().cloned());
+            set.insert(t.clone());
+            met.push(t.clone());
+            *seen = Some(set);
+            break;
+        }
+    }
+    if let Some(seen) = seen.as_mut() {
+        for t in iter {
+            if !t.is_empty() && !seen.contains(t.as_str()) {
+                seen.insert(t.clone());
+                met.push(t.clone());
+            }
+        }
+    }
+}
+
 /// The categories of the bands of an axis whose scale is `scale`: its
 /// `domain`, else the categories the plot's `cells` read along the axis,
 /// in the order met (a band per row without any).
@@ -767,17 +852,14 @@ fn band_categories(
     }
     cells.with(|all| {
         let mut met: Vec<SharedString> = Vec::new();
+        let mut seen: Option<FxHashSet<SharedString>> = None;
         let mut any = false;
         for cell in all {
             let Some(texts) = cell.categories(axis).and_then(|c| c.try_get().flatten()) else {
                 continue;
             };
             any = true;
-            for t in texts.iter() {
-                if !t.is_empty() && !met.contains(t) {
-                    met.push(t.clone());
-                }
-            }
+            add_band_categories(&mut met, &mut seen, &texts);
         }
         any.then(|| met.into())
     })
@@ -846,6 +928,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let cells = signal(Vec::<CellEntry>::new());
     let x_categories = computed(move || band_categories(x_scale.get(), cells, Axis::X));
     let y_categories = computed(move || band_categories(y_scale.get(), cells, Axis::Y));
+    let x_category_index = category_index_memo(x_categories);
+    let y_category_index = category_index_memo(y_categories);
     let bands = move |categories: Memo<Option<std::sync::Arc<[SharedString]>>>, rows: usize| {
         categories.with(|c| c.as_ref().map_or(rows, |c| c.len()))
     };
@@ -1068,6 +1152,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         cells,
         x_categories,
         y_categories,
+        x_category_index,
+        y_category_index,
         cell_extent: computed(move || {
             cells.with(|all| {
                 extent(
@@ -1869,9 +1955,15 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use nsh_core::geometry::{point, px};
+    use nsh_core::{
+        element::{Memo, Runtime, SharedString, computed, create_root, signal},
+        geometry::{point, px},
+    };
 
-    use super::{Curve, line, nearest_row, sorted_places};
+    use super::{
+        Axis, BandScale, CellEntry, Curve, Scale, band_categories, category_index_memo, cell, line,
+        nearest_row, sorted_places,
+    };
 
     /// [`nearest_row`] as a scan of the rows finds it: the first row of
     /// the least distance.
@@ -2005,5 +2097,149 @@ mod tests {
         // Points outside the plot (a domain narrower than the data) count.
         assert_eq!(reach(&[-5.0, 50.0], Curve::Linear), 5.0);
         assert_eq!(reach(&[], Curve::Natural), 0.0);
+    }
+
+    fn ss(items: &[&'static str]) -> std::sync::Arc<[SharedString]> {
+        items.iter().copied().map(Into::into).collect()
+    }
+
+    fn cell_entry(
+        key: u64,
+        x: Memo<Option<std::sync::Arc<[SharedString]>>>,
+        y: Memo<Option<std::sync::Arc<[SharedString]>>>,
+    ) -> CellEntry {
+        CellEntry {
+            key,
+            x,
+            y,
+            values: computed(|| None),
+        }
+    }
+
+    fn cell_of(key: u64, x: Option<&[&'static str]>, y: Option<&[&'static str]>) -> CellEntry {
+        let m = |v: Option<&[&'static str]>| {
+            let v = v.map(ss);
+            computed(move || v.clone())
+        };
+        cell_entry(key, m(x), m(y))
+    }
+
+    fn in_root(f: impl FnOnce()) {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let _ = create_root(f);
+    }
+
+    #[test]
+    fn band_categories_dedups_implicit_cell_categories_in_order() {
+        in_root(|| {
+            let band = Some(Scale::Band(BandScale::default()));
+            let cells = signal(vec![
+                cell_of(0, Some(&["b", "a", "", "b"]), Some(&[])),
+                cell_of(1, Some(&["c", "", "a", "d", "c"]), Some(&[])),
+            ]);
+            let get = |s, axis| band_categories(s, cells, axis);
+            assert_eq!(get(band.clone(), Axis::X), Some(ss(&["b", "a", "c", "d"])));
+
+            let a = ["c0", "c1", "", "c2", "c3", "c4", "c1"];
+            let b = ["c5", "c6", "c7", "c2", "c8", "c9", "c8", ""];
+            cells.set(vec![cell_of(2, Some(&a), None), cell_of(3, Some(&b), None)]);
+            let want = ss(&["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"]);
+            assert_eq!(get(band.clone(), Axis::X), Some(want));
+
+            let dom = ss(&["x", "x", "y"]);
+            let explicit = Scale::Band(BandScale {
+                domain: Some(dom.clone()),
+                ..Default::default()
+            });
+            assert_eq!(get(Some(explicit), Axis::X), Some(dom));
+            let lin = Some(Scale::Linear {
+                domain: None,
+                reverse: false,
+            });
+            assert_eq!(get(band, Axis::Y2), None);
+            assert_eq!(get(None, Axis::X), None);
+            assert_eq!(get(Some(Scale::Point { reverse: false }), Axis::X), None);
+            assert_eq!(get(lin, Axis::X), None);
+        });
+    }
+
+    #[test]
+    fn band_categories_keeps_any_and_axis_semantics() {
+        in_root(|| {
+            let band = Some(Scale::Band(BandScale::default()));
+            let (owner, gone) = create_root(|| {
+                let v = ss(&["gone"]);
+                computed(move || Some(v.clone()))
+            });
+            owner.dispose();
+            let cells = signal(vec![cell_of(0, None, None), cell_entry(1, gone, gone)]);
+            let get = |axis| band_categories(band.clone(), cells, axis);
+            assert_eq!(get(Axis::X), None);
+
+            cells.set(vec![cell_of(2, Some(&[]), None)]);
+            assert_eq!(get(Axis::X), Some(ss(&[])));
+            let mixed = cell_entry(3, gone, computed(|| Some(ss(&[""]))));
+            cells.set(vec![
+                cell_of(0, None, None),
+                mixed,
+                cell_of(4, Some(&[""]), None),
+            ]);
+            assert_eq!((get(Axis::X), get(Axis::Y)), (Some(ss(&[])), Some(ss(&[]))));
+
+            cells.set(vec![cell_of(5, Some(&["x1"]), None)]);
+            assert_eq!((get(Axis::X), get(Axis::Y)), (Some(ss(&["x1"])), None));
+            cells.set(vec![cell_of(6, None, Some(&["y1", "y2"]))]);
+            assert_eq!(
+                (get(Axis::X), get(Axis::Y)),
+                (None, Some(ss(&["y1", "y2"])))
+            );
+        });
+    }
+
+    #[test]
+    fn band_categories_and_indices_round_trip_multi_cell_grid() {
+        in_root(|| {
+            let (a, b) = (
+                cell_of(0, Some(&["d", "c", "", "b", "a"]), Some(&["r2", "r1"])),
+                cell_of(1, Some(&["b", "e", "a", "f"]), Some(&["r1", "r3"])),
+            );
+            let cells = signal(vec![a, b]);
+            let band = Scale::Band(BandScale::default());
+            let x_cats = computed(move || band_categories(Some(band.clone()), cells, Axis::X));
+            let x_idx = category_index_memo(x_cats);
+            let check = |want: &[&'static str],
+                         indexed: bool,
+                         q: &[&'static str],
+                         exp: &[Option<usize>]| {
+                let c = x_cats.get().unwrap();
+                assert_eq!((&c, x_idx.get().is_some()), (&ss(want), indexed));
+                assert_eq!(cell::indices(&ss(q), &c, x_idx.get().as_deref()), exp);
+            };
+            check(
+                &["d", "c", "b", "a", "e", "f"],
+                false,
+                &["d", "c", "", "b", "a"],
+                &[Some(0), Some(1), None, Some(2), Some(3)],
+            );
+            cells.set(vec![
+                a,
+                b,
+                cell_of(2, Some(&["g", "h", "i", "b", "j"]), Some(&["r3"])),
+            ]);
+            check(
+                &["d", "c", "b", "a", "e", "f", "g", "h", "i", "j"],
+                true,
+                &["j", "b", "", "i", "z"],
+                &[Some(9), Some(2), None, Some(8), None],
+            );
+            cells.set(vec![b]);
+            check(
+                &["b", "e", "a", "f"],
+                false,
+                &["f", "b", "d"],
+                &[Some(3), Some(0), None],
+            );
+        });
     }
 }

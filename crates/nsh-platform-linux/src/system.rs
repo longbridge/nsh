@@ -2351,6 +2351,7 @@ mod tests {
         let host_override = nsh_core::platform::HostEnvironment {
             locale: Locale::parse("ja-JP"),
             font_scale: Some(1.25),
+            ui_scale: None,
         };
         let mut current = base;
         host_override.apply(&mut current);

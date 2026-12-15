@@ -1100,3 +1100,10 @@ point reaches a part of the view nothing covers, as a dialog's backdrop around i
 keeps its released signature; `Headless::press_with` is the crate's path for a point, and `TestStep::PressAt`
 carries it to a real host, as `TestStep::Press` keeps the middle. A test-driver extension without a corresponding
 GPUI control API.
+
+`PressOptions.button` is Playwright's `click(selector, { button })` with the DOM's names for the buttons NSH's
+`onMouseUp` already reports: `"primary"` (Playwright's `"left"`; the press a finger makes too), `"middle"`, `"back"`
+and `"forward"`. The secondary button stays `rightClick`'s, which opens a context menu. A non-primary button is a
+mouse button's release (`onMouseUp` with that `button`) and no `onPress`, as the hosts report it; there is no
+separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless only for now (`Driver::press_button`
+rejects on a `--target` host).

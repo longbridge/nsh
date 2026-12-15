@@ -29,6 +29,7 @@ mod terminal_layout;
 #[cfg(test)]
 mod tests;
 mod touch;
+mod ui_scale;
 mod views;
 mod watch;
 mod web_evaluation;
@@ -582,6 +583,11 @@ struct InputState {
     content: Option<Bounds<Points>>,
     /// Last size `onContentSizeChange` reported.
     content_size: Option<Size<Points>>,
+    /// That size was measured with a composition ([`InputState::composing`]):
+    /// the size of what the composition commits (or of what a cancel
+    /// leaves) is reported once it ends even when it is the same, as an
+    /// app may wait for the end of a composition to take it.
+    composed_size: bool,
     /// The input is measured with its placeholder (its value is empty).
     placeholder_measured: bool,
     /// The size of an empty line in the style of the measured placeholder,
@@ -1938,7 +1944,9 @@ pub struct Core<M: TextEngine> {
     /// Text block or span -> the run it holds in [`Core::runs`].
     folded: rustc_hash::FxHashMap<Key, NodeId>,
     layout: LayoutTree<LeafContext<M::Prepared>>,
-    text_engine: Rc<M>,
+    /// The platform's text engine, typesetting at the UI scale
+    /// ([`Core::set_ui_scale`]).
+    text_engine: Rc<crate::text::UiScaled<M>>,
     /// The engine for [`crate::text::TextGeometry`] (`None` for an engine
     /// that is not `'static`).
     geometry_engine: Option<Rc<dyn crate::text::GeometryEngine>>,
@@ -2348,6 +2356,11 @@ pub struct Core<M: TextEngine> {
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
     font_scale: f32,
+    /// How much larger than the platform's points the surface is drawn
+    /// ([`Core::set_ui_scale`]; 1.0 is the default).
+    ui_scale: f32,
+    /// The animated lengths bound at the UI scale.
+    ui_scaled: ui_scale::UiScaleState,
     /// The font text is drawn with unless it sets its own: the tokens'
     /// `font-sans` (`None`: the system's), as a page's is Tailwind's
     /// `--font-sans`.
@@ -2508,7 +2521,7 @@ impl<M: TextEngine> Core<M> {
             admitted_id_extent: slots.extent(),
             slots,
             layout,
-            text_engine: Rc::new(text_engine),
+            text_engine: Rc::new(crate::text::UiScaled::new(text_engine)),
             geometry_engine: None,
             geometries: Default::default(),
             measure_cache: MeasureCache::default(),
@@ -2679,6 +2692,8 @@ impl<M: TextEngine> Core<M> {
             ch_readers: 0,
             color_changed: Vec::new(),
             font_scale: 1.0,
+            ui_scale: 1.0,
+            ui_scaled: Default::default(),
             default_font: None,
             base_inherited,
             shared_passes: None,
@@ -3868,8 +3883,19 @@ impl<M: TextEngine> Core<M> {
         if input.composing.as_deref() == shown {
             return;
         }
+        // The size a composition ends with is reported again, even when
+        // its text measures as the composition did (no new layout).
+        let settle = shown.is_none() && input.composed_size;
         input.composing = shown.map(str::to_owned);
         self.measure_input(key);
+        let node = &self.nodes[key as usize];
+        if settle
+            && node.created
+            && let Some(layout) = node.layout
+        {
+            self.layout.mark_dirty(layout);
+            self.needs_layout = true;
+        }
     }
 
     /// Applies one op from JS.
@@ -4997,6 +5023,7 @@ impl<M: TextEngine> Core<M> {
             None
         } else {
             self.batches += 1;
+            self.scale_mount();
             Some(MountBatch {
                 items: std::mem::take(&mut self.mount),
             })
@@ -12482,10 +12509,15 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &mut self.nodes[key as usize];
         let input = node.input.as_mut().expect("input state");
-        if input.content_size == Some(size) {
+        // A size measured with a composition does not stand for the one
+        // measured once it ended ([`InputState::composed_size`]); what a
+        // commit shows before the composition ends is the value already.
+        let composing = input.composing.as_ref().is_some_and(|c| *c != input.value);
+        if input.content_size == Some(size) && (composing || !input.composed_size) {
             return;
         }
         input.content_size = Some(size);
+        input.composed_size = composing;
         let id = node.id;
         self.events.push(crate::element::JsEvent::Event(
             id,
@@ -12972,6 +13004,7 @@ impl<M: TextEngine> Core<M> {
             return true;
         }
         cx.metadata_changed = false;
+        let can_overflow = cx.text.no_wrap || text.no_wrap;
         let same_layout =
             cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
         let old_options = cx.options;
@@ -13009,10 +13042,11 @@ impl<M: TextEngine> Core<M> {
             let attachments =
                 !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
             let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
-            // A text sized by its style never resizes its box: no need to
-            // typeset it to know.
+            // A text sized by its style never resizes its box, unless
+            // `no_wrap` changes (or stays set) and alters its scrollable
+            // overflow past the box.
             if attachments
-                || !(self.layout.sized_by_style(layout)
+                || !((!can_overflow && self.layout.sized_by_style(layout))
                     || self.layout.measures_as_before(layout, measure))
             {
                 self.layout.mark_dirty(layout);
@@ -17326,6 +17360,30 @@ fn measure_leaf_size<M: TextEngine>(
         inset
     };
     let image = matches!(cx, Some(LeafContext::Image(_)));
+    let bounded_text = matches!(
+        &cx,
+        Some(LeafContext::Text(cx))
+            if cx.field.is_none()
+                && !cx.text.no_wrap
+                && cx
+                    .text
+                    .attachments
+                    .iter()
+                    .all(|a| cx.spacers.contains(&a.index))
+    );
+    // In `PerformLayout` Taffy clears `known` in the measure callback to
+    // measure overflow, while `available` still holds the content box of an
+    // assigned width. Restore it for bounded wrapping text so it measures at
+    // its layout width instead of its longest word (content-sized grid items
+    // can still arrive in `PerformLayout` without an assigned width).
+    let assigned_width = bounded_text
+        && input.run_mode == taffy::RunMode::PerformLayout
+        && (input.known_dimensions.width.is_some()
+            || style
+                .size
+                .width
+                .maybe_resolve(input.parent_size.width, |_, _| 0.0)
+                .is_some());
     // An image with a natural size keeps its aspect ratio within its
     // minimum and maximum sizes, as CSS's replaced elements do: a 60 × 30
     // image with a 40 point maximum width is 40 × 20, not 40 × 30. Taffy
@@ -17362,10 +17420,6 @@ fn measure_leaf_size<M: TextEngine>(
         style,
         |_, _| 0.0,
         |known, available| {
-            let known = taffy::Size {
-                width: known.width.map(|w| (w - inset.width).max(0.0)),
-                height: known.height.map(|h| (h - inset.height).max(0.0)),
-            };
             // The space Taffy offers the content box is the space around
             // the box less its padding and border, negative where that
             // space is narrower than they are (a column squeezed while it
@@ -17375,6 +17429,14 @@ fn measure_leaf_size<M: TextEngine>(
             let available = taffy::Size {
                 width: available.width.map_definite_value(|w| w.max(0.0)),
                 height: available.height.map_definite_value(|h| h.max(0.0)),
+            };
+            let known = taffy::Size {
+                width: known.width.map(|w| (w - inset.width).max(0.0)).or_else(|| {
+                    assigned_width
+                        .then(|| available.width.into_option())
+                        .flatten()
+                }),
+                height: known.height.map(|h| (h - inset.height).max(0.0)),
             };
             if let Some(LeafContext::Image(Some(natural))) = cx {
                 return image_size(*natural, known.width, known.height, &image_limits);
@@ -17386,17 +17448,15 @@ fn measure_leaf_size<M: TextEngine>(
             measure_content(engine, cache, cx, known, available, max)
         },
     );
-    // An image is drawn inside its box whatever its fit (CSS's replaced
-    // elements have no scrollable overflow). Taffy lays a leaf out without
-    // the sizes its style gives it (`RunMode::PerformLayout`), so what was
-    // measured is the natural size: a 24 point icon in a 14 point box
-    // would give the scroll view around it 10 points to scroll.
-    if image {
-        let o = output.scrollable_overflow_rect;
-        let mut rect = o.rect();
-        rect.right = rect.right.min(output.size.width);
-        rect.bottom = rect.bottom.min(output.size.height);
-        output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(rect, o.is_reversed());
+    // Images and wrapping text without inline views are drawn inside their
+    // box (only `no_wrap` text and inline views paint past it), so neither
+    // adds scrollable overflow beyond its own border box. Taffy propagates a
+    // leaf's border box independently and offsets `scrollable_overflow_rect`
+    // by `border`, so clearing it to `ZERO` avoids phantom overflow from
+    // `RunMode::PerformLayout` (including bordered fixed-height / `maxHeight`
+    // text and scaled images).
+    if image || bounded_text {
+        output.scrollable_overflow_rect = taffy::ScrollableOverflow::ZERO;
     }
     output
 }

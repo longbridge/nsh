@@ -429,6 +429,11 @@ pub fn reduce_motion() -> bool {
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).
+///
+/// On Windows this is the system's screen reader flag
+/// (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set. Whether any
+/// UI Automation client listens (`UiaClientsAreListening`) is not used: input
+/// methods, the touch keyboard and automation tools listen too.
 pub fn screen_reader() -> bool {
     env(|e| e.screen_reader)
 }
@@ -1171,6 +1176,19 @@ pub fn next_notification_press() -> Answer<String> {
 pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     let (answer, slot) = Answer::new();
     act(Action::NextOpenFiles(slot));
+    answer
+}
+
+/// The next text another app shared to the app (TS:
+/// `Application.on("openText", ...)`): the text and the subject the sender
+/// gave it, from Android's share sheet, at launch or while the app runs.
+/// Those that came before anything listened, the share that launched the
+/// app included, come first (at most [`crate::share_text::MAX_PENDING`]).
+/// Files shared with the text come apart ([`next_open_files`]). One call
+/// waits at a time. To await in a task.
+pub fn next_open_text() -> Answer<crate::share_text::SharedText> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextOpenText(slot));
     answer
 }
 

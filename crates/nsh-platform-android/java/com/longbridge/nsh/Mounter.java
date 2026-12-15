@@ -546,7 +546,13 @@ final class Mounter {
                         ((Box) v).events = mask;
                         v.setClickable((mask & (1L << Native.PRESS)) != 0);
                     }
-                    if (v instanceof ScrollBox) ((ScrollBox) v).events = mask;
+                    if (v instanceof ScrollBox) {
+                        ((ScrollBox) v).events = mask;
+                        // Its content box has its id and takes its presses (`ScrollBox.pressBox`); never its pans
+                        // or pinches, which stay the scroll view's.
+                        ((ScrollBox) v).content.events = mask & ((1L << Native.PRESS) | (1L << Native.LONG_PRESS)
+                                | (1L << Native.PRESS_IN) | (1L << Native.PRESS_OUT));
+                    }
                     boolean presses = (mask & ((1L << Native.PRESS) | (1L << Native.LONG_PRESS)
                             | (1L << Native.PRESS_IN) | (1L << Native.PRESS_OUT))) != 0;
                     if (v instanceof TextBox && presses && ((TextBox) v).press == null) {
@@ -1491,7 +1497,7 @@ final class Mounter {
         if (decor != null) {
             for (int i = 0; i < 4; i++) {
                 decor.radii[i] = radii[i] * density;
-                decor.borderWidths[i] = borderWidths[i] * density;
+                decor.borderWidths[i] = Decor.snapWidth(borderWidths[i] * density);
                 decor.borderColors[i] = borderColors[i];
             }
             // A RippleDrawable rasterizes its mask once; a shape change here
@@ -1631,7 +1637,7 @@ final class Mounter {
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
                         decor.radii[i] = from.radii[i] + (radii[i] - from.radii[i]) * t;
-                        decor.borderWidths[i] = from.borderWidths[i] + (widths[i] - from.borderWidths[i]) * t;
+                        decor.borderWidths[i] = Decor.snapWidth(from.borderWidths[i] + (widths[i] - from.borderWidths[i]) * t);
                     }
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
@@ -2255,7 +2261,7 @@ final class Mounter {
             }
             animated(v, id, prop, value);
         }
-        if (held.size() > 0 || heldCanvases.size() > 0) showHeld();
+        if (held.size() > 0 || heldCanvases.size() > 0 || heldImages.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
         else reportMoves();
     }
@@ -2321,6 +2327,11 @@ final class Mounter {
      * into sight: a chart's pulsing dot scrolled away would redraw the canvas and the window every frame.
      */
     private final SparseArray<CanvasBox> heldCanvases = new SparseArray<>();
+    /**
+     * The animated images (GIF, animated WebP) paused out of sight ({@link ImageBox#invalidateDrawable}), played
+     * again once they come into sight: each frame of one scrolled away redrew the window for nothing.
+     */
+    private final SparseArray<ImageBox> heldImages = new SparseArray<>();
     private final android.graphics.Rect sight = new android.graphics.Rect();
     /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
     private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
@@ -2337,10 +2348,16 @@ final class Mounter {
      * parent, not the view: a view moved out by its own transform would
      * otherwise never move back in.
      */
-    private boolean inSight(View v) {
+    boolean inSight(View v) {
         if (!(v.getParent() instanceof View)) return true;
         View parent = (View) v.getParent();
         return parent.isShown() && parent.getGlobalVisibleRect(sight);
+    }
+
+    /** Plays {@code image}'s animation again ({@link ImageBox#showHeld}) once it comes into sight. */
+    void holdImage(ImageBox image) {
+        heldImages.put(image.id, image);
+        listenForHeld(image);
     }
 
     /** Sets the held values before the next frame of the activity's window and of `v`'s. */
@@ -2391,13 +2408,23 @@ final class Mounter {
             heldCanvases.removeAt(i);
             canvas.showHeld();
         }
+        for (int i = heldImages.size() - 1; i >= 0; i--) {
+            ImageBox image = heldImages.valueAt(i);
+            if (views.get(heldImages.keyAt(i)) != image) {
+                heldImages.removeAt(i);
+                continue;
+            }
+            if (!inSight(image)) continue;
+            heldImages.removeAt(i);
+            image.showHeld();
+        }
         // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
         // the activity. Its observer went with it.
         for (int i = heldRoots.size() - 1; i >= 0; i--) {
             View root = heldRoots.get(i);
             if (root != host && root.getParent() == null) heldRoots.remove(i);
         }
-        if (held.size() == 0 && heldCanvases.size() == 0 && heldListener != null) {
+        if (held.size() == 0 && heldCanvases.size() == 0 && heldImages.size() == 0 && heldListener != null) {
             for (View root : heldRoots) {
                 android.view.ViewTreeObserver observer = root.getViewTreeObserver();
                 if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);

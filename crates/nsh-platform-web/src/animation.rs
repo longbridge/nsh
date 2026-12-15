@@ -414,8 +414,10 @@ impl UiAnimation {
         let Some(&(node, horizontal)) = self.scrolls.get(&id) else {
             return false;
         };
-        self.graph
-            .set(node, if horizontal { x } else { y }, &mut self.finished);
+        let value = self
+            .graph
+            .input_points(nsh_core::Points(if horizontal { x } else { y }));
+        self.graph.set(node, value, &mut self.finished);
         true
     }
 
@@ -425,7 +427,8 @@ impl UiAnimation {
         let Some(&node) = self.pulls.get(&id) else {
             return false;
         };
-        self.graph.set(node, distance.max(0.0), &mut self.finished);
+        let distance = self.graph.input_points(nsh_core::Points(distance.max(0.0)));
+        self.graph.set(node, distance, &mut self.finished);
         true
     }
 
@@ -444,6 +447,10 @@ impl UiAnimation {
             return;
         };
         let (x, y, start) = (g.values.pan_x, g.values.pan_y, g.start);
+        let (tx, ty) = (
+            self.graph.input_points(nsh_core::Points(tx)),
+            self.graph.input_points(nsh_core::Points(ty)),
+        );
         if let Some(n) = x {
             self.graph.set(n, start[0] + tx, &mut self.finished);
         }
@@ -621,8 +628,11 @@ fn emit_view(
             }
             // The scroll view's (`sticky` below), never bound.
             AnimationProp::StickyTop | AnimationProp::StickyLeft => {}
-            // No registered native components on the web.
-            AnimationProp::ComponentSlot(_) => {}
+            // A GPU view's animated prop goes to its renderer; the web has
+            // no other native components.
+            AnimationProp::ComponentSlot(slot) => {
+                crate::gpu::set_animated(view, slot as usize, value)
+            }
         }
     }
     if transformed {

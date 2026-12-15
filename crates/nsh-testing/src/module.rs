@@ -275,6 +275,13 @@ impl Testing {
                 "open({entry:?}): fontScale must be a positive number, got {scale}"
             )));
         }
+        if let Some(scale) = options.ui_scale
+            && !(0.5..=3.0).contains(&scale)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): uiScale must be a number from 0.5 to 3, got {scale}"
+            )));
+        }
         let (network, mut server) = network_setup(options.network);
         let host_handlers = options
             .host
@@ -298,6 +305,7 @@ impl Testing {
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
             font_scale: options.font_scale,
+            ui_scale: options.ui_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -460,6 +468,10 @@ pub struct OpenOptions {
     /// on a desktop the system's text size setting no longer changes the
     /// test's layout or screenshots.
     pub font_scale: Option<f64>,
+    /// The embedding app's interface zoom (1, from 0.5 to 3): the app is
+    /// drawn that many times as large and lays out in a window that many
+    /// times smaller, as under an embedding app's `set_ui_scale`.
+    pub ui_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -1238,6 +1250,35 @@ fn mime_of(name: &str) -> &'static str {
 pub struct PressOptions {
     /// The point in the view the press lands on; its middle when omitted.
     pub position: Option<Point<Points>>,
+    /// The mouse button that presses: `"primary"` when omitted.
+    pub button: Option<PressButton>,
+}
+
+/// The mouse button of a press ([`PressOptions::button`]). The secondary
+/// button is `rightClick`'s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum PressButton {
+    /// The primary button, or a finger's tap.
+    #[default]
+    Primary,
+    /// The middle button (the wheel).
+    Middle,
+    /// The mouse's back side button (the DOM's button 3).
+    Back,
+    /// The mouse's forward side button (the DOM's button 4).
+    Forward,
+}
+
+impl PressButton {
+    /// The core's button, none for the primary one (a plain press).
+    fn mouse_button(self) -> Option<nsh_core::MouseButton> {
+        match self {
+            PressButton::Primary => None,
+            PressButton::Middle => Some(nsh_core::MouseButton::Middle),
+            PressButton::Back => Some(nsh_core::MouseButton::Back),
+            PressButton::Forward => Some(nsh_core::MouseButton::Forward),
+        }
+    }
 }
 
 /// How far a drag moves the finger ([`App::drag`]), in points.
@@ -1981,6 +2022,7 @@ pub(crate) struct Launch {
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
     pub(crate) font_scale: Option<f64>,
+    pub(crate) ui_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.
@@ -2539,13 +2581,24 @@ impl App {
     /// (a sheet's backdrop around its panel). On iOS, a header button of
     /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
     /// `id:<key>` or its label: it presses it, or opens its menu.
+    /// `options.button` presses with the mouse's middle, back or forward
+    /// button instead: the view and those around it listening hear
+    /// `onMouseUp` with that `button`, and no `onPress` (the back button
+    /// goes back too, as in browsers). Desktops and the web, headless
+    /// only for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn press(
         this: Instance<Self>,
         selector: String,
         options: Option<PressOptions>,
     ) -> Result<(), JsError> {
         let at = options.and_then(|options| options.position);
-        step(&this, move |app| app.press(&selector, at)).await
+        let button = options
+            .and_then(|options| options.button)
+            .and_then(PressButton::mouse_button);
+        match button {
+            None => step(&this, move |app| app.press(&selector, at)).await,
+            Some(button) => step(&this, move |app| app.press_button(&selector, at, button)).await,
+        }
     }
 
     /// Types `text` at the end of the input `selector` names (or the first

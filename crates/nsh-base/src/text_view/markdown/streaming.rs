@@ -59,7 +59,7 @@ fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Opti
         return Some(Cow::Borrowed(source));
     }
     let repaired = match table(tail) {
-        Some(table) => table,
+        Some(table) => Cow::Owned(table),
         None => {
             let mut text = match held_line(tail) {
                 Some(at) => inline(tail[..at].trim_end()),
@@ -68,16 +68,25 @@ fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Opti
             // Checked again after the repair, which may leave a marker
             // alone (`- **` without its `**`).
             while let Some(at) = held_line(&text) {
-                text = inline(text[..at].trim_end());
+                text = Cow::Owned(inline(text[..at].trim_end()).into_owned());
             }
             text
         }
     };
-    Some(if repaired == tail {
-        Cow::Borrowed(source)
-    } else {
-        Cow::Owned(format!("{}{repaired}", &source[..tail_start]))
-    })
+    Some(
+        if matches!(&repaired, Cow::Borrowed(s) if std::ptr::eq(*s, tail))
+            || repaired.as_ref() == tail
+        {
+            Cow::Borrowed(source)
+        } else if tail_start == 0 {
+            Cow::Owned(repaired.into_owned())
+        } else {
+            let mut out = String::with_capacity(tail_start + repaired.len());
+            out.push_str(&source[..tail_start]);
+            out.push_str(&repaired);
+            Cow::Owned(out)
+        },
+    )
 }
 
 /// Where the last block of a streamed source starts.
@@ -256,15 +265,64 @@ fn cells(row: &str) -> Vec<&str> {
 }
 
 /// The inline syntax the last block leaves open, closed.
-fn inline(tail: &str) -> String {
-    let text = tex(tail);
-    let text = links(&text);
-    let text = tag(&text);
-    let mut text = close(&text);
-    if text != tail {
-        text.truncate(text.trim_end().len());
+fn inline(tail: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(tail);
+    if let Some(next) = tex(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Some(next) = links(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Some(next) = tag(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Some(next) = close(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Cow::Owned(owned) = &mut text
+        && owned.as_str() != tail
+    {
+        owned.truncate(owned.trim_end().len());
     }
     text
+}
+
+/// First occurrence of a fixed pattern at or after a non-decreasing offset.
+#[derive(Default)]
+pub(super) struct Search {
+    found: Option<Option<usize>>,
+}
+
+impl Search {
+    pub(super) fn find(&mut self, text: &str, from: usize, pattern: &str) -> Option<usize> {
+        match self.found {
+            Some(None) => None,
+            Some(Some(at)) if at >= from => Some(at),
+            _ => {
+                let found = text[from..].find(pattern).map(|i| from + i);
+                self.found = Some(found);
+                found
+            }
+        }
+    }
+}
+
+/// Cached [`tex_end`] for openers visited left to right.
+#[derive(Default)]
+pub(super) struct TexEnd {
+    round: Search,
+    square: Search,
+}
+
+impl TexEnd {
+    pub(super) fn end(&mut self, text: &str, at: usize) -> Option<usize> {
+        let (pattern, search) = match text.as_bytes().get(at + 1)? {
+            b'(' => ("\\)", &mut self.round),
+            b'[' => ("\\]", &mut self.square),
+            _ => return None,
+        };
+        search.find(text, at + 2, pattern).map(|i| i + 2)
+    }
 }
 
 /// A range of bytes, `(start, end)` or `(start, len)`.
@@ -326,10 +384,11 @@ impl Code {
 pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
+    let mut ends = TexEnd::default();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            if tex && let Some(end) = tex_end(text, i) {
+            if tex && let Some(end) = ends.end(text, i) {
                 spans.push((i, end));
                 i = end;
                 continue;
@@ -369,7 +428,7 @@ pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
 
 /// The end (after its closer) of the TeX formula `\\(` or `\\[` opens at
 /// `at`, if closed.
-pub(super) fn tex_end(text: &str, at: usize) -> Option<usize> {
+fn tex_end(text: &str, at: usize) -> Option<usize> {
     let closer = match text.as_bytes().get(at + 1)? {
         b'(' => "\\)",
         b'[' => "\\]",
@@ -384,7 +443,10 @@ fn run(bytes: &[u8], at: usize, b: u8) -> usize {
 
 /// A TeX formula left open (`\\(x`, `\\[` and lines of it) closed, or
 /// removed while nothing follows its opener.
-fn tex(text: &str) -> String {
+fn tex(text: &str) -> Option<String> {
+    if !text.contains("\\(") && !text.contains("\\[") {
+        return None;
+    }
     let mut code = Code::of(text, false);
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -414,7 +476,7 @@ fn tex(text: &str) -> String {
                     body = &body[..body.len() - 1];
                 }
                 if body.trim().is_empty() {
-                    return text[..i].trim_end().to_owned();
+                    return Some(text[..i].trim_end().to_owned());
                 }
                 let mut out = text[..i + 2 + body.len()].trim_end().to_owned();
                 if bytes[i + 1] == b'(' {
@@ -426,17 +488,20 @@ fn tex(text: &str) -> String {
                 } else {
                     out.push_str("\\]");
                 }
-                return out;
+                return Some(out);
             }
         }
     }
-    text.to_owned()
+    None
 }
 
 /// Links and images not finished: `[text`, `[text]` at the end and
 /// `[text](partial` as their text, `![alt`, `![alt]` and `![alt](partial`
 /// removed.
-fn links(text: &str) -> String {
+fn links(text: &str) -> Option<String> {
+    if !text.contains('[') {
+        return None;
+    }
     let mut code = Code::of(text, true);
     let bytes = text.as_bytes();
     // Ranges removed, and for a link whose destination is unfinished the
@@ -500,7 +565,7 @@ fn links(text: &str) -> String {
         }
     }
     if remove.is_empty() {
-        return text.to_owned();
+        return None;
     }
     remove.sort_unstable();
     let mut out = String::with_capacity(text.len());
@@ -514,7 +579,7 @@ fn links(text: &str) -> String {
     if at < text.len() {
         out.push_str(&text[at..]);
     }
-    out
+    Some(out)
 }
 
 /// Where a link destination starting at `from` ends (after its `)`).
@@ -536,39 +601,40 @@ fn destination_end(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// An HTML tag (or autolink) being typed at the end, removed: `<`, `<di`,
 /// `<a href="x`, `</`.
-fn tag(text: &str) -> String {
-    let mut code = Code::of(text, true);
-    let Some(lt) = text.rfind('<') else {
-        return text.to_owned();
-    };
-    if !code.outside(lt) || text[lt..].contains('>') || (lt > 0 && text.as_bytes()[lt - 1] == b'\\')
-    {
-        return text.to_owned();
+fn tag(text: &str) -> Option<String> {
+    let lt = text.rfind('<')?;
+    if text[lt..].contains('>') || (lt > 0 && text.as_bytes()[lt - 1] == b'\\') {
+        return None;
     }
     let after = &text[lt + 1..];
     let tagged = after
         .chars()
         .next()
         .is_none_or(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
-    if tagged && !after.contains('\n') {
-        text[..lt].trim_end_matches([' ', '\t']).to_owned()
-    } else {
-        text.to_owned()
+    if !tagged || after.contains('\n') || !Code::of(text, true).outside(lt) {
+        return None;
     }
+    Some(text[..lt].trim_end_matches([' ', '\t']).to_owned())
 }
 
 /// Inline code and emphasis (`**`, `*`, `__`, `_`, `~~`) and formulas
 /// (`$$`, `$`) left open, closed in the reverse order they opened; a marker
 /// with nothing after it yet is removed instead.
-fn close(text: &str) -> String {
-    let mut code = Code::of(text, true);
+fn close(orig: &str) -> Option<String> {
+    if !orig
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`'))
+    {
+        return None;
+    }
+    let mut code = Code::of(orig, true);
     let open_code = code.open;
     // A run of markers at the end after a space opens nothing yet (`a **`):
     // removed, and so is each run then at the end. A loop, not a call per
     // run: a reply of thousands of runs (`a * * * …`) ran the stack out.
     // The runs hold no backtick, backslash or `)`, so the code of what is
-    // left is the code of `text` before it.
-    let mut text = text;
+    // left is the code of `orig` before it.
+    let mut text = orig;
     loop {
         let trimmed = text.trim_end();
         let run_start = trimmed.trim_end_matches(['*', '_', '~']).len();
@@ -635,14 +701,11 @@ fn close(text: &str) -> String {
         let mut opened: Vec<&'static str> = Vec::new();
         let mut closed = false;
         for &token in tokens {
-            let open = stack.iter().rposition(|&(t, _)| t == token);
-            match open {
-                Some(at) if can_close => {
-                    stack.remove(at);
-                    closed = true;
-                }
-                _ if can_open => opened.push(token),
-                _ => {}
+            if can_close && let Some(at) = stack.iter().rposition(|&(t, _)| t == token) {
+                stack.remove(at);
+                closed = true;
+            } else if can_open {
+                opened.push(token);
             }
         }
         if i + len == bytes.len() && !closed && opened.is_empty() {
@@ -655,7 +718,7 @@ fn close(text: &str) -> String {
         i += len;
     }
 
-    let mut out = text.to_owned();
+    let mut end = text.len();
     // A closer typed in part (`**bold*`, `~~del~`): a run at the end that
     // did nothing, shorter than an open run of its marker, is the start of
     // that run's closer. Removed, the whole closer is added below; kept,
@@ -665,7 +728,7 @@ fn close(text: &str) -> String {
             .iter()
             .any(|&(token, _)| token.as_bytes()[0] == b && token.len() > len)
     {
-        out.truncate(at);
+        end = end.min(at);
     }
     // A code span with nothing in it yet: its backticks removed.
     let mut code_closer = None;
@@ -675,38 +738,42 @@ fn close(text: &str) -> String {
         let typed = text.bytes().rev().take_while(|&b| b == b'`').count();
         let body_end = text.len() - if typed < len { typed } else { 0 };
         if text[s + len..body_end].trim().is_empty() {
-            out.truncate(s);
+            end = end.min(s);
         } else {
-            out.truncate(body_end);
+            end = end.min(body_end);
             code_closer = Some(len);
         }
     }
     // Markers with nothing after them yet: removed.
     while code_closer.is_none()
         && let Some(&(_, at)) = stack.last()
-        && out[at..]
+        && text[at..end]
             .trim_start_matches(['*', '_', '~', '$'])
             .trim()
             .is_empty()
     {
-        out.truncate(at);
+        end = end.min(at);
         stack.pop();
     }
     if code_closer.is_none() && stack.is_empty() {
-        if out.len() != text.len() {
-            out.truncate(out.trim_end().len());
-        }
-        return out;
+        let keep = if end != text.len() {
+            text[..end].trim_end().len()
+        } else {
+            end
+        };
+        return (keep != orig.len()).then(|| text[..keep].to_owned());
     }
-    let keep = out.trim_end().len();
-    out.truncate(keep);
+    let keep = text[..end].trim_end().len();
+    let extra = code_closer.unwrap_or(0) + stack.iter().map(|(t, _)| t.len()).sum::<usize>();
+    let mut out = String::with_capacity(keep + extra);
+    out.push_str(&text[..keep]);
     if let Some(len) = code_closer {
         out.extend(std::iter::repeat_n('`', len));
     }
     for (token, _) in stack.iter().rev() {
         out.push_str(token);
     }
-    out
+    Some(out)
 }
 
 /// A letter or digit of a word with spaces between words (CJK text has
@@ -1094,5 +1161,98 @@ mod tests {
             let _ = repair(input);
         }
         check("中文**粗", "中文**粗**");
+    }
+
+    #[test]
+    fn spans_caches_unclosed_tex_closers() {
+        fn spans_naive(text: &str, tex: bool) -> (Vec<super::Span>, Option<super::Span>) {
+            let bytes = text.as_bytes();
+            let mut spans = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    if tex && let Some(end) = super::tex_end(text, i) {
+                        spans.push((i, end));
+                        i = end;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] != b'`' {
+                    i += 1;
+                    continue;
+                }
+                let len = super::run(bytes, i, b'`');
+                let mut j = i + len;
+                let mut closed = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let n = super::run(bytes, j, b'`');
+                        if n == len {
+                            closed = Some(j + n);
+                            break;
+                        }
+                        j += n;
+                    } else {
+                        j += 1;
+                    }
+                }
+                match closed {
+                    Some(end) => {
+                        spans.push((i, end));
+                        i = end;
+                    }
+                    None => return (spans, Some((i, len))),
+                }
+            }
+            (spans, None)
+        }
+
+        let cases = [
+            "\\(a".repeat(500),
+            "\\[a".repeat(500),
+            "\\(a\\[b\\)c\\]".to_owned(),
+            "\\\\(a\\(b\\\\[c\\[d".to_owned(),
+            "`\\(` \\(a `b` \\[c \\)".to_owned(),
+        ];
+        for text in &cases {
+            for tex in [false, true] {
+                assert_eq!(
+                    super::spans(text, tex),
+                    spans_naive(text, tex),
+                    "tex={tex} text={text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_streaming_inputs_borrow_and_held_lines_stay_owned() {
+        use std::borrow::Cow;
+
+        for input in [
+            "Plain paragraph with no markers.",
+            "a < b and c < 1",
+            "escaped \\<tag",
+            "<b>ok</b>",
+            "See [docs](https://example.com) and Note[^1]",
+            "**bold** and *em* and `code` and $x$",
+            "**done**   ",
+            "```rust\nlet x = **y",
+        ] {
+            assert!(matches!(repair(input), Cow::Borrowed(_)), "{input:?}");
+        }
+        assert!(matches!(repair("Intro\n```py"), Cow::Owned(s) if s == "Intro"));
+        assert!(super::repair_tail("```py", &mut |_| {}).is_none());
+        assert!(matches!(
+            super::repair_tail("a\n\n```py", &mut |_| {}),
+            Some(Cow::Owned(s)) if s == "a"
+        ));
+        check("a **  ", "a");
+        check("a **`", "a");
+        check("a $   ", "a $   ");
+        check("a $", "a $");
+        check("**done**   ", "**done**   ");
     }
 }

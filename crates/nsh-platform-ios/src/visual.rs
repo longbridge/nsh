@@ -35,7 +35,7 @@ use objc2_ui_kit::{
     UIViewPropertyAnimator, UIVisualEffect, UIVisualEffectView,
 };
 
-use crate::decor::{cg_color, inset, rounded};
+use crate::decor::{Kind, cg_color, inset, rounded};
 
 /// Shadows sit below the background and the children.
 const SHADOW_Z: CGFloat = -2048.0;
@@ -440,7 +440,7 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
-        text: bool,
+        kind: Kind,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
@@ -458,6 +458,7 @@ impl Visual {
         self.set_shadows(&layer, &outer, local, radii);
         // Text draws in the layer's own contents, below every sublayer:
         // effects inside the box would cover it.
+        let text = kind == Kind::Text;
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
         self.set_insets(&paint, inner, local, radii, border);
@@ -504,10 +505,12 @@ impl Visual {
         // Last: the masks cover everything above, the backdrop's view
         // included.
         self.set_masks(
+            view,
             &layer,
             effects.map_or(&[][..], |e| &e.mask_images[..]),
             style.clip_path(),
             local,
+            kind == Kind::Scroll,
         );
     }
 
@@ -748,10 +751,12 @@ impl Visual {
     /// one, which is what a fade along one edge needs.
     fn set_masks(
         &mut self,
+        view: &UIView,
         layer: &CALayer,
         masks: &[Gradient],
         clip: Option<&ClipInset>,
         local: CGRect,
+        scroll: bool,
     ) {
         // Only a mask of ours is taken off: the decoration may have masked
         // the layer to its corners in the same pass.
@@ -765,8 +770,20 @@ impl Visual {
         });
         let gradient = match masks.first() {
             Some(mask) => {
-                let g = self.mask_image.get_or_insert_with(CAGradientLayer::new);
-                g.setFrame(local);
+                let g = self
+                    .mask_image
+                    .get_or_insert_with(|| new_mask(CAGradientLayer::new(), scroll));
+                if scroll {
+                    // Inside the clip the gradient is local to it.
+                    let frame = if clip.is_some() {
+                        local
+                    } else {
+                        layer.bounds()
+                    };
+                    crate::decor::quiet_frame(g, frame);
+                } else {
+                    g.setFrame(local);
+                }
                 shape_gradient(g, mask, local.size);
                 Some(g.clone())
             }
@@ -775,8 +792,11 @@ impl Visual {
         let shape = match clip {
             Some(clip) => {
                 let shown = self.clip.is_some();
-                let s = self.clip.get_or_insert_with(CAShapeLayer::new).clone();
-                crate::decor::quiet_frame(&s, local);
+                let s = self
+                    .clip
+                    .get_or_insert_with(|| new_mask(CAShapeLayer::new(), scroll))
+                    .clone();
+                crate::decor::quiet_frame(&s, if scroll { layer.bounds() } else { local });
                 let path = clip_outline(clip, local.size);
                 if shown && crate::interaction::transitions(nsh_core::TransitionProps::CLIP_PATH) {
                     crate::interaction::animate_geometry(&s, ns_string!("path"), || {
@@ -804,6 +824,9 @@ impl Visual {
             // SAFETY: the layer owns the mask, which has no superlayer of
             // its own (or none).
             unsafe { layer.setMask(top) };
+        }
+        if scroll {
+            crate::native_view::set_scroll_mask(view, top);
         }
     }
 
@@ -964,6 +987,15 @@ fn resize<L: AsRef<CALayer>>(
         parent.addSublayer(l.as_ref());
         layers.push(l);
     }
+}
+
+/// A scroll mask's top-left anchor keeps a resize from changing position:
+/// `Decor::apply_along` animates its size without overriding the scroll.
+fn new_mask<L: AsRef<CALayer>>(mask: Retained<L>, scroll: bool) -> Retained<L> {
+    if scroll {
+        mask.as_ref().setAnchorPoint(CGPoint::ZERO);
+    }
+    mask
 }
 
 /// The even-odd shape mask of `layer` (created on first use).

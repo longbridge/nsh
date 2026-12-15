@@ -302,6 +302,8 @@ pub fn routes() -> Signal<Routes> {
 />
 ```
 
+在 TSX 里，菜单展开后，即使你更新或清空了 `headerLeftItems` 或 `headerRightItems`，用户选中菜单项时仍会调用原来那个菜单项的 `onSelect`。页面销毁后，尚未送达的选择不会再触发回调。
+
 在 Rust 里用 `nsh_core::element::header::HeaderItem` 和 `nsh_core::element::desktop::MenuItem` 构建同样的列表：
 
 ```rust

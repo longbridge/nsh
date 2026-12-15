@@ -2688,7 +2688,6 @@ fn strings_moving_to_another_row_are_not_prepared_again() {
                 ("height", StyleValue::Number(16.0)),
             ],
         ));
-        ops.push(class_op(id, "whitespace-nowrap"));
         ops
     };
     let mut ops = Vec::new();
@@ -4174,6 +4173,282 @@ fn scroll_content_size(batch: &MountBatch, id: NodeId) -> Option<Size<Points>> {
         MountItem::ScrollContent { id: i, size } if *i == id => Some(*size),
         _ => None,
     })
+}
+
+/// A 340pt word in a 240pt column. Only an unwrapped line or a box
+/// sized by the word itself should give the scroll view another 100pt.
+#[test]
+fn wrapped_text_scroll_width() {
+    use StyleValue::Number;
+
+    let word = size_pt(340.0, 20.0);
+    let wrapped = size_pt(240.0, 40.0);
+    let single = size_pt(240.0, 20.0);
+    for (container, text, frame, extent) in [
+        ("flex-col", "whitespace-nowrap", single, 340.0),
+        ("flex-col items-start", "w-min", word, 340.0),
+        ("flex-col items-start", "", word, 340.0),
+        ("grid grid-cols-1 place-items-start", "", word, 340.0),
+        ("flex-col", "", wrapped, 240.0),
+        ("flex-col items-start", "w-[240px]", wrapped, 240.0),
+        ("flex-row items-start", "flex-1 min-w-0", wrapped, 240.0),
+        ("flex-row items-start", "shrink min-w-0", wrapped, 240.0),
+        ("flex-col", "px-[16px]", wrapped, 240.0),
+        ("flex-col", "line-clamp-1", single, 240.0),
+        ("flex-col", "truncate", single, 240.0),
+    ] {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(240.0, 100.0));
+        c.set_tokens(crate::element::tokens::sample());
+        add(&mut c, 2, Tag::Scroll, ROOT_ID, &[("height", Number(80.0))]);
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(true),
+        })
+        .unwrap();
+        add(&mut c, 3, Tag::View, 2, &[("width", Number(240.0))]);
+        c.apply(class_op(3, container)).unwrap();
+        // 10pt per character, including across the span boundary.
+        let font = [
+            ("fontSize", Number(10.0 / 0.55)),
+            ("lineHeight", Number(20.0)),
+        ];
+        add(&mut c, 4, Tag::Text, 3, &font);
+        c.apply(class_op(4, text)).unwrap();
+        add(&mut c, 5, Tag::Text, 4, &[("fontWeight", Number(700.0))]);
+        for (id, parent, run) in [(6, 5, "long_identifier_"), (7, 4, "in_a_narrow_column")] {
+            c.apply(Op::CreateText {
+                id,
+                text: run.into(),
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        let batch = c.commit().unwrap();
+        let content = scroll_content_size(&batch, 2).unwrap();
+        assert_eq!(
+            frame_of(&batch, 4).unwrap().size,
+            frame,
+            "{container} {text}"
+        );
+        assert_eq!(content.width, px(extent), "{container} {text}");
+    }
+}
+
+/// A wrapping text with an assigned height or `maxHeight` (including bordered
+/// boxes) keeps its laid-out box as its vertical scroll extent instead of
+/// reporting the clipped lines below it.
+#[test]
+fn fixed_height_wrapped_text_does_not_inflate_vertical_scroll() {
+    use StyleValue::Number;
+    for (container, text_class, expected_height) in [
+        ("flex-col", "", 40.0),
+        ("flex-col", "h-[20px]", 20.0),
+        ("flex-col", "h-[24px] border-2", 24.0),
+        ("flex-col h-[20px]", "max-h-[20px]", 20.0),
+        ("grid grid-cols-1", "h-[20px]", 20.0),
+        ("grid grid-cols-1", "h-[24px] border-2", 24.0),
+        ("grid grid-cols-1", "max-h-[20px]", 20.0),
+        ("grid grid-cols-1", "max-h-[24px] border-2", 24.0),
+        ("block", "h-[20px]", 20.0),
+        ("block", "h-[24px] border-2", 24.0),
+        ("block", "max-h-[20px]", 20.0),
+        ("block", "max-h-[24px] border-2", 24.0),
+    ] {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(240.0, 100.0));
+        c.set_tokens(crate::element::tokens::sample());
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("width", Number(240.0)), ("height", Number(20.0))],
+        );
+        add(&mut c, 3, Tag::View, 2, &[("width", Number(240.0))]);
+        c.apply(class_op(3, container)).unwrap();
+        let font = [
+            ("fontSize", Number(10.0 / 0.55)),
+            ("lineHeight", Number(20.0)),
+        ];
+        add(&mut c, 4, Tag::Text, 3, &font);
+        if !text_class.is_empty() {
+            c.apply(class_op(4, text_class)).unwrap();
+        }
+        c.apply(Op::CreateText {
+            id: 5,
+            text: "long_identifier_in_a_narrow_column".into(),
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 4,
+            child: 5,
+            before: None,
+        })
+        .unwrap();
+        let batch = c.commit().unwrap();
+        let content = scroll_content_size(&batch, 2).unwrap();
+        assert_eq!(
+            frame_of(&batch, 4).unwrap().size,
+            size_pt(240.0, expected_height),
+            "{container} {text_class}"
+        );
+        assert_eq!(content.width, px(240.0), "{container} {text_class}");
+        assert_eq!(
+            content.height,
+            px(expected_height),
+            "{container} {text_class}"
+        );
+    }
+}
+
+/// An inline child view inside a wrapping text is mounted as a real subview
+/// and keeps its scrollable reach when unclipped, while synthetic span-padding
+/// spacers still count as bounded text.
+#[test]
+fn inline_view_in_wrapped_text_keeps_scrollable_overflow() {
+    use StyleValue::Number;
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(160.0, 100.0));
+    c.set_tokens(crate::element::tokens::sample());
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("width", Number(160.0)), ("height", Number(60.0))],
+    );
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Horizontal(true),
+    })
+    .unwrap();
+    add(&mut c, 3, Tag::View, 2, &[("width", Number(160.0))]);
+    c.apply(class_op(3, "flex-col")).unwrap();
+    add(&mut c, 4, Tag::Text, 3, &[("height", Number(32.0))]);
+    add(
+        &mut c,
+        5,
+        Tag::View,
+        4,
+        &[("width", Number(260.0)), ("height", Number(16.0))],
+    );
+    let batch = c.commit().unwrap();
+    let content = scroll_content_size(&batch, 2).unwrap();
+    assert_eq!(content.width, px(260.0));
+
+    // A padded inline text span adds synthetic spacer attachments (not views),
+    // so the enclosing wrapping text still stays bounded to its 240pt column.
+    let mut padded = Core::new(crate::ApproxTextEngine, size_pt(240.0, 100.0));
+    padded.set_tokens(crate::element::tokens::sample());
+    add(
+        &mut padded,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(80.0))],
+    );
+    padded
+        .apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(true),
+        })
+        .unwrap();
+    add(&mut padded, 3, Tag::View, 2, &[("width", Number(240.0))]);
+    padded.apply(class_op(3, "flex-col")).unwrap();
+    add(
+        &mut padded,
+        4,
+        Tag::Text,
+        3,
+        &[
+            ("fontSize", Number(10.0 / 0.55)),
+            ("lineHeight", Number(20.0)),
+        ],
+    );
+    add(
+        &mut padded,
+        5,
+        Tag::Text,
+        4,
+        &[("paddingLeft", Number(4.0)), ("paddingRight", Number(4.0))],
+    );
+    padded
+        .apply(Op::CreateText {
+            id: 6,
+            text: "long_identifier_in_a_narrow_column".into(),
+        })
+        .unwrap();
+    padded
+        .apply(Op::Insert {
+            parent: 5,
+            child: 6,
+            before: None,
+        })
+        .unwrap();
+    let batch = padded.commit().unwrap();
+    let content = scroll_content_size(&batch, 2).unwrap();
+    assert_eq!(content.width, px(240.0));
+}
+
+/// Toggling `whitespace-nowrap` on a text with both fixed width and fixed
+/// height must still update the enclosing scroll view's horizontal extent
+/// rather than skipping layout via `sized_by_style`.
+#[test]
+fn fixed_size_text_updates_scroll_extent_when_nowrap_toggles() {
+    use StyleValue::Number;
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(240.0, 100.0));
+    c.set_tokens(crate::element::tokens::sample());
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("width", Number(240.0)), ("height", Number(80.0))],
+    );
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Horizontal(true),
+    })
+    .unwrap();
+    add(&mut c, 3, Tag::View, 2, &[("width", Number(240.0))]);
+    c.apply(class_op(3, "flex-col")).unwrap();
+    add(
+        &mut c,
+        4,
+        Tag::Text,
+        3,
+        &[
+            ("width", Number(240.0)),
+            ("height", Number(20.0)),
+            ("fontSize", Number(10.0 / 0.55)),
+            ("lineHeight", Number(20.0)),
+        ],
+    );
+    c.apply(Op::CreateText {
+        id: 5,
+        text: "long_identifier_in_a_narrow_column".into(),
+    })
+    .unwrap();
+    c.apply(Op::Insert {
+        parent: 4,
+        child: 5,
+        before: None,
+    })
+    .unwrap();
+
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2).unwrap().width, px(240.0));
+
+    c.apply(class_op(4, "whitespace-nowrap")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2).unwrap().width, px(340.0));
+
+    c.apply(class_op(4, "whitespace-normal")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2).unwrap().width, px(240.0));
 }
 
 /// A scroll view's content extent holds its padding once on each side:
@@ -16961,6 +17236,110 @@ fn inputs_report_their_content_size() {
     c.input_changed(2, &"x".repeat(80), 2);
     c.commit();
     assert_eq!(sizes(&mut c), 0);
+}
+
+#[test]
+fn inputs_report_the_size_a_composition_ends_with() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[("width", StyleValue::Number(100.0))]),
+                patch: Default::default(),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let heights = |c: &mut Core<FakeEngine>| {
+        js_events(c)
+            .into_iter()
+            .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::ContentSizeChange)
+            .map(|(_, _, p)| match p {
+                EventPayload::Map(fields) => fields
+                    .iter()
+                    .find_map(|(k, v)| match (k, v) {
+                        (&"height", PayloadValue::Number(h)) => Some(*h),
+                        _ => None,
+                    })
+                    .unwrap(),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    // The way a platform reports a commit: what the composition leaves is
+    // shown (measured) before the edit, the composition ends after it.
+    let commit = |c: &mut Core<FakeEngine>, text: &str, count: u32| {
+        c.input_composing(2, Some(text));
+        c.input_changed(2, text, count);
+        c.input_composing(2, None);
+    };
+    c.commit();
+    let line = heights(&mut c)[0];
+    // A composition wraps to a second line: its size is reported.
+    c.input_composing(2, Some(&"x".repeat(20)));
+    c.commit();
+    let two = heights(&mut c);
+    assert_eq!(two.len(), 1);
+    assert!(two[0] > line);
+    // It commits as text of the same size (here the very same text, which
+    // lays out as before): the size is reported once more, now committed.
+    commit(&mut c, &"x".repeat(20), 1);
+    c.commit();
+    assert_eq!(heights(&mut c), two);
+    // Then it stands: nothing more.
+    c.commit();
+    assert!(heights(&mut c).is_empty());
+    // A composition that keeps the size reports nothing, nor its end.
+    c.input_composing(2, Some(&"x".repeat(22)));
+    c.commit();
+    commit(&mut c, &"x".repeat(22), 2);
+    c.commit();
+    assert!(heights(&mut c).is_empty());
+    // A composition that wraps, then shrinks back to one line; cancelled,
+    // the text left has the size last reported: reported again.
+    c.input_changed(2, "", 3);
+    c.commit();
+    assert_eq!(heights(&mut c), [line]);
+    c.input_composing(2, Some(&"x".repeat(20)));
+    c.commit();
+    c.input_composing(2, Some("xx"));
+    c.commit();
+    assert_eq!(heights(&mut c).last(), Some(&line));
+    c.input_composing(2, None);
+    c.commit();
+    assert_eq!(heights(&mut c), [line]);
+    // A commit to shorter text measures the text committed even when a
+    // frame comes between the edit and the composition's end, and is
+    // reported once.
+    c.input_composing(2, Some(&"x".repeat(20)));
+    c.commit();
+    assert_eq!(heights(&mut c), two);
+    c.input_composing(2, Some("x"));
+    c.input_changed(2, "x", 4);
+    c.commit();
+    assert_eq!(heights(&mut c), [line]);
+    c.input_composing(2, None);
+    c.commit();
+    assert!(heights(&mut c).is_empty());
 }
 
 #[test]
@@ -43359,8 +43738,8 @@ mod rust_continues_text {
 }
 
 /// Creates `id` of `tag` with `style`, in `parent`.
-fn add(
-    c: &mut Core<FakeEngine>,
+fn add<M: TextEngine>(
+    c: &mut Core<M>,
     id: NodeId,
     tag: Tag,
     parent: NodeId,
@@ -70527,6 +70906,9 @@ mod canvas_draw;
 #[path = "drag_tests.rs"]
 mod drag;
 
+#[path = "ui_scale_tests.rs"]
+mod ui_scale;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;
@@ -83042,10 +83424,10 @@ fn equal_texts_in_a_batch_share_one_request() {
     let sizes = text_sizes(batched.commit().unwrap());
     assert_eq!(sizes.len(), 24);
     assert_eq!(*batched.text_engine.batched.borrow(), [3]);
-    // And one line of their style, typeset once to know that a label
-    // measured in its row is on one line (`fits_unbroken`).
-    assert_eq!(batched.text_engine.prepares.get(), 4);
-    assert_eq!(batched.measure_cache.prepares, 4);
+    // The rows give their labels a width: no extra line-height probe
+    // for fit-content sizing.
+    assert_eq!(batched.text_engine.prepares.get(), 3);
+    assert_eq!(batched.measure_cache.prepares, 3);
 
     let mut one_by_one = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
     rows_of(&mut one_by_one, 100, &labels);

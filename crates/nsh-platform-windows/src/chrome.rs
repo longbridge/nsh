@@ -408,10 +408,11 @@ pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
         Some(attrs) if attrs.hidden_title_bar() => Edges {
             top: Points(caption_height(hwnd)),
-            right: Points(
-                caption_band(hwnd).2
-                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
-            ),
+            // No buttons drawn (the app draws its own): nothing at the end.
+            right: Points(match crate::shell::caption_buttons(&attrs).len() {
+                0 => 0.0,
+                n => caption_band(hwnd).2 + n as f32 * BUTTON_WIDTH,
+            }),
             bottom: Points(0.0),
             left: Points(0.0),
         },
@@ -2051,6 +2052,9 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
     }
     if crate::window::is_full_screen(hwnd) || attrs.frameless() {
         return Err("the window has no close button (no frame, or full screen)".into());
+    }
+    if attrs.hidden_title_bar() && crate::shell::caption_buttons(&attrs).is_empty() {
+        return Err("the window has no close button (the app draws its own)".into());
     }
     let mut p = POINT::default();
     // SAFETY: queries with local out values on a live window.

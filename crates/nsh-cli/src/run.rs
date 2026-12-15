@@ -13,7 +13,7 @@ use crate::{dev::DevSession, runtime::Platform, ui};
 /// The development host's name and bundle id (iOS) or package (Android)
 /// when it runs no one app: `nsh test`'s, which runs every app its tests
 /// open, and `nsh run`'s for an app whose `nsh.json` does not say.
-const APP_NAME: &str = "NshDev";
+pub(crate) const APP_NAME: &str = "NshDev";
 pub(crate) const BUNDLE_ID: &str = "com.longbridge.nsh.host";
 
 /// The iOS bundle id the development host runs the app as: its `nsh.json`
@@ -237,8 +237,10 @@ pub(crate) fn run(
     if points_per_cell.is_some() && target != Target::Tui {
         bail!("--points-per-cell needs --target tui");
     }
-    if sign.is_some() && target != Target::Macos {
-        bail!("--sign needs --target macos (the other hosts are signed ad hoc)");
+    if sign.is_some() && !matches!(target, Target::Macos | Target::Ios) {
+        bail!(
+            "--sign needs --target macos, or --target ios with a physical device (the other hosts are signed ad hoc)"
+        );
     }
     if fps
         && !matches!(
@@ -284,7 +286,20 @@ pub(crate) fn run(
             &work,
         );
     }
+    // A paired iPhone or iPad `--device` names, rather than a simulator.
+    let ios_device = match (target, device) {
+        (Target::Ios, Some(wanted)) if !is_simulator(wanted)? => {
+            crate::ios_device::paired(wanted)?
+        }
+        _ => None,
+    };
     if crate::rust_app::is_root(entry) {
+        if let Some(device) = ios_device {
+            bail!(
+                "an app of Rust only does not run on a physical device yet ({}): use a simulator, or nsh package --target ios",
+                device.name
+            );
+        }
         return run_rust_app(entry, listen, target, device, &work, sign.as_deref());
     }
     if target == Target::Android {
@@ -292,6 +307,12 @@ pub(crate) fn run(
     }
     if target == Target::Web {
         return run_web(entry, listen, release, limits);
+    }
+    if let Some(device) = ios_device {
+        return run_ios_device(entry, listen, release, limits, &work, trace, fps, &device);
+    }
+    if target == Target::Ios {
+        crate::ios_device::warn_unused_signing();
     }
     // The host a previous session left running would connect to this one
     // until it is replaced.
@@ -423,6 +444,69 @@ pub(crate) fn run(
         }
         Target::Android | Target::Web | Target::Tui => unreachable!("handled above"),
     }
+}
+
+/// Runs the app in the development host on a paired iPhone or iPad
+/// ([`crate::ios_device`]): built for `iphoneos`, signed for the device and
+/// installed there, it reaches the dev session over the local network, so
+/// the session listens on every interface (as `--target ios` always has).
+#[allow(clippy::too_many_arguments, reason = "the flags of `nsh run`")]
+fn run_ios_device(
+    entry: &Path,
+    listen: crate::dev::Listen,
+    release: bool,
+    limits: Option<HostLimits>,
+    work: &Path,
+    trace: bool,
+    fps: bool,
+    device: &crate::ios_device::Device,
+) -> anyhow::Result<()> {
+    let config = crate::package::read_config(entry)?;
+    let host = crate::runtime::file(crate::runtime::Platform::IphoneOs, false)?;
+    let (app, id) = crate::ios_device::package(work, &host, &config)?;
+    let step = ui::Step::start(format!(
+        "installing the development host on {}",
+        device.name
+    ));
+    device.install(&app)?;
+    step.finish();
+    let listen = if listen.host.is_loopback() {
+        crate::dev::Listen {
+            host: std::net::Ipv4Addr::UNSPECIFIED,
+            ..listen
+        }
+    } else {
+        listen
+    };
+    let session = DevSession::start(entry, listen, release, limits, None)?;
+    let url = if listen.host.is_unspecified() {
+        crate::ios_device::dev_server_url(session.port())?
+    } else {
+        format!(
+            "ws://{}:{}{}",
+            listen.host,
+            session.port(),
+            nsh_dev::protocol::WS_PATH
+        )
+    };
+    let mut args = vec!["--dev-server".to_owned(), url];
+    if trace {
+        args.push("--trace".to_owned());
+    }
+    if fps {
+        args.push("--fps".to_owned());
+    }
+    let step = ui::Step::start(format!("launching the development host on {}", device.name));
+    let pid = device.launch(&id, &args, &config)?;
+    step.finish();
+    // Ctrl-C stops the host too, as the simulator's.
+    let stoppable = ui::Stoppable::new();
+    let result = session.watch(|| Ok(false));
+    if let Some(pid) = pid {
+        device.terminate(pid);
+    }
+    drop(stoppable);
+    result
 }
 
 /// Starts a dev session that serves the web host and prints its address;
@@ -1384,10 +1468,13 @@ pub(crate) fn package_ios(
     let embedded_entitlements = crate::rust_app::current().is_some();
     package_ios_with(
         work,
+        "ios",
         host,
         config,
+        dev_host_id(config.id.as_deref()),
         &meta,
         embedded_entitlements,
+        &plist::Dictionary::new(),
         |app, extensions, entitlements_file| {
             // The app's signature seals its extensions': they
             // are signed first.
@@ -1411,15 +1498,25 @@ pub(crate) fn package_ios(
     )
 }
 
-fn package_ios_with(
+/// [`package_ios`] in `<work>/<dir>`, as bundle `id`, with the `Info.plist`
+/// keys `keys` on top (a device's: [`crate::ios_device::package`]), signed
+/// by `sign`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the simulator's and the device's differences"
+)]
+pub(crate) fn package_ios_with(
     work: &Path,
+    dir: &str,
     host: &Path,
     config: &crate::package::AppConfig,
+    id: &str,
     meta: &crate::module_meta::ModuleMeta,
     embedded_entitlements: bool,
+    keys: &plist::Dictionary,
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
-    let app = work.join("ios").join(format!("{APP_NAME}.app"));
+    let app = work.join(dir).join(format!("{APP_NAME}.app"));
     fs::create_dir_all(&app)?;
     // The signature seals the Info.plist and the other languages' strings
     // too: one changed (nsh.json or the app's crates declare other keys, the
@@ -1428,7 +1525,7 @@ fn package_ios_with(
     let strings = dev_host_strings(config, meta)?;
     let localized = localized_files(&strings);
     let info = dev_host_info(info_plist(Target::Ios), meta, config, &strings)?;
-    let (info, icon_changed) = as_the_app(info, config, &app, &work.join("ios"))?;
+    let (info, icon_changed) = as_the_app(info, config, id, keys, &app, &work.join(dir))?;
     let info_changed = fs::read_to_string(&plist).ok().as_deref() != Some(info.as_str());
     if info_changed {
         fs::write(&plist, &info)?;
@@ -1442,7 +1539,7 @@ fn package_ios_with(
     // across two stores and fail AMFI on restricted keys (such as
     // `keychain-access-groups` or `aps-environment`) on Apple Silicon
     // simulators. Prebuilt pure-TSX hosts keep signing with `--entitlements`.
-    let entitlements_file = work.join("ios").join(format!("{APP_NAME}.entitlements"));
+    let entitlements_file = work.join(dir).join(format!("{APP_NAME}.entitlements"));
     let entitlements_changed = if embedded_entitlements {
         fs::remove_file(&entitlements_file).is_ok()
     } else {
@@ -1482,15 +1579,16 @@ fn package_ios_with(
 fn as_the_app(
     info: String,
     config: &crate::package::AppConfig,
+    id: &str,
+    keys: &plist::Dictionary,
     app: &Path,
     dir: &Path,
 ) -> anyhow::Result<(String, bool)> {
-    let id = dev_host_id(config.id.as_deref());
     let name = dev_host_name(config);
     let icon = config.icon(crate::package::PackageTarget::Ios);
     if icon.is_none() {
         let removed = remove_ios_host_icon(app, dir)?;
-        if id == BUNDLE_ID && name == APP_NAME {
+        if id == BUNDLE_ID && name == APP_NAME && keys.is_empty() {
             return Ok((info, removed));
         }
     }
@@ -1498,6 +1596,11 @@ fn as_the_app(
     let dict = value
         .as_dictionary_mut()
         .context("the host's Info.plist is a dictionary")?;
+    // A device's keys (its platform, the SDK it is built with) over the
+    // simulator's.
+    for (key, value) in keys {
+        dict.insert(key.clone(), value.clone());
+    }
     dict.insert("CFBundleIdentifier".into(), id.into());
     dict.insert("CFBundleName".into(), name.into());
     dict.insert("CFBundleDisplayName".into(), name.into());
@@ -1878,6 +1981,19 @@ pub(crate) enum SimulatorWindow {
     /// test`, whose input goes to the app in the simulator directly, so the
     /// keyboard stays with the app the user types in.
     Behind,
+}
+
+/// Whether an available iOS simulator is named `wanted` (its name or
+/// UDID): `--device` names a simulator before a physical device.
+pub(crate) fn is_simulator(wanted: &str) -> anyhow::Result<bool> {
+    let list: DeviceList =
+        serde_json::from_str(&simctl(&["list", "devices", "available", "--json"])?)?;
+    Ok(list
+        .devices
+        .iter()
+        .filter(|(runtime, _)| runtime.contains("SimRuntime.iOS"))
+        .flat_map(|(_, devices)| devices)
+        .any(|d| d.available && (d.udid == wanted || d.name == wanted)))
 }
 
 /// Picks a simulator (`wanted` by name or UDID; else a booted one; else the
@@ -3135,11 +3251,21 @@ mod tests {
         let meta = crate::module_meta::ModuleMeta::default();
         let signs = std::cell::Cell::new(0usize);
         let package = |cfg: &crate::package::AppConfig| {
-            let app = super::package_ios_with(&work, &host, cfg, &meta, false, |app, _, _| {
-                signs.set(signs.get() + 1);
-                std::fs::create_dir_all(app.join("_CodeSignature"))?;
-                Ok(())
-            })
+            let app = super::package_ios_with(
+                &work,
+                "ios",
+                &host,
+                cfg,
+                super::dev_host_id(cfg.id.as_deref()),
+                &meta,
+                false,
+                &plist::Dictionary::new(),
+                |app, _, _| {
+                    signs.set(signs.get() + 1);
+                    std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
             .unwrap();
             plist::Value::from_file(app.join("Info.plist"))
                 .unwrap()
@@ -3201,11 +3327,21 @@ mod tests {
         let meta = crate::module_meta::ModuleMeta::default();
         let signs = std::cell::Cell::new(0usize);
         let package = |cfg: &crate::package::AppConfig| {
-            super::package_ios_with(&work, &host, cfg, &meta, false, |app, _, _| {
-                signs.set(signs.get() + 1);
-                std::fs::create_dir_all(app.join("_CodeSignature"))?;
-                Ok(())
-            })
+            super::package_ios_with(
+                &work,
+                "ios",
+                &host,
+                cfg,
+                super::dev_host_id(cfg.id.as_deref()),
+                &meta,
+                false,
+                &plist::Dictionary::new(),
+                |app, _, _| {
+                    signs.set(signs.get() + 1);
+                    std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
             .unwrap()
         };
 
@@ -3299,11 +3435,21 @@ mod tests {
         // Prebuilt pure-TSX host (embedded_entitlements = false) writes the
         // entitlements plist for ad-hoc codesign.
         let saw_entitlements = std::cell::Cell::new(false);
-        super::package_ios_with(&work, &host, &cfg, &meta, false, |app, _, ent| {
-            saw_entitlements.set(ent.exists());
-            std::fs::create_dir_all(app.join("_CodeSignature"))?;
-            Ok(())
-        })
+        super::package_ios_with(
+            &work,
+            "ios",
+            &host,
+            &cfg,
+            super::dev_host_id(cfg.id.as_deref()),
+            &meta,
+            false,
+            &plist::Dictionary::new(),
+            |app, _, ent| {
+                saw_entitlements.set(ent.exists());
+                std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(saw_entitlements.get());
 
@@ -3311,11 +3457,21 @@ mod tests {
         // codesign entitlements file so ad-hoc codesign runs without
         // `--entitlements` and avoids AMFI / split-brain conflicts.
         let saw_entitlements_after = std::cell::Cell::new(true);
-        super::package_ios_with(&work, &host, &cfg, &meta, true, |app, _, ent| {
-            saw_entitlements_after.set(ent.exists());
-            std::fs::create_dir_all(app.join("_CodeSignature"))?;
-            Ok(())
-        })
+        super::package_ios_with(
+            &work,
+            "ios",
+            &host,
+            &cfg,
+            super::dev_host_id(cfg.id.as_deref()),
+            &meta,
+            true,
+            &plist::Dictionary::new(),
+            |app, _, ent| {
+                saw_entitlements_after.set(ent.exists());
+                std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(!saw_entitlements_after.get());
 

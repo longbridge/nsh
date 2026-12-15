@@ -138,7 +138,9 @@ Writes an app bundle:
   Resources/AppIcon.icns     the icon, when nsh.json names one (converted with sips)
 ```
 
-Without `--sign`, the `.app` is signed ad hoc so it runs on the Mac that built it. Pass `--sign <identity>` (for
+Without `--sign`, the `.app` is left unsigned, with no update archive, for a pipeline that signs it elsewhere
+([Unsigned packages](./packaging.md#unsigned-packages)); it still opens on the Mac that built it. `--sign -` signs it ad
+hoc. Pass `--sign <identity>` (for
 example `"Developer ID Application: …"`) to sign any nested extensions and the app with Hardened Runtime and a secure
 timestamp (`codesign --options runtime --timestamp`), ready to notarize and distribute; NSH verifies the signed bundle
 with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See
@@ -315,6 +317,10 @@ above them: then they reach over them too.
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode
