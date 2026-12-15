@@ -42,6 +42,19 @@ pub(crate) fn set_signing(identity: Option<String>, profiles: Vec<PathBuf>) {
     let _ = SIGNING.set(Signing { identity, profiles });
 }
 
+/// Warns that `--sign` and `--profile` go unused: the host runs in a
+/// simulator, which takes an ad hoc signature.
+pub(crate) fn warn_unused_signing() {
+    if SIGNING
+        .get()
+        .is_some_and(|s| s.identity.is_some() || !s.profiles.is_empty())
+    {
+        ui::warn(
+            "--sign and --profile sign the host for a physical device; the simulator's is signed ad hoc",
+        );
+    }
+}
+
 /// A device paired with this Mac.
 #[derive(Debug, Clone)]
 pub(crate) struct Device {
@@ -154,8 +167,7 @@ fn devicectl(
 ) -> anyhow::Result<serde_json::Value> {
     let output = Command::new("xcrun")
         .arg("devicectl")
-        .args(args)
-        .args(["--quiet", "--json-output", "-"])
+        .args(with_json_output(args))
         .envs(env.iter().map(|(k, v)| (k, v)))
         .output()
         .context("run xcrun devicectl (is Xcode 15 or later installed?)")?;
@@ -169,6 +181,16 @@ fn devicectl(
         bail!("devicectl {} failed: {reason}", args.join(" "));
     }
     Ok(json)
+}
+
+/// `args` with devicectl's quiet JSON output on stdout: before the `--`
+/// that ends its own options, as what follows goes to the launched app.
+fn with_json_output<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let end = args.iter().position(|a| *a == "--").unwrap_or(args.len());
+    let mut all = args[..end].to_vec();
+    all.extend(["--quiet", "--json-output", "-"]);
+    all.extend(&args[end..]);
+    all
 }
 
 impl Device {
@@ -437,6 +459,37 @@ mod tests {
     fn an_unpaired_device_says_how_to_pair_it() {
         let err = pick(devices(), "iPhone").unwrap_err().to_string();
         assert!(err.contains("not paired"), "{err}");
+    }
+
+    #[test]
+    fn the_json_output_is_devicectls_not_the_apps() {
+        assert_eq!(
+            with_json_output(&[
+                "device",
+                "process",
+                "launch",
+                "id",
+                "--",
+                "--dev-server",
+                "ws://x"
+            ]),
+            [
+                "device",
+                "process",
+                "launch",
+                "id",
+                "--quiet",
+                "--json-output",
+                "-",
+                "--",
+                "--dev-server",
+                "ws://x"
+            ]
+        );
+        assert_eq!(
+            with_json_output(&["list", "devices"]),
+            ["list", "devices", "--quiet", "--json-output", "-"]
+        );
     }
 
     #[test]

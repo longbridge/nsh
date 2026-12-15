@@ -46,6 +46,7 @@ pub(crate) fn starter(
     {
         return device_starter(work, fps, device, release);
     }
+    crate::ios_device::warn_unused_signing();
     let host = crate::runtime::test_host(crate::runtime::Platform::IphoneSimulator)?;
     // Behind the app the user types in: the touches and keys go to the
     // app in the simulator directly.

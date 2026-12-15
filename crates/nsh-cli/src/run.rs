@@ -286,7 +286,20 @@ pub(crate) fn run(
             &work,
         );
     }
+    // A paired iPhone or iPad `--device` names, rather than a simulator.
+    let ios_device = match (target, device) {
+        (Target::Ios, Some(wanted)) if !is_simulator(wanted)? => {
+            crate::ios_device::paired(wanted)?
+        }
+        _ => None,
+    };
     if crate::rust_app::is_root(entry) {
+        if let Some(device) = ios_device {
+            bail!(
+                "an app of Rust only does not run on a physical device yet ({}): use a simulator, or nsh package --target ios",
+                device.name
+            );
+        }
         return run_rust_app(entry, listen, target, device, &work, sign.as_deref());
     }
     if target == Target::Android {
@@ -295,13 +308,11 @@ pub(crate) fn run(
     if target == Target::Web {
         return run_web(entry, listen, release, limits);
     }
-    // A paired iPhone or iPad `--device` names, rather than a simulator.
-    if target == Target::Ios
-        && let Some(wanted) = device
-        && !is_simulator(wanted)?
-        && let Some(device) = crate::ios_device::paired(wanted)?
-    {
+    if let Some(device) = ios_device {
         return run_ios_device(entry, listen, release, limits, &work, trace, fps, &device);
+    }
+    if target == Target::Ios {
+        crate::ios_device::warn_unused_signing();
     }
     // The host a previous session left running would connect to this one
     // until it is replaced.
@@ -438,7 +449,7 @@ pub(crate) fn run(
 /// Runs the app in the development host on a paired iPhone or iPad
 /// ([`crate::ios_device`]): built for `iphoneos`, signed for the device and
 /// installed there, it reaches the dev session over the local network, so
-/// the session listens on every interface unless `--host` names one.
+/// the session listens on every interface (as `--target ios` always has).
 #[allow(clippy::too_many_arguments, reason = "the flags of `nsh run`")]
 fn run_ios_device(
     entry: &Path,
