@@ -359,6 +359,12 @@ expect Pinch: none
 listens id:canvas onPinch
 covers [events] onPinch
 
+# events-aux-click
+tap id:case-events-aux-click
+expect Aux: none
+listens id:aux onAuxClick
+covers [events] onAuxClick
+
 # events-held-drag: the platform reports a long press and one held touch.
 # nsh/test's optional timing is exercised by HeldDrag.test.tsx alongside it;
 # test-only modules cannot be imported by the app bundle.

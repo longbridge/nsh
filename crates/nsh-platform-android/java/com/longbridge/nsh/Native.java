@@ -117,6 +117,7 @@ final class Native {
     static final int DRAG_LEAVE = 104;
     static final int DROP = 105;
     static final int SHARE_TEXT = 106;
+    static final int AUX_CLICK = 107;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

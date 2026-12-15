@@ -85030,3 +85030,143 @@ fn an_overlay_closing_from_js_passes_escape_back_and_presses_outside_through() {
     assert!(c.closes_on_press_outside(4), "back to hearing them");
     assert!(c.overlay_cancel(ROOT_ID, true));
 }
+
+#[test]
+fn disabled_views_unmount_on_aux_click_and_rust_elements_receive_aux_clicks() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Listen {
+                id: 2,
+                event: EventKind::AuxClick,
+                enabled: true,
+            },
+            Op::Listen {
+                id: 4,
+                event: EventKind::AuxClick,
+                enabled: true,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Native(crate::NativeProp::Disabled(true)),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let mounted = |target: NodeId| {
+        batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if *id == target => Some(*events),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    assert!(
+        mounted(2).contains(EventKind::AuxClick),
+        "enabled ancestor keeps onAuxClick mounted"
+    );
+    assert!(
+        !mounted(4).contains(EventKind::AuxClick),
+        "disabled child does not mount onAuxClick"
+    );
+
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 4,
+            prop: Prop::Native(crate::NativeProp::Disabled(false)),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let reenabled = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::Events { id: 4, events } => Some(*events),
+            _ => None,
+        })
+        .expect("re-enabled events remounted");
+    assert!(reenabled.contains(EventKind::AuxClick));
+
+    {
+        use crate::prelude::*;
+
+        #[component]
+        fn AuxProbe() -> impl IntoElement {
+            let log = signal(String::new());
+            view()
+                .on_aux_click(move |e: &AuxClickEvent| {
+                    log.update(|s| {
+                        if !s.is_empty() {
+                            s.push(';');
+                        }
+                        s.push_str(&format!(
+                            "{:?}:{},{}",
+                            e.button, e.position.x.0, e.position.y.0
+                        ));
+                    });
+                })
+                .child(text(move || log.get()))
+        }
+        let mut rc = core();
+        rc.mount_root(&crate::element::Root::of::<AuxProbe>());
+        let batch = rc.commit().unwrap();
+        let target = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::AuxClick) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("Rust on_aux_click mounted");
+        let middle = AuxClickEvent::new(
+            point(px(12.0), px(18.0)),
+            point(px(32.0), px(48.0)),
+            Default::default(),
+            AuxClickButton::Middle,
+        );
+        let other = AuxClickEvent::new(
+            point(px(5.0), px(9.0)),
+            point(px(15.0), px(29.0)),
+            Default::default(),
+            AuxClickButton::Other(6),
+        );
+        assert!(rc.component_event(target, EventKind::AuxClick, &EventPayload::AuxClick(middle)));
+        assert!(rc.component_event(target, EventKind::AuxClick, &EventPayload::AuxClick(other)));
+        let delivered = rc.commit().unwrap();
+        assert!(
+            delivered.items.iter().any(|item| matches!(
+                item,
+                MountItem::Text { text, .. } if text.text == "Middle:12,18;Other(6):5,9"
+            )),
+            "{:?}",
+            delivered.items
+        );
+
+        // An AuxClick tagged with a press target that was removed before the
+        // AuxClick sequence started (e.g. inside onMouseUp) is dropped for
+        // every listener in that sequence, including live ancestors.
+        let cancelled = AuxClickEvent::new(
+            point(px(1.0), px(2.0)),
+            point(px(1.0), px(2.0)),
+            Default::default(),
+            AuxClickButton::Right,
+        )
+        .with_press_target(999_001, 777_777);
+        assert!(rc.component_event(
+            target,
+            EventKind::AuxClick,
+            &EventPayload::AuxClick(cancelled)
+        ));
+        assert!(rc.commit().is_none());
+    }
+}

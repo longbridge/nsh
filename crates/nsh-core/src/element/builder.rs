@@ -10,11 +10,11 @@ use super::{
     style::{StyleRefinement, Styled, Variant},
 };
 use crate::{
-    AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, Bounds, CanDrop,
-    ContextMenuEvent, DragEvent, DragValue, EdgeInsets, EventKind, EventPayload, Hsla, ImageSource,
-    KeyCapture, KeyEvent, ListContentStyle, LiveRegion, MouseEvent, NativeProp, NodeId,
-    PanActivation, PinchEvent, PointerEvents, Points, PressEvent, Prop, Size, Tag, TouchEvent,
-    WheelEvent,
+    AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, AuxClickEvent,
+    Bounds, CanDrop, ContextMenuEvent, DragEvent, DragValue, EdgeInsets, EventKind, EventPayload,
+    Hsla, ImageSource, KeyCapture, KeyEvent, ListContentStyle, LiveRegion, MouseEvent, NativeProp,
+    NodeId, PanActivation, PinchEvent, PointerEvents, Points, PressEvent, Prop, Size, Tag,
+    TouchEvent, WheelEvent,
     geometry::{Axis, DevicePixels, Radians},
     style::Color,
 };
@@ -2159,6 +2159,20 @@ pub trait Interactive: Element {
         self.on(
             EventKind::MouseUp,
             events::typed(listener.into_listener(), events::mouse),
+        )
+    }
+
+    /// A non-primary mouse button was pressed and released within the press
+    /// slop without an existing action (such as a context menu or back
+    /// navigation) taking either transition, as the DOM's `auxclick`: which
+    /// button (`button`), where, and with the modifier keys. Dispatched after
+    /// [`Self::on_mouse_up`], bubbling inside out from the nearest live view
+    /// shared by the press and release hit paths to enabled listening
+    /// ancestors (macOS, Windows, Linux, GPUI, Web and TUI).
+    fn on_aux_click<M>(self, listener: impl IntoListener<AuxClickEvent, M>) -> Self {
+        self.on(
+            EventKind::AuxClick,
+            events::typed(listener.into_listener(), events::aux_click),
         )
     }
 

@@ -415,6 +415,7 @@ impl AppView {
             if !window.is_window_active() {
                 crate::keymap::forget_held(&view.surface);
                 crate::selectable_view::cancel_drag_in(&view.surface, nsh_core::ROOT_ID);
+                crate::input::window_deactivated(&view.surface, nsh_core::ROOT_ID);
             }
             cx.notify();
         })

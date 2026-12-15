@@ -59,15 +59,15 @@ use std::{
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use nsh_core::{
-    Command, Cursor, EventKind, EventPayload, GestureValues, MouseButton, MouseEvent, NodeId,
-    PayloadValue, PinchEvent, PinchPhase, PointerEvents, ROOT_ID, TouchEvent, TouchPhase,
-    TouchPoint, ViewKind,
+    AuxClickButton, AuxClickEvent, Command, Cursor, EventKind, EventPayload, GestureValues,
+    MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase, PointerEvents, ROOT_ID,
+    TouchEvent, TouchPhase, TouchPoint, ViewKind,
     desktop::{ResizeEdge, WindowControl},
     geometry::{Points, point},
     input::{
-        self, Candidate, ContextMenuTarget, Gate, HitArea, PAN_SLOP, PRESS_SLOP, TOUCHPAD_IDLE,
-        VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds,
-        transforms,
+        self, AuxClickTracker, Candidate, ContextMenuTarget, Gate, HitArea, PAN_SLOP, PRESS_SLOP,
+        TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out,
+        latch_holds, transforms,
     },
     platform::InputModality,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
@@ -144,6 +144,8 @@ pub(crate) struct Input {
     window_control: RefCell<Option<(NshView, WindowControl)>>,
     /// The mouse, while its left button is down.
     pointer: RefCell<Option<Pointer>>,
+    /// Non-primary mouse button presses tracked for `onAuxClick`.
+    aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, u32>>,
     /// A trackpad pinch.
     pinch: RefCell<Option<Transform>>,
     /// A trackpad rotation.
@@ -330,6 +332,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.window_root.borrow_mut().take();
     input.window_control.borrow_mut().take();
     input.pointer.borrow_mut().take();
+    input.aux_clicks.borrow_mut().cancel_all();
     input.hosted_left_down.set(false);
     input.hosted_last.set(None);
     input.pinch.borrow_mut().take();
@@ -398,6 +401,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         input.cursor_dirty.set(true);
     }
     let inside = |v: &NshView| v.is_within(view.ns());
+    input.aux_clicks.borrow_mut().cancel_removed(inside);
     if !input.hovered.borrow().is_empty() {
         let left: Vec<NshView> = input
             .hovered
@@ -929,6 +933,7 @@ fn leave_pointer_root(surface: &Surface, root: NodeId, mouse: Mouse, keep_drag_h
 fn clear_root_pointer(surface: &Surface, root: &NshView) {
     let input = &surface.input;
     let id = root.id();
+    input.aux_clicks.borrow_mut().cancel_surface(&id);
     let owned = input.last.get().filter(|p| p.root == id);
     let inside = |view: &NshView| view.is_within(root.ns());
     let leaves_hover = input.hovered.borrow().first().is_some_and(inside);
@@ -964,9 +969,16 @@ fn clear_root_pointer(surface: &Surface, root: &NshView) {
 
 /// A hidden or minimized window no longer owns the pointer or retained hover.
 pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
+    surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
     if let Some(view) = crate::window::root_view(surface, root) {
         clear_root_pointer(surface, &view);
     }
+}
+
+/// Cancels tracked non-primary mouse presses in `root` when its window resigns
+/// key status (`windowDidResignKey`).
+pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
+    surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
 }
 
 fn pointer_root(surface: &Surface) -> Option<(PointerPosition, NshView)> {
@@ -1254,15 +1266,36 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         {
             remember_pointer(surface, position, event);
             input.control_click.set(true);
-            context_menu(surface, x, y, event.modifierFlags());
+            if !context_menu(surface, x, y, event.modifierFlags()) {
+                aux_click_down(surface, &root, x, y, AuxClickButton::Right);
+            } else {
+                input
+                    .aux_clicks
+                    .borrow_mut()
+                    .cancel_button(&root.id(), &0, AuxClickButton::Right);
+            }
         }
-        NSEventType::RightMouseDown => context_menu(surface, x, y, event.modifierFlags()),
+        NSEventType::RightMouseDown => {
+            if !context_menu(surface, x, y, event.modifierFlags()) {
+                aux_click_down(surface, &root, x, y, AuxClickButton::Right);
+            } else {
+                input
+                    .aux_clicks
+                    .borrow_mut()
+                    .cancel_button(&root.id(), &0, AuxClickButton::Right);
+            }
+        }
         NSEventType::LeftMouseDown => {
             // Every plain press clears the latch: a text context menu tracks
             // the mouse synchronously and consumes its release, so a
             // Control-click's latch can outlive its press and would
             // otherwise report this release as the secondary button.
-            input.control_click.set(false);
+            if input.control_click.replace(false) {
+                input
+                    .aux_clicks
+                    .borrow_mut()
+                    .cancel_button(&root.id(), &0, AuxClickButton::Right);
+            }
             // A press on a drag region left waiting (its release went elsewhere: the
             // window closed under it) must not take this press's drags.
             input.window_press.borrow_mut().take();
@@ -1307,6 +1340,10 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
             remember_pointer(surface, position, event);
+            input
+                .aux_clicks
+                .borrow_mut()
+                .move_pointer(&root.id(), &0, point(Points(x), Points(y)));
             // Entered and left before the move, as in the DOM: a view the
             // drag came over hears it move there.
             let mouse = Mouse::of(event);
@@ -1316,12 +1353,16 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         }
         NSEventType::LeftMouseUp => {
             remember_pointer(surface, position, event);
+            let mouse = Mouse::of(event);
             let button = if input.control_click.replace(false) {
                 MouseButton::Right
             } else {
                 MouseButton::Left
             };
-            mouse_up(surface, x, y, Mouse::of(event), button);
+            mouse_up(surface, x, y, mouse, button);
+            if button == MouseButton::Right {
+                aux_click_up(surface, &root, x, y, mouse.modifiers, AuxClickButton::Right);
+            }
             up(surface, x, y, time);
             set_cursor_at(surface, &root, x, y, true);
             let control = input.window_control.borrow_mut().take();
@@ -1333,16 +1374,27 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         }
         NSEventType::RightMouseUp => {
             remember_pointer(surface, position, event);
-            mouse_up(surface, x, y, Mouse::of(event), MouseButton::Right);
+            let mouse = Mouse::of(event);
+            mouse_up(surface, x, y, mouse, MouseButton::Right);
+            aux_click_up(surface, &root, x, y, mouse.modifiers, AuxClickButton::Right);
         }
         NSEventType::OtherMouseUp => {
             remember_pointer(surface, position, event);
-            if let Some(button) = other_button(event.buttonNumber()) {
-                mouse_up(surface, x, y, Mouse::of(event), button);
+            let number = event.buttonNumber();
+            let mouse = Mouse::of(event);
+            if let Some(button) = other_button(number) {
+                mouse_up(surface, x, y, mouse, button);
+            }
+            if let Some(button) = aux_other_button(number) {
+                aux_click_up(surface, &root, x, y, mouse.modifiers, button);
             }
         }
         NSEventType::MouseMoved | NSEventType::MouseEntered => {
             remember_pointer(surface, position, event);
+            input
+                .aux_clicks
+                .borrow_mut()
+                .move_pointer(&root.id(), &0, point(Points(x), Points(y)));
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
             mouse_moved(surface, x, y, mouse);
@@ -1356,8 +1408,16 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         NSEventType::MouseExited => {
             leave_pointer_root(surface, root.id(), Mouse::of(event), true);
         }
-        NSEventType::OtherMouseDown if event.buttonNumber() == BACK_BUTTON => {
-            crate::navigation::go_back(surface);
+        NSEventType::OtherMouseDown => {
+            let number = event.buttonNumber();
+            if number == BACK_BUTTON && crate::navigation::go_back(surface) {
+                input
+                    .aux_clicks
+                    .borrow_mut()
+                    .cancel_button(&root.id(), &0, AuxClickButton::Back);
+            } else if let Some(button) = aux_other_button(number) {
+                aux_click_down(surface, &root, x, y, button);
+            }
         }
         NSEventType::ScrollWheel => scroll_event(surface, event, x, y, time),
         NSEventType::Magnify => magnify(surface, event, x, y),
@@ -1375,10 +1435,11 @@ fn context_link(links: &[nsh_core::TextLink], at: u32) -> Option<nsh_core::TextL
 /// unless selectable text is nearer: that shows its edit menu, but where
 /// its selectable view, or a view between them, listens
 /// ([`nsh_core::input::context_menu_target`], as on Linux and Windows).
-/// Text fields are AppKit's views, which show their own menu.
-fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) {
+/// Text fields are AppKit's views, which show their own menu. Returns
+/// `true` when a view or edit menu handled the click.
+fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) -> bool {
     let Some(hit) = pick(&event_root(surface), x, y) else {
-        return;
+        return false;
     };
     let views = chain(&hit.view);
     let hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
@@ -1406,7 +1467,7 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
                 EventKind::ContextMenu,
                 EventPayload::ContextMenu(event),
             );
-            return;
+            return true;
         }
     }
     match target {
@@ -1424,13 +1485,19 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
                 EventKind::ContextMenu,
                 EventPayload::ContextMenu(event),
             );
+            true
         }
         Some(ContextMenuTarget::EditMenu(i)) => {
             let area = crate::selectable_view::area_of(&views[i]);
             crate::text::context_menu(surface, area.as_ref());
+            true
         }
-        Some(ContextMenuTarget::Dismiss(i)) => dismiss(surface, &views[i], x, y, flags),
-        Some(ContextMenuTarget::Field(_)) | None => {}
+        Some(ContextMenuTarget::Dismiss(i)) => {
+            dismiss(surface, &views[i], x, y, flags);
+            true
+        }
+        Some(ContextMenuTarget::Field(_)) => true,
+        None => false,
     }
 }
 
@@ -2890,6 +2957,7 @@ fn up(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
 /// that popped up during it tracked the mouse and took the release.
 pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     surface.input.hosted_left_down.set(false);
+    surface.input.aux_clicks.borrow_mut().cancel_all();
     if let Some(p) = take(surface) {
         finish(surface, p, true);
     }
@@ -3679,6 +3747,19 @@ fn other_button(number: isize) -> Option<MouseButton> {
     }
 }
 
+/// The `onAuxClick` button of AppKit's `OtherMouse*` `buttonNumber` (`2`
+/// middle, `3` back, `4` forward, `>= 5` `Other(n)`). `RightMouse*` events
+/// always map by event type rather than `buttonNumber`.
+fn aux_other_button(number: isize) -> Option<AuxClickButton> {
+    match number {
+        MIDDLE_BUTTON => Some(AuxClickButton::Middle),
+        BACK_BUTTON => Some(AuxClickButton::Back),
+        FORWARD_BUTTON => Some(AuxClickButton::Forward),
+        n if n >= 5 => u32::try_from(n).ok().map(AuxClickButton::Other),
+        _ => None,
+    }
+}
+
 /// The button held down now (the first of them, bit `n` of
 /// `pressedMouseButtons` being `buttonNumber` `n`).
 fn held_button() -> Option<MouseButton> {
@@ -3791,6 +3872,71 @@ fn mouse_up(surface: &Surface, x: f32, y: f32, mouse: Mouse, button: MouseButton
             button,
         );
         surface.event(id, EventKind::MouseUp, EventPayload::Mouse(with_pen(event)));
+    }
+}
+
+fn aux_click_down(surface: &Surface, root: &NshView, x: f32, y: f32, button: AuxClickButton) {
+    let Some(hit) = pick(root, x, y).filter(|hit| hit.native.is_none()) else {
+        surface
+            .input
+            .aux_clicks
+            .borrow_mut()
+            .cancel_button(&root.id(), &0, button);
+        return;
+    };
+    surface.input.aux_clicks.borrow_mut().press(
+        root.id(),
+        0,
+        button,
+        point(Points(x), Points(y)),
+        chain(&hit.view),
+    );
+}
+
+fn aux_click_up(
+    surface: &Surface,
+    root: &NshView,
+    x: f32,
+    y: f32,
+    modifiers: nsh_core::keymap::Modifiers,
+    button: AuxClickButton,
+) {
+    let release_chain = pick(root, x, y)
+        .filter(|hit| hit.native.is_none())
+        .map(|hit| chain(&hit.view))
+        .unwrap_or_default();
+    let Some(release) = surface.input.aux_clicks.borrow_mut().release(
+        &root.id(),
+        &0,
+        button,
+        point(Points(x), Points(y)),
+        &release_chain,
+        |view| view.is_within(root.ns()),
+        |view| view.state().events.contains(EventKind::AuxClick),
+    ) else {
+        return;
+    };
+    let target_id = release.target.id();
+    for view in release.listeners {
+        if !view.is_within(root.ns()) {
+            continue;
+        }
+        let id = {
+            let state = view.state();
+            if !state.events.contains(EventKind::AuxClick) {
+                continue;
+            }
+            state.id
+        };
+        let (location_x, location_y) = local(surface, &view, x, y);
+        let event = AuxClickEvent::new(
+            point(Points(location_x), Points(location_y)),
+            point(Points(x), Points(y)),
+            modifiers,
+            button,
+        )
+        .with_press_target(release.sequence, target_id);
+        surface.event(id, EventKind::AuxClick, EventPayload::AuxClick(event));
     }
 }
 
@@ -5109,5 +5255,23 @@ mod tests {
         // Explicit `windowDrag: false` and touch/pan targets do not drag.
         assert!(!window_drag(&surface, 150.0, 16.0));
         assert!(!window_drag(&surface, 280.0, 16.0));
+    }
+
+    #[test]
+    fn aux_other_buttons_follow_appkit_button_numbers() {
+        assert_eq!(aux_other_button(-1), None);
+        assert_eq!(aux_other_button(0), None);
+        assert_eq!(aux_other_button(1), None);
+        assert_eq!(
+            aux_other_button(MIDDLE_BUTTON),
+            Some(AuxClickButton::Middle)
+        );
+        assert_eq!(aux_other_button(BACK_BUTTON), Some(AuxClickButton::Back));
+        assert_eq!(
+            aux_other_button(FORWARD_BUTTON),
+            Some(AuxClickButton::Forward)
+        );
+        assert_eq!(aux_other_button(5), Some(AuxClickButton::Other(5)));
+        assert_eq!(aux_other_button(12), Some(AuxClickButton::Other(12)));
     }
 }

@@ -472,6 +472,24 @@ fn events_come_back_in_the_apps_points() {
     assert_eq!(e.position, point(px(20.0), px(40.0)));
     assert_eq!(e.page_position, point(px(100.0), px(200.0)));
 
+    let mut aux = EventPayload::AuxClick(
+        crate::AuxClickEvent::new(
+            point(px(25.0), px(50.0)),
+            point(px(125.0), px(250.0)),
+            Default::default(),
+            crate::AuxClickButton::Other(5),
+        )
+        .with_press_target(7, 42),
+    );
+    aux.unscale(1.25);
+    let EventPayload::AuxClick(aux) = &aux else {
+        unreachable!()
+    };
+    assert_eq!(aux.position, point(px(20.0), px(40.0)));
+    assert_eq!(aux.page_position, point(px(100.0), px(200.0)));
+    assert_eq!(aux.button, crate::AuxClickButton::Other(5));
+    assert_eq!(aux.press_target, Some((7, 42)));
+
     // A map's points, sizes and bounds are lengths; its numbers are not.
     let mut payload = EventPayload::Map(vec![
         ("offset", PayloadValue::Point(point(px(8.0), px(16.0)))),

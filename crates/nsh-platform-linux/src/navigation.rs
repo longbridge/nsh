@@ -1389,6 +1389,11 @@ impl Nav {
             if let Some(surface) = weak.upgrade()
                 && go_back(&surface)
             {
+                crate::input::cancel_aux_surface_button(
+                    &surface,
+                    nsh_core::ROOT_ID,
+                    nsh_core::AuxClickButton::Back,
+                );
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
         });

@@ -2974,8 +2974,11 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
-            let Some(blur) = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id))
-            else {
+            let Some(surface) = Surface::with_key(key) else {
+                return;
+            };
+            crate::input::window_deactivated(&surface, id);
+            let Some(blur) = pending_blur(&surface, id) else {
                 return;
             };
             // After AppKit picked the next key window.

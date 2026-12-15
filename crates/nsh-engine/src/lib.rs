@@ -3791,6 +3791,24 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
+            Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
+                // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
+                // same turn may have removed or disabled the pressed target or
+                // an outer listener. Commit their ops and Rust bindings before
+                // deciding whether this `AuxClick` still dispatches.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                handle(
+                    self.script.as_ref(),
+                    &mut self.state,
+                    Message::Event(id, EventKind::AuxClick, payload, lifetime),
+                )
+            }
             Message::Advance(by, advance, done) => {
                 // Withdrawn, the move came too late for its sender: moving
                 // the clock now would move it under a later step.

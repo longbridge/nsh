@@ -57,6 +57,9 @@ impl Headless {
                 .context_menu_listener(target)
                 .map(RightClick::Listener)
         };
+        let consumed = to.is_some()
+            || (self.environment.idiom != Idiom::Terminal
+                && self.screen.native_context_menu_consumes(target));
         if let Some(to) = to {
             let (RightClick::Listener(id) | RightClick::Dismiss(id)) = to;
             let origin = self
@@ -66,7 +69,7 @@ impl Headless {
             let event = ContextMenuEvent::new(
                 point(at.x - origin.x, at.y - origin.y),
                 at,
-                Default::default(),
+                self.held,
                 Some(PointerType::Mouse),
             );
             let payload = EventPayload::ContextMenu(event);
@@ -91,10 +94,27 @@ impl Headless {
             let event = MouseEvent::released(
                 point(at.x - origin.x, at.y - origin.y),
                 at,
-                Default::default(),
+                self.held,
                 MouseButton::Right,
             );
             self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
+        }
+        if !consumed && self.screen.bounds_in_root(target).is_some() {
+            let sequence = nsh_core::input::next_aux_sequence();
+            for id in self.screen.aux_click_targets(target) {
+                let origin = self
+                    .screen
+                    .bounds_in_root(id)
+                    .map_or(Default::default(), |b| b.origin);
+                let event = nsh_core::AuxClickEvent::new(
+                    point(at.x - origin.x, at.y - origin.y),
+                    at,
+                    self.held,
+                    nsh_core::AuxClickButton::Right,
+                )
+                .with_press_target(sequence, target);
+                self.send(id, EventKind::AuxClick, EventPayload::AuxClick(event));
+            }
         }
         self.done()
     }
@@ -103,9 +123,10 @@ impl Headless {
     /// or forward `button` pressed and released over what `selector` names
     /// (at `at` in it, else its middle), on a desktop or the web. As the
     /// hosts report it, the view and every view around it listening hear
-    /// `onMouseUp` with that `button`, and nothing hears a press; the back
-    /// button goes back as well, as browsers do. A terminal reports the
-    /// middle button alone.
+    /// `onMouseUp` with that `button` followed by `onAuxClick` unless back
+    /// navigation consumed it, and nothing hears a press; the back button goes
+    /// back as well, as browsers do. A terminal reports the middle button
+    /// alone.
     pub fn press_button(
         &mut self,
         selector: &str,
@@ -156,13 +177,15 @@ impl Headless {
         self.activate_window_of(target);
         // The back button goes back, as browsers do: on the desktops' hosts
         // as it goes down, on the web the page's history when it has one.
-        if button == MouseButton::Back {
+        let consumed = if button == MouseButton::Back {
             if self.environment.os == Os::Web && self.history.is_some() {
-                let _ = self.browser().back();
+                self.browser().back().is_ok()
             } else {
-                self.go_back(true);
+                self.go_back(true)
             }
-        }
+        } else {
+            false
+        };
         for id in self.screen.mouse_up_targets(target) {
             let origin = self
                 .screen
@@ -175,6 +198,26 @@ impl Headless {
                 button,
             );
             self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
+        }
+        if !consumed
+            && self.screen.bounds_in_root(target).is_some()
+            && let Some(aux) = nsh_core::AuxClickButton::from_mouse_button(button)
+        {
+            let sequence = nsh_core::input::next_aux_sequence();
+            for id in self.screen.aux_click_targets(target) {
+                let origin = self
+                    .screen
+                    .bounds_in_root(id)
+                    .map_or(Default::default(), |b| b.origin);
+                let event = nsh_core::AuxClickEvent::new(
+                    point(page.x - origin.x, page.y - origin.y),
+                    page,
+                    self.held,
+                    aux,
+                )
+                .with_press_target(sequence, target);
+                self.send(id, EventKind::AuxClick, EventPayload::AuxClick(event));
+            }
         }
         self.done()
     }

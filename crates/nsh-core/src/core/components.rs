@@ -7878,6 +7878,11 @@ impl<M: TextEngine> Core<M> {
         if self.drop_cancelled_press(id, kind, payload) {
             return true;
         }
+        // An aux click whose press target was removed during `onMouseUp` (or
+        // whose listener was unmounted/disabled meanwhile) reaches no one.
+        if self.drop_cancelled_aux_click(id, kind, payload) {
+            return true;
+        }
         // Touches come on the root with the listening nodes around each
         // finger: the components hear theirs, JS its own.
         if kind == EventKind::Touch && id == ROOT_ID {
