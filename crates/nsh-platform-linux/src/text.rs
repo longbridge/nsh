@@ -2618,8 +2618,6 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     }
 }
 
-/// The render node of a laid out text: glyph runs split where the color
-/// or decoration changes, decorations, the shadow.
 /// Glyph positions snapped to `px` (a quarter device pixel, GPUI's
 /// four subpixel phases): the run's origin and each cumulative pen
 /// position round to the grid, so widths are grid differences and the
@@ -2628,20 +2626,28 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
 /// pair (an advance is a difference of two roundings); a quarter pixel
 /// bounds the advance error at a quarter pixel, at the cost of the
 /// extra raster phases GSK then pays — the same price GPUI pays.
-fn snapped_widths(x: f32, advances: &[f32], px: f32) -> (f32, Vec<f32>) {
+fn snapped_widths(
+    x: f32,
+    advances: impl Iterator<Item = f32>,
+    px: f32,
+) -> (f32, impl Iterator<Item = f32>) {
     let origin = (x / px).round() * px;
     let mut pen = x - origin;
     let mut snapped = 0.0f32;
-    let mut widths = Vec::with_capacity(advances.len());
-    for advance in advances {
+    let mut advances = advances;
+    let widths = std::iter::from_fn(move || {
+        let advance = advances.next()?;
         pen += advance;
         let next = (pen / px).round() * px;
-        widths.push(next - snapped);
+        let width = next - snapped;
         snapped = next;
-    }
+        Some(width)
+    });
     (origin, widths)
 }
 
+/// The render node of a laid out text: glyph runs split where the color
+/// or decoration changes, decorations, the shadow.
 fn build(
     text: &AttributedText,
     layout: &LinuxLayout,
@@ -2689,16 +2695,16 @@ fn build(
             let mut string = pango::GlyphString::new();
             string.set_size(glyphs.len() as i32);
             let mut width = 0;
-            let advances: Vec<f32> = glyphs.iter().map(|g| from_pango(g.width)).collect();
-            let (origin, snapped_widths) = snapped_widths(x, &advances, px);
+            let advances = glyphs.iter().map(|g| from_pango(g.width));
+            let (origin, widths) = snapped_widths(x, advances, px);
             for (info, (g, snapped)) in string
                 .glyph_info_mut()
                 .iter_mut()
-                .zip(glyphs.iter().zip(snapped_widths.iter()))
+                .zip(glyphs.iter().zip(widths))
             {
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                geometry.set_width(pango::units_from_double(f64::from(*snapped)));
+                geometry.set_width(pango::units_from_double(f64::from(snapped)));
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
@@ -4433,7 +4439,8 @@ mod tests {
     fn glyph_advances_snap_to_quarter_pixels() {
         // 14px advances (HarfBuzz, kern on) at scale 1: grid 1/4px.
         let advances = [3.51f32, 7.59, 6.36, 7.27, 3.83];
-        let (origin, widths) = super::snapped_widths(0.37, &advances, 0.25);
+        let (origin, widths) = super::snapped_widths(0.37, advances.iter().copied(), 0.25);
+        let widths: Vec<f32> = widths.collect();
         assert!((origin / 0.25).fract().abs() < 1e-6, "{origin}");
         for (width, advance) in widths.iter().zip(&advances) {
             assert!((width / 0.25).fract().abs() < 1e-4, "{width}");
@@ -4443,7 +4450,8 @@ mod tests {
         let total: f32 = widths.iter().sum();
         assert!((total - laid_out).abs() <= 0.25, "{total} vs {laid_out}");
         // The `a` of "back" (7.59px) draws at 7.5, not the whole-pixel 8.
-        assert_eq!(super::snapped_widths(0.0, &[7.59], 0.25), (0.0, vec![7.5]));
+        let (origin, widths) = super::snapped_widths(0.0, [7.59].into_iter(), 0.25);
+        assert_eq!((origin, widths.collect::<Vec<_>>()), (0.0, vec![7.5]));
     }
 
     /// Nothing of a hidden run is drawn: not its color emoji, its
