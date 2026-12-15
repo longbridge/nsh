@@ -18,7 +18,7 @@
 //! drawn in one pass, so damage is the window.
 
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     rc::{Rc, Weak},
 };
 
@@ -325,6 +325,23 @@ struct Node {
     invalidate: RefCell<Option<Invalidate>>,
 }
 
+thread_local! {
+    /// Monotonic epoch bumped whenever any view state, tree link, or drawn
+    /// content changes, used by [`crate::access`] to reuse cached AccessKit
+    /// trees across unchanged frames.
+    static A11Y_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Current accessibility invalidation epoch.
+pub(crate) fn a11y_epoch() -> u64 {
+    A11Y_EPOCH.with(Cell::get)
+}
+
+/// Bumps [`a11y_epoch`].
+pub(crate) fn bump_a11y_epoch() {
+    A11Y_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
 /// The view of one node (a cheap, reference-counted handle).
 #[derive(Clone)]
 pub(crate) struct NshView(Rc<Node>);
@@ -365,6 +382,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        bump_a11y_epoch();
         self.0.state.borrow_mut()
     }
 
@@ -397,6 +415,7 @@ impl NshView {
     /// Something it draws changed: its surface draws again (if it is in
     /// one).
     pub(crate) fn changed(&self) {
+        bump_a11y_epoch();
         let mut node = self.0.clone();
         loop {
             let parent = node.parent.borrow().upgrade();
@@ -518,6 +537,7 @@ impl NshView {
     /// Inserts this view into `parent`, below `before` (on top when `None`
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        bump_a11y_epoch();
         self.unparent();
         *self.0.parent.borrow_mut() = Rc::downgrade(&parent.0);
         let mut children = parent.0.children.borrow_mut();
@@ -531,6 +551,7 @@ impl NshView {
 
     /// Takes this view out of its parent.
     pub(crate) fn unparent(&self) {
+        bump_a11y_epoch();
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
