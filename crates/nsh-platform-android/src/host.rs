@@ -1553,10 +1553,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.screen_reader = v[10] != 0.0;
     environment.os = nsh_engine::Os::Android;
     environment.notifications = true;
-    // `NotificationSchedules.java` keeps them and the system's alarms show
-    // them, the app not running included; an embedding app without the
-    // receiver falls back to the core's timers when it schedules one.
-    environment.notification_schedules = true;
     environment.audio = true;
     // The app's details in the system's settings (`SystemUi.java`
     // `openAppSettings`).
