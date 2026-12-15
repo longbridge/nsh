@@ -600,6 +600,9 @@ pub(crate) fn field(
                 }
                 return;
             }
+            // From here the field's text is the correction's (below), also
+            // when the app's answer to an edit runs the effects early.
+            typing.replace(true);
             let before = text_now.get_untracked();
             let (deleted, inserted) = diff(&before, text);
             if inserted.is_empty() && deleted > 0 {
@@ -618,7 +621,6 @@ pub(crate) fn field(
             // run of its own, so the binding sends it even when the time is
             // the same. The time as it shows then: the app's answer to the
             // edit lands after this handler.
-            typing.replace(true);
             text_now.set(text.to_owned());
             let task = spawn(async move {
                 typing.replace(false);

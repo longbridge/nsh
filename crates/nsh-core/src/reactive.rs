@@ -1632,7 +1632,11 @@ fn warn_write<H: Host>(h: H, id: u32) {
     if !graph.warned.insert((id, generation)) {
         return;
     }
-    let place = if in_effect { "an effect" } else { "a component body" };
+    let place = if in_effect {
+        "an effect"
+    } else {
+        "a component body"
+    };
     log::warn!(
         "a signal was written in {place}: it makes the graph run again from inside a run. \
          For a value that follows another use `computed` or `linked_signal` (TS: \

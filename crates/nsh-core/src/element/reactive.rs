@@ -1073,10 +1073,12 @@ pub fn linked_signal<T: PartialEq + Clone + 'static>(
     let runs = stored(0u64);
     let source = computed(move || {
         let value = f();
-        let run = untracked(|| runs.with(|r| {
-            *r += 1;
-            *r
-        }));
+        let run = untracked(|| {
+            runs.with(|r| {
+                *r += 1;
+                *r
+            })
+        });
         (run, value)
     });
     let local = stored(None::<(u64, T)>);
@@ -1146,7 +1148,6 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
         self.set(value);
     }
 }
-
 
 /// Runs `f` now and again whenever what it read changes, after the
 /// bindings of the change are updated (TS: `effect(fn)`). Owned by the
