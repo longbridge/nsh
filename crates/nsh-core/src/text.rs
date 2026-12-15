@@ -18,7 +18,9 @@ use crate::{
     },
 };
 
+mod ui_scale;
 pub mod woff;
+pub(crate) use ui_scale::UiScaled;
 
 /// Fully resolved character style of a text run.
 #[derive(Debug, Clone, Copy, PartialEq)]

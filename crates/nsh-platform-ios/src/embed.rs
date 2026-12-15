@@ -408,6 +408,22 @@ pub unsafe extern "C" fn nsh_app_set_font_scale(app: *mut NshApp, scale: f32) {
         .set_font_scale((scale.is_finite() && scale > 0.0).then_some(scale));
 }
 
+/// Draws the app `scale` times as large as the platform's points (1.0, the
+/// default), as an app's interface zoom does: lengths and text grow
+/// together and the app lays out in a window `scale` times smaller. Held
+/// to 0.5–3; a value that is not finite and positive is 1.0. Applies at
+/// once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_ui_scale(app: *mut NshApp, scale: f32) {
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_ui_scale(scale);
+}
+
 /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host
 /// ships. Returns why `bytes` is not a font, or `NULL`.
 ///

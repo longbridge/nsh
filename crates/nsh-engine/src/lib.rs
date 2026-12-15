@@ -1645,6 +1645,8 @@ pub struct EnvironmentPins {
     pub reduce_motion: Option<bool>,
     /// The text size relative to the default (`Environment::font_scale`).
     pub font_scale: Option<f32>,
+    /// The embedding app's interface zoom (`Environment::ui_scale`).
+    pub ui_scale: Option<f32>,
     /// The safe area insets (`Environment::safe_area`).
     pub safe_area: Option<nsh_core::geometry::Edges<Points>>,
 }
@@ -1676,6 +1678,9 @@ impl EnvironmentPins {
         }
         if let Some(reduce_motion) = self.reduce_motion {
             environment.reduce_motion = reduce_motion;
+        }
+        if let Some(scale) = self.ui_scale {
+            environment.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             environment.font_scale = scale;
@@ -3132,7 +3137,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         let host_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
         let access = resources.access;
-        let mut core = Core::new(text_engine.clone(), config.viewport);
+        // The app is laid out in its own points: the platform's divided by
+        // the UI scale (`Core::set_ui_scale`).
+        let app_env = config.environment.at_ui_scale();
+        let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
+        core.set_ui_scale(app_env.ui_scale);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
         // while a plain root's implicit main window quits on close unless the
@@ -3218,11 +3227,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scale(config.environment.font_scale);
-        core.set_class_environment(class_environment(&config.environment));
+        core.set_font_scale(app_env.font_scale);
+        core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
-        core.set_safe_area(insets(&config.environment));
-        core.set_environment(ui_environment(&config.environment, config.viewport));
+        core.set_safe_area(insets(&app_env));
+        core.set_environment(ui_environment(&app_env, config.viewport / app_env.ui_scale));
         // After the environment: a surface without a window takes no
         // attributes.
         if let Some(window) = config.app.main_window() {
@@ -3366,6 +3375,10 @@ impl<M: TextEngine + 'static> Driver<M> {
             sets_seen: FxHashMap::default(),
             resized: None,
             roots_resized: Vec::new(),
+            screen: ScreenLengths {
+                viewport: config.viewport,
+                ..ScreenLengths::default()
+            },
             resize_burst_ends: None,
             text_kept_until: None,
             window_state: WindowStateReport {
@@ -3399,6 +3412,7 @@ impl<M: TextEngine + 'static> Driver<M> {
 
         let mut environment = config.environment;
         environment.window = config.viewport;
+        let environment = environment.at_ui_scale();
         let start = Instant::now();
         let mut driver = Driver {
             state,
@@ -4273,6 +4287,9 @@ struct State<M: TextEngine> {
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
     /// with its latest size ([`MountSink::root_resized`]).
     roots_resized: Vec<(NodeId, Size<Points>)>,
+    /// The sizes and areas the platform last reported, in its points: the
+    /// core gets them again in the app's when the UI scale changes.
+    screen: ScreenLengths,
     /// A resize before this time continues a burst of them
     /// ([`RESIZE_BURST_GAP`]).
     resize_burst_ends: Option<Instant>,
@@ -5299,7 +5316,9 @@ impl<M: TextEngine> State<M> {
     /// Publishes the settled turn, even when only its content height changed.
     fn submit_mount(&mut self, sink: &dyn MountSink, batch: Option<MountBatch>) -> bool {
         if sink.needs_content_height() {
-            let height = self.core.content_height();
+            // In the platform's points, as the batch's frames.
+            let scale = self.core.ui_scale();
+            let height = self.core.content_height().map(|h| h * scale);
             if batch.is_some() || height != self.published_content_height {
                 sink.submit_with_app_environment(
                     batch.unwrap_or_default(),
@@ -5477,6 +5496,9 @@ fn apply_environment<M: TextEngine>(
     if let Some(locale) = state.app_environment.locale {
         env.rtl = locale.right_to_left();
     }
+    // The app's points: the platform's divided by the UI scale.
+    let env = env.at_ui_scale();
+    set_ui_scale(state, env.ui_scale);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
@@ -5484,6 +5506,117 @@ fn apply_environment<M: TextEngine>(
     state.core.set_environment(ui_environment(&env, window));
     if let Some(script) = script {
         script.set_environment(&env);
+    }
+}
+
+/// The sizes and areas the platform last reported, in its own points, which
+/// the core gets again in the app's when the UI scale changes
+/// ([`set_ui_scale`]).
+#[derive(Default)]
+struct ScreenLengths {
+    /// The surface's size ([`EngineControl::resize`]).
+    viewport: Size<Points>,
+    /// The sizes of the other roots ([`EngineControl::set_root_size`]).
+    roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
+    /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
+    overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
+    /// The other roots' overlay areas and rooms.
+    root_overlays: Vec<RootOverlay>,
+}
+
+/// A root's overlay area and room, as the platform reported them.
+type RootOverlay = (
+    NodeId,
+    Option<nsh_core::Bounds<Points>>,
+    Option<Size<Points>>,
+);
+
+/// Draws the surface at UI scale `scale` ([`Core::set_ui_scale`]): the
+/// core lays out again in a viewport of the app's points, and gets what
+/// the platform reported in them.
+fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) {
+    if scale == state.core.ui_scale() {
+        return;
+    }
+    state.core.set_ui_scale(scale);
+    let screen = &state.screen;
+    state.core.set_viewport(screen.viewport / scale);
+    for &(id, size, insets) in &screen.roots {
+        state
+            .core
+            .set_root_size(id, size / scale, insets.map(|i| *i / scale));
+    }
+    if let Some(area) = screen.overlay_area {
+        state.core.set_overlay_area(area.map(|a| a / scale));
+    }
+    for &(id, area, room) in &screen.root_overlays {
+        state
+            .core
+            .set_root_overlay_area(id, area.map(|a| a / scale));
+        state
+            .core
+            .set_root_overlay_room(id, room.map(|r| r / scale));
+    }
+}
+
+/// Converts what the platform reported in its own points in `message` to
+/// the app's at UI scale `s`, keeping in `screen` what the core needs again
+/// when the scale changes. Messages without lengths of the surface pass as
+/// they are.
+fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
+    let point = |p: &mut Point<Points>| *p = *p / s;
+    match message {
+        Message::Resize(size) => screen.viewport = *size,
+        Message::RootSize(id, size, insets) => match screen.roots.iter_mut().find(|r| r.0 == *id) {
+            Some(root) => *root = (*id, *size, *insets),
+            None => screen.roots.push((*id, *size, *insets)),
+        },
+        Message::OverlayArea(area) => screen.overlay_area = Some(*area),
+        Message::RootOverlayArea(id, area) => {
+            match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
+                Some(root) => root.1 = *area,
+                None => screen.root_overlays.push((*id, *area, None)),
+            }
+        }
+        Message::RootOverlayRoom(id, room) => {
+            match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
+                Some(root) => root.2 = *room,
+                None => screen.root_overlays.push((*id, None, *room)),
+            }
+        }
+        _ => {}
+    }
+    if s == 1.0 {
+        return;
+    }
+    match message {
+        Message::Event(_, _, payload) => payload.unscale(s),
+        Message::Scroll(_, offset, _) => point(offset),
+        Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
+        Message::InputScroll(_, offset, content, viewport) => {
+            point(offset);
+            *content = *content / s;
+            *viewport = *viewport / s;
+        }
+        Message::ComponentSize(_, size) => *size = *size / s,
+        // The platform hears of its own size ([`MountSink::resized`]):
+        // the arms convert the core's copy.
+        Message::Resize(_) | Message::RootSize(..) => {}
+        Message::OverlayArea(area) => *area = area.map(|a| a / s),
+        Message::RootOverlayArea(_, area) => *area = area.map(|a| a / s),
+        Message::RootOverlayRoom(_, room) => *room = room.map(|r| r / s),
+        Message::OverlayPlaced(_, origin, _, size) => {
+            point(origin);
+            *size = *size / s;
+        }
+        Message::PressBeyondRoot(page)
+        | Message::PressBeyondRootOf(_, page)
+        | Message::PressOnNative(_, page) => point(page),
+        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
+        // The environment is converted as a whole ([`apply_environment`]);
+        // displays and windows are in the screen's points; animation
+        // values are the app's.
+        _ => {}
     }
 }
 
@@ -5563,7 +5696,13 @@ fn note_text_kept<M: TextEngine>(state: &mut State<M>, now: Instant) {
 }
 
 /// Returns false on shutdown.
-fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
+fn handle<M: TextEngine>(
+    script: Option<&Script>,
+    state: &mut State<M>,
+    mut message: Message,
+) -> bool {
+    let ui_scale = state.core.ui_scale();
+    to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
         Message::Event(id, event, mut payload) => {
             state.events_handled += 1;
@@ -5722,7 +5861,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::Resize(size) => {
             note_resize_burst(state, nsh_core::time::now());
-            state.core.set_viewport(size);
+            state.core.set_viewport(size / ui_scale);
             state.resized = Some(size);
         }
         Message::Wake => {}
@@ -5753,7 +5892,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::RootSize(id, size, insets) => {
             note_resize_burst(state, nsh_core::time::now());
-            state.core.set_root_size(id, size, insets);
+            state
+                .core
+                .set_root_size(id, size / ui_scale, insets.map(|i| *i / ui_scale));
             match state.roots_resized.iter_mut().find(|(i, _)| *i == id) {
                 Some((_, latest)) => *latest = size,
                 None => state.roots_resized.push((id, size)),

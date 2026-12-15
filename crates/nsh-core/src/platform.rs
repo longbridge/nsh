@@ -458,6 +458,15 @@ pub struct Environment {
     pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
+    /// How much larger than the platform's points the whole surface is
+    /// drawn (1.0: as large), an embedding app's interface zoom
+    /// ([`HostEnvironment::ui_scale`]): every length of the app, text
+    /// included, is that many times the platform's. The core lays the app
+    /// out in its own points and converts at the platform's side
+    /// ([`crate::Core::set_ui_scale`]); the other lengths of this
+    /// environment stay the platform's ([`Self::at_ui_scale`] converts
+    /// them).
+    pub ui_scale: f32,
     /// The user's language is written right to left.
     pub rtl: bool,
     /// The user asked for less motion (iOS Reduce Motion, Android's
@@ -677,6 +686,7 @@ impl Default for Environment {
             color_scheme: ColorScheme::Light,
             accent_color: None,
             font_scale: 1.0,
+            ui_scale: 1.0,
             rtl: false,
             reduce_motion: false,
             pixel_ratio: 1.0,
@@ -728,6 +738,9 @@ pub struct HostEnvironment {
     /// The text size in place of the user's ([`Environment::font_scale`]);
     /// values that are not finite and positive count as `None`.
     pub font_scale: Option<f32>,
+    /// The interface zoom ([`Environment::ui_scale`]; `None`: 1.0), held
+    /// to [`UI_SCALE_RANGE`] ([`clamp_ui_scale`]).
+    pub ui_scale: Option<f32>,
 }
 
 impl HostEnvironment {
@@ -740,6 +753,48 @@ impl HostEnvironment {
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             env.font_scale = scale;
         }
+        if let Some(scale) = self.ui_scale {
+            env.ui_scale = clamp_ui_scale(scale);
+        }
+    }
+}
+
+/// The UI scales a surface takes ([`Environment::ui_scale`]): smaller or
+/// larger ones are held to its ends.
+pub const UI_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+
+/// `scale` as a UI scale: within [`UI_SCALE_RANGE`], 1.0 for a value that
+/// is not finite and positive.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(*UI_SCALE_RANGE.start(), *UI_SCALE_RANGE.end())
+    } else {
+        1.0
+    }
+}
+
+impl Environment {
+    /// This environment as the app sees it at its [`Self::ui_scale`]: its
+    /// lengths (the window, safe area, reserved regions, title bar and
+    /// keyboard) in the app's points, the platform's divided by the
+    /// scale, and its pixel ratio the device pixels per app point, as a
+    /// browser's are under its zoom. The window's state on the screen
+    /// stays the platform's: windows are placed in the screen's points.
+    /// At 1.0 it is this environment.
+    pub fn at_ui_scale(&self) -> Environment {
+        let s = clamp_ui_scale(self.ui_scale);
+        if s == 1.0 {
+            return *self;
+        }
+        let mut env = *self;
+        env.ui_scale = s;
+        env.window = self.window / s;
+        env.safe_area = self.safe_area.map(|e| *e / s);
+        env.reserved_regions = self.reserved_regions.scaled(1.0 / s);
+        env.title_bar = self.title_bar.map(|e| *e / s);
+        env.keyboard_height = self.keyboard_height / s;
+        env.pixel_ratio = self.pixel_ratio * s;
+        env
     }
 }
 
@@ -944,6 +999,15 @@ impl ReservedRegions {
             list.len += 1;
         }
         list
+    }
+
+    /// These regions with their bounds multiplied by `factor`.
+    pub(crate) fn scaled(&self, factor: f32) -> ReservedRegions {
+        let mut scaled = *self;
+        for region in &mut scaled.regions[..self.len as usize] {
+            region.bounds *= factor;
+        }
+        scaled
     }
 
     /// All of them.
@@ -2221,15 +2285,61 @@ mod tests {
         HostEnvironment {
             locale: Some(zh),
             font_scale: Some(f32::NAN),
+            ui_scale: None,
         }
         .apply(&mut env);
         assert_eq!((env.locale, env.font_scale), (zh, 1.25));
         HostEnvironment {
             locale: None,
             font_scale: Some(1.5),
+            ui_scale: None,
         }
         .apply(&mut env);
         assert_eq!((env.locale, env.font_scale), (zh, 1.5));
+    }
+
+    #[test]
+    fn an_embedding_apps_ui_scale_is_held_to_its_range() {
+        let mut env = Environment::default();
+        assert_eq!(env.ui_scale, 1.0);
+        for (scale, held) in [
+            (1.25, 1.25),
+            (0.2, 0.5),
+            (4.0, 3.0),
+            (f32::NAN, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+        ] {
+            HostEnvironment {
+                ui_scale: Some(scale),
+                ..HostEnvironment::default()
+            }
+            .apply(&mut env);
+            assert_eq!(env.ui_scale, held, "{scale}");
+        }
+    }
+
+    #[test]
+    fn the_apps_environment_is_in_its_own_points() {
+        use crate::geometry::{Points, Size};
+        let mut env = Environment {
+            window: Size::new(Points(1000.0), Points(800.0)),
+            pixel_ratio: 2.0,
+            keyboard_height: Points(250.0),
+            ui_scale: 1.25,
+            ..Environment::default()
+        };
+        env.safe_area.top = Points(50.0);
+        let app = env.at_ui_scale();
+        assert_eq!(app.window, Size::new(Points(800.0), Points(640.0)));
+        assert_eq!(app.safe_area.top, Points(40.0));
+        assert_eq!(app.keyboard_height, Points(200.0));
+        // A pixel of the app's point: the display's times the scale.
+        assert_eq!(app.pixel_ratio, 2.5);
+        // At 1.0 it is the platform's.
+        env.ui_scale = 1.0;
+        assert_eq!(env.at_ui_scale(), env);
     }
 
     #[test]
@@ -2269,6 +2379,7 @@ mod tests {
         HostEnvironment {
             locale: Some(ja),
             font_scale: None,
+            ui_scale: None,
         }
         .apply(&mut env);
         assert_eq!(

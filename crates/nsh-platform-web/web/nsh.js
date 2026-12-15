@@ -1713,6 +1713,7 @@ class Player {
 
   constructor(container, options) {
     this.options = options;
+    this.uiScale = options.uiScale ?? 1;
     // The page's URL as the player starts: the runtime's files and the
     // app's relative URLs resolve against it once, so they still load
     // after the address moves to another directory (`history.pushState`
@@ -3313,6 +3314,8 @@ class Player {
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,
+      // The page's interface zoom over the app (`uiScale`, `setUiScale`).
+      uiScale: this.uiScale,
       pixelRatio: devicePixelRatio || 1,
       safeArea: this.safeArea(),
       keyboard: this.keyboardHeight(),
@@ -3339,6 +3342,14 @@ class Player {
     if (json === this.reported) return;
     this.reported = json;
     this.call(() => this.withStrings([json], (p, l) => this.wasm.nsh_environment(p, l)));
+  }
+
+  /** Draws the app `scale` times as large (1, the default), as an
+   * interface zoom does; the app lays out in a container that many times
+   * smaller. */
+  setUiScale(scale) {
+    this.uiScale = scale;
+    this.environmentChanged();
   }
 
   setDark(dark) {

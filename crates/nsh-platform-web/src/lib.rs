@@ -914,7 +914,8 @@ fn page() -> Environment {
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
-/// without one), `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
+/// without one), `fontScale`, `uiScale` (the page's interface zoom over
+/// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
@@ -1013,6 +1014,9 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
     }
+    if let Some(scale) = num("uiScale") {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
+    }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
     }
@@ -1056,6 +1060,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
+        e.ui_scale = env.ui_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
