@@ -45,6 +45,7 @@ function Home() {
           },
           {
             key: "filter",
+            transitionId: "filters",
             label: "Filter",
             menu: [
               {

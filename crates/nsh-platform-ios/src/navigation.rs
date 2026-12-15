@@ -1996,7 +1996,7 @@ fn update_header_item(
     set_badge(mtm, button, kept.badge, words);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
-    set_item_id(button, item);
+    set_item_ids(button, item);
 }
 
 /// Whether `button` shares its glass background with its neighbors:
@@ -2103,9 +2103,14 @@ fn set_item_label(mtm: MainThreadMarker, button: &UIBarButtonItem, label: Option
     }
 }
 
-/// The button's accessibility identifier from the item's `key`, as a view's
-/// `testID` is: what UI tests (a test's selector `id:<key>`) find it by.
-fn set_item_id(button: &UIBarButtonItem, item: &HeaderItem) {
+/// UIKit matches buttons across pages by `identifier` (iOS 26+). Tests
+/// find them by `key` (`id:<key>`), the accessibility identifier.
+fn set_item_ids(button: &UIBarButtonItem, item: &HeaderItem) {
+    if button.respondsToSelector(objc2::sel!(setIdentifier:)) {
+        // A kept button can lose its explicit match on an update.
+        let transition = item.transition_id.as_deref().map(NSString::from_str);
+        button.setIdentifier(transition.as_deref());
+    }
     let id = item.key.as_deref().map(NSString::from_str);
     // SAFETY: UIBarButtonItem's `UIAccessibilityIdentification` setter, an
     // optional string.
@@ -2182,7 +2187,7 @@ fn make_header_item(
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
-    set_item_id(&button, item);
+    set_item_ids(&button, item);
     button
 }
 

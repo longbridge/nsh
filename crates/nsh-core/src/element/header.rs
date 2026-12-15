@@ -40,6 +40,7 @@ use crate::{HeaderItemContent, HeaderSystemItem};
 #[derive(Clone)]
 pub struct HeaderItem {
     key: Option<Arc<str>>,
+    transition_id: Option<Arc<str>>,
     content: HeaderItemContent,
     label: Option<Arc<str>>,
     disabled: bool,
@@ -53,6 +54,7 @@ impl HeaderItem {
     fn of(content: HeaderItemContent) -> Self {
         Self {
             key: None,
+            transition_id: None,
             content,
             label: None,
             disabled: false,
@@ -92,6 +94,15 @@ impl HeaderItem {
     /// (`id:<key>`).
     pub fn key(mut self, key: impl Into<Arc<str>>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// Give buttons on two pages the same id to match them during a push
+    /// or pop on iOS 26 and later. Each keeps its own [`Self::key()`], menu
+    /// and handlers. By default UIKit matches by position and content.
+    /// Earlier versions ignore the id.
+    pub fn transition_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.transition_id = Some(id.into());
         self
     }
 
@@ -148,6 +159,7 @@ impl fmt::Debug for HeaderItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeaderItem")
             .field("key", &self.key)
+            .field("transition_id", &self.transition_id)
             .field("content", &self.content)
             .field("label", &self.label)
             .field("disabled", &self.disabled)
@@ -203,6 +215,7 @@ fn decode_item(
     });
     crate::HeaderItem {
         key: item.key,
+        transition_id: item.transition_id,
         content: item.content,
         label: item.label,
         disabled: item.disabled,
@@ -318,6 +331,7 @@ mod tests {
     fn keyed(key: &str, content: HeaderItemContent) -> PlatformHeaderItem {
         PlatformHeaderItem {
             key: Some(Arc::from(key)),
+            transition_id: None,
             content,
             label: None,
             disabled: false,
@@ -326,6 +340,20 @@ mod tests {
             shares_background: true,
             badge: None,
         }
+    }
+
+    #[test]
+    fn transition_ids_do_not_decide_which_buttons_a_page_keeps() {
+        let mut edit = keyed("edit", HeaderItemContent::Label("Edit".into()));
+        edit.transition_id = Some("editor".into());
+        let mut next = edit.clone();
+        next.key = Some("done".into());
+        assert!(!same_buttons(std::slice::from_ref(&edit), &[next]));
+
+        let mut cleared = edit.clone();
+        cleared.transition_id = None;
+        assert_ne!(edit, cleared, "the platform must receive the change");
+        assert!(same_buttons(&[edit], &[cleared]));
     }
 
     #[test]

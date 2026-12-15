@@ -591,7 +591,7 @@ impl HostValue for Ripple {
     }
 }
 
-/// An iOS bar button: `{ key?, systemItem | symbol (title?) | label,
+/// An iOS bar button: `{ key?, transitionId?, systemItem | symbol (title?) | label,
 /// disabled?, menu? }`. Handlers (`onPress`, menu `onSelect`) are taken by
 /// the JS runtime when it sets the prop; this decode leaves their ids at 0.
 impl HostValue for HeaderItem {
@@ -634,20 +634,22 @@ impl HostValue for HeaderItem {
                     .collect::<Vec<_>>(),
             )
         });
-        // A text (`""`: a dot); left out, none. Anything else is a wrong
-        // use, and the item is dropped as for a wrong content.
-        let badge = match input.field("badge") {
-            Some(badge) if !badge.is_nullish() => match badge.as_string() {
-                Some(text) => Some(std::sync::Arc::from(text)),
+        // Preserve empty strings (a dot for `badge`) and reject non-strings.
+        let mut text = |name: &str, message: &str| match input.field(name) {
+            Some(value) if !value.is_nullish() => match value.as_string() {
+                Some(text) => Some(Some(std::sync::Arc::from(text))),
                 None => {
-                    cx.warn("a header item's badge is a string (`\"\"`: a dot)");
-                    return None;
+                    cx.warn(message);
+                    None
                 }
             },
-            _ => None,
+            _ => Some(None),
         };
+        let badge = text("badge", "a header item's badge is a string (`\"\"`: a dot)")?;
+        let transition_id = text("transitionId", "a header item's transitionId is a string")?;
         Some(HeaderItem {
             key: field(input, "key", cx),
+            transition_id,
             content,
             label,
             disabled: flag("disabled"),
@@ -672,10 +674,13 @@ impl HostValue for HeaderItem {
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
                  * `onPress` runs when the button has no menu. `sharesBackground:\n\
                  * false` gives the button its own glass capsule on iOS 26+.\n\
+                 * Give buttons on two pages the same `transitionId` to match them\n\
+                 * during a push or pop on iOS 26+. Each keeps its own `key`, menu\n\
+                 * and handlers. By default UIKit matches by position and content.\n\
                  * `badge` is its badge: a text (`\"3\"`, `\"New\"`), or `\"\"` for a badge\n\
                  * with no text, a dot (iOS 26+; earlier versions show a symbol's\n\
                  * badge variant, such as `bell.badge`, where SF Symbols has one). */\n\
-                 export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
+                 export type HeaderItem = {{\n  key?: string;\n  transitionId?: string;\n  disabled?: boolean;\n  \
                  sharesBackground?: boolean;\n  badge?: string;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
                  {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \

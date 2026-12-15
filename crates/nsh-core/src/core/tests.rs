@@ -34758,7 +34758,9 @@ mod views {
             stack().flex_1().child(
                 screen()
                     .header_right_items(vec![
-                        HeaderItem::system(HeaderSystemItem::Edit).key("edit"),
+                        HeaderItem::system(HeaderSystemItem::Edit)
+                            .key("edit")
+                            .transition_id("editor"),
                         HeaderItem::symbol("ellipsis.circle").key("more").menu([
                             MenuItem::new("Share"),
                             MenuItem::submenu(
@@ -34795,10 +34797,15 @@ mod views {
         assert_eq!(config.right_items.len(), 2);
         assert_eq!(config.right_items[0].key.as_deref(), Some("edit"));
         assert_eq!(
+            config.right_items[0].transition_id.as_deref(),
+            Some("editor")
+        );
+        assert_eq!(
             config.right_items[0].content,
             crate::HeaderItemContent::SystemItem(crate::HeaderSystemItem::Edit)
         );
         assert_eq!(config.right_items[1].key.as_deref(), Some("more"));
+        assert_eq!(config.right_items[1].transition_id, None);
         let menu = config.right_items[1].menu.as_ref().expect("a menu");
         assert_eq!(menu.len(), 2);
         assert_eq!(
@@ -34806,6 +34813,23 @@ mod views {
             Some(crate::HeaderSystemItem::Add),
             "the single system item stays in the config; the platform prefers the list"
         );
+    }
+
+    #[test]
+    fn header_item_transition_ids_decode_without_a_key() {
+        use crate::js::host::{HostCx, HostValue};
+
+        let mut cx = HostCx::default();
+        let decode = |id, cx: &mut HostCx| {
+            crate::HeaderItem::decode(&J(json!({ "symbol": "star", "transitionId": id })), cx)
+        };
+        let button = decode(json!("favorite"), &mut cx).unwrap();
+        assert_eq!(button.key, None);
+        assert_eq!(button.transition_id.as_deref(), Some("favorite"));
+        assert_eq!(decode(json!(null), &mut cx).unwrap().transition_id, None);
+        assert!(cx.warnings.is_empty());
+        assert!(decode(json!(42), &mut cx).is_none());
+        assert_eq!(cx.warnings, ["a header item's transitionId is a string"]);
     }
 
     /// Leading `header_left_items` reach the screen's config next to the

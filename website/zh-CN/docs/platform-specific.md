@@ -99,6 +99,7 @@ TSX 的这些对象和其他属性一样是响应式的；从对象中移除的�
 | `.header_left_symbol(..)` | `ios={{ headerLeftSymbol }}` | `NavPage` | 标题栏开头显示 UIKit 自带的 SF Symbol 按钮，按下即按下 `headerLeft`。 |
 | `.header_right_items(..)` | `ios={{ headerRightItems }}` | `NavPage` | 标题栏末尾的多个 UIKit 按钮；每个可有 `onPress` / `nsh/desktop` 的 `MenuItem` 菜单和可选的 `badge` 角标（一段文字，例如 `"3"`，或者 `""` 表示没有文字的角标，即一个小圆点）；见[导航](./navigation.md)。 |
 | `.header_left_items(..)` | `ios={{ headerLeftItems }}` | `NavPage` | 同上，在标题栏开头。 |
+| `.transition_id(..)` | `transitionId` | `HeaderItem` | iOS 26+：推入页面或返回时，匹配两页的标题栏按钮。 |
 | `.back_forward_gestures(..)` | `desktop={{ allowsBackForwardNavigationGestures }}` | `WebView` | macOS：双指在触控板上轻扫，在页面历史中前进后退；Windows：在触摸屏上轻扫；Linux：在触控板上轻扫。 |
 | `.window_drag(..)` | `desktop={{ windowDrag }}` | 所有元素 | 按住它拖动窗口，像系统标题栏一样（见 [nsh/desktop](../modules/nsh-desktop.md#自定义标题栏)）。 |
 | `.window_control(..)` | `desktop={{ windowControl }}` | 所有元素 | 这个视图就是窗口的最小化、最大化或关闭按钮，由应用绘制。 |

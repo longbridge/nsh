@@ -331,6 +331,10 @@ nav_page()
 
 `headerRight` 仍是 Android、桌面和 Web 的后备。非空的 `headerRightItems` 优先于 `headerRightSystemItem` 和 `headerRightSymbol`。
 
+从 iOS 26 起，推入页面或返回时，UIKit 默认按位置和内容匹配两页的标题栏按钮。
+想让这一页的「编辑」和下一页的「完成」在转场时配对，就给两个按钮都设上 `transitionId: "editor"`（Rust 写作 `.transition_id("editor")`）。
+两个按钮仍各用自己的 `key`、菜单和回调。更早的 iOS 版本忽略 `transitionId`。
+
 `headerLeftItems` 在标题栏开头做同样的事，后备是 `headerLeft`。按钮可以同时显示图标和标题，例如菜单按钮后面跟一个单独成块的升级按钮：
 
 ```tsx

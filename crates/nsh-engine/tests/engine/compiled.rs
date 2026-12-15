@@ -1824,6 +1824,7 @@ mount(() => (
               },
               {
                 key: "more",
+                transitionId: suspended() ? undefined : "overflow",
                 symbol: "ellipsis.circle",
                 badge: "",
                 menu: [
@@ -1888,6 +1889,12 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         nsh_core::HeaderItemContent::SystemItem(nsh_core::HeaderSystemItem::Edit)
     );
     assert!(config.right_items[0].press_id != 0);
+    assert_eq!(config.right_items[0].transition_id, None);
+    assert_eq!(config.right_items[1].key.as_deref(), Some("more"));
+    assert_eq!(
+        config.right_items[1].transition_id.as_deref(),
+        Some("overflow")
+    );
     assert_eq!(
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
@@ -1942,6 +1949,8 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         nsh_core::element::header::same_buttons(&config.right_items, &updated.right_items),
         "same keys keep the UIBarButtonItems"
     );
+    assert_eq!(updated.right_items[1].key.as_deref(), Some("more"));
+    assert_eq!(updated.right_items[1].transition_id, None);
     let new_edit_id = updated.right_items[0].press_id;
     let reinstate_id = match &updated.right_items[1].menu.as_ref().unwrap()[0] {
         nsh_core::desktop::MenuItem::Action(action) => {
@@ -2342,13 +2351,15 @@ fn set_routes_keeps_the_pages_of_routes_of_every_kind() {
     );
 }
 
-const HEADER_ITEM_BADGES: &str = r#"
+const HEADER_ITEM_STRINGS: &str = r#"
 import { mount, Text } from "nsh";
 import { NavPage } from "nsh/base";
 
-function attempt(badge: unknown) {
+function attempt(badge: unknown, transitionId?: unknown) {
   try {
-    <NavPage title="page" ios={{ headerRightItems: [{ symbol: "bell", badge: badge as never }] }} />;
+    <NavPage title="page" ios={{
+      headerRightItems: [{ symbol: "bell", badge: badge as never, transitionId: transitionId as never }],
+    }} />;
     return "rendered";
   } catch (e) {
     const error = e as Error;
@@ -2361,15 +2372,15 @@ const results = [
   `none:${attempt(undefined)}`,
   `number:${attempt(3)}`,
   `object:${attempt({ count: 3 })}`,
+  `id:${attempt(undefined, {})}`,
 ];
 mount(() => <Text>{results.join(" ")}</Text>);
 "#;
 
-/// A header item's `badge` is a string; any other value (a number, an
-/// object) throws a `TypeError` naming the prop.
+/// A non-string badge or transition id throws a `TypeError` naming the prop.
 #[test]
-fn header_item_badges_other_than_strings_throw() {
-    let (_engine, rx) = start_app(HEADER_ITEM_BADGES);
+fn header_item_badges_and_transition_ids_other_than_strings_throw() {
+    let (_engine, rx) = start_app(HEADER_ITEM_STRINGS);
     let first = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("first frame");
@@ -2378,7 +2389,8 @@ fn header_item_badges_other_than_strings_throw() {
     assert_eq!(
         texts(&first),
         [format!(
-            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong}"
+            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong} \
+             id:TypeError(nsh: ios.headerRightItems: a header item's transitionId is a string)"
         )],
         "{:?}",
         texts(&first)

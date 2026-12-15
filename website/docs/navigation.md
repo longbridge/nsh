@@ -327,6 +327,10 @@ nav_page()
 
 `headerRight` stays the fallback for Android, the desktops and the web. A non-empty `headerRightItems` wins over `headerRightSystemItem` and `headerRightSymbol`.
 
+On iOS 26 and later, UIKit matches header buttons by position and content during a push or pop.
+To match **Edit** on one page with **Done** on the next, give both buttons `transitionId: "editor"` (Rust: `.transition_id("editor")`).
+Each button keeps its own `key`, menu and handlers. Earlier iOS versions ignore `transitionId`.
+
 `headerLeftItems` does the same at the start of the header, with `headerLeft` as the fallback. A button can show a symbol with a title next to it, as a menu button followed by an upgrade button in its own capsule:
 
 ```tsx

@@ -1052,6 +1052,11 @@ the user cancels, so it cannot end the transition. React Navigation's `transitio
 `gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
 `onDismiss` keeps meaning the route is gone.
 
+`HeaderItem.transitionId` (Rust `.transition_id(..)`) names what UIKit's `UIBarButtonItem.identifier` matches:
+buttons on different pages during a navigation transition (iOS 26+). A bare `id` would suggest a test selector.
+`key` already names the button for tests and keeps it across updates on one page. `sharedElement` pairs views
+in the page content, not UIKit bar buttons.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's

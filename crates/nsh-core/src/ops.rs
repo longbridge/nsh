@@ -1921,6 +1921,9 @@ pub struct HeaderItem {
     /// the button's accessibility identifier, as a view's `testID` is:
     /// tests name it by `id:<key>`.
     pub key: Option<Arc<str>>,
+    /// Matches buttons across navigation transitions on iOS 26 and later
+    /// (`UIBarButtonItem.identifier`). `None` leaves matching to UIKit.
+    pub transition_id: Option<Arc<str>>,
     /// What the button shows.
     pub content: HeaderItemContent,
     /// VoiceOver's label when the content is a system item or symbol
@@ -1967,6 +1970,7 @@ impl HeaderItem {
     ) -> Self {
         Self {
             key,
+            transition_id: None,
             content,
             label,
             disabled,
@@ -1975,6 +1979,13 @@ impl HeaderItem {
             shares_background: true,
             badge: None,
         }
+    }
+
+    /// Sets [`Self::transition_id`] on a button made by [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_transition_id(mut self, id: Option<Arc<str>>) -> Self {
+        self.transition_id = id;
+        self
     }
 
     /// Sets [`Self::shares_background`] on a button made by
