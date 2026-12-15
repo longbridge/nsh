@@ -324,13 +324,22 @@ pub(crate) fn window_of(surface: &Surface, view: &NshView) -> NodeId {
     }
 }
 
+/// The native window `view` shows in and its scale (the main window's when
+/// it is in none of the app's own).
+pub(crate) fn window_showing(surface: &Surface, view: &NshView) -> (HWND, f32) {
+    match window_of(surface, view) {
+        ROOT_ID => (surface.hwnd(), surface.scale()),
+        id => get(surface, id).map_or_else(
+            || (surface.hwnd(), surface.scale()),
+            |w| (w.hwnd, w.scale.get()),
+        ),
+    }
+}
+
 /// The native window `view` shows in (the main window's when it is in
 /// none of the app's own).
 pub(crate) fn hwnd_showing(surface: &Surface, view: &NshView) -> HWND {
-    match window_of(surface, view) {
-        ROOT_ID => surface.hwnd(),
-        id => hwnd_of(surface, id).unwrap_or_else(|| surface.hwnd()),
-    }
+    window_showing(surface, view).0
 }
 
 /// The composition the web views and composed components of the window
@@ -1584,7 +1593,7 @@ fn destroy(surface: &Surface, window: &AppWindow) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nsh_core::{
         ViewKind,
         desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
@@ -2286,7 +2295,11 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    fn open_test_window(surface: &Rc<Surface>, id: NodeId, parent: Option<NodeId>) -> HWND {
+    pub(crate) fn open_test_window(
+        surface: &Rc<Surface>,
+        id: NodeId,
+        parent: Option<NodeId>,
+    ) -> HWND {
         use nsh_core::{
             Command, MountItem,
             desktop::{WindowKind, WindowOptions},
@@ -2321,6 +2334,10 @@ mod tests {
         }
         m.end_batch(surface);
         hwnd_of(surface, id).unwrap()
+    }
+
+    pub(crate) fn set_test_scale(surface: &Surface, id: NodeId, scale: f32) {
+        get(surface, id).unwrap().scale.set(scale);
     }
 
     /// F11 toggles the window the key went to, and only it: the main
@@ -2544,6 +2561,40 @@ mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert_eq!(after, scale, "the host window's scale is {host}");
+    }
+
+    #[test]
+    fn window_showing_returns_the_app_windows_hwnd_and_scale() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = open_test_window(surface, 7, None);
+        let host_hwnd = surface.hwnd();
+        let host_scale = surface.scale();
+        let window_scale = if (host_scale - 1.25).abs() > 0.01 {
+            1.25
+        } else {
+            2.0
+        };
+        set_test_scale(surface, 7, window_scale);
+
+        let root = root_view(surface, 7).unwrap();
+        let nested = NshView::new(8, ViewKind::Modal);
+        nested.insert_before(&root, None);
+        let main_child = NshView::new(9, ViewKind::Modal);
+        main_child.insert_before(&surface.root, None);
+
+        let root_window = window_showing(surface, &root);
+        let nested_window = window_showing(surface, &nested);
+        let main_window = window_showing(surface, &main_child);
+
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+
+        assert_eq!(root_window, (hwnd, window_scale));
+        assert_eq!(nested_window, (hwnd, window_scale));
+        assert_eq!(main_window, (host_hwnd, host_scale));
+        assert_ne!(hwnd, host_hwnd);
     }
 
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {
