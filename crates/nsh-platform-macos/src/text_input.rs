@@ -555,6 +555,14 @@ impl Ctx {
         let composing = marked.is_some();
         if composing {
             self.compose(&input, marked);
+        } else if input.composition.borrow().is_some() {
+            // A commit (or a cancel that changed the text): the composition
+            // ends after the text, as above, but the core measures the
+            // text it leaves from now on, not the marked text it showed
+            // (`compose` then ends the composition there).
+            let id = view.id();
+            let shown = text.clone();
+            surface.control(|c| c.input_composing(id, Some(shown)));
         }
         // Always reported: the engine keeps the text for layout and for
         // dropping stale values, whether JS listens or not.

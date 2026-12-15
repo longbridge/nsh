@@ -16787,6 +16787,110 @@ fn inputs_report_their_content_size() {
 }
 
 #[test]
+fn inputs_report_the_size_a_composition_ends_with() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[("width", StyleValue::Number(100.0))]),
+                patch: Default::default(),
+            },
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let heights = |c: &mut Core<FakeEngine>| {
+        js_events(c)
+            .into_iter()
+            .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::ContentSizeChange)
+            .map(|(_, _, p)| match p {
+                EventPayload::Map(fields) => fields
+                    .iter()
+                    .find_map(|(k, v)| match (k, v) {
+                        (&"height", PayloadValue::Number(h)) => Some(*h),
+                        _ => None,
+                    })
+                    .unwrap(),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    // The way a platform reports a commit: what the composition leaves is
+    // shown (measured) before the edit, the composition ends after it.
+    let commit = |c: &mut Core<FakeEngine>, text: &str, count: u32| {
+        c.input_composing(2, Some(text));
+        c.input_changed(2, text, count);
+        c.input_composing(2, None);
+    };
+    c.commit();
+    let line = heights(&mut c)[0];
+    // A composition wraps to a second line: its size is reported.
+    c.input_composing(2, Some(&"x".repeat(20)));
+    c.commit();
+    let two = heights(&mut c);
+    assert_eq!(two.len(), 1);
+    assert!(two[0] > line);
+    // It commits as text of the same size (here the very same text, which
+    // lays out as before): the size is reported once more, now committed.
+    commit(&mut c, &"x".repeat(20), 1);
+    c.commit();
+    assert_eq!(heights(&mut c), two);
+    // Then it stands: nothing more.
+    c.commit();
+    assert!(heights(&mut c).is_empty());
+    // A composition that keeps the size reports nothing, nor its end.
+    c.input_composing(2, Some(&"x".repeat(22)));
+    c.commit();
+    commit(&mut c, &"x".repeat(22), 2);
+    c.commit();
+    assert!(heights(&mut c).is_empty());
+    // A composition that wraps, then shrinks back to one line; cancelled,
+    // the text left has the size last reported: reported again.
+    c.input_changed(2, "", 3);
+    c.commit();
+    assert_eq!(heights(&mut c), [line]);
+    c.input_composing(2, Some(&"x".repeat(20)));
+    c.commit();
+    c.input_composing(2, Some("xx"));
+    c.commit();
+    assert_eq!(heights(&mut c).last(), Some(&line));
+    c.input_composing(2, None);
+    c.commit();
+    assert_eq!(heights(&mut c), [line]);
+    // A commit to shorter text measures the text committed even when a
+    // frame comes between the edit and the composition's end, and is
+    // reported once.
+    c.input_composing(2, Some(&"x".repeat(20)));
+    c.commit();
+    assert_eq!(heights(&mut c), two);
+    c.input_composing(2, Some("x"));
+    c.input_changed(2, "x", 4);
+    c.commit();
+    assert_eq!(heights(&mut c), [line]);
+    c.input_composing(2, None);
+    c.commit();
+    assert!(heights(&mut c).is_empty());
+}
+
+#[test]
 fn fixed_size_inputs_report_their_content_size() {
     let mut c = core();
     apply(
