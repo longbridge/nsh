@@ -93,8 +93,9 @@ pub(crate) struct Host {
     host_tokens: Mutex<Option<nsh_engine::Tokens>>,
     /// What the system handed the app before an engine started: the links
     /// it opened it with (`NshView.openUrl`, the app's address when its
-    /// code first runs) and the text another app shared to it
-    /// (`Application.on("openText")`). The next engine applies them before
+    /// code first runs), the text another app shared to it
+    /// (`Application.on("openText")`) and an assistant invocation
+    /// (`Application.on("assist")`). The next engine applies them before
     /// the app's code first runs.
     early_events: Mutex<Vec<(EventKind, EventPayload)>>,
     /// Font files the embedding app registers (`NshView.registerFont`),
@@ -2254,6 +2255,9 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         // `ApplicationOpenText`'s subject (`nsh-core`'s
         // `share_text::SUBJECT`).
         "subject" => "subject",
+        // `ApplicationAssist`'s screenshot (`nsh-core`'s
+        // `assist::SCREENSHOT_PATH`); its `text` and `url` are above.
+        "screenshotPath" => "screenshotPath",
         "has" => "has",
         // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
         "phase" => "phase",
@@ -2424,14 +2428,19 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
     }
     match host.control() {
         Some(control) => control.dispatch_event(id as NodeId, kind, payload),
-        // A link or a share before the app runs (the launch intent's): the
-        // engine that starts next applies it.
-        None if matches!(kind, EventKind::UrlScheme | EventKind::ShareText) => {
+        // A link, a share or an assistant invocation before the app runs
+        // (the launch intent's): the engine that starts next applies it.
+        None if matches!(
+            kind,
+            EventKind::UrlScheme | EventKind::ShareText | EventKind::Assist
+        ) =>
+        {
             let mut early = host.early_events.lock().expect("early events");
             // As many of each kind as the core keeps for a listener, the
             // oldest of that kind dropped: links never push out a share.
             let max = match kind {
                 EventKind::ShareText => nsh_core::share_text::MAX_PENDING,
+                EventKind::Assist => nsh_core::assist::MAX_PENDING,
                 _ => nsh_core::url_scheme::MAX_PENDING,
             };
             if early.iter().filter(|(k, _)| *k == kind).count() == max

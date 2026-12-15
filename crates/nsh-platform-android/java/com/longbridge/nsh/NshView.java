@@ -730,6 +730,22 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Hands the app an invocation of it as the system's digital assistant, as its {@code assist} event
+     * ({@code Application.on("assist")}): what the system gave of the screen it was invoked over, each
+     * {@code null} when it gave none. An invocation with none of the three reaches no listener. UI thread.
+     *
+     * @param screenshotPath the absolute path of the screenshot file, or null
+     * @param text the screen's visible text, or null
+     * @param url the screen's URL, or null
+     */
+    public void openAssist(String screenshotPath, String text, String url) {
+        if (handle == 0) return;
+        mounter.eventMap(1, Native.ASSIST, new String[] {"screenshotPath", "text", "url"},
+                new Object[] {screenshotPath == null ? "" : screenshotPath,
+                        text == null ? "" : text, url == null ? "" : url});
+    }
+
+    /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
      * recreated) and {@code onNewIntent}.

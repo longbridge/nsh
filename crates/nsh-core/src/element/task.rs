@@ -200,6 +200,10 @@ pub(crate) enum Action {
     /// The next text another app shared to the app ([`crate::share_text`])
     /// resolves the slot, those that came before first.
     NextOpenText(AnswerSlot<crate::share_text::SharedText>),
+    /// The next invocation of the app as the system's digital assistant
+    /// ([`crate::assist`]) resolves the slot, those that came before
+    /// first.
+    NextAssist(AnswerSlot<crate::assist::Assist>),
     /// The next address move the app did not make
     /// ([`crate::url_scheme::AppUrlChange`]) resolves the slot.
     NextAppUrlChange(AnswerSlot<crate::url_scheme::AppUrlChange>),

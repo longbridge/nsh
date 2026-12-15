@@ -86,6 +86,10 @@ public final class AppActivity extends Activity {
     }
 
     private void handleIntent(Intent intent, boolean firstDelivery) {
+        if (AssistantSession.isAssist(intent)) {
+            if (firstDelivery) AssistantSession.deliver(intent, view);
+            return;
+        }
         if (ShareReceiver.isShare(intent)) {
             if (firstDelivery) shares.handle(this, intent, view::openUrl, view::openText);
             return;

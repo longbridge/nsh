@@ -1366,6 +1366,9 @@ pub(crate) fn install_android_host(
                 application: &meta.android_application,
                 schemes,
                 share_mime_types: &[],
+                // The development host runs any app: it is no app's
+                // assistant (a packaged app declares its own).
+                assistant: false,
                 links: &[],
                 rust: false,
                 dark: false,

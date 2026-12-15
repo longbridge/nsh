@@ -294,6 +294,7 @@ events! {
     Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
     ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
+    Assist = "onAssist": "The user invoked this app as the system's digital assistant (root only, Android; payload: `screenshotPath`, `text`, `url`, [`crate::assist`]); the core keeps what came before the app listened ([`crate::element::next_assist`]).",
 }
 
 /// What an input holds, for the system's autofill and suggestions

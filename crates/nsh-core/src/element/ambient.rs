@@ -1196,6 +1196,20 @@ pub fn next_open_text() -> Answer<crate::share_text::SharedText> {
     answer
 }
 
+/// The next invocation of the app as the system's digital assistant
+/// (TS: `Application.on("assist", ...)`): the screenshot of the screen
+/// it was invoked over, as a file in the app's cache, its visible text
+/// and its URL, each when the system gave it, from Android, at launch
+/// or while the app runs. Those that came before anything listened,
+/// the invocation that launched the app included, come first (at most
+/// [`crate::assist::MAX_PENDING`]). One call waits at a time. To await
+/// in a task.
+pub fn next_assist() -> Answer<crate::assist::Assist> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextAssist(slot));
+    answer
+}
+
 /// The next later launch of the app (TS: `Application.on("secondInstance",
 /// ...)`): with `nsh.json` `"singleInstance": true`, a second launch on
 /// Windows or Linux hands the running instance its arguments and working

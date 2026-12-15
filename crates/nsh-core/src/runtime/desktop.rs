@@ -43,7 +43,8 @@ fn launch_at_login_error(error: LaunchAtLoginError) -> JsError {
 }
 
 /// The application as a whole (desktops; its functions do nothing elsewhere,
-/// and of its events only `openFiles` comes on iOS and Android too).
+/// and of its events `openFiles` comes on iOS and Android too and
+/// `openText` and `assist` on Android).
 #[module]
 pub(crate) struct Application;
 
@@ -162,11 +163,19 @@ impl Application {
     /// `subject` the sender gave it, `""` for none. Text that came while
     /// nothing listened, the one that launched the app included, goes to the
     /// next listener at once (at most 16, the oldest dropped). Files shared
-    /// with the text come as `openFiles`. `quit`: the app is quitting (its Quit
-    /// item, `quit()`, its last window closing, the system ending it, a host
-    /// app removing its view, on the web the page going, once, however the
-    /// user left it; a page the browser keeps to come back to keeps the app
-    /// running), for its cleanup, as GPUI's `on_app_quit`: it cannot keep
+    /// with the text come as `openFiles`. `assist`: the user invoked this
+    /// app as Android's digital assistant (nsh.json `android.assistant`),
+    /// over another app's screen: the screenshot of that screen the system
+    /// gave it, as a file in the app's cache (`screenshotPath`, absolute,
+    /// gone when the cache is), its visible `text` and its `url`, each
+    /// only when the system gave it. Invocations that came while nothing
+    /// listened, the one that launched the app included, go to the next
+    /// listener at once (at most 16, the oldest dropped). `quit`: the app
+    /// is quitting (its Quit item, `quit()`, its last window closing, the
+    /// system ending it, a host app removing its view, on the web the page
+    /// going, once, however the user left it; a page the browser keeps to
+    /// come back to keeps the app running), for its cleanup, as GPUI's
+    /// `on_app_quit`: it cannot keep
     /// the app running, and it is not a per-window close sequence (its
     /// windows' `onOpenChange` may not run); an app that asks first listens to
     /// `quitRequest`). A promise the listener returns is awaited, 200 ms at
@@ -200,6 +209,7 @@ impl Application {
     #[overload(fn(event: ApplicationSecondInstanceEvent, #[args(launch)] listener: Callback<ApplicationSecondInstance, Settles>) -> Stop)]
     #[overload(fn(event: ApplicationOpenFilesEvent, #[args(files)] listener: Callback<ApplicationOpenFiles, Settles>) -> Stop)]
     #[overload(fn(event: ApplicationOpenTextEvent, #[args(shared)] listener: Callback<ApplicationOpenText, Settles>) -> Stop)]
+    #[overload(fn(event: ApplicationAssistEvent, #[args(assist)] listener: Callback<ApplicationAssist, Settles>) -> Stop)]
     #[overload(fn(event: ApplicationQuitEvent, listener: Callback<(), Settles>) -> Stop)]
     #[overload(fn(event: ApplicationQuitRequestEvent, listener: Callback<(), Settles>) -> Stop)]
     #[overload(fn(event: ApplicationReopenEvent, listener: Callback<(), Settles>) -> Stop)]
@@ -214,6 +224,7 @@ impl Application {
             ApplicationEvent::SecondInstance => second_instance(listener, &sys, cx),
             ApplicationEvent::OpenFiles => open_files(listener, &sys, cx),
             ApplicationEvent::OpenText => open_text(listener, &sys, cx),
+            ApplicationEvent::Assist => open_assist(listener, &sys, cx),
             ApplicationEvent::Quit => quit(listener, &sys, cx),
             ApplicationEvent::QuitRequest => quit_request(listener, &sys, cx),
             ApplicationEvent::Reopen => reopen(listener, &sys, cx),
@@ -500,6 +511,8 @@ pub(crate) enum ApplicationEvent {
     OpenFiles,
     /// Another app shared text to the app (Android).
     OpenText,
+    /// The user invoked the app as the system's digital assistant (Android).
+    Assist,
     /// The app is quitting.
     Quit,
     /// The user asked to quit the app.
@@ -553,12 +566,20 @@ pub(crate) enum ApplicationOpenTextEvent {
     OpenText,
 }
 
+/// The event of an assistant invocation (`on`'s overload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub(crate) enum ApplicationAssistEvent {
+    #[default]
+    Assist,
+}
+
 /// What a listener gets.
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
     SecondInstance(ApplicationSecondInstance),
     OpenFiles(ApplicationOpenFiles),
     OpenText(ApplicationOpenText),
+    Assist(ApplicationAssist),
     Quit,
     QuitRequest,
     Reopen,
@@ -579,6 +600,7 @@ impl JsValue for Payload {
             Payload::SecondInstance(launch) => launch.to_js(host),
             Payload::OpenFiles(files) => files.to_js(host),
             Payload::OpenText(share) => share.to_js(host),
+            Payload::Assist(incoming) => incoming.to_js(host),
             Payload::Quit | Payload::QuitRequest | Payload::Reopen | Payload::LastWindowClosed => {
                 Ret::into_js((), host)
             }
@@ -680,6 +702,31 @@ impl From<crate::share_text::SharedText> for ApplicationOpenText {
     }
 }
 
+/// An assistant invocation (the `assist` event).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct ApplicationAssist {
+    /// The absolute path of the screenshot file, when the system gave
+    /// one.
+    #[prop(skip_none)]
+    screenshot_path: Option<String>,
+    /// The screen's visible text, when the system gave any.
+    #[prop(skip_none)]
+    text: Option<String>,
+    /// The screen's URL, when it has one.
+    #[prop(skip_none)]
+    url: Option<String>,
+}
+
+impl From<crate::assist::Assist> for ApplicationAssist {
+    fn from(assist: crate::assist::Assist) -> Self {
+        Self {
+            screenshot_path: assist.screenshot_path,
+            text: assist.text,
+            url: assist.url,
+        }
+    }
+}
+
 /// The VM's `openText` listeners.
 #[derive(Default)]
 struct Shares {
@@ -736,6 +783,66 @@ fn open_text(listener: Callback<Payload, Settles>, sys: &System, cx: CallCx<'_>)
     Stop::new(move || {
         if let Some(shares) = shares.upgrade() {
             shares.listeners.borrow_mut().retain(|(i, _)| *i != id);
+        }
+    })
+}
+
+/// The VM's `assist` listeners.
+#[derive(Default)]
+struct Assists {
+    listeners: RefCell<Vec<(u32, Callback<Payload, Settles>)>>,
+    next: Cell<u32>,
+    /// The task waiting for the core's invocations started; it lasts as
+    /// the VM does.
+    started: Cell<bool>,
+    /// Invocations that came with no listener, for the next one.
+    unheard: RefCell<Vec<crate::assist::Assist>>,
+}
+
+impl Local for Assists {
+    fn close(&self) {
+        self.listeners.borrow_mut().clear();
+    }
+}
+
+/// Posts the core's invocations to the listeners, while the VM lasts.
+async fn deliver_assists(assists: Weak<Assists>) {
+    loop {
+        let assist = crate::prelude::next_assist().await;
+        let Some(assists) = assists.upgrade() else {
+            return;
+        };
+        let listeners = assists.listeners.borrow();
+        if listeners.is_empty() {
+            let mut unheard = assists.unheard.borrow_mut();
+            if unheard.len() == crate::assist::MAX_PENDING {
+                unheard.remove(0);
+            }
+            unheard.push(assist);
+            continue;
+        }
+        let payload = ApplicationAssist::from(assist);
+        for (_, listener) in &*listeners {
+            listener.post(Payload::Assist(payload.clone()));
+        }
+    }
+}
+
+fn open_assist(listener: Callback<Payload, Settles>, sys: &System, cx: CallCx<'_>) -> Stop {
+    let assists = sys.locals.get::<Assists>();
+    let id = assists.next.get();
+    assists.next.set(id.wrapping_add(1));
+    for assist in assists.unheard.take() {
+        listener.post(Payload::Assist(assist.into()));
+    }
+    assists.listeners.borrow_mut().push((id, listener));
+    if !assists.started.replace(true) {
+        cx.start(deliver_assists(Rc::downgrade(&assists)));
+    }
+    let assists = Rc::downgrade(&assists);
+    Stop::new(move || {
+        if let Some(assists) = assists.upgrade() {
+            assists.listeners.borrow_mut().retain(|(i, _)| *i != id);
         }
     })
 }

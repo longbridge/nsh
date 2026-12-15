@@ -387,6 +387,13 @@ pub(crate) struct Apk<'a> {
     /// intent filter, so the app is in the share sheet for them, and the
     /// accepted types `AppActivity` checks a share against. Empty: none.
     pub(crate) share_mime_types: &'a [String],
+    /// The app is offered as Android's digital assistant (nsh.json
+    /// `android.assistant`): the voice-interaction services are declared,
+    /// their `res/xml` descriptions written, and the main activity is
+    /// `singleTask`, so an invocation reaches the running app
+    /// (`onNewIntent`) instead of a second instance. False: no assistant
+    /// declaration at all.
+    pub(crate) assistant: bool,
     /// Web links that open the app (nsh.json `links`): an intent filter
     /// Android verifies (App Links) for each, with its host and paths.
     pub(crate) links: &'a [nsh_core::url_scheme::WebLink],
@@ -747,6 +754,33 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
             sdk,
             &[path],
             &work.join("compiled-network-security"),
+        )?);
+    }
+
+    // The assistant's service descriptions, which the manifest names
+    // when the app is the digital assistant.
+    if apk.assistant {
+        let dir = work.join("res").join("xml");
+        fs::create_dir_all(&dir)?;
+        let mut files = Vec::new();
+        for (name, contents) in [
+            (
+                "nsh_assistant_voice_interaction.xml",
+                assistant_voice_interaction(apk.activity),
+            ),
+            (
+                "nsh_assistant_recognition_service.xml",
+                ASSISTANT_RECOGNITION_SERVICE.to_owned(),
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, contents)?;
+            files.push(path);
+        }
+        flat.extend(compile_resources(
+            sdk,
+            &files,
+            &work.join("compiled-assistant"),
         )?);
     }
 
@@ -1143,6 +1177,35 @@ const DEV_NETWORK_SECURITY_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8
 </network-security-config>
 "#;
 
+/// `res/xml/nsh_assistant_voice_interaction.xml` when the app is the
+/// digital assistant (`android.assistant`): Android binds the named
+/// session service for an invocation over another app's screen, with
+/// its screenshot and structure. The `settingsActivity` is the app's
+/// main activity, which Android opens from the assistant settings: the
+/// settings an invocation needs (whether the screenshot is taken) are
+/// the system's, beside the app the user selected.
+fn assistant_voice_interaction(activity: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.longbridge.nsh.AssistantSessionService"
+    android:recognitionService="com.longbridge.nsh.AssistantRecognitionService"
+    android:settingsActivity="{}"
+    android:supportsAssist="true"
+    android:supportsLocalInteraction="true" />
+"#,
+        xml_attribute(activity)
+    )
+}
+
+/// `res/xml/nsh_assistant_recognition_service.xml` when the app is the
+/// digital assistant: the element the assistant metadata names. It
+/// declares nothing: an invocation is not spoken, but Android's
+/// assistant role requires a recognition service to name.
+const ASSISTANT_RECOGNITION_SERVICE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<recognition-service xmlns:android="http://schemas.android.com/apk/res/android" />
+"#;
+
 /// Whether the manifest names [`DEV_NETWORK_SECURITY_CONFIG`]
 /// (`res/xml/nsh_dev_network_security.xml`): the development host
 /// (`DevActivity`) without global cleartext traffic enabled.
@@ -1293,12 +1356,15 @@ fn manifest_xml(
     );
     // A link opens the running app (`onNewIntent`), not another activity in
     // the caller's task.
-    let launch_mode =
-        if apk.schemes.is_empty() && apk.links.is_empty() && apk.share_mime_types.is_empty() {
-            ""
-        } else {
-            r#" android:launchMode="singleTask""#
-        };
+    let launch_mode = if apk.schemes.is_empty()
+        && apk.links.is_empty()
+        && apk.share_mime_types.is_empty()
+        && !apk.assistant
+    {
+        ""
+    } else {
+        r#" android:launchMode="singleTask""#
+    };
     let screen_orientation = match apk.screen_orientation {
         Some(orientation) => format!(
             " android:screenOrientation=\"{}\"",
@@ -1381,6 +1447,41 @@ fn manifest_xml(
             xml_attribute(&apk.share_mime_types.join(" "))
         )
     };
+    // The digital assistant: Android binds the voice interaction
+    // service while the app is the selected assistant, and its session
+    // hands the invocation to the main activity, which reports it as
+    // `Application.on("assist")`. The recognition service is named only
+    // because the assistant role requires one.
+    let assistant: String = if apk.assistant {
+        format!(
+            r#"
+        <service android:name="com.longbridge.nsh.AssistantService"
+            android:exported="true"
+            android:label="{label}"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data android:name="android.voice_interaction"
+                android:resource="@xml/nsh_assistant_voice_interaction" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+        <service android:name="com.longbridge.nsh.AssistantSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+        <service android:name="com.longbridge.nsh.AssistantRecognitionService"
+            android:exported="true"
+            android:label="{label}">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data android:name="android.speech"
+                android:resource="@xml/nsh_assistant_recognition_service" />
+        </service>"#
+        )
+    } else {
+        String::new()
+    };
     let queries = &additions.queries;
     let components = &additions.application;
     format!(
@@ -1413,7 +1514,7 @@ fn manifest_xml(
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>{schemes}{links}{shares}
-        </activity>{components}
+        </activity>{assistant}{components}
     </application>
 </manifest>
 "#,
@@ -2538,6 +2639,7 @@ mod tests {
             application: &[],
             schemes: &[],
             share_mime_types: &[],
+            assistant: false,
             links: &[],
             rust,
             dark: false,
@@ -2764,6 +2866,79 @@ mod tests {
             assert!(!none.contains("action.SEND"), "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
+        }
+    }
+
+    #[test]
+    fn an_assistant_app_declares_the_voice_interaction_services() {
+        let manifest = manifest_of(&super::Apk {
+            assistant: true,
+            ..apk(false, false)
+        });
+        for part in [
+            r#"android:name="com.longbridge.nsh.AssistantService""#,
+            r#"android:name="com.longbridge.nsh.AssistantSessionService""#,
+            r#"android:name="com.longbridge.nsh.AssistantRecognitionService""#,
+            r#"android:permission="android.permission.BIND_VOICE_INTERACTION""#,
+            r#"android:resource="@xml/nsh_assistant_voice_interaction""#,
+            r#"android:resource="@xml/nsh_assistant_recognition_service""#,
+            r#"android.service.voice.VoiceInteractionService"#,
+            r#"android.speech.RecognitionService"#,
+            r#"android:label="App""#,
+        ] {
+            assert!(manifest.contains(part), "{part}: {manifest}");
+        }
+        // The session service is bound by the system, like the
+        // recognition service's filter; both are exported.
+        assert_eq!(
+            manifest
+                .matches("android.permission.BIND_VOICE_INTERACTION")
+                .count(),
+            2,
+            "{manifest}"
+        );
+        // An invocation reaches the running app (`onNewIntent`), so the
+        // main activity is `singleTask` as it is for a link or a share.
+        assert!(manifest.contains(r#"android:launchMode="singleTask""#));
+        let activity = manifest.find("<activity").unwrap();
+        let service = manifest
+            .find("com.longbridge.nsh.AssistantService")
+            .unwrap();
+        let read = manifest
+            .find("com.longbridge.nsh.AssistantRecognitionService")
+            .unwrap();
+        assert!(
+            activity < service && service < read && read < manifest.find("</application>").unwrap(),
+            "{manifest}"
+        );
+        // The descriptions Android reads: assist over another app's
+        // screen, at the runtime's session and recognition services,
+        // with the app's main activity as its settings.
+        let xml = super::assistant_voice_interaction("com.longbridge.nsh.AppActivity");
+        for part in [
+            r#"android:sessionService="com.longbridge.nsh.AssistantSessionService""#,
+            r#"android:recognitionService="com.longbridge.nsh.AssistantRecognitionService""#,
+            r#"android:settingsActivity="com.longbridge.nsh.AppActivity""#,
+            r#"android:supportsAssist="true""#,
+            r#"android:supportsLocalInteraction="true""#,
+        ] {
+            assert!(xml.contains(part), "{part}: {xml}");
+        }
+        assert_eq!(
+            super::ASSISTANT_RECOGNITION_SERVICE,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<recognition-service xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n"
+        );
+        // Off (the default): nothing is declared and the manifest is
+        // word for word as it was, golden included.
+        let none = manifest_of(&apk(false, false));
+        assert_eq!(none, MANIFEST);
+        for part in [
+            "AssistantService",
+            "BIND_VOICE_INTERACTION",
+            "nsh_assistant",
+            "singleTask",
+        ] {
+            assert!(!none.contains(part), "{part}: {none}");
         }
     }
 

@@ -1376,6 +1376,17 @@ struct SharedTexts {
     next: Option<AnswerSlot<crate::share_text::SharedText>>,
 }
 
+/// Invocations of the app as the system's digital assistant
+/// ([`crate::assist`]).
+#[derive(Default)]
+struct Assists {
+    /// Invocations no listener took yet, at most
+    /// [`crate::assist::MAX_PENDING`].
+    pending: std::collections::VecDeque<crate::assist::Assist>,
+    /// The listener waiting for an invocation.
+    next: Option<AnswerSlot<crate::assist::Assist>>,
+}
+
 /// Later launches of the app ([`crate::single_instance`]).
 #[derive(Default)]
 struct SecondInstances {
@@ -1563,6 +1574,9 @@ pub(super) struct Components {
     open_files: OpenFiles,
     /// Text other apps shared to the app ([`crate::share_text`]).
     shared_texts: SharedTexts,
+    /// Invocations as the system's digital assistant
+    /// ([`crate::assist`]).
+    assists: Assists,
     /// Calls of the embedding app's functions (`nsh/host`), by request id:
     /// their answers.
     host_calls:
@@ -1803,6 +1817,7 @@ impl Default for Components {
             second_instances: SecondInstances::default(),
             open_files: OpenFiles::default(),
             shared_texts: SharedTexts::default(),
+            assists: Assists::default(),
             host_calls: FxHashMap::default(),
             next_host_call: 1,
             host_requests: Vec::new(),
@@ -8898,6 +8913,13 @@ impl<M: TextEngine> Core<M> {
                     None => shares.next = Some(answer),
                 }
             }
+            Action::NextAssist(answer) => {
+                let assists = &mut self.components.assists;
+                match assists.pending.pop_front() {
+                    Some(assist) => answer.borrow_mut().deliver(assist),
+                    None => assists.next = Some(answer),
+                }
+            }
             Action::NextAppUrlChange(answer) => {
                 let links = &mut self.components.url_schemes;
                 links.hears_changes = true;
@@ -9850,6 +9872,21 @@ impl<M: TextEngine> Core<M> {
                         shares.pending.pop_front();
                     }
                     shares.pending.push_back(share);
+                }
+                true
+            }
+            EventKind::Assist if id == crate::ROOT_ID => {
+                let Some(assist) = crate::assist::Assist::from_payload(payload) else {
+                    return false;
+                };
+                let assists = &mut self.components.assists;
+                if let Some(answer) = assists.next.take() {
+                    answer.borrow_mut().deliver(assist);
+                } else {
+                    if assists.pending.len() == crate::assist::MAX_PENDING {
+                        assists.pending.pop_front();
+                    }
+                    assists.pending.push_back(assist);
                 }
                 true
             }

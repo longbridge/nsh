@@ -538,6 +538,16 @@ pub(crate) struct AndroidConfig {
     /// TLS. Off by default, as Android has it from API 28 on.
     #[serde(default)]
     pub(crate) uses_cleartext_traffic: bool,
+    /// The app is offered as Android's digital assistant: the manifest
+    /// declares the voice-interaction services (the runtime's
+    /// `AssistantService`, its session service and its recognition
+    /// service) over `supportsAssist`, so the user can select the app in
+    /// Settings → Default apps → Assist & voice input and invoke it over
+    /// another app's screen. Off by default: an app nobody selected is
+    /// never invoked, and nothing is declared for it. An invocation
+    /// reaches the app as `Application.on("assist")` (`nsh/desktop`).
+    #[serde(default)]
+    pub(crate) assistant: bool,
     /// The app's data may leave the device in backups and device-to-device
     /// transfers. On by default, as Android has it; off writes
     /// `android:allowBackup="false"` and data extraction rules that leave
@@ -2664,6 +2674,7 @@ fn package_android(
             application: &config.android.application,
             schemes: &config.schemes,
             share_mime_types: &file_mime_types(&config.file_types()),
+            assistant: config.android.assistant,
             links: config.app_links().web(),
             rust: built.rust_root,
             dark: config.appearance.as_deref() == Some("dark"),
@@ -5235,6 +5246,35 @@ mod tests {
         assert!(cleartext(
             serde_json::json!({ "android": { "usesCleartextTraffic": true } })
         ));
+    }
+
+    #[test]
+    fn android_assistant_is_off_unless_asked_for() {
+        let assistant = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .assistant
+        };
+        assert!(!AppConfig::default().android.assistant);
+        assert!(!assistant(serde_json::json!({})));
+        assert!(!assistant(
+            serde_json::json!({ "android": { "targetSdk": 36 } })
+        ));
+        assert!(assistant(
+            serde_json::json!({ "android": { "assistant": true } })
+        ));
+        assert!(!assistant(
+            serde_json::json!({ "android": { "assistant": false } })
+        ));
+        // A value of another form is left out with a warning, like other
+        // boolean `android` keys.
+        let (config, ignored) = parse_config(r#"{ "android": { "assistant": "true" } }"#).unwrap();
+        assert!(!config.android.assistant);
+        assert!(
+            ignored.len() == 1 && ignored[0].starts_with("android.assistant:"),
+            "{ignored:?}"
+        );
     }
 
     #[test]

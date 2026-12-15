@@ -15,6 +15,7 @@ pub mod access;
 pub mod actions;
 pub mod animation;
 mod app_dirs;
+pub mod assist;
 pub mod audio;
 pub mod canvas;
 pub mod clipboard;

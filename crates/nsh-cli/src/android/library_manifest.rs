@@ -1208,6 +1208,7 @@ mod tests {
             application: &[],
             schemes: &[],
             share_mime_types: &[],
+            assistant: false,
             links: &[],
             rust: false,
             dark: false,
