@@ -41,11 +41,17 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 1. `nsh.json` `"updater": { "packages": { "roots": [<root.pub>] } }`: `nsh package` writes the roots and the shipped
    bundle's `build` into `nsh-updater.json` (`Config::packages`, `Config::build`).
 2. `nsh update-manifest --package <file.nshpkg>` checks the package (its signature, the app's id, the roots) and
-   writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256`, `size`, `minRuntime`
-   (`PackageAsset`). `platforms` may be empty: a release can be a package alone.
+   writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256`, `size`, `minRuntime`, and the
+   header's `requires` / `parts` when the package has any (`PackageAsset`, the same shape as
+   `nsh_package::Requirements`; absent means none, so older manifests read as before). `platforms` may be empty: a
+   release can be a package alone.
 3. `checkForPackage` offers it when its build is newer than the running one (the running package's, else
-   `Config::build`) and `minRuntime` is at most this runtime (`Config::check_package`). A `minRuntime` the
-   runtime cannot read as a version is not met, so the package is not offered.
+   `Config::build`) and the host meets the entry's needs (`Config::check_package_for` with
+   `UpdaterHost::host_profile`, the profile the engine's download verification uses; one `HostProfile::check` for
+   the client, the launcher and any distribution service). A host without a profile compares `minRuntime` only
+   (`Config::check_package`). An unmet entry is not offered and the reason is logged; a manifest has one package
+   entry, so there is no older one to fall back to. A `minRuntime` the runtime cannot read as a version is not met.
+   `checkForExtension` filters the same way (`Config::check_extension_for`).
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
    the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the

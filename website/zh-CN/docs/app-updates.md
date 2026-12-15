@@ -146,7 +146,7 @@ if (await checkForPackage()) {
 - 压缩包的大小和 SHA-256。
 - 新应用：必须是一个可运行的应用（可执行文件，macOS 上还有代码签名）。它的 id 和可执行文件名可以和已安装的不同，所以更新可以给应用改名或换 id：把更新绑定到应用的是清单签名。共用签名密钥的应用会安装各自 `"updater"` 来源提供的任何内容。
 - 当前进程就是这个包本身：运行在其他应用内的 NSH 模块无法替换宿主。
-- OTA 包：按 `packages.roots` 校验签名、应用 id、比当前运行及之前运行过的都新的构建号、所需运行时、大小和 SHA-256。
+- OTA 包：按 `packages.roots` 校验签名、应用 id、比当前运行及之前运行过的都新的构建号、所需的运行时和原生代码（nshm 与运行时部件，下载前看清单条目，下载后看包本身）、大小和 SHA-256。
 
 macOS 上 `nsh package` 用的是 ad hoc 签名，可用于测试，但在其他 Mac 上可能被 Gatekeeper 拦截。正式分发时，请用 Developer ID 给 `.app` 签名并公证，再以同样的文件名重新打包（`tar -czf <压缩包> <Name>.app`），然后运行 `nsh update-manifest`。
 

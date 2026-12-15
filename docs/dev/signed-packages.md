@@ -66,7 +66,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   nothing is accepted or chosen that will not run: `verify_package` / `load_package` (the iOS and Android trust APIs
   and the GPUI re-exports call them with the platform's `host_profile()`), the OTA launcher (`updates::launch`, `package_to_run`,
   `extensions_to_run`) and download verification (`updates::verify_download`, `verify_extension_download`, the
-  engine's updater passing its sets' profile). The minimum runtime keeps its own check and messages in
+  engine's updater passing its sets' profile). Choosing from a feed uses the same profile and comparison: an update
+  manifest's package entry repeats the header's needs, and `checkForPackage` offers only an entry the host meets
+  (`docs/dev/updater.md`). The minimum runtime keeps its own check and messages in
   `TrustStore::verify`. A package needing more than a launcher's build offers is kept on disk (a later app build may
   run it) and the next choice down runs. Importing a specifier no set registers already fails at load, naming it, so a
   package never runs with an empty view for a missing nshm, whether it declares its needs or not.

@@ -44,6 +44,10 @@ needs](./signed-packages.md#native-code-a-package-needs)): apps that link an old
 offered it. When the app needs a newer runtime, ship a new app build; the app below checks for a package first and for a new app when there
 is none.
 
+A package can also name the [native code it needs](./signed-packages.md#native-code-a-package-needs): Rust nshm at a
+lowest version, and optional runtime parts such as `plot`. An app whose build does not have them is not offered the
+package either, so a release that needs a newer nshm reaches only the app builds that link it.
+
 ## Set up once
 
 ### Keys
@@ -135,6 +139,16 @@ limits what else they can do:
 
 `allowHttp` applies only to runtime feeds. `"url"`, `"github"` and `"channels"` stay HTTPS.
 
+### A service that chooses the package
+
+A server that picks a package for each app, rather than serving one manifest to every app, can make the same choice
+the app makes. The app's Rust side has its host profile (`host_profile()` of its platform crate): its runtime version,
+the Rust nshm it links with their versions, and its runtime parts. The profile serializes to JSON, so the app can
+send it with its request, and the server offers only a package the profile meets. A server written in Rust parses the
+profile as `nsh_updater::HostProfile` and compares it with an entry through
+`HostProfile::check(&entry.requirements())`, the rule the app and its launcher apply. The app still checks what it
+is offered, so a server that gets it wrong offers nothing the app runs.
+
 ### CI secrets
 
 Store the release key, its certificate and the update key as secrets of the repository that publishes the releases:
@@ -184,6 +198,26 @@ roots in `nsh.json`, then writes `dist/latest.json` with a `"package"` entry and
   }
 }
 ```
+
+When the package needs Rust nshm or runtime parts, the entry also carries them, under the names and in the shape of
+the package's header (they are left out when it needs none):
+
+```json
+"package": {
+  "version": "1.2.1",
+  "build": 13,
+  "url": "com.example.notes-13.nshpkg",
+  "sha256": "9f2c…",
+  "minRuntime": "0.4.0",
+  "requires": { "acme-ui": { "version": "0.3.0" }, "acme-charts": { "version": "1.1.0", "optional": true } },
+  "parts": ["plot"]
+}
+```
+
+`checkForPackage()` offers the package only when the app meets all of it, compared as the app compares the package
+itself before running it. A manifest offers one package, so an app that cannot run it is offered none until a release
+it can run. An entry without `requires` and `parts` needs neither: manifests written before these fields stay
+valid, and older runtimes ignore the fields and compare `minRuntime` only.
 
 The package's `url` is its file name, next to the manifest; `--base-url` puts it elsewhere. On GitHub, use the
 release's own `releases/download/<tag>` so publishing a newer release cannot move it. A release with only a
@@ -403,6 +437,10 @@ fix, and [revoke](./signed-packages.md#revoke-keys-and-packages) the bad one if 
 - The manifest has no `"package"`: pass `--package` to `nsh update-manifest`.
 - The package's build is not higher than the code the app runs: `runningPackage()`, else the app's own `build`.
 - Its `minRuntime` is newer than the app's runtime: publish with the `nsh` the app was built with, or ship a new app.
+- The app's build lacks native code the package needs: an nshm it does not link, links at an older or incompatible
+  version, or a runtime part it was built without. The app logs a warning naming what is missing:
+  ``updates: not offering com.example.notes build 13: this host cannot run the package: …``. Ship a new app build,
+  or publish the package for what the apps in the field have.
 - On GitHub, the release is a draft or a prerelease, or a newer release without a package is the latest.
 
 It rejects, as `checkForUpdate` does, when the manifest cannot be fetched, is not signed by `publicKey`'s key, or is

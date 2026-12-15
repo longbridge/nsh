@@ -235,8 +235,9 @@ interface PackageUpdate {
 ```
 
 Fetches the manifest as `checkForUpdate` does and resolves the package it offers when its build is newer than the
-running one (the running package's, else the build the app shipped with) and this runtime runs it. It resolves `null`
-when there is none, the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
+running one (the running package's, else the build the app shipped with) and the app can run it: its runtime, the
+Rust nshm it links and its runtime parts meet what the manifest's entry says the package needs. It resolves `null`
+when there is none (an entry the app cannot run logs why), the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
 rejects as `checkForUpdate` does.
 
 `url` checks that manifest instead, for an app built with `updater.source` or `updater.packages.source` set to `"runtime"`
@@ -349,7 +350,7 @@ interface ExtensionUpdate {
 
 Fetches the extension's manifest (`url`, for an app whose `nsh.json` sets `"extensions": { "source": "runtime" }`) and
 resolves the package it offers when its build is newer than the installed one (any build when it is not installed)
-and this runtime runs it. The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
+and the app can run it (as for `checkForPackage`). The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
 resolves `null` when there is none, the app runs no extensions, or it runs where apps do not update (the web,
 `nsh run`), and rejects for an `id` that is no single path segment, without `url`, and as `checkForPackage` does.
 
