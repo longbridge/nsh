@@ -419,6 +419,11 @@ impl ComponentContext {
             if let Some(surface) = Surface::by_key(key)
                 && let Some(view) = surface.view(id)
             {
+                // Outside the window's own events the input root is the
+                // surface's: Tab moves among the stops of the window the
+                // view is in, as it does from a key in it.
+                let window = crate::app_window::window_of(&surface, &view);
+                let _root = crate::app_window::enter(&surface, window);
                 crate::input::tab_from(&surface, Some(&view), back);
             }
         });
