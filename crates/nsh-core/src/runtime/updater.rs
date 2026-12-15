@@ -1290,10 +1290,39 @@ mod native {
             .truncate(false)
             .open(&path)
             .map_err(|e| e.to_string())?;
+        try_lock_file(&file)?;
+        Ok(file)
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. Unix calls `flock`
+    /// directly: `File::try_lock` returns `Unsupported` on Android (#6222),
+    /// though its kernel has `flock`.
+    #[cfg(unix)]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns a valid descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Err("another download of this update is in progress".to_owned())
+        } else {
+            Err(err.to_string())
+        }
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. A platform without
+    /// file locks downloads unguarded rather than failing every update.
+    #[cfg(not(unix))]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err("another download of this update is in progress".to_owned())
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
         }
