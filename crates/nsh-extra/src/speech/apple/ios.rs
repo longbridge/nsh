@@ -23,14 +23,10 @@ unsafe extern "C" {
     static AVAudioEngineConfigurationChangeNotification: &'static NSString;
 }
 
-/// Registrations made by [`AudioSession::observe`] for one recording.
-///
-/// Drop this guard before releasing the engine and audio session. This
-/// unregisters all three notifications, but callbacks already in flight
-/// can still run.
+/// Registrations for one recording. Dropping them does not cancel callbacks
+/// already in flight, so teardown must check the session ID.
 #[must_use = "dropping the guard stops observing the recording"]
-#[non_exhaustive]
-pub struct Observers([Retained<ProtocolObject<dyn NSObjectProtocol>>; 3]);
+pub(crate) struct Observers([Retained<ProtocolObject<dyn NSObjectProtocol>>; 3]);
 
 impl Observers {
     fn new(
@@ -99,15 +95,10 @@ impl Drop for Observers {
     }
 }
 
-/// The shared iOS audio session configured for one speech recording.
-///
-/// A custom [`SpeechBackend`](crate::speech::SpeechBackend) can use this
-/// guard with its own audio engine. Keep only one recording active at a
-/// time. Stop the engine before dropping the guard, which deactivates
-/// the session and restores its previous category, mode and options.
+/// Restores the shared audio session's category, mode and options after
+/// the recording engine shuts down.
 #[must_use = "dropping the session restores the previous audio configuration"]
-#[non_exhaustive]
-pub struct AudioSession {
+pub(crate) struct AudioSession {
     session: Retained<AnyObject>,
     category: Retained<NSString>,
     mode: Retained<NSString>,
@@ -116,14 +107,8 @@ pub struct AudioSession {
 }
 
 impl AudioSession {
-    /// Calls `interrupted` when an interruption begins, the audio hardware
-    /// route changes or the supplied `AVAudioEngine` changes configuration.
-    ///
-    /// The callback runs on the notification's posting thread. Schedule
-    /// teardown asynchronously on the main queue: stopping the engine
-    /// inside its notification can deadlock. Check that the recording is
-    /// still current there. Keep the returned [`Observers`] until teardown.
-    pub fn observe(
+    /// Reports interruptions and hardware changes on the posting thread.
+    pub(crate) fn observe(
         &self,
         engine: &AnyObject,
         interrupted: impl Fn() + Send + Sync + 'static,
@@ -131,17 +116,8 @@ impl AudioSession {
         Observers::new(&self.session, engine, interrupted)
     }
 
-    /// Activates the app's `AVAudioSession` for recording in measurement
-    /// mode. Call on the main thread after obtaining microphone permission.
-    /// This does not start the engine or request permission.
-    ///
-    /// Returns [`SpeechError::NotAllowed`] if the calling engine lacks the
-    /// speech capability, or [`SpeechError::AudioCapture`] if configuration
-    /// or activation fails.
-    pub fn record() -> Result<Self, SpeechError> {
-        if nsh_core::element::access().is_some_and(|access| !access.allows_speech()) {
-            return Err(SpeechError::NotAllowed);
-        }
+    /// Activates recording on the main thread after microphone permission.
+    pub(crate) fn record() -> Result<Self, SpeechError> {
         let class = AnyClass::get(c"AVAudioSession").ok_or(SpeechError::AudioCapture)?;
         // SAFETY: documented AVAudioSession getters on the main thread.
         let (session, category, mode, options) = unsafe {

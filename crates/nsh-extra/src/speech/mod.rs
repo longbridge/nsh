@@ -27,12 +27,9 @@
 //!
 //! # Platforms
 //!
-//! On iOS the built-in recognizer only runs on device. [`available`]
-//! checks for the framework, not the language. If the requested language
-//! lacks on-device support, the session ends with
-//! [`SpeechError::LanguageNotSupported`] before asking for the microphone.
-//! A failed or timed-out stop never turns an interim transcript into a
-//! final result. An interruption ends capture with [`SpeechError::AudioCapture`].
+//! On iOS an interruption or audio device change ends capture with
+//! [`SpeechError::AudioCapture`]. A failed or timed-out stop never turns
+//! an interim transcript into a final result.
 //!
 //! The platform implementations are `apple.rs` (macOS and iOS: the Speech
 //! framework fed by the microphone, with iOS audio in `apple/ios.rs`), `android.rs`
@@ -89,8 +86,6 @@
 mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
-#[cfg(target_os = "ios")]
-pub use apple::ios::{AudioSession, Observers};
 pub(crate) mod fake;
 // Their error mapping and transcript assembly are tested on every target.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -191,8 +186,8 @@ pub enum SpeechError {
     /// The recognizer needs the network and could not reach it
     /// (`network`).
     Network,
-    /// The recognizer does not support the requested language, or iOS
-    /// cannot recognize it on device (`language-not-supported`).
+    /// The recognizer does not know the language asked for
+    /// (`language-not-supported`).
     LanguageNotSupported,
     /// The platform recognizes no speech, or not now (`unavailable`).
     Unavailable,

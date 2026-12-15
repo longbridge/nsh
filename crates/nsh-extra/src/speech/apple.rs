@@ -30,7 +30,7 @@ use objc2_foundation::NSString;
 use super::{Begin, SpeechControl, SpeechError, SpeechRequest, SpeechSink};
 
 #[cfg(target_os = "ios")]
-pub(super) mod ios;
+mod ios;
 
 /// The usage descriptions the system requires before it asks the user.
 const USAGE_KEYS: [&str; 2] = [
@@ -187,23 +187,7 @@ fn begin(id: u64, request: SpeechRequest, sink: SpeechSink) {
 
 /// Asks for the microphone, then listens.
 fn ask_microphone(id: u64) {
-    let Some(check) = SESSION.with_borrow(|s| {
-        let current = s.as_ref()?;
-        if current.id != id {
-            return None;
-        }
-        // Avoid prompting for a microphone we cannot use. Check the actual
-        // recognizer again after the permission sheet, before opening audio.
-        #[cfg(target_os = "ios")]
-        let check = recognizer(&current.request).map(drop);
-        #[cfg(target_os = "macos")]
-        let check = Ok(());
-        Some(check)
-    }) else {
-        return;
-    };
-    if let Err(error) = check {
-        finish(id, Some(error));
+    if !running(id) {
         return;
     }
     let Some(device) = AnyClass::get(c"AVCaptureDevice") else {
@@ -260,9 +244,18 @@ fn listen(id: u64) {
     }
 }
 
-fn recognizer(request: &SpeechRequest) -> Result<Retained<AnyObject>, SpeechError> {
-    let recognizer_class = AnyClass::get(c"SFSpeechRecognizer").ok_or(SpeechError::Unavailable)?;
-    // SAFETY: documented Speech and NSLocale API, on the main thread.
+/// The recognizer and the microphone listening for session `id`.
+fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
+    let (Some(recognizer_class), Some(request_class), Some(engine_class), Some(queue_class)) = (
+        AnyClass::get(c"SFSpeechRecognizer"),
+        AnyClass::get(c"SFSpeechAudioBufferRecognitionRequest"),
+        AnyClass::get(c"AVAudioEngine"),
+        AnyClass::get(c"NSOperationQueue"),
+    ) else {
+        return Err(SpeechError::Unavailable);
+    };
+    // SAFETY: the Speech and AVFoundation documented API, sent dynamically
+    // on the main thread; every object is checked before it is used.
     unsafe {
         let alloc: Allocated<AnyObject> = msg_send![recognizer_class, alloc];
         let recognizer: Option<Retained<AnyObject>> = match &request.lang {
@@ -276,42 +269,15 @@ fn recognizer(request: &SpeechRequest) -> Result<Retained<AnyObject>, SpeechErro
             None => msg_send![alloc, init],
         };
         let recognizer = recognizer.ok_or(SpeechError::LanguageNotSupported)?;
-        #[cfg(target_os = "ios")]
-        {
-            // Speech ignores requiresOnDeviceRecognition on unsupported recognizers.
-            let local: bool = msg_send![&recognizer, supportsOnDeviceRecognition];
-            if !local {
-                return Err(SpeechError::LanguageNotSupported);
-            }
-        }
         let available: bool = msg_send![&recognizer, isAvailable];
         if !available {
             return Err(SpeechError::Unavailable);
         }
-        Ok(recognizer)
-    }
-}
-
-/// The recognizer and the microphone listening for session `id`.
-fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
-    let (Some(request_class), Some(engine_class), Some(queue_class)) = (
-        AnyClass::get(c"SFSpeechAudioBufferRecognitionRequest"),
-        AnyClass::get(c"AVAudioEngine"),
-        AnyClass::get(c"NSOperationQueue"),
-    ) else {
-        return Err(SpeechError::Unavailable);
-    };
-    // SAFETY: the Speech and AVFoundation documented API, sent dynamically
-    // on the main thread; every object is checked before it is used.
-    unsafe {
-        let recognizer = recognizer(request)?;
         // Results come on the main thread, where the session is.
         let main_queue: Retained<AnyObject> = msg_send![queue_class, mainQueue];
         let _: () = msg_send![&recognizer, setQueue: &*main_queue];
 
         let buffers: Retained<AnyObject> = msg_send![request_class, new];
-        #[cfg(target_os = "ios")]
-        let _: () = msg_send![&buffers, setRequiresOnDeviceRecognition: true];
         let _: () = msg_send![&buffers, setShouldReportPartialResults: request.interim];
         let punctuation: bool =
             msg_send![&buffers, respondsToSelector: objc2::sel!(setAddsPunctuation:)];
@@ -557,6 +523,7 @@ fn close(session: Session) {
     if let Some(audio) = session.audio {
         // SAFETY: the documented API of the objects the session made.
         unsafe {
+            // On iOS, stop() already called silence; removing the tap twice is invalid.
             if cfg!(target_os = "macos") || !session.stopping {
                 silence(&audio);
             }
@@ -585,6 +552,10 @@ unsafe fn silence(audio: &Audio) {
         }
         let _: () = msg_send![&audio.request, endAudio];
     }
+}
+
+fn running(id: u64) -> bool {
+    SESSION.with(|s| s.borrow().as_ref().is_some_and(|s| s.id == id))
 }
 
 /// Runs `f` on the main thread, after what was queued there before.

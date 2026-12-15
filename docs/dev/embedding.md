@@ -302,11 +302,6 @@
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
-  On iOS a backend can use `speech::AudioSession::record()` to save and switch the app's audio configuration.
-  Keep the `Observers` returned by `session.observe(&engine, interrupted)` for that recording. Dispatch cleanup to
-  the main queue and match the recording ID there: the engine can post on its own queue, and a newer recording
-  may already own the microphone. Stop capture, drop the observers and release the engine before dropping the
-  session to restore the previous category, mode and options.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`
