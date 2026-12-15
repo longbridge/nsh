@@ -2793,6 +2793,20 @@ impl ListState {
         )
     }
 
+    /// The span of content (main axis, content coordinates) where
+    /// `update_window` currently binds items: the viewport and overscan with
+    /// unused overscan near an end folded to the opposite side.
+    pub(super) fn bound_window(&self) -> (f32, f32) {
+        let (start, end) = self.item_window(self.natural_offset());
+        if self.inverted {
+            let len = self.content_len();
+            (len - end, len - start)
+        } else {
+            let lead = self.leading();
+            (start + lead, end + lead)
+        }
+    }
+
     /// The natural span whose items are bound with the viewport at `at`:
     /// the viewport and the overscan on each side. Near an end, the part of
     /// the overscan the items leave empty there (the list's start, a

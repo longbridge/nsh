@@ -16015,20 +16015,43 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_ref().expect("list");
         let content_len = list.content_len();
         let blocks = list.blocks();
+        let inverted_shifted = list.inverted
+            && list.content_size.is_some_and(|c| {
+                let prev = if horizontal { c.width.0 } else { c.height.0 };
+                prev != content_len
+            });
         // Cells left without an item, or not showing theirs yet (a paced
         // bind, or one the frame's rounds did not reach), still show their
         // last one. Those in the render window (the data changed, the list
         // jumped) would show through: move them out of sight. They, the ones
         // never placed, any cell laid out again while unbound (the list
         // resized across its cross axis, or styles/clipping/children changed
-        // inside it while its mounted frame stayed stale) and, once the items
-        // changed, all of them are hidden until placed again
+        // inside it while its mounted frame stayed stale), any unbound cell
+        // overlapping the folded overscan where bound cells are placed, any
+        // left-behind cell in an inverted list whose content length changed
+        // (shifting every inverted coordinate below a resized row) and, once
+        // the items changed, all of them are hidden until placed again
         // ([`Core::set_spare`]); the few the window leaves behind untouched
         // while scrolling are out of sight already and soon reused, so they
         // stay drawn, but screen readers skip them: they would read rows out
         // of the window, by frames rows measured since may have passed
         // ([`Core::set_left_behind`]).
         let (window_start, window_end) = list.render_window();
+        let (raw_bound_start, raw_bound_end) = list.bound_window();
+        let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
+        for &(index, cell) in &ready {
+            let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) else {
+                continue;
+            };
+            let cell_main = main_of(self.rounded_layout(cell_layout).size);
+            let main_at =
+                list.to_content(list.item_at(index), list.row_extent(index).max(cell_main));
+            let cell_end = main_at + cell_main;
+            if cell_end > raw_bound_start && main_at < raw_bound_end {
+                bound_start = bound_start.min(main_at);
+                bound_end = bound_end.max(cell_end);
+            }
+        }
         let motion = outer.is_none() && self.list_motion.active();
         if motion {
             let cells: Vec<Key> = list
@@ -16069,7 +16092,11 @@ impl<M: TextEngine> Core<M> {
                 (frame.origin.y.0 - inset.0, frame.size.height.0)
             };
             if start + size <= window_start || start >= window_end {
-                if changed || self.nodes[cell as usize].relaid {
+                if changed
+                    || self.nodes[cell as usize].relaid
+                    || inverted_shifted
+                    || (start + size > bound_start && start < bound_end)
+                {
                     self.set_spare(cell, true);
                 } else {
                     self.set_left_behind(cell, true);
