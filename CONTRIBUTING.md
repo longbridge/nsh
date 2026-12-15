@@ -100,6 +100,11 @@ checklist are in [docs/dev/gpui.md](docs/dev/gpui.md#scope).
 
 ### What NSH does not accept
 
+NSH accepts changes that implement cross-platform GUI only. Anything else, however useful, starts as an nshm: an
+nshm can call any Rust crate and any platform API, so it can implement every non-GUI feature an app needs, and NSH
+does not need to change for it. Open an NSH issue only when an nshm cannot do the job because the core, layout,
+rendering or a platform backend has to change.
+
 A quick test: NSH helps apps draw, lay out, animate, take input and get delivered. If a feature is not about the
 GUI, or is about what an app does for its users (signs them in, takes payments, speaks text, tracks uploads), it belongs in the app or in an
 nshm, however many apps would use it.
@@ -112,7 +117,9 @@ These are not accepted in NSH. Most of them make a good nshm:
   responsibility. Apps choose their own solution for these, using a crate or platform API directly from their Rust
   code. NSH does not ship them and its maintainers do not build them as nshm either.
 - **App and business features.** Sign-in flows and OAuth 2, accounts, payments, analytics, clients for push or
-  cloud services, text-to-speech, upload progress and similar. A popular protocol or service is still an app
+  cloud services, text-to-speech, upload progress and similar.
+- **System integration outside the app's windows.** Launch at login, autostart, file associations, default-app
+  registration, system services and similar settings of the operating system. Build them in an nshm. A popular protocol or service is still an app
   feature: OAuth 2 is everywhere, and it is still an nshm, not part of a UI framework.
 - **Linking a third-party framework or SDK into NSH**, above all one that exists on a single platform (a
   macOS-only framework, for example). NSH would carry its size, licence and release schedule for every app. Call it
