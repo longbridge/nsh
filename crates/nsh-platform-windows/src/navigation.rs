@@ -275,9 +275,9 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 /// (for a shader, which reads it).
 fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
-    let scale = surface.scale();
+    let (hwnd, scale) = crate::app_window::window_showing(surface, view);
     let dark = crate::system::dark(surface);
-    let params = crate::text::rendering_params(surface.hwnd(), scale);
+    let params = crate::text::rendering_params(hwnd, scale);
     let dc = &gfx.dc;
     // Draws the subtree on `dc`'s current target, under `transform`.
     let draw = |transform: &Matrix3x2, clear: bool| -> bool {
@@ -337,7 +337,8 @@ const RASTER_BUDGET: u64 = 64 << 20;
 
 /// Draws the subtree `list` recorded straight into a bitmap covering its
 /// bounds in whole device pixels, and returns it with its origin (in
-/// points). `None` when it is empty or over [`RASTER_BUDGET`].
+/// points) and recording scale. `None` when it is empty or over
+/// [`RASTER_BUDGET`].
 ///
 /// # Safety
 ///
@@ -348,7 +349,7 @@ unsafe fn raster(
     list: &ID2D1CommandList,
     scale: f32,
     draw: &dyn Fn(&Matrix3x2, bool) -> bool,
-) -> Option<(ID2D1Bitmap1, Vector2)> {
+) -> Option<Raster> {
     let dc = &gfx.dc;
     // SAFETY: as the caller's; a closed command list of this device.
     unsafe {
@@ -393,16 +394,29 @@ unsafe fn raster(
             Y: y0 / scale,
         };
         let shift = Matrix3x2::translation(-origin.X, -origin.Y);
-        draw(&shift, true).then_some((bitmap, origin))
+        draw(&shift, true).then_some(Raster {
+            bitmap,
+            origin,
+            scale,
+        })
     }
+}
+
+/// A recorded subtree rasterized at the window's scale, and where its
+/// pixels sit in the item's coordinates.
+struct Raster {
+    bitmap: ID2D1Bitmap1,
+    origin: Vector2,
+    scale: f32,
 }
 
 /// A recorded image of a view's subtree, drawn at the item's origin.
 struct Picture {
     list: ID2D1CommandList,
     /// The subtree rasterized at the window's scale and its origin, drawn
-    /// in place of `list` when the context draws it on whole pixels.
-    raster: Option<(ID2D1Bitmap1, Vector2)>,
+    /// in place of `list` when the context draws it on whole pixels at that
+    /// scale.
+    raster: Option<Raster>,
     /// The device generation it was recorded in (its resources die with
     /// the device).
     generation: u64,
@@ -419,24 +433,24 @@ impl Hosted for Picture {
         unsafe {
             let mut t = Matrix3x2::default();
             cx.dc.GetTransform(&mut t);
-            // Only a translation keeps the raster's pixels on the target's
-            // (the translation snapped to whole pixels); anything else
-            // replays the drawing.
+            // Only a translation at the recorded scale keeps the raster's
+            // pixels on the target's (the translation snapped to whole
+            // pixels); anything else replays the drawing.
             let plain = (t.M11 - 1.0).abs() < 1e-4
                 && (t.M22 - 1.0).abs() < 1e-4
                 && t.M12.abs() < 1e-4
                 && t.M21.abs() < 1e-4;
             match &self.raster {
-                Some((bitmap, origin)) if plain => {
+                Some(raster) if plain && (raster.scale - cx.scale).abs() < 1e-4 => {
                     let s = cx.scale;
                     let snapped = Matrix3x2 {
-                        M31: ((t.M31 + origin.X) * s).round() / s,
-                        M32: ((t.M32 + origin.Y) * s).round() / s,
+                        M31: ((t.M31 + raster.origin.X) * s).round() / s,
+                        M32: ((t.M32 + raster.origin.Y) * s).round() / s,
                         ..t
                     };
                     cx.dc.SetTransform(&snapped);
                     cx.dc.DrawImage(
-                        bitmap,
+                        &raster.bitmap,
                         None,
                         None,
                         D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -2374,5 +2388,133 @@ mod tests {
 
         let rasterized = record(&surface, &view, true).expect("rasterized picture");
         assert!(rasterized.raster.is_some());
+    }
+
+    #[test]
+    fn record_uses_the_owning_app_windows_scale() {
+        let Ok(_gfx) = crate::gfx::get() else {
+            return;
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let host_scale = surface.scale();
+        let window_scale = if (host_scale - 1.25).abs() > 0.01 {
+            1.25
+        } else {
+            2.0
+        };
+        crate::app_window::tests::set_test_scale(surface, 7, window_scale);
+
+        let window_root = crate::app_window::root_view(surface, 7).unwrap();
+        let modal = child(&window_root, 51, ViewKind::Modal);
+        modal.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        modal.state_mut().style.background_color = Color::rgba(200, 40, 40, 255);
+
+        let main_view = child(&surface.root, 52, ViewKind::Modal);
+        main_view.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        main_view.state_mut().style.background_color = Color::rgba(40, 200, 40, 255);
+
+        let app_pic = record(surface, &modal, true).expect("app window picture");
+        let main_pic = record(surface, &main_view, true).expect("main window picture");
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+
+        let app_raster = app_pic.raster.expect("app window raster");
+        assert_eq!(app_raster.scale, window_scale);
+        // SAFETY: COM queries on a live bitmap of this thread's device.
+        let (app_px, app_dpi) = unsafe {
+            let mut dx = 0.0;
+            let mut dy = 0.0;
+            app_raster.bitmap.GetDpi(&mut dx, &mut dy);
+            (app_raster.bitmap.GetPixelSize(), (dx, dy))
+        };
+        assert_eq!(
+            (app_px.width, app_px.height),
+            (
+                (24.0 * window_scale).ceil() as u32,
+                (16.0 * window_scale).ceil() as u32
+            )
+        );
+        assert_eq!(app_dpi, (96.0 * window_scale, 96.0 * window_scale));
+
+        let main_raster = main_pic.raster.expect("main window raster");
+        assert_eq!(main_raster.scale, host_scale);
+        // SAFETY: COM queries on a live bitmap of this thread's device.
+        let main_px = unsafe { main_raster.bitmap.GetPixelSize() };
+        assert_eq!(
+            (main_px.width, main_px.height),
+            (
+                (24.0 * host_scale).ceil() as u32,
+                (16.0 * host_scale).ceil() as u32
+            )
+        );
+    }
+
+    #[test]
+    fn picture_replays_command_list_when_target_scale_differs() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+
+        let red = child(&surface.root, 60, ViewKind::View);
+        red.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        red.state_mut().style.background_color = Color::rgba(200, 40, 40, 255);
+        let red_pic = record(&surface, &red, false).expect("red command list");
+
+        let blue = child(&surface.root, 61, ViewKind::View);
+        blue.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        blue.state_mut().style.background_color = Color::rgba(40, 40, 200, 255);
+        let blue_pic = record(&surface, &blue, true).expect("blue raster");
+
+        // Combine a 1.0x blue raster with a red command list so we can observe
+        // which source `Picture::draw` picks at 1.0x vs 1.5x.
+        let pic = Picture {
+            list: red_pic.list,
+            raster: blue_pic.raster,
+            generation: crate::gfx::generation(),
+        };
+
+        let draw_at = |scale: f32| -> [u8; 4] {
+            let w = (24.0 * scale).round() as u32;
+            let h = (16.0 * scale).round() as u32;
+            let target = crate::render::target_bitmap(&gfx.dc, (w, h), scale).unwrap();
+            // SAFETY: offscreen draw on this thread's live context; previous
+            // target is restored before returning.
+            unsafe {
+                let previous = gfx.dc.GetTarget().ok();
+                gfx.dc.SetTarget(&target);
+                gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+                gfx.dc.BeginDraw();
+                gfx.dc.SetTransform(&Matrix3x2::identity());
+                gfx.dc.Clear(None);
+                let mut cx = DrawCx::new(&gfx, scale, false, surface.now()).unwrap();
+                pic.draw(&mut cx, (24.0, 16.0));
+                let ended = gfx.dc.EndDraw(None, None);
+                gfx.dc.SetTarget(previous.as_ref());
+                ended.unwrap();
+            }
+            let pixels = crate::render::read_back(
+                &gfx.dc,
+                &target,
+                windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                },
+            )
+            .unwrap();
+            let center = ((h / 2) * w + (w / 2)) as usize * 4;
+            pixels.data[center..center + 4].try_into().unwrap()
+        };
+
+        // Matching scale (1.0x): blits the blue raster.
+        assert_eq!(draw_at(1.0), [200, 40, 40, 255]);
+        // Different scale (1.5x): skips nearest-neighbor blit and replays the red command list.
+        assert_eq!(draw_at(1.5), [40, 40, 200, 255]);
     }
 }
