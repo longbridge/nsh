@@ -1649,6 +1649,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   ~4 a frame (`atrace` "Texture upload", the curves' masks, now only after a quote changes; the rings are ovals),
   hwuiTask0/1 4.7–5.3 → 1.0–1.3% each, RenderThread 36–40 → 26–34%, the process 81–90 → 62–78%. On the UI thread
   a replay takes ~13 µs more (timed: 89–92 → 103–107 µs, ~0.9% of a core at the watchlist's ~700 replays a second).
+- Android, a canvas's prefix recorded once (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; fresh
+  processes; `CanvasBox.drawSplit`). The Stocks watchlist idle (each sparkline's ring pulses; its curve, fill and
+  `destination-out` fade come before the first animated value; 10 s of `top -H`, three rounds each, alternated with
+  the build before it): render passes ~12 → ~2 a frame (`atrace` `OpsTask`: the sparklines' layers are kept), frame
+  p50 8 → 6 ms, RenderThread 31.6–32.5 → 26.3–28.4%, the UI thread 15.6–17.2 → 14.1–15.9%, the process 69.7–74.4 →
+  66.2–70.2%.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.

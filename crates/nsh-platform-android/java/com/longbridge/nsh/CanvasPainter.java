@@ -80,6 +80,7 @@ final class CanvasPainter {
     java.util.List<String> setDrawing(int[] code, Object[] objects) {
         this.code = code;
         this.objects = objects;
+        split = UNKNOWN;
         java.util.ArrayList<String> uris = new java.util.ArrayList<>();
         needsLayer = false;
         hasShadow = false;
@@ -246,6 +247,7 @@ final class CanvasPainter {
         int raw = code[i++];
         if ((raw & SLOT_MASK) == SLOT_BITS) {
             int slot = raw & 0xfffff;
+            animated();
             return slot < slots.length ? slots[slot] : 0;
         }
         return Float.intBitsToFloat(raw);
@@ -266,6 +268,24 @@ final class CanvasPainter {
      */
     void paint(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
         if (code.length == 0) return;
+        begin(scale, shadowLayers);
+        int base = canvas.save();
+        // A canvas draws within its bounds (parents do not clip children).
+        canvas.clipRect(0, 0, width, height);
+        canvas.scale(scale, scale);
+        // Composite operations compose with the drawing only, not what is behind it.
+        if (needsLayer) canvas.saveLayer(null, null);
+        firstAnimated = -1;
+        while (i < code.length) {
+            opAt = i;
+            if (!op(canvas)) break;
+        }
+        canvas.restoreToCount(base);
+        if (split == UNKNOWN) split = splitAt();
+    }
+
+    /** Resets the replay's state to the drawing's start. */
+    private void begin(float scale, boolean shadowLayers) {
         this.scale = scale;
         this.shadowLayers = shadowLayers;
         s = new State();
@@ -277,14 +297,130 @@ final class CanvasPainter {
         if (pathShape != null) pathShape.reset();
         draws = 0;
         hasPoint = false;
+        clipped = false;
+        i = 0;
+    }
+
+    // --- Prefix ---------------------------------------------------------------
+    //
+    // An animated value changing replays the whole drawing, though the operations before the first that reads one
+    // draw the same each time (a sparkline's curve under its pulsing dot). `CanvasBox` records those once into a
+    // node of their own ({@link #paintPrefix}) and replays only the rest on each frame ({@link #paintSuffix}). The
+    // split is where the first full replay read the first animated value: the code has no branches, so every
+    // replay reads its first one there.
+
+    private static final int UNKNOWN = -2;
+    /** The operation the suffix starts at; -1: the drawing does not split; {@link #UNKNOWN} until a full replay. */
+    private int split = UNKNOWN;
+    /** Where the operation being replayed starts, and where a full replay first read an animated value (-1: none). */
+    private int opAt, firstAnimated = -1;
+    /**
+     * Whether the state where the first animated value is read lets the drawing split there: no save open and no clip
+     * set outside one (the prefix's node would keep them from the suffix), the composite operation `source-over` and
+     * no shadow (whose masks' keys a snapshot would have to keep).
+     */
+    private boolean splittable;
+    /** A clip was set outside any save. */
+    private boolean clipped;
+
+    private void animated() {
+        if (firstAnimated >= 0) return;
+        firstAnimated = opAt;
+        splittable = stack.isEmpty() && !clipped && s.composite == 0 && !hasShadow;
+    }
+
+    /**
+     * Where the drawing splits, after a full replay: where it first read an animated value, when operations come
+     * before it and every one from there on draws `source-over` (so drawing the suffix over the prefix, even over its
+     * layer for composite operations before the split, draws what one replay would). -1: it does not split.
+     */
+    private int splitAt() {
+        if (firstAnimated <= 0 || !splittable) return -1;
+        Reader r = new Reader();
+        r.i = firstAnimated;
+        while (r.i < code.length) {
+            int op = code[r.i];
+            if (op == 23 || op == 33 && code[r.i + 1] != 0) return -1;
+            if (!r.skip()) return -1;
+        }
+        return firstAnimated;
+    }
+
+    /** Whether the drawing splits into a prefix and a suffix: known once it has been replayed whole ({@link #paint}). */
+    boolean splits() {
+        return split > 0;
+    }
+
+    /** Whether the prefix composites as a layer of its own (composite operations or clearRect in it). */
+    boolean prefixLayered() {
+        return needsLayer;
+    }
+
+    /** The replay's state where the suffix starts, as {@link #paintPrefix} left it. */
+    private State splitState;
+    private final Path splitPath = new Path();
+    private final PathKey splitKey = new PathKey();
+    private int splitDraws, splitOvalAt;
+    private final RectF splitOvalLocal = new RectF(), splitOvalView = new RectF();
+    private final float[] splitOvalMatrix = new float[9];
+    private boolean splitOvalInView, splitOvalCcw, splitHasPoint;
+    private float splitCurX, splitCurY, splitStartX, splitStartY;
+
+    /**
+     * Replays the operations before the split ({@link #splits}) onto {@code canvas}, clipped and scaled as
+     * {@link #paint} does, without its layer (the caller's node composites as one when {@link #prefixLayered}),
+     * and keeps the state the suffix starts from.
+     */
+    void paintPrefix(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
+        begin(scale, shadowLayers);
         int base = canvas.save();
-        // A canvas draws within its bounds (parents do not clip children).
         canvas.clipRect(0, 0, width, height);
         canvas.scale(scale, scale);
-        // Composite operations compose with the drawing only, not what is behind it.
-        if (needsLayer) canvas.saveLayer(null, null);
-        i = 0;
+        while (i < split) {
+            opAt = i;
+            if (!op(canvas)) break;
+        }
+        canvas.restoreToCount(base);
+        splitState = s.copy();
+        splitPath.set(path);
+        splitPath.setFillType(path.getFillType());
+        splitKey.set(pathKey);
+        splitDraws = draws;
+        splitOvalAt = ovalAt;
+        splitOvalLocal.set(ovalLocal);
+        splitOvalView.set(ovalView);
+        System.arraycopy(ovalMatrix, 0, splitOvalMatrix, 0, 9);
+        splitOvalInView = ovalInView;
+        splitOvalCcw = ovalCcw;
+        splitHasPoint = hasPoint;
+        splitCurX = curX; splitCurY = curY; splitStartX = startX; splitStartY = startY;
+    }
+
+    /** Replays the operations from the split on, from the state {@link #paintPrefix} kept, over its node. */
+    void paintSuffix(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
+        this.scale = scale;
+        this.shadowLayers = shadowLayers;
+        s = splitState.copy();
+        stack.clear();
+        path.set(splitPath);
+        path.setFillType(splitPath.getFillType());
+        pathKey.set(splitKey);
+        draws = splitDraws;
+        ovalAt = splitOvalAt;
+        ovalLocal.set(splitOvalLocal);
+        ovalView.set(splitOvalView);
+        System.arraycopy(splitOvalMatrix, 0, ovalMatrix, 0, 9);
+        ovalInView = splitOvalInView;
+        ovalCcw = splitOvalCcw;
+        hasPoint = splitHasPoint;
+        curX = splitCurX; curY = splitCurY; startX = splitStartX; startY = splitStartY;
+        clipped = false;
+        int base = canvas.save();
+        canvas.clipRect(0, 0, width, height);
+        canvas.scale(scale, scale);
+        i = split;
         while (i < code.length) {
+            opAt = i;
             if (!op(canvas)) break;
         }
         canvas.restoreToCount(base);
@@ -336,6 +472,7 @@ final class CanvasPainter {
                 if (p == null) return false;
                 p.setFillType(rule == 1 ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
                 canvas.clipPath(p);
+                if (stack.isEmpty()) clipped = true;
                 return true;
             }
             case 21: fill(canvas, stable(rectPath(), null), rectShape); return true;
@@ -828,6 +965,7 @@ final class CanvasPainter {
         if (kind == 0) {
             paint.setColor(withAlpha(code[at], s.alpha));
         } else if (kind == 1) {
+            animated();
             int slot = code[at];
             int color = slot < slots.length ? Float.floatToRawIntBits(slots[slot]) : 0;
             paint.setColor(withAlpha(color, s.alpha));
