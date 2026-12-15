@@ -4617,6 +4617,10 @@ impl<M: TextEngine> Core<M> {
             if nr.render != or.render {
                 self.update_render(node, or.render.as_ref(), nr.render.as_ref());
             }
+            if nr.fallback_image_button != or.fallback_image_button {
+                let key = self.key(id).expect("mounted image wrapper");
+                self.set_fallback_image_button(key, nr.fallback_image_button.clone());
+            }
         }
         let mut props = std::mem::take(&mut self.components.props);
         new.changes(old, &mut props);
