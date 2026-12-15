@@ -3167,7 +3167,9 @@ impl Headless {
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
         }
-        if text.is_empty() {
+        // Inserting nothing over a selection deletes it, as the platforms
+        // do (a terminal empties its hidden input this way).
+        if text.is_empty() && range.is_empty() {
             return;
         }
         input.replace(range, &text);

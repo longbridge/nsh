@@ -847,8 +847,8 @@ impl Headless {
         // A selection is deleted, else the character before the caret.
         let mut range = input.edit_range();
         if range.is_empty() {
+            // Nothing before the caret: the caret stays where it is.
             let Some(c) = input.text[..range.end].chars().next_back() else {
-                input.selection = None;
                 return;
             };
             range.start -= c.len_utf8();

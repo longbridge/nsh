@@ -17,4 +17,7 @@ test("Backspace deletes the range setSelection selected, then the character befo
   expect(app.value("id:name")).toBe(".pdf");
   await app.keyboard.press("backspace");
   expect(app.value("id:name")).toBe(".pdf");
+  // The caret is still at the start, so typing goes there.
+  await app.keyboard.press("x");
+  expect(app.value("id:name")).toBe("x.pdf");
 });
