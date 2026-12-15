@@ -2652,3 +2652,24 @@ fn editor_sink_accessibility_value_accepts_an_empty_document() {
     assert_eq!(value.text_selection_rects[0].size.width, px(0.0));
     assert!(value.text_selection_rects[0].size.height > px(0.0));
 }
+
+#[test]
+fn editor_sink_accessibility_selection_rects_cover_only_visible_rows() {
+    let line_count = 6_000;
+    let text = (0..line_count)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let utf16_len = text.encode_utf16().count() as u32;
+    let (mut app, seen) = start_accessibility(&text);
+    focus(&mut app);
+    keys(&mut app, &["mod+a"]);
+    let value = wait_for_text_selection(&mut app, &seen, (0, utf16_len));
+    // The 600 × 400 editor has 20-point rows, so 20 rows show at a time.
+    let visible_rows = 20;
+    assert!(
+        (1..=visible_rows + 2).contains(&value.text_selection_rects.len()),
+        "{} rects for a {line_count}-row select-all",
+        value.text_selection_rects.len()
+    );
+}
