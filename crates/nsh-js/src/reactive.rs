@@ -1364,7 +1364,53 @@ unsafe extern "C" fn effect_run(
 /// set here; a value set holds until the source changes again (a new run
 /// of `fn`, even one giving an equal value). Built on `signal` and
 /// `computed`, so it reads and writes as they do (writes visible on return).
+///
+/// The script behind it is compiled on the first call, not at import:
+/// most imports of `nsh` never call `linkedSignal`, and compiling it took
+/// about 40 µs of every first frame.
 pub(crate) fn linked_signal_export(cx: *mut JsContext) -> JsValue {
+    // SAFETY: one data value (an object caching the compiled function).
+    unsafe {
+        let cache = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(cache) {
+            return cache;
+        }
+        let mut data = [cache];
+        let f = qjs::JS_NewCFunctionData(cx, Some(linked_signal_call), 2, 0, 1, data.as_mut_ptr());
+        qjs::JS_FreeValue(cx, cache);
+        f
+    }
+}
+
+unsafe extern "C" fn linked_signal_call(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: `data` holds the cache object; values made are freed.
+    unsafe {
+        let mut f = qjs::JS_GetPropertyStr(cx, *data, c"f".as_ptr());
+        if qjs::JS_IsException(f) {
+            return f;
+        }
+        if !qjs::JS_IsFunction(cx, f) {
+            qjs::JS_FreeValue(cx, f);
+            f = compile_linked_signal(cx);
+            if qjs::JS_IsException(f) {
+                return f;
+            }
+            qjs::JS_SetPropertyStr(cx, *data, c"f".as_ptr(), qjs::JS_DupValue(cx, f));
+        }
+        let r = qjs::JS_Call(cx, f, this, argc, argv);
+        qjs::JS_FreeValue(cx, f);
+        r
+    }
+}
+
+fn compile_linked_signal(cx: *mut JsContext) -> JsValue {
     const SOURCE: &str = "(signal, computed, untracked) => function linkedSignal(fn, options) {\n\
         if (typeof fn !== 'function') throw new TypeError('linkedSignal: fn is not a function');\n\
         let runs = 0;\n\
