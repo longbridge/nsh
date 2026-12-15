@@ -28,8 +28,18 @@ final class ImageBox extends View implements Node {
         decor.drawClipped(canvas, this, () -> super.draw(canvas));
     }
 
+    /** `pointerEvents` (`Box`'s codes): none and box-none let touches through to the views below (#6144). */
+    int pointerEvents;
+
+    /** Hovers follow pointerEvents as touches do: none and box-none pass them to the views below. */
+    @Override
+    protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
+        return pointerEvents != 1 && pointerEvents != 2 && super.dispatchHoverEvent(e);
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
