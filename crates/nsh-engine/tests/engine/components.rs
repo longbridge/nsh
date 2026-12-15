@@ -3039,6 +3039,103 @@ fn menus_reach_the_platform_and_call_back() {
     )));
 }
 
+const DOCK_MENU: &str = r#"import { mount, signal, Text } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const chosen = signal("none");
+Menu.setDockMenu([
+  { label: "New Window", onSelect: () => chosen.set("new window") },
+  false,
+  { label: "Clear", onSelect: () => (Menu.setDockMenu(null), chosen.set("cleared")) },
+]);
+
+mount(() => <Window id="main"><Text>{chosen()}</Text></Window>);
+"#;
+
+/// `Menu.setDockMenu` reaches macOS as items with ids, whose choice calls
+/// their function; `null` removes it; the other platforms get nothing.
+#[test]
+fn dock_menu_reaches_macos_and_calls_back() {
+    use nsh_core::desktop::{DesktopCommand, MenuItem};
+
+    let (engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let mut menu = None;
+    until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(command),
+            } = item
+                && let DesktopCommand::SetDockMenu(Some(items)) = &**command
+            {
+                menu = Some(items.clone());
+            }
+        }
+        shows(batch, "none")
+    });
+    let menu = menu.expect("the Dock menu");
+    let ids: Vec<(String, u32)> = menu
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action(a) => Some((a.label.clone(), a.id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+        ["New Window", "Clear"],
+        "{menu:?}"
+    );
+    assert!(ids.iter().all(|(_, id)| *id != 0));
+    let control = engine.control();
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[0].1 as f64))]),
+    );
+    assert!(
+        until(&rx, |batch| shows(batch, "new window"))
+            .iter()
+            .any(|b| shows(b, "new window"))
+    );
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[1].1 as f64))]),
+    );
+    let batches = until(&rx, |batch| shows(batch, "cleared"));
+    assert!(batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(None))
+    )));
+
+    // Windows has no Dock menu: nothing is sent.
+    let (_engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| shows(batch, "none"));
+    assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(_))
+    )));
+}
+
 const TRAY: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 

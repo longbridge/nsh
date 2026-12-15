@@ -1485,6 +1485,10 @@ pub enum DesktopCommand {
     /// Windows and Linux; not shown there while the title bar is hidden,
     /// its shortcuts still work); `None` restores the platform's default.
     SetMenu(Option<Arc<[MenuItem]>>),
+    /// The menu of the app's Dock icon on macOS, shown above the items
+    /// the system adds (Options, Show All Windows, Hide, Quit); `None`
+    /// removes it. Other platforms ignore this command.
+    SetDockMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
     /// Performs a menu role as the application menu's item of that role

@@ -32,6 +32,7 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod decor;
+mod dock;
 #[cfg(feature = "dev")]
 pub mod dev;
 mod edit_menu;
