@@ -269,38 +269,48 @@ define_class!(
     impl Column {
         #[unsafe(method_id(accessibilityParent))]
         fn parent(&self) -> Option<Retained<AnyObject>> {
-            self.ivars().table.load().map(|v| v.into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                self.ivars().table.load().map(|v| v.into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method(accessibilityIndex))]
         fn index(&self) -> isize {
-            self.ivars().index as isize
+            crate::access::on_main(|| {
+                self.ivars().index as isize
+            })
         }
 
         #[unsafe(method_id(accessibilityChildren))]
         fn children(&self) -> Option<Retained<NSArray>> {
-            Some(array(&self.cells()))
+            crate::access::on_main(|| {
+                Some(array(&self.cells()))
+            })
         }
 
         #[unsafe(method_id(accessibilityHeader))]
         fn header(&self) -> Option<Retained<AnyObject>> {
-            self.cells().into_iter().find(|c| role(c) == Role::ColumnHeader)
-                .map(|v| v.ns().retain().into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                self.cells().into_iter().find(|c| role(c) == Role::ColumnHeader)
+                    .map(|v| v.ns().retain().into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method(accessibilityFrame))]
         fn frame(&self) -> NSRect {
-            self.cells().iter().map(|c| c.ns().accessibilityFrame()).reduce(|a, b| {
-                let x = a.origin.x.min(b.origin.x);
-                let y = a.origin.y.min(b.origin.y);
-                NSRect::new(
-                    objc2_foundation::NSPoint::new(x, y),
-                    objc2_foundation::NSSize::new(
-                        (a.origin.x + a.size.width).max(b.origin.x + b.size.width) - x,
-                        (a.origin.y + a.size.height).max(b.origin.y + b.size.height) - y,
-                    ),
-                )
-            }).unwrap_or_default()
+            crate::access::on_main(|| {
+                self.cells().iter().map(|c| c.ns().accessibilityFrame()).reduce(|a, b| {
+                    let x = a.origin.x.min(b.origin.x);
+                    let y = a.origin.y.min(b.origin.y);
+                    NSRect::new(
+                        objc2_foundation::NSPoint::new(x, y),
+                        objc2_foundation::NSSize::new(
+                            (a.origin.x + a.size.width).max(b.origin.x + b.size.width) - x,
+                            (a.origin.y + a.size.height).max(b.origin.y + b.size.height) - y,
+                        ),
+                    )
+                }).unwrap_or_default()
+            })
         }
     }
 );
