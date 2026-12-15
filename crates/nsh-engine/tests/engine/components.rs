@@ -13790,3 +13790,134 @@ fn a_buttons_own_state_is_kept_beside_its_props() {
     let (_, s) = state(&released);
     assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
 }
+
+const POPUP_PLATFORM: &str = r##"import { mount, Text, View } from "nsh";
+import { Menu, MenuItem, Popover, Select } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const macos = { backdrop: { material: "menu", blending: "behindWindow" } } as const;
+const windows = { backdrop: { material: "blur" } } as const;
+
+function App() {
+  return (
+    <View style={{ gap: 8 }}>
+      <Popover
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>PopoverTrigger</Text></View>}
+      >
+        <Text>PopoverBody</Text>
+      </Popover>
+      <Select
+        open
+        items={[{ value: "kiwi", title: "Kiwi" }]}
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View style={{ height: 30, width: 100 }}><Text>SelectTrigger</Text></View>}
+      />
+      <Menu
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>MenuTrigger</Text></View>}
+      >
+        <MenuItem><Text>MenuBody</Text></MenuItem>
+      </Menu>
+      <Popover open trigger={<View><Text>PlainTrigger</Text></View>}>
+        <Text>PlainBody</Text>
+      </Popover>
+    </View>
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"##;
+
+/// `popupMacos` and `popupWindows` from TSX reach the view a base popup
+/// builds, as a view's `macos={{ backdrop }}` and `windows={{ backdrop }}`
+/// do: a popover's popup, a select's list and a menu's popup; a popup
+/// without them has none.
+#[test]
+fn base_popups_take_platform_view_props_from_tsx() {
+    use nsh_core::{
+        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, NodeId, WindowsBackdrop,
+    };
+    let (_engine, rx) = start_in(
+        POPUP_PLATFORM,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let wanted = ["PopoverBody", "Kiwi", "MenuBody", "PlainBody"];
+    let mut seen: Vec<MountBatch> = Vec::new();
+    let all_shown = |seen: &[MountBatch]| wanted.iter().all(|w| seen.iter().any(|b| shows(b, w)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !all_shown(&seen) && std::time::Instant::now() < deadline {
+        if let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+            seen.push(batch);
+        }
+    }
+    // A little more for the styles mounted after the texts.
+    seen.extend(until(&rx, |_| false));
+    let parents = |child: NodeId| -> Vec<NodeId> {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Insert {
+                    parent, child: c, ..
+                } if *c == child => Some(*parent),
+                _ => None,
+            })
+            .collect()
+    };
+    let style_of = |id: NodeId| {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::ViewStyle { id: v, style } if *v == id => Some(style.clone()),
+                _ => None,
+            })
+            .last()
+    };
+    // The popup: the nearest view above the text whose style has a
+    // backdrop (the rows sit in the base's own views inside it).
+    let backdrops_above = |text: &str| {
+        let id = seen
+            .iter()
+            .find_map(|b| text_ids(b, text))
+            .unwrap_or_else(|| panic!("{text} is shown"));
+        let mut at = vec![id];
+        for _ in 0..12 {
+            let mut next = Vec::new();
+            for node in at {
+                for parent in parents(node) {
+                    if let Some(style) = style_of(parent)
+                        && (style.macos_backdrop.is_some() || style.windows_backdrop.is_some())
+                    {
+                        return (style.macos_backdrop, style.windows_backdrop);
+                    }
+                    next.push(parent);
+                }
+            }
+            at = next;
+        }
+        (None, None)
+    };
+    let mut macos = MacOsBackdrop::default();
+    macos.material = MacOsBackdropMaterial::Menu;
+    macos.blending = MacOsBackdropBlending::BehindWindow;
+    for text in ["PopoverBody", "Kiwi", "MenuBody"] {
+        assert_eq!(
+            backdrops_above(text),
+            (Some(macos), Some(WindowsBackdrop::default())),
+            "{text}'s popup takes both"
+        );
+    }
+    assert_eq!(
+        backdrops_above("PlainBody"),
+        (None, None),
+        "none given, none taken"
+    );
+}

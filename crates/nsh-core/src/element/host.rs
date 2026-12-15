@@ -3013,6 +3013,80 @@ impl IntoReactive<Option<crate::WindowsBackdrop>> for crate::WindowsBackdrop {
     }
 }
 
+/// A platform's view props as a JS object: each field it knows decoded as a
+/// view's own prop of that name is (`HostValue`), what it does not take
+/// logged and left out, `undefined` and `null` none.
+fn platform_view_props<T>(
+    value: super::JsIn<'_>,
+    what: &str,
+    read: impl FnOnce(&crate::element::animated::JsonInput<'_>, &mut crate::js::host::HostCx) -> T,
+) -> Result<T, super::PropError>
+where
+    T: Default,
+{
+    if value.is_nullish() {
+        return Ok(T::default());
+    }
+    if value.kind() != super::JsKind::Object {
+        return Err(value.expected(what));
+    }
+    let json = value.to_json()?;
+    let mut cx = crate::js::host::HostCx::default();
+    let props = read(&crate::element::animated::JsonInput(Some(&json)), &mut cx);
+    for warning in cx.warnings {
+        log::warn!(target: "js", "{warning}");
+    }
+    Ok(props)
+}
+
+/// `popupMacos={{ backdrop }}`: a view's `macos={{…}}` (`MacOSProps`), for
+/// a component to pass on to a view it builds.
+impl super::JsValue for crate::MacOsViewProps {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "MacOSProps".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        platform_view_props(value, "macOS view props", |input, cx| Self {
+            backdrop: crate::js::host::field(input, "backdrop", cx),
+        })
+    }
+
+    /// Props are JS's to give, not to get back.
+    fn to_js<'a>(
+        &self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "macOS view props do not convert back to JS".to_owned(),
+        ))
+    }
+}
+
+/// `popupWindows={{ backdrop }}`: a view's `windows={{…}}`
+/// (`WindowsProps`), for a component to pass on to a view it builds.
+impl super::JsValue for crate::WindowsViewProps {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "WindowsProps".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        platform_view_props(value, "Windows view props", |input, cx| Self {
+            backdrop: crate::js::host::field(input, "backdrop", cx),
+        })
+    }
+
+    /// Props are JS's to give, not to get back.
+    fn to_js<'a>(
+        &self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "Windows view props do not convert back to JS".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1228,6 +1228,15 @@ made yet is scrolled to and focused once the list has made it, and a disabled ro
 `list` of the app's own in a menu is no such list: its rows are made under the app's view, out of the menu's
 reach (`crates/nsh-base/tests/base/menu_list.rs`).
 
+**Platform material.** `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`,
+`Combobox`, `DatePicker`) are a view's `macos={{…}}` / `windows={{…}}` for the popup view the base builds
+(`MacOsViewProps` / `WindowsViewProps`, typed `MacOSProps` / `WindowsProps`; `backdrop` is the one key those take
+today). `popup.rs`' `PopupPlatform` binds them on the popup part (`PopupPresence::part`, so a menu's `Submenu`s take its
+menu's) and on a dropdown's or menu's sheet panel; a `popupStyle` cannot carry them, as backdrops are view props kept
+out of `Style`. They have no starting or ending versions: a material is not something a transition animates. A popup
+shown beyond its window is a window of its own (#5559), so `behindWindow` on macOS and the Windows 11 blur show what is
+behind it, under a translucent popup background (#6124).
+
 **Presence.** A popup's entrance and exit are the app's transitions between its look and its states' looks, as a
 toast's `transitionStatus` and Base UI's `data-starting-style` / `data-ending-style` (gpui-kit's popups have no exit):
 `Popover`'s, `HoverCard`'s, `Menu`'s and `ContextMenu`'s `popupStartingClass` / `popupStartingStyle` and `popupEndingClass` /
