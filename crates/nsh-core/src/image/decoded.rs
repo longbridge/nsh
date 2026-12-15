@@ -4,7 +4,9 @@
 //! shows them.
 //!
 //! An image is decoded at the [`bucket`] covering what its view needs
-//! ([`Want`]), never above its natural size (an SVG: within
+//! ([`Want`]) — except a small one (an icon), which decodes at exactly
+//! the device pixels its view shows, so no second resample at draw
+//! time softens a thin stroke — never above its natural size (an SVG: within
 //! [`crate::svg::MAX_SIDE`]), and kept by (source key, bucket, frames)
 //! ([`Key`]): views of similar sizes share an entry, one that grows asks
 //! for the next bucket. One decode per key runs at a time; the natural sizes
@@ -32,6 +34,24 @@ use crate::{
 
 /// The longest side an SVG is drawn at (`svg::MAX_SIDE`).
 const VECTOR_SIDE: u32 = 8192;
+
+/// At or below this many device pixels on its longest side, and from a
+/// source at most [`EXACT_NATURAL`] pixels on its longest side (or a
+/// vector, rasterized at the ask), an image decodes at exactly the
+/// device pixels its view shows instead of at the bucket above them.
+/// The bucket exists so similar sizes share one decode and a view
+/// growing by a pixel does not reload; but a bucket above the box
+/// forces a second, bilinear resample when the texture is drawn, and
+/// that reconstruction — not the decode's own downscale — is what
+/// softens a stroke a pixel or two wide (an icon's whole body at
+/// 15px) into grey. At these sizes a decode is cheap, so the sharing
+/// buys nothing. A large source shown tiny keeps the bucket:
+/// re-decoding it at every pixel of a resize is not cheap.
+const EXACT_SIDE: u32 = 512;
+
+/// The largest natural longest side that still decodes exactly
+/// ([`EXACT_SIDE`]).
+const EXACT_NATURAL: u32 = 1024;
 
 /// Which frames of an animated image a decode keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -65,7 +85,10 @@ impl Want {
     }
 
     /// The longest side, in pixels, to decode an image of `natural` size
-    /// at (`declared`: the size its source gives, in points).
+    /// at (`declared`: the size its source gives, in points). A small
+    /// boxed image ([`EXACT_SIDE`]/[`EXACT_NATURAL`]) decodes at exactly
+    /// the device pixels its box shows; any other boxed image decodes
+    /// at the [`bucket`] covering its box.
     pub fn longest(&self, natural: Natural, density: f32, declared: Option<Size<Points>>) -> u32 {
         let points = declared
             .filter(|s| {
@@ -76,6 +99,20 @@ impl Want {
             })
             .unwrap_or_else(|| natural.points(density));
         let mut px = (wanted(points, self.size, self.mode) as f32 * self.scale).ceil() as u32;
+        let exact = px > 0
+            && px <= EXACT_SIDE
+            && match natural {
+                Natural::Pixels(w, h) => w.max(h) <= EXACT_NATURAL,
+                Natural::Vector(_) => true,
+            };
+        if exact {
+            // The texture comes out at the size it is drawn at: the
+            // draw samples it 1:1 and nothing is resampled twice.
+            return match natural {
+                Natural::Pixels(w, h) => px.min(w.max(h)),
+                Natural::Vector(_) => px.max(1).min(VECTOR_SIDE),
+            };
+        }
         match natural {
             Natural::Pixels(w, h) => bucket(w.max(h), px),
             Natural::Vector(points) => {
@@ -479,6 +516,69 @@ mod tests {
                 "{width}x{height}"
             );
         }
+    }
+
+    #[test]
+    fn small_boxed_images_decode_at_their_device_size_large_ones_bucket() {
+        let boxed = |w: f32, h: f32, scale: f32| Want {
+            size: crate::geometry::size(Points(w), Points(h)),
+            scale,
+            mode: ResizeMode::Contain,
+        };
+        // A 15pt box at 1x needs 15 device pixels. From a source a
+        // decode is cheap from, it decodes at exactly 15 — not at the
+        // 16 bucket, which the draw then resamples bilinearly into 15
+        // and greys a 15px icon's strokes out.
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(192, 192), 1.0, None),
+            15
+        );
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            15
+        );
+        assert_eq!(
+            boxed(15.0, 15.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            30
+        );
+        // An SVG in the same box rasterizes at the same exact size.
+        let icon = Natural::Vector(crate::geometry::size(Points(24.0), Points(24.0)));
+        assert_eq!(boxed(15.0, 15.0, 1.0).longest(icon, 1.0, None), 15);
+        // Never above the natural size.
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(20, 20), 1.0, None),
+            15
+        );
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(10, 10), 1.0, None),
+            10
+        );
+        // A large source shown tiny keeps the bucket: its decode is not
+        // cheap, and a thumbnail has no stroke to grey.
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(4000, 3000), 1.0, None),
+            16
+        );
+        // At EXACT_SIDE device pixels the decode is still exact...
+        assert_eq!(
+            boxed(200.0, 200.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            400
+        );
+        // ...past it, the bucket as before (here capped at the
+        // natural size).
+        assert_eq!(
+            boxed(300.0, 300.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            512
+        );
+        assert_eq!(
+            boxed(800.0, 800.0, 1.0).longest(Natural::Pixels(4000, 3000), 1.0, None),
+            1024
+        );
+        // No box: the natural size, uncapped, as before.
+        assert_eq!(
+            Want::natural(1.0).longest(Natural::Pixels(4000, 3000), 1.0, None),
+            4000
+        );
     }
 
     #[test]
