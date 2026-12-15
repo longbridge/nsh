@@ -18,7 +18,7 @@ use super::{
 
 /// `source` with the syntax its last block leaves open closed.
 pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
-    repair(source, false, &mut |_| {}).unwrap_or(Cow::Borrowed(source))
+    repair(source, false, false, &mut |_| {}).unwrap_or(Cow::Borrowed(source))
 }
 
 /// [`repair_streaming`] of `tail`, the end of a source from the start of a
@@ -30,7 +30,7 @@ pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
 /// before it. `blank` gets where each line after a blank line of `tail`
 /// outside its fenced blocks starts.
 pub(super) fn repair_tail<'s>(tail: &'s str, blank: &mut dyn FnMut(usize)) -> Option<Cow<'s, str>> {
-    repair(tail, true, blank)
+    repair(tail, true, false, blank)
 }
 
 /// The blank lines of `source` outside its fenced blocks, as the repair's
@@ -40,8 +40,15 @@ pub(super) fn blank_lines(source: &str, blank: &mut dyn FnMut(usize)) {
 }
 
 /// `source` repaired; with `tail`, `None` when the repair would reach the
-/// text before `source` ([`repair_tail`]).
-fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Option<Cow<'s, str>> {
+/// text before `source` ([`repair_tail`]). With `last_line_ended`, the last
+/// line of `source` had ended (a held line followed it): no marker on it is
+/// held.
+fn repair<'s>(
+    source: &'s str,
+    tail: bool,
+    last_line_ended: bool,
+    blank: &mut dyn FnMut(usize),
+) -> Option<Cow<'s, str>> {
     let tail_start = match last_block(source, blank) {
         Last::Block(start) => start,
         Last::Fenced => return Some(Cow::Borrowed(source)),
@@ -51,7 +58,7 @@ fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Opti
             if tail && kept.is_empty() {
                 return None;
             }
-            let repaired = repair(kept, tail, &mut |_| {})?;
+            let repaired = repair(kept, tail, true, &mut |_| {})?;
             return Some(Cow::Owned(repaired.into_owned()));
         }
     };
@@ -62,16 +69,23 @@ fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Opti
     let repaired = match table(tail) {
         Some(table) => Cow::Owned(table),
         None => {
-            let mut text = match held_line(tail) {
+            match held_line(tail).filter(|_| !last_line_ended) {
+                // The line before a held one had ended: it is not held.
                 Some(at) => inline(tail[..at].trim_end()),
-                None => inline(tail),
-            };
-            // Checked again after the repair, which may leave a marker
-            // alone (`- **` without its `**`).
-            while let Some(at) = held_line(&text) {
-                text = Cow::Owned(inline(text[..at].trim_end()).into_owned());
+                None => {
+                    let text = inline(tail);
+                    // Checked again after the repair, which may leave the
+                    // last line's marker alone (`- **` without its `**`),
+                    // but not on a line before it that had ended.
+                    let lines = tail.matches('\n').count();
+                    match held_line(&text)
+                        .filter(|&at| !last_line_ended && text[..at].matches('\n').count() == lines)
+                    {
+                        Some(at) => Cow::Owned(inline(text[..at].trim_end()).into_owned()),
+                        None => text,
+                    }
+                }
             }
-            text
         }
     };
     Some(
@@ -193,8 +207,20 @@ fn held_line(tail: &str) -> Option<usize> {
         && matches!(trimmed, "[" | "[x" | "[X" | "[ ]" | "[x]" | "[X]");
     let underline = trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
         || trimmed.bytes().all(|b| b == b'=');
+    // A heading's markers start within 3 columns: more is indented code.
+    let indent = line
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .fold(0, |column, b| {
+            if b == b'\t' {
+                column / 4 * 4 + 4
+            } else {
+                column + 1
+            }
+        });
     let opener = content.trim_end_matches([' ', '\t']);
-    let heading = (1..=6).contains(&opener.len()) && opener.bytes().all(|b| b == b'#');
+    let heading =
+        indent < 4 && (1..=6).contains(&opener.len()) && opener.bytes().all(|b| b == b'#');
     // Whitespace alone is a blank line once it ends: nothing to hold.
     (!line.trim().is_empty() && (marker || task_box || underline || heading)).then_some(start)
 }
@@ -984,6 +1010,19 @@ mod tests {
         // Ended, the line means what it says.
         check("- one\n-\n", "- one\n-\n");
         check("#\n", "#\n");
+        // A line that had ended before a held one stays.
+        check("Title\n---\n#", "Title\n---");
+        check("---\n#", "---");
+        check("#\n#", "#");
+        check("#\n**", "#");
+        check("- one\n-\n-", "- one\n-");
+        check("[a\n- **", "a");
+        check("[a\n### **", "a");
+        // Indented code: its hashes are no heading's markers.
+        check("    #", "    #");
+        check("    x\n    ###", "    x\n    ###");
+        check("\t###", "\t###");
+        check("   ###", "");
         // A task box alone: no item showing `[x` or `[x]` until its
         // content arrives.
         check("- one\n- [", "- one");
@@ -1024,6 +1063,9 @@ mod tests {
         check("```pyth", "");
         check("Intro **bold\n```py", "Intro **bold**");
         check("- ```", "");
+        // The line before the opening line had ended: it stays.
+        check("#\n```py", "#");
+        check("Title\n---\n```py", "Title\n---");
         // Opened, the block shows as it grows.
         check("```py\n", "```py\n");
         check("```py\nx", "```py\nx");
