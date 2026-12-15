@@ -380,6 +380,9 @@ struct View {
     /// A selectable view (a `View` with `selectable`): its texts share
     /// one selection.
     selectable_view: bool,
+    /// Whether its text continues the text before it
+    /// (`ViewProps::continues_text`).
+    continues_text: bool,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -887,6 +890,7 @@ impl Screen {
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
+                view.continues_text = props.continues_text;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
@@ -2652,7 +2656,10 @@ impl Screen {
     pub(crate) fn area_texts(&self, area: NodeId) -> Vec<AreaText> {
         nsh_core::selection::list_texts(&AreaViews(self), &area)
             .into_iter()
-            .map(|t| (t.view, t.text, t.frame, t.marker))
+            .map(|t| {
+                let continues = self.nodes.get(&t.view).is_some_and(|v| v.continues_text);
+                (t.view, t.text, t.frame, t.marker, continues)
+            })
             .collect()
     }
 
@@ -4399,12 +4406,14 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
 }
 
 /// One text of a selectable area: its view, text, content box in the
-/// area's points and the list marker it carries, if any.
+/// area's points, the list marker it carries, if any, and whether it
+/// continues the text before it.
 pub(crate) type AreaText = (
     NodeId,
     Arc<nsh_core::AttributedText>,
     Bounds<Points>,
     Option<String>,
+    bool,
 );
 
 /// The screen's views as `selection::list_texts` walks them: frames from
