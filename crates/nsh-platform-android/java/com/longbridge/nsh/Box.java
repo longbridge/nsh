@@ -122,6 +122,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Until when (`uptimeMillis`) a transition started here runs. */
     private long transitionEnd;
     private Pictures pictures, backdropPictures;
+    /** Whether what lies behind it changed since its backdrop was pictured (null until it reads one). */
+    private BackdropWatch backdropWatch;
     /** What showed when a transition started, shown until its first frame comes. */
     private Bitmap fromBitmap;
     private final android.view.ViewTreeObserver.OnPreDrawListener picturing = () -> {
@@ -301,6 +303,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (shader && !screen()) {
             shaderSize();
             stale = true;
+            backdropChanged();
         }
     }
 
@@ -318,6 +321,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         shaderInputs = on ? inputs : 0;
         shaderOverflow = Math.round(Math.max(0, overflow) * mounter.density);
         stale = true;
+        backdropChanged();
         // A screen shader draws over the surface while it is in the window;
         // one not in it yet takes the surface once attached.
         if (on && screen()) {
@@ -528,6 +532,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         host.screen = this;
         // The surface changed unseen while another shader (or none) had it.
         stale = true;
+        backdropChanged();
         host.invalidate();
     }
 
@@ -548,7 +553,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     /** The view its frame shows in. */
-    private View shown() {
+    View shown() {
         return screen() ? mounter.host : this;
     }
 
@@ -575,6 +580,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** What its pictures show changed (`SHADER_INPUT`). */
     void picturesChanged() {
         stale = true;
+        backdropChanged();
         if (watching) shown().invalidate();
     }
 
@@ -761,6 +767,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         View outer = this;
         while (outer.getParent() instanceof Box) outer = (View) outer.getParent();
         Backdrop.changed(outer, this);
+        BackdropWatch.changed(outer, this, false);
     }
 
     /** Whether a transition started here still runs. */
@@ -781,10 +788,27 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Starts or stops taking pictures before window frames, as needed. */
     private void watch() {
         boolean want = needsPictures() && isAttachedToWindow();
+        watchBackdrop(want && reads(BACKDROP));
         if (want == watching) return;
         watching = want;
         if (want) getViewTreeObserver().addOnPreDrawListener(picturing);
         else getViewTreeObserver().removeOnPreDrawListener(picturing);
+    }
+
+    /** Starts or stops following changes behind it ({@link BackdropWatch}). */
+    private void watchBackdrop(boolean on) {
+        if (on && backdropWatch == null) {
+            backdropWatch = new BackdropWatch(this);
+            backdropWatch.start();
+        } else if (!on && backdropWatch != null) {
+            backdropWatch.stop();
+            backdropWatch = null;
+        }
+    }
+
+    /** Its backdrop is pictured again before the next frame, whatever changed behind it. */
+    private void backdropChanged() {
+        if (backdropWatch != null) backdropWatch.invalidate();
     }
 
     @Override
@@ -809,6 +833,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             getViewTreeObserver().removeOnPreDrawListener(picturing);
             watching = false;
         }
+        watchBackdrop(false);
         // Each holds a HardwareRenderer and an ImageReader: they go now and
         // are made again for the first picture once it is back, which is
         // due then (what it shows may have changed out of the window).
@@ -822,8 +847,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /**
      * Before a window frame: the pictures that changed go to libnsh. The
      * children (a screen shader's surface: `NshView.onDescendantInvalidated`)
-     * are pictured only after they drew anew; the backdrop before every
-     * frame, libnsh dropping one equal to the last.
+     * are pictured only after they drew anew; the backdrop only after
+     * something that may show in it changed ({@link BackdropWatch}), libnsh
+     * dropping one equal to the last.
      */
     private void takePictures() {
         long handle = mounter.handle();
@@ -837,7 +863,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (reads(input)) picture(input, false, wants);
             stale = false;
         }
-        if (reads(BACKDROP)) picture(BACKDROP, false, wants);
+        if (reads(BACKDROP)) {
+            View v = shown();
+            int m = screen() ? 0 : shaderOverflow;
+            int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
+            if (backdropWatch == null) {
+                picture(BACKDROP, false, wants);
+            } else if (backdropWatch.due(w, h, m)) {
+                // Marked taken first: a change reported while it is drawn makes the next one due.
+                backdropWatch.taken(w, h, m);
+                if (!picture(BACKDROP, false, wants)) backdropWatch.invalidate();
+            }
+        }
         if (wants[0]) mounter.host.requestFrames();
     }
 

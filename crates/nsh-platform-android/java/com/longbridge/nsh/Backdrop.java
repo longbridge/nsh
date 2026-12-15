@@ -211,6 +211,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         return false;
     }
 
+    /**
+     * Whether any view blurs its backdrop. A blur draws what is behind it from beyond its bounds and on the
+     * RenderThread, so a change inside a box's bounds may show anywhere over the blur ({@link BackdropWatch}).
+     */
+    static boolean any() {
+        return !attached.isEmpty();
+    }
+
     /** Whether `view` is a descendant of `group`, both under `outer`. */
     private static boolean within(View view, View group, View outer) {
         for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
