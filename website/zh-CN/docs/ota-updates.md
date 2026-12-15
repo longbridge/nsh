@@ -318,6 +318,9 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 1. 如果 `trying.nshpkg` 还在，说明上次启动没能证明运行正常：应用在试运行期间崩溃或被强制结束。它会被删除。
 2. `next.nshpkg` 会再验证一次：由某个根密钥认证的发布密钥签名、未被吊销、属于本应用、适用于当前运行时、构建号高于应用自带的构建号，并且不低于之前接受过的任何构建号。通过后它变成 `trying.nshpkg` 并开始试运行；被拒绝则删除。
 3. 否则，如果 `current.nshpkg` 仍能通过验证且构建号高于应用自带的构建号，就运行它；否则删除它。
+
+   需要应用当前构建所没有的[原生代码](./signed-packages.md#包需要的原生代码)（某个 nshm、它的更新版本、某个运行时部件）
+   的包，在这两步中都不会运行，但会保留下来：应用之后的构建也许能运行它。
 4. 否则运行应用构建时自带的代码。
 
 应用总能启动：包有任何问题都会记录到日志，然后按顺序运行下一个选择。
@@ -359,6 +362,8 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 | `its build 13 is not newer than the app's 13` | 调高 `build` |
 | `it is com.example.other, the app is com.example.notes` | 这是其他应用的包 |
 | `the package needs runtime 0.5.0 or newer; this runtime is 0.4.0` | 为旧运行时发布，或发布新应用 |
+| ``this host cannot run the package: it needs `…` 0.4.0 or a compatible newer version; …`` | 应用的构建缺少包需要的[原生代码](./signed-packages.md#包需要的原生代码)（某个 nshm 或它的更新版本）：发布新应用，或在 `nsh.lock` 锁定应用的版本后构建包 |
+| ``this host cannot run the package: it needs the runtime part `…`, which the host was built without`` | 应用构建时没有带上这个运行时部件：发布新应用 |
 
 被拒绝的包不会留下任何文件，应用继续运行原来的代码。下载中途中断则会按包保留分片文件，下次调用 `downloadPackage()` 时从断点继续。
 
@@ -366,12 +371,14 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 启动器会在终端或平台日志中记录原因：macOS 和 iOS 上是统一日志，以应用的 id 为子系统（“控制台”应用，或
 `log stream --predicate 'subsystem == "com.example.notes"'`；参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)），
-Android 上是 `adb logcat`。下面前三行是警告，每个平台都会记录；最后一行是 info 日志，在 Android 上记录：
+Android 上是 `adb logcat`。下面前四行是警告，每个平台都会记录；最后一行是 info 日志，在 Android 上记录。应用当前构建无法运行的包
+（第四行，或 `the installed package does not run on this build`）会被保留，不会删除：
 
 ```text
 updates: downloaded package refused: …
 updates: the package started last never ran 10s without a fatal error; it is deleted and the app goes back
 updates: the installed package does not run: its build 13 is not newer than the app's 20
+updates: the downloaded package does not run on this build: this host cannot run the package: …
 running package com.example.notes 1.2.1 (build 13), shipped build 12
 ```
 

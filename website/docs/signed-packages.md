@@ -181,6 +181,27 @@ A host describes what it offers as a host profile: its runtime version, the nshm
 has. Rust hosts and distribution services compare a profile with a package's
 requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
 
+A host app refuses a package whose native code it does not have, before any of its code runs, and says what is
+missing:
+
+```text
+this host cannot run the package: it needs `acme-ui` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible
+```
+
+| Message (after `this host cannot run the package:`) | What to do |
+| --- | --- |
+| ``it needs `…` 0.3.0 or a compatible newer version, which the host does not link`` | The host app's build does not have that nshm: ship a host build with it, or load it with `import()` if the package runs without it |
+| ``it needs `…` 0.3.4 or a compatible newer version; the host links 0.3.1`` | The host's nshm is older: ship a host build with a newer one, or build the package with the host's version locked in `nsh.lock` |
+| ``it needs `…` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible`` | The host links another compatibility range of the nshm: build the package against the host's |
+| ``it needs the runtime part `…`, which the host was built without`` | The host app was built without that part of the runtime (`plot`, `rich-editor`…): ship a host build with it |
+
+Where the package is refused depends on how it arrives: verifying it with the host's profile
+(`load_package` / `verify_package` on GPUI, `openPackage` on iOS and Android) refuses it before anything is
+accepted; an engine whose UI sets do not meet it runs none of its code and reports a load error; an
+[OTA update](./ota-updates.md#at-each-start) is not started, and the app runs what it ran before. A package that
+imports a module no UI set of the host registers fails to load with an error naming the module, whether it declares
+what it needs or not.
+
 ### What a package holds
 
 A package is one file: a JSON header (app id, name, version, build, the declared capabilities, the bytecode version,
@@ -311,13 +332,14 @@ so it runs off the UI thread; running the result happens on it.
 **GPUI (Rust)**, where the host app can also accept a package only once it proved healthy:
 
 ```rust
-use nsh_platform_gpui::{accept_package, package::{PublicKey, TrustStore}, verify_package};
+use nsh_platform_gpui::{accept_package, host_profile, package::{PublicKey, TrustStore}, verify_package};
 
 let mut trust = TrustStore::open(state_dir)?;
 trust.add_root(PublicKey::from_base64(ROOT_PUB)?);
 
 // Off the main thread: verified as strictly as ever, but the build is not recorded yet.
-let package = verify_package(&trust, &bytes, &packages_dir)?;
+// `host_profile()`: the nshm and runtime parts this app's build offers packages.
+let package = verify_package(&trust, &bytes, &packages_dir, &host_profile())?;
 view.read(cx).run_package(&package);
 // Later, once its first frame showed and no fatal error came for a while:
 accept_package(&mut trust, &package)?;
@@ -347,7 +369,8 @@ runOnUiThread(() -> nsh.runPackage(pkg));
 Until a package is accepted, the build accepted before still verifies, so a host app whose new package fails can go
 back to the one it ran (`AppView::on_error`'s fatal errors, or a crash before accepting, are the signals). Builds
 older than the accepted one stay refused, and a package revoked in between is not accepted. `load_package` verifies and
-accepts at once, as `openPackage` does on iOS and Android.
+accepts at once, as `openPackage` does on iOS and Android. Both take the host profile, so a package whose
+[native code](#native-code-a-package-needs) the host lacks is refused before anything is accepted.
 
 The package's declared [capabilities](./sandbox-and-capabilities.md) travel with it: a package can do only what it
 declares, and only what the host app grants on top.

@@ -57,6 +57,19 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   (`extra-<module>`) as the sets register them (`Registry::provides`, so a trimmed runner reports what it serves, not
   what it was compiled with), and `nsh-js`'s standard modules. NSH's own nshm are listed as linked but never
   required: their version is the runtime's, which `minRuntime` covers.
+- **Where a host checks a package's needs**: wherever the UI sets are known. The engine checks a package's bundle
+  (`Bundle::requirements`, set by `Bundle::from_package`) against its own UI sets before any of its code runs, so
+  every embedder gets the check however it verified the package; an unmet bundle is a load error naming every unmet
+  requirement, and a package on trial fails it (`Trial::failed`, the package is deleted). The launcher checked the
+  same requirements against the profile of the same sets, so an engine finds one unmet only when an embedder runs
+  other sets than it launched with. Paths that decide before an engine exists take the profile as an input, so
+  nothing is accepted or chosen that will not run: `verify_package` / `load_package` (the iOS and Android trust APIs
+  and the GPUI re-exports call them with the platform's `host_profile()`), the OTA launcher (`updates::launch`, `package_to_run`,
+  `extensions_to_run`) and download verification (`updates::verify_download`, `verify_extension_download`, the
+  engine's updater passing its sets' profile). The minimum runtime keeps its own check and messages in
+  `TrustStore::verify`. A package needing more than a launcher's build offers is kept on disk (a later app build may
+  run it) and the next choice down runs. Importing a specifier no set registers already fails at load, naming it, so a
+  package never runs with an empty view for a missing nshm, whether it declares its needs or not.
 - **Signing again** (`nsh_package::resign`, `nsh publish <package>`): CI builds and signs with keys of its own (test apps trust
   their root), a platform signs the package again with the key production apps trust. Only the header's
   `certificate` and `createdAt` and the signature change: the header is rewritten as JSON, not through `Header`,
@@ -80,7 +93,8 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   that app (`accept` records it; rollback protection). Revocation lists (`nsh revoke`, signed by a root) only replace
   an older list (sequence numbers), so an old list cannot be replayed. The state (newest list, accepted builds)
   persists in the store's directory (`nsh-trust.json`, written atomically).
-- `nsh_engine::load_package` verifies, extracts the assets once per package to `<root>/<app id>/<sha256>/assets`,
+- `nsh_engine::load_package` verifies (the package's requirements against the host profile it is given included),
+  extracts the assets once per package to `<root>/<app id>/<sha256>/assets`,
   accepts the build and returns the bundle (with the package's declared capabilities) and the asset directory: it is
   `verify_package` (all of that but accepting) then `accept_package`. Accepting after verifying is for hosts that run a
   new package and record it only once it proved healthy: `LoadedPackage::receipt` (`VerifiedPackage::receipt`, a
@@ -93,9 +107,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   `NshTrust(stateDirectory:)` / `addRoot` / `updateRevocations` / `openPackage(at:) async throws -> NshPackage` (its
   `info`: id, name, version, build) and `NshAppView.run(_:)`, or `loadPackage(at:trust:) async throws`; Android
   `NshTrust(stateDir)` / `addRoot` / `updateRevocations` / `openPackage(file) throws NshPackage.RefusedException`
-  (any thread) and `NshView.runPackage(pkg)`; GPUI (Rust) `nsh_platform_gpui::verify_package` / `load_package` (off the
-  main thread), `AppView::run_package(&package)` (the package's assets become the view's asset base) and
-  `accept_package`. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
+  (any thread) and `NshView.runPackage(pkg)`; GPUI (Rust) `nsh_platform_gpui::verify_package` /
+  `load_package` with `host_profile()` (off the main thread),
+  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
   `DevActivity` with the `package` (path on the device) and `root` (base64) extras; their trust state persists in
   the temporary / cache directory, so older builds are refused there too.
 - **OTA updates of packaged apps' own code** (`nsh_engine::updates`, `docs/dev/updater.md` "OTA updates"): a packaged

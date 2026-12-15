@@ -164,6 +164,24 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 `nsh_package::HostProfile::check` 把宿主描述
 与包的需求相比较，它会列出宿主没有满足的每一项。
 
+宿主应用缺少包需要的原生代码时，会在运行包的任何代码之前拒绝它，并说明缺了什么：
+
+```text
+this host cannot run the package: it needs `acme-ui` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible
+```
+
+| 消息（`this host cannot run the package:` 之后） | 怎么办 |
+| --- | --- |
+| ``it needs `…` 0.3.0 or a compatible newer version, which the host does not link`` | 宿主应用的构建里没有这个 nshm：发布带有它的宿主构建；如果包没有它也能运行，就用 `import()` 加载它 |
+| ``it needs `…` 0.3.4 or a compatible newer version; the host links 0.3.1`` | 宿主的 nshm 版本较旧：发布带有新版本的宿主构建，或在 `nsh.lock` 锁定宿主的版本后构建包 |
+| ``it needs `…` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible`` | 宿主链接的是该 nshm 的另一个兼容范围：按宿主的版本构建包 |
+| ``it needs the runtime part `…`, which the host was built without`` | 宿主应用构建时没有带上这个运行时部件（`plot`、`rich-editor`…）：发布带有它的宿主构建 |
+
+包在哪一步被拒绝，取决于它怎样到达：用宿主描述验证（GPUI 上的 `load_package` / `verify_package`，iOS 和 Android
+上的 `openPackage`）会在接受任何东西之前拒绝它；UI 集合不满足它的引擎不运行它的任何代码，并报告加载错误；
+[OTA 更新](./ota-updates.md#每次启动时)不会启动它，应用继续运行之前运行的代码。包导入了宿主任何 UI 集合都没有注册的模块时，
+无论它是否写明了需要的原生代码，都会加载失败，错误中写明该模块。
+
 ### 包里有什么
 
 包是单个文件：先是一个 JSON 头（app id、名称、版本、构建号、声明的能力、字节码版本、最低运行时版本、[需要的原生代码](#包需要的原生代码)、签名时间、发布密钥的证书，以及
@@ -284,13 +302,14 @@ UI 线程上进行。
 **GPUI（Rust）**，宿主应用还可以等包被证明健康之后再接受它：
 
 ```rust
-use nsh_platform_gpui::{accept_package, package::{PublicKey, TrustStore}, verify_package};
+use nsh_platform_gpui::{accept_package, host_profile, package::{PublicKey, TrustStore}, verify_package};
 
 let mut trust = TrustStore::open(state_dir)?;
 trust.add_root(PublicKey::from_base64(ROOT_PUB)?);
 
 // Off the main thread: verified as strictly as ever, but the build is not recorded yet.
-let package = verify_package(&trust, &bytes, &packages_dir)?;
+// `host_profile()`: the nshm and runtime parts this app's build offers packages.
+let package = verify_package(&trust, &bytes, &packages_dir, &host_profile())?;
 view.read(cx).run_package(&package);
 // Later, once its first frame showed and no fatal error came for a while:
 accept_package(&mut trust, &package)?;
@@ -319,7 +338,8 @@ runOnUiThread(() -> nsh.runPackage(pkg));
 
 包被接受之前，此前接受过的构建依然能通过验证，所以新包出问题时宿主应用可以退回它之前运行的包（信号可以是
 `AppView::on_error` 收到的致命错误，或者在接受之前崩溃）。比已接受构建更旧的包仍会被拒绝，期间被吊销的包也不会被接受。
-`load_package` 会一次完成验证和接受，与 iOS、Android 上的 `openPackage` 相同。
+`load_package` 会一次完成验证和接受，与 iOS、Android 上的 `openPackage` 相同。两者都接收宿主描述，所以宿主缺少其
+[需要的原生代码](#包需要的原生代码)的包，会在接受任何东西之前被拒绝。
 
 包声明的[能力](./sandbox-and-capabilities.md)随包一起传递：包只能做它声明的事，并且还要在宿主应用授予的范围之内。
 

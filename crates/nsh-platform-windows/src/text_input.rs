@@ -6525,12 +6525,13 @@ mod tests {
 
     #[test]
     fn keymap_yields_shortcuts_while_composing_and_fires_after_end() {
+        use std::sync::Arc;
+
         use nsh_core::{
             EventKind, EventPayload, PayloadValue, ROOT_ID,
             keymap::{KeyBinding, Keymap, Keystroke, When},
             platform::Os,
         };
-        use std::sync::Arc;
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
         let surface = Surface::new(Default::default());

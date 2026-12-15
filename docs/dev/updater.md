@@ -48,17 +48,23 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    runtime cannot read as a version is not met, so the package is not offered.
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
-   the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime; nothing
-   accepted), then renames it to `next.nshpkg`. Transport and HTTP failures keep the part for the next call; a refused
+   the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the
+   nshm and parts it needs against the engine's host profile; nothing accepted), then renames it to `next.nshpkg`. Transport and HTTP failures keep the part for the next call; a refused
    package (hash, size or verification failure) removes it.
 5. The launchers (`nsh-{macos,linux,windows,ios}-app`, Android's `AppActivity` through `Native.load`) call
-   `nsh_engine::updates::launch` / `package_to_run`. A `trying.nshpkg` left by the last launch crashed: it is
+   `nsh_engine::updates::launch` / `package_to_run` with the platform's host profile (`host_profile()`, from the UI
+   sets it serves). A `trying.nshpkg` left by the last launch crashed: it is
    deleted. A `next.nshpkg` that verifies, is the app's and newer than the shipped build is renamed to
    `trying.nshpkg` and runs on trial ([`Bundle::trial`]); else `current.nshpkg` runs if it still verifies and is
    newer than the shipped build (a newer app removes it); else the shipped bundle. Every failure there is logged and
-   runs the shipped bundle.
+   runs the shipped bundle. A package whose nshm or parts this build does not offer is skipped but kept (a later
+   app build may run it), as an incompatible extension is. Such a kept `next.nshpkg` is verified again, and its
+   refusal logged, at every launch until a download replaces it or an app build meets it: a full hash on the startup
+   path, accepted as `current.nshpkg` is hashed at every launch already.
 6. The engine reports the trial: a fatal error (`AppError::is_fatal`) deletes `trying.nshpkg` (the next launch goes
-   back); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit), it is healthy:
+   back), and so does a package whose requirements the engine's own UI sets do not meet, which runs no code (the
+   launcher checked it against the profile of the same sets, so only an embedder running other sets gets there, and
+   the engine's updater does not download it again); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit), it is healthy:
    its build is accepted in the trust store (`updates/trust`) and it becomes `current.nshpkg`. A process crash tells
    nothing, so the file stays and the next launch goes back.
 7. `restartToPackage` restarts as `Application.restart()` on the desktop; iOS and Android reject with

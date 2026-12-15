@@ -163,6 +163,30 @@ mod imp {
             sink: Rc<dyn MountSink>,
             system: super::SystemConfig,
         ) -> Option<(Script, u128)> {
+            // A signed package whose requirements this host does not meet
+            // (a Rust nshm it does not link, or links at an incompatible or
+            // older version, a runtime part it was built without) runs none
+            // of its code: it would fail to link, or show nothing where
+            // those components go.
+            if let Some(requirements) = &bundle.requirements
+                && let Err(unmet) = crate::host_profile(ui_sets).check(requirements)
+            {
+                let name = bundle.package.as_ref().map_or_else(String::new, |p| {
+                    format!("package {} build {}: ", p.id, p.build)
+                });
+                let message = format!("{name}{unmet}");
+                log::error!("{message}");
+                let error = AppError::new(AppErrorKind::Load, &message)
+                    .with_package(bundle.package.clone());
+                // The launcher checks the same requirements with the profile
+                // of these UI sets, so a package on trial lands here only
+                // when an embedder runs other sets than it launched with.
+                if let Some(trial) = &bundle.trial {
+                    trial.failed(&error);
+                }
+                sink.report(&error);
+                return None;
+            }
             let options = HostOptions {
                 limits,
                 harden: bundle.policy.harden,

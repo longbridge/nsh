@@ -369,6 +369,10 @@ The packages live in the `updates` directory of the app's data directory (`proce
    `trying.nshpkg` and runs on trial. Refused, it is deleted.
 3. Otherwise `current.nshpkg` runs when it still verifies and its build is higher than the app's own; otherwise it is
    deleted.
+
+   A package that needs [native code](./signed-packages.md#native-code-a-package-needs) the app's build does not have
+   (an nshm, a newer version of one, a runtime part) is not run at either step but stays: a later build of the app may
+   run it.
 4. Otherwise the code the app was built with runs.
 
 The app always starts: any problem with a package is logged, and the next choice down runs.
@@ -419,6 +423,8 @@ The error starts with `package refused:` and says why:
 | `its build 13 is not newer than the app's 13` | Raise `build` |
 | `it is com.example.other, the app is com.example.notes` | The package is another app's |
 | `the package needs runtime 0.5.0 or newer; this runtime is 0.4.0` | Publish for the older runtime, or ship a new app |
+| ``this host cannot run the package: it needs `…` 0.4.0 or a compatible newer version; …`` | The app's build lacks [native code](./signed-packages.md#native-code-a-package-needs) the package needs (an nshm or a newer version of one): ship a new app, or build the package with the app's version locked in `nsh.lock` |
+| ``this host cannot run the package: it needs the runtime part `…`, which the host was built without`` | The app was built without that runtime part: ship a new app |
 
 A refused package leaves nothing behind and the app keeps running what it ran. An interrupted transfer keeps its
 partial file keyed to the package so the next `downloadPackage()` call resumes where it left off.
@@ -428,12 +434,15 @@ partial file keyed to the package so the next `downloadPackage()` call resumes w
 The launcher logs why, in the terminal or the platform's log: the unified log on macOS and iOS, under the app's id
 (Console, `log stream --predicate 'subsystem == "com.example.notes"'`;
 [A packaged app's logs](./dev-server-and-debugging.md#a-packaged-apps-logs)), `adb logcat` on Android. The first
-three lines below are warnings, logged on every platform; the last one is an info line, logged on Android:
+four lines below are warnings, logged on every platform; the last one is an info line, logged on Android. A package
+the app's build cannot run (the fourth line, or `the installed package does not run on this build`) is kept, not
+deleted:
 
 ```text
 updates: downloaded package refused: …
 updates: the package started last never ran 10s without a fatal error; it is deleted and the app goes back
 updates: the installed package does not run: its build 13 is not newer than the app's 20
+updates: the downloaded package does not run on this build: this host cannot run the package: …
 running package com.example.notes 1.2.1 (build 13), shipped build 12
 ```
 

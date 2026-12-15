@@ -117,7 +117,8 @@ fn load_package(
         trust.add_root(PublicKey::from_base64(&key).map_err(|e| e.to_string())?);
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let loaded = nsh_engine::load_package(&mut trust, &bytes, &state.join("packages"))?;
+    let host = nsh_platform_ios::host_profile();
+    let loaded = nsh_engine::load_package(&mut trust, &bytes, &state.join("packages"), &host)?;
     Ok((loaded.bundle, loaded.assets))
 }
 
