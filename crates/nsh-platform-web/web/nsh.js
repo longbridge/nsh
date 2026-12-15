@@ -3827,11 +3827,14 @@ class Player {
     if (kind === "image") {
       const img = document.createElement("img");
       img.draggable = false;
-      img.className = "nsh-fill nsh-fit-cover";
+      // Hidden until its source loads (and while empty or failed): no browser
+      // loading frame or broken-image icon.
+      img.className = "nsh-fill nsh-fit-cover nsh-hidden";
       img.addEventListener("load", () => this.imageLoaded(el, img));
       img.addEventListener("error", () => this.imageFailed(el));
       el.append(img);
       el._img = img;
+      el._loaded = false;
       el.classList.add("nsh-clip");
     }
     if (kind === "scroll") {
@@ -5246,7 +5249,7 @@ class Player {
       return;
     }
     el._src = src;
-    el._failed = false;
+    el._loaded = false;
     if (el._ph) {
       clearTimeout(el._phTimer);
       el._ph.classList.remove("nsh-hidden");
@@ -5263,7 +5266,10 @@ class Player {
     img.style.opacity = fade > 0 ? "0" : "";
     this.setImageSource(img, uri, src);
     // Only an image that had to load fades in (the native backends').
-    if (img.complete) img.style.opacity = "";
+    if (img.complete && img.naturalWidth > 0) {
+      el._loaded = true;
+      img.style.opacity = "";
+    }
     this.applyTint(el);
   }
 
@@ -5330,12 +5336,16 @@ class Player {
       const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
       swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
     } else {
-      el._img.classList.toggle("nsh-hidden", !!el._failed);
+      el._img.classList.toggle("nsh-hidden", !el._loaded);
       swapClass(el, "_tintClass", null);
     }
   }
 
   imageLoaded(el, img) {
+    // Ignore a load queued before the source was cleared, or it would unhide an empty `<img>`.
+    if (!el._src) return;
+    el._loaded = true;
+    if (!el._tint) img.classList.remove("nsh-hidden");
     if (el._fade > 0) {
       img.style.transition = `opacity ${el._fade}ms linear`;
       img.style.opacity = "";
@@ -5350,8 +5360,10 @@ class Player {
   }
 
   imageFailed(el) {
+    // Ignore an error queued before the source was cleared.
+    if (!el._src) return;
     // No broken-image icon: the placeholder, or nothing, shows.
-    el._failed = true;
+    el._loaded = false;
     el._img.classList.add("nsh-hidden");
     if (el._events.has("onError")) this.event(el._id, "onError", { message: `failed to load ${el._src}` });
     if (el._events.has("onLoadEnd")) this.event(el._id, "onLoadEnd");
