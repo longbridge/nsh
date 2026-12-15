@@ -515,6 +515,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let lb = Listbox::new(
         props.items,
         props.searchable,
+        Prop::new(true),
         Query {
             controlled: props.query,
             default: props.default_query,
@@ -750,6 +751,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         render_item: props.render_item,
         render_group: props.render_group,
         empty: props.empty,
+        loading: Prop::new(false),
         footer: None,
         // Unless the app says otherwise (`cover`), on macOS the list opens
         // with the chosen item over the trigger, as the system's pop-up
