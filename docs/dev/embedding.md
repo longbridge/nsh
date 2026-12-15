@@ -29,9 +29,11 @@
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
-  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed ad hoc
-  (`codesign -s -`) by default or with `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime) and
-  verified with `codesign --verify --deep --strict`; `--run` opens it. `--profile <file.provisionprofile>` embeds the
+  `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed only
+  with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
+  `codesign --verify --deep --strict`. Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
+  `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
   `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes

@@ -138,7 +138,9 @@ Writes an app bundle:
   Resources/AppIcon.icns     the icon, when nsh.json names one (converted with sips)
 ```
 
-Without `--sign`, the `.app` is signed ad hoc so it runs on the Mac that built it. Pass `--sign <identity>` (for
+Without `--sign`, the `.app` is left unsigned, with no update archive, for a pipeline that signs it elsewhere
+([Unsigned packages](./packaging.md#unsigned-packages)); it still opens on the Mac that built it. `--sign -` signs it ad
+hoc. Pass `--sign <identity>` (for
 example `"Developer ID Application: …"`) to sign any nested extensions and the app with Hardened Runtime and a secure
 timestamp (`codesign --options runtime --timestamp`), ready to notarize and distribute; NSH verifies the signed bundle
 with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See

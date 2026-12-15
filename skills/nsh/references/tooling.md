@@ -218,7 +218,7 @@ Declared in `nsh.json`, enforced natively, in development too. They bound TSX, a
 ## Packaging
 
 ```sh
-nsh package --target macos            # ad hoc signed .app
+nsh package --target macos            # unsigned .app (--sign - signs it ad hoc)
 nsh package --target linux            # <Name>/ and <Name>.tar.gz
 nsh package --target windows          # <Name>\ and <Name>.zip
 nsh package --target ios-simulator --run
@@ -232,6 +232,7 @@ nsh package --target web              # static site
 - Output goes to `.nsh/out/`, or `-o`.
 - `nsh.json` gives `name`, `id` (required), `version`, `build`, `icon`. Flags override them: `--name`, `--id`, `--app-version`, `--build`, `--icon`. What NSH cannot read (unknown keys, values of an unknown form) is warned of and left out. A `com.example.` id warns.
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
+- macOS and iOS packages are signed only with `--sign`. Without it, `--target macos` leaves the `.app` unsigned, writes its `macos.entitlements` (and each extension's) next to it as `.entitlements` files, and makes no update archive: sign the app, then archive it. `--sign -` signs it ad hoc; a certificate adds Hardened Runtime and a secure timestamp. Either is verified with `codesign --verify --deep --strict`.
 - A Mac App Store package (`--format pkg`) needs `"com.apple.security.app-sandbox": true` in `macos.entitlements`, `macos.infoPlist.LSApplicationCategoryType` and an `icon`; it leaves out `updater`.
 - Android defaults to the debug key and to `arm64-v8a` and `armeabi-v7a`. `--abi` changes them. `NSH_KEYSTORE_PASSWORD` holds the password.
 - A TSX entry adds its name: `nsh package App.tsx --target ...`. A mixed app is run from its directory the same way, with Cargo building its runner.
