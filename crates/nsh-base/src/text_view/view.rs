@@ -10,7 +10,7 @@ use nsh_core::{
         InContext, Reactive, Renderer, StyleRefinement,
         desktop::{MenuItem, popup_menu_at},
     },
-    geometry::{DefiniteLength, Length},
+    geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
     prelude::*,
 };
@@ -2130,11 +2130,16 @@ impl Cx {
         let id = action.id.clone();
         let hovered = theme().foreground.opacity(0.08);
         let pressed = theme().foreground.opacity(0.14);
+        // The button looks 24 x 24; its press area reaches the
+        // accessibility floor around it: 44 points on touch, 28 for a
+        // pointer. Slop never takes a press from a neighbor's frame.
+        let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
             .min_w(px(24.0))
             .h(px(24.0))
             .px(px(5.0))
             .rounded(px(6.0))
+            .hit_slop(Edges::all(slop))
             .items_center()
             .justify_center()
             .hover(|s| s.bg(hovered))
