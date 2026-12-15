@@ -36,8 +36,8 @@
 //! screen readers until they are placed again (`Core::set_spare`). An item
 //! shows in one cell at most: a cell whose item went reads the item now at
 //! its old index, which is its own unless another cell moved there with
-//! it; then the components' lists let its content go before it reads
-//! there, and it is the first cell a new item takes. The
+//! it; then the lists let its content go before it reads there, and it
+//! is the first cell a new item takes. The
 //! header, footer and empty placeholder are cells with a role
 //! (`slot="header"`, ...) and are never recycled. A list under
 //! `display: none` has no size and is not updated: it keeps its window
@@ -472,8 +472,8 @@ pub(super) struct Slot {
     pub(super) placed: Option<u32>,
     /// The cell's content was bound to an item that went, and the item now
     /// at its index is another cell's (or there is none): it shows nothing
-    /// (a component's list let its content go), or that other cell's item.
-    /// Such a cell is the first a new item takes
+    /// (its list let its content go), or the item that went. Such a cell
+    /// is the first a new item takes
     /// ([`ListState::adopt_orphans`]).
     pub(super) stale: bool,
 }
@@ -1335,10 +1335,11 @@ impl ListState {
     /// content reads, and whether it showed the item there) show the item
     /// now at that index. One no other cell shows is that item's (it takes
     /// the cell back as it is, as a spare cell's); one another cell shows
-    /// too (an item moved there with its cell) shows nothing, as do those
-    /// past the end: the components' lists let its content go before it
-    /// reads there (`move_rows` in `core/components.rs`, by the same rule),
-    /// and it is the first a new item takes ([`Slot::stale`]).
+    /// too (an item moved there with its cell) shows nothing: the lists
+    /// let its content go before it reads there (`move_rows` in
+    /// `core/components.rs`, which does the same past the end, and the
+    /// runtimes' lists), and it is the first a new item takes
+    /// ([`Slot::stale`]).
     fn adopt_orphans(&mut self, orphans: Vec<(usize, u32, bool)>) {
         let mut shown: Vec<u32> = self.slots.iter().filter_map(|s| s.requested).collect();
         shown.sort_unstable();
@@ -1797,7 +1798,6 @@ impl ListState {
     }
 
     /// Whether a scroll command's target is still followed.
-    #[cfg(test)]
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
     }
@@ -2930,10 +2930,10 @@ impl ListState {
         // was resized): they take it back as it is, nothing to make again.
         // Then the rest, each in any free cell. Cells that show no item of
         // their own (`Slot::stale`; data changes leave them, scrolling none)
-        // show another cell's in the runtime's lists: those go first, to
-        // show it once. A component's list let their content go: those go
-        // last, after the cells that still show an item, which are bound
-        // again rather than made.
+        // show an item that went in the runtime's lists: those go first. A
+        // component's list let their content go: those go last, after the
+        // cells that still show an item, which are bound again rather than
+        // made.
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
         let bind = |this: &mut Self, i: u32, own: bool| {

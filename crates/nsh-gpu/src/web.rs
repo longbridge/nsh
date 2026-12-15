@@ -102,9 +102,9 @@ pub(crate) fn install() {
     }
 }
 
-/// The canvas the page made for view `id` (`globalThis.__nshGpuCanvases`).
+/// The canvas of view `id` in this player, even when another uses the same id.
 fn canvas(id: NodeId) -> Option<web_sys::HtmlCanvasElement> {
-    let map = js_sys::Reflect::get(&js_sys::global(), &"__nshGpuCanvases".into()).ok()?;
+    let map = js_sys::Reflect::get(&wasm_bindgen::memory(), &"__nshGpuCanvases".into()).ok()?;
     let map: js_sys::Map = map.dyn_into().ok()?;
     map.get(&(id as f64).into()).dyn_into().ok()
 }
@@ -403,6 +403,13 @@ fn wake(id: NodeId, generation: u64) {
 }
 
 impl WebGpuViews for Runtime {
+    fn clear(&self) {
+        // Keep the device and the generation counter: old wakers must
+        // never target a new renderer with the same node id.
+        self.views.take();
+        self.woken.borrow_mut().clear();
+    }
+
     fn set(&self, id: NodeId, source: Option<GpuSource>) {
         // SAFETY of `'static`: the runtime is leaked once per thread.
         let this: &'static Runtime = RUNTIME.with(|rt| *rt);

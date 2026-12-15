@@ -562,7 +562,10 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`: while `capturing` is true the editor consumes these keys and tells `handler` which
-  one was pressed, right after; the keyboard stays as quick as with no plugin.
+  one was pressed, right after; the keyboard stays as quick as with no plugin. A handler that returns `false` hands the key back
+  (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
+  been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
+  meanwhile (another key typed first).
 - `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
   document without changing it. They follow every change until set again.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,

@@ -103,7 +103,7 @@ use windows::{
         Globalization::{
             GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserDefaultUILanguage,
             GetUserPreferredUILanguages, LCIDToLocaleName, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE,
-            LOCALE_IREADINGLAYOUT, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
+            LOCALE_IREADINGLAYOUT, LOCALE_SSHORTDATE, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
         },
         Graphics::{
             Direct2D::{D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT},
@@ -315,12 +315,19 @@ fn settings() -> Settings {
 /// The user's locale settings (`localeSettings()`) but the time zone: the
 /// display languages (`locale` alone when Windows lists none), and the
 /// regional format's (`name`'s, with the user's changes to it) time format,
-/// first day of the week and measurement system, over the region's.
+/// short date format, first day of the week and measurement system, over
+/// the region's.
 fn locale_settings(locale: Locale, name: Option<&str>) -> LocaleSettings {
     let mut preferences = LocaleSettings::parse(name.unwrap_or_default());
     preferences.languages = preferred_languages(locale);
     if let Some(cycle) = locale_info(LOCALE_STIMEFORMAT).and_then(|f| HourCycle::of_pattern(&f)) {
         preferences.hour_cycle = cycle;
+    }
+    // A Windows date picture (`M/d/yyyy`), read as an ICU pattern.
+    if let Some(pattern) =
+        locale_info(LOCALE_SSHORTDATE).and_then(|p| nsh_engine::DatePattern::from_windows(&p))
+    {
+        preferences.short_date_pattern = pattern;
     }
     // 0 for Monday to 6 for Sunday.
     let first = locale_info(LOCALE_IFIRSTDAYOFWEEK).and_then(|d| d.trim().parse::<u8>().ok());

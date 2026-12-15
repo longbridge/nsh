@@ -576,6 +576,17 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsStrin
     Ok(args)
 }
 
+/// Writes the app's icon (`nsh.json` `"icon"`) as `icon.ico` in a Rust
+/// app's run bundle `dir`, which the runner reads as a package's
+/// `nsh\icon.ico`. A broken icon warns and leaves the runner's.
+pub(crate) fn write_run_icon(config: &crate::package::AppConfig, dir: &Path) {
+    if let Some(icon) = config.icon(crate::package::PackageTarget::Windows)
+        && let Err(err) = host_icon(icon, &dir.join("icon.ico"))
+    {
+        ui::warn(format!("the app's icon: {err:#}"));
+    }
+}
+
 /// Writes the currently selected `icon` as the `.ico` file `ico`.
 fn host_icon(icon: &Path, ico: &Path) -> anyhow::Result<()> {
     // Source timestamps cannot identify the selected image: switching to an
@@ -989,6 +1000,39 @@ mod tests {
         let error = host_args(&entry, &dir.join(".nsh")).unwrap_err();
         assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rust_run_bundle_gets_the_apps_icon() {
+        let dir = std::env::temp_dir().join(format!("nsh-run-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]))
+            .save(dir.join("icon.png"))
+            .unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        let bundle = dir.join(".nsh").join("rust").join("run").join("nsh");
+        for nsh_json in [
+            r#"{ "icon": "icon.png" }"#,
+            r#"{ "icon": { "windows": "icon.png" } }"#,
+        ] {
+            fs::write(dir.join("nsh.json"), nsh_json).unwrap();
+            let _ = fs::remove_dir_all(&bundle);
+            fs::create_dir_all(&bundle).unwrap();
+            let config = crate::package::read_config(&entry).unwrap();
+            write_run_icon(&config, &bundle);
+            let ico = fs::read(bundle.join("icon.ico")).unwrap();
+            // An ICONDIR: reserved 0, type 1 (icon).
+            assert_eq!(&ico[..4], &[0, 0, 1, 0], "{nsh_json}");
+        }
+        // No icon: no file, the runner keeps its own.
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        fs::remove_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+        write_run_icon(&crate::package::read_config(&entry).unwrap(), &bundle);
+        assert!(!bundle.join("icon.ico").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A minimal PE32+ image with one `.rsrc` section whose root directory

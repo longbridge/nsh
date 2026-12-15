@@ -138,6 +138,12 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
 
 ## Dev server (nsh dev / nsh run)
 
+- On macOS, Windows and Linux, `nsh run -- <args>` puts the app's arguments after the development host's
+  `--`. Each host stops parsing there and scopes the remaining arguments and working directory to its run
+  (`nsh_engine::dev_launch`). `desktop_context` gives only the standalone engine this launch, or the
+  process launch in a packaged app. Rust roots run directly; the macOS development runner skips the
+  AppKit options the CLI adds. `Application.launch()` reads the snapshot, never the embedding host's argv.
+
 - The CLI watches sources with notify and pushes every rebuild over WebSocket (`/ws`, default port 8790, or `--port`) to all
   connected hosts; new clients subscribe before receiving the current state, so no event is missed. Protocol: `crates/nsh-dev/src/protocol.rs`
   (JSON text frames + binary frames).
@@ -374,6 +380,7 @@ the events go to the span's node; they are not texts of their own (`texts()` lis
 `Screen::span_style` reads the resolved style of characters a selector names (`id:<testID>` a nested text's test id,
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
 returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
+`app.layoutTree()` builds a tree from `Screen::layout_nodes` (which lists each view after its parent) in `module.rs`: type, testID, frame, `hidden`, and `clipped` against the running intersection of ancestors that clip or scroll; headless only (`Driver::layout_nodes`).
 `Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
 later updates the block's metadata and remounts its existing final layout, including fitted font sizes, without
 preparing or laying out the text again or reporting `onTextLayout`. Empty spans have no first character:

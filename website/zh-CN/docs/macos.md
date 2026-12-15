@@ -111,7 +111,7 @@ nsh package App.tsx --target macos [--run]   # TSX 应用
   Resources/AppIcon.icns     图标（nsh.json 指定了图标时，用 sips 转换）
 ```
 
-不传 `--sign` 时，`.app` 使用 ad hoc 签名，因此可以在构建它的 Mac 上运行。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
+不传 `--sign` 时，`.app` 不签名，也不生成更新压缩包，留给在别处签名的流程（见[未签名的包](./packaging.md#未签名的包)），它仍能在构建它的 Mac 上打开；`--sign -` 用 ad hoc 签名。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
 
 TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 Apple 芯片上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
 （`runtime/macos/nsh-macos-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Xcode：链接器是
@@ -240,6 +240,8 @@ view.load(Bundle::source(code).into());
 应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，层级和它相同，随它移动。浮层会避开菜单栏和程序坞，除非你的窗口在它们之上：那时浮层也可以伸到它们上面。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
+
+`AppView::set_ui_scale(scale)` 是你的应用对 NSH 应用的界面缩放（默认 1，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的窗口中布局（[界面缩放](./device-and-environment.md#界面缩放)）。
 
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
 

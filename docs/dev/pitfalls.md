@@ -306,7 +306,10 @@ Things that were found the hard way. Read the section of the area you change bef
   decoration updates still apply at once.
 - **Core Animation always draws `border` above sublayers**, while CSS borders are below children: non-clipping views use a stroke layer below
   the children; when clipping both look the same, so the layer's own border is used.
-- **A UIScrollView's sublayers scroll with its content** (`bounds.origin` is the scroll offset), so scroll views cannot use shape layers / masks.
+- **A UIScrollView's sublayers and `layer.mask` scroll with its content** (`bounds.origin` is the scroll offset): scroll views avoid
+  standalone shape/paint sublayers (using `cornerRadius` / `border`), and any NSH-owned viewport mask (`maskImage` / `clipPath`) uses a
+  top-left-anchored `layer.mask` that `NshScrollView::sync_mask` repositions in `setBounds:` (mirroring any running `bounds.origin`
+  animation).
 - **UIKit callbacks may fire synchronously while the Mounter applies a batch** (e.g. setting `contentOffset` triggers `scrollViewDidScroll`):
   when `EventTarget::with_mounter` cannot borrow, it defers to the next main-queue turn; never `borrow_mut` directly.
 - **Views with a transform must not set `frame`**: always use `bounds` + `center`, keeping the bounds origin (a scroll view's bounds origin is
@@ -499,6 +502,14 @@ Things that were found the hard way. Read the section of the area you change bef
   configured whole before it is set, whenever its size or radii change (`visual.rs` `set_backdrop`); one with a
   single radius uses the layer's corners. A view with `overflow: hidden` and unequal radii still masks its own layer
   (`decor.rs`), which is its effect view's superview: the case the documentation names, not changed yet.
+- **iOS, a horizontal scroll view in a pager**: UIKit hands a nested drag over only for zoomable scroll views. A drag
+  that starts at an inner view's edge and moves out goes to the pager (the inner pan does not begin), but one that
+  reaches the edge on the way rubber-bands the inner view, and UIKit passes only that rubber band on to the pager, which
+  bounces back as the finger lifts: the drag never pages. Turning `bounces` off does not help. `scroll_handoff.rs`
+  holds the inner view at its edge with `bounces` off for the rest of the drag and moves the pager itself, from where
+  it last left it, since UIKit may still move it too.
+  `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
+  finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
 
 ## Android
 
@@ -638,6 +649,16 @@ Things that were found the hard way. Read the section of the area you change bef
   used to record again on any change inside), and after any layout under it, since a change there can come from a
   view whose invalidation reports nothing. Text is never a leaf that stays inside (its glyphs may reach past
   their line boxes), so a changing text still damages up to the nearest clip.
+- **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
+  coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
+  for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the
+  fraction of a pixel it is moved by). A canvas replay builds its paths anew, so a canvas redrawn on every frame for
+  one animated value, the Stocks watchlist's sparklines each pulsing a ring at its newest point, rasterized and
+  uploaded all of its curves on every frame (~29 textures a frame on a Pixel 10 Pro). `CanvasPainter.stable` draws
+  the path a fill or stroke drew in the last replay when it is built of the same elements, and a path that is one
+  whole, unrotated circle or ellipse as an oval (`Path.addOval`), which Skia draws analytically: the ring, whose
+  radius changes on every frame, needs no mask either. A path that changed since the last replay draws as built
+  (an animated path changes again, and keeping a copy of it would cost more than it saves).
 - **Android, backdrop blur**: `Backdrop` records what lies behind the view into a `RenderNode` before every frame,
   and hwui draws that whole node into a layer and blurs it every frame. The node is recorded at the size where the
   blur's deviation is 4 px (Skia's GPU blur scales its input down to that before blurring anyway) and stretched

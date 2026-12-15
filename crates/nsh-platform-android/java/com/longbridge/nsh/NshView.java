@@ -417,6 +417,23 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * How many times as large as Android's density-independent pixels the
+     * apps are drawn (1, the default), as an interface zoom does: text,
+     * spacing, sizes, radii, borders, images and icons grow together, and the
+     * app lays out in a view that many times smaller (its breakpoints
+     * follow). With {@link #setFontScale} text grows by both. Views keep their
+     * state, focus and scroll positions; it applies at once and to every app
+     * loaded later.
+     *
+     * @param scale the scale, held to 0.5–3; one that is not finite and
+     *     positive is 1
+     */
+    public void setUiScale(float scale) {
+        hostUiScale = scale;
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
      * Insets the host app adds to the safe area, like UIKit's
      * {@code additionalSafeAreaInsets}: for its own UI that floats over this
      * view, such as a tab bar drawn over the content. They add to the parts
@@ -631,6 +648,16 @@ public class NshView extends FrameLayout {
         synchronized (hostLock) {
             if (handle != 0) Native.componentSize(handle, id, width, height);
         }
+    }
+
+    /**
+     * A component's {@link NshComponentContext#focusNext} / {@code focusPrevious}: any thread, as
+     * {@link #componentEvent}; the focus moves on the UI thread.
+     */
+    void componentFocusMove(int id, boolean forward) {
+        main.post(() -> {
+            if (handle != 0) mounter.focusFrom(id, forward);
+        });
     }
 
     /**
@@ -889,9 +916,13 @@ public class NshView extends FrameLayout {
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
-    /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
+    /**
+     * The host app's locale, text size and UI scale ({@link #setLocale},
+     * {@link #setFontScale}, {@link #setUiScale}).
+     */
     private java.util.Locale hostLocale;
     private float hostFontScale;
+    private float hostUiScale = 1;
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
@@ -1019,6 +1050,7 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            hostUiScale,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
@@ -1027,6 +1059,7 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                shortDatePattern(),
                 // `accentColor()`: the dynamic colors' primary in light and
                 // in dark (Material 3's tones 40 and 80), Android 12 on.
                 Build.VERSION.SDK_INT >= 31 ? new int[] {
@@ -1051,6 +1084,28 @@ public class NshView extends FrameLayout {
         if (modalKeyboard == px) return;
         modalKeyboard = px;
         publishEnvironment(getRootWindowInsets());
+    }
+
+    /** {@link #shortDatePattern}'s last answer, and the locales it was read for. */
+    private String shortDate = "";
+    private String shortDateLocales;
+
+    /**
+     * The user's short date format as a pattern (`localeSettings()`'s `shortDatePattern`):
+     * {@code DateFormat.getDateFormat}'s, which follows the system's date format setting where the
+     * system has one, else the locale's short date. Empty when it is no pattern. Read again only when
+     * the locales change, as the environment is published on every inset change.
+     */
+    private String shortDatePattern() {
+        String locales = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag() + ";"
+                + getResources().getConfiguration().getLocales().toLanguageTags();
+        if (!locales.equals(shortDateLocales)) {
+            java.text.DateFormat format = android.text.format.DateFormat.getDateFormat(getContext());
+            shortDate = format instanceof java.text.SimpleDateFormat
+                    ? ((java.text.SimpleDateFormat) format).toPattern() : "";
+            shortDateLocales = locales;
+        }
+        return shortDate;
     }
 
     /** The system's time zone's ID (`localeSettings()`'s `timeZone`). */

@@ -1384,6 +1384,34 @@ test("events sent while a replacing app starts reach it once it has started", ()
   assert.deepEqual(events(sent), ["early"]);
 });
 
+test("stopping a player releases GPU canvases and ignores queued observer callbacks", (t) => {
+  const { document, ResizeObserver, IntersectionObserver, cancelAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver, IntersectionObserver, cancelAnimationFrame }));
+  globalThis.cancelAnimationFrame = () => {};
+  const callbacks = [];
+  let disconnected = 0, removed = 0;
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() { removed++; } }) };
+  globalThis.ResizeObserver = globalThis.IntersectionObserver = class {
+    constructor(callback) { callbacks.push(callback); }
+    observe() {}
+    disconnect() { disconnected++; }
+  };
+  const { player } = fakePlayer();
+  const el = { _id: 2, insertBefore() {} };
+  player.views = new Map([[2, el]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.stop();
+  player.stop();
+  assert.equal(removed, 1);
+  assert.equal(disconnected, 2);
+  player.op_gpu(["gpu", 2, true]);
+  // Neither callback from the first run may reach the new engine.
+  for (const callback of callbacks.slice(0, 2)) callback([{ devicePixelContentBoxSize: [{ inlineSize: 40, blockSize: 20 }] }]);
+  player.op_gpu(["gpu", 2, false]);
+  assert.equal(removed, 2);
+  assert.equal(disconnected, 4);
+});
+
 test("events sent after the app stopped wait for the next app", () => {
   // `stop` cancels the frame it asked for; node has no frames.
   globalThis.cancelAnimationFrame ??= () => {};
@@ -4235,6 +4263,29 @@ function withCanvases(f) {
     globalThis.document = document;
   }
 }
+
+test("two players can mount GPU canvases with the same view id", (t) => {
+  const { document, ResizeObserver } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver }));
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() {} }) };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  const mount = () => {
+    const { player } = fakePlayer();
+    const el = { _id: 2, insertBefore() {} };
+    player.views = new Map([[2, el]]);
+    player.op_gpu(["gpu", 2, true]);
+    return { player, canvas: el._gpuCanvas };
+  };
+  const a = mount(), b = mount();
+  // The renderer can ask for its canvas after the other player mounts.
+  const lookup = p => p.wasm.memory.__nshGpuCanvases?.get(2);
+  assert.equal(lookup(a.player), a.canvas);
+  assert.equal(lookup(b.player), b.canvas);
+  b.player.op_gpu(["gpu", 2, false]);
+  assert.equal(lookup(b.player), undefined);
+  assert.equal(lookup(a.player), a.canvas);
+  a.player.op_gpu(["gpu", 2, false]);
+});
 
 test("an effect hides its children under its canvas once its shader draws", () => {
   const { player, el } = shaderPlayer();

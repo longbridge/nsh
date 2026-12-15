@@ -1096,6 +1096,23 @@ impl<V: Clone> WheelLatch<V> {
 
 // --- The keyboard -------------------------------------------------------------------
 
+/// How the keyboard focus reached a native component that takes it
+/// (`focusable` on its element), passed to the platforms'
+/// `NativeComponent::focus`: the component focuses the control of its own
+/// that the direction calls for, as WinUI's `NavigateFocus`, AppKit's key
+/// view loop and Android's `focusSearch` do for what they host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FocusDirection {
+    /// Tab reached it from the stop before it: its first control.
+    Forward,
+    /// Shift + Tab reached it from the stop after it: its last control.
+    Backward,
+    /// The app (`ref.focus()`) or a press gave it the focus: the control
+    /// it had last, or its first.
+    Programmatic,
+}
+
 /// The views under `root` (itself first) in Tab order: depth first, each
 /// before its children in the order `children` gives them, except that a
 /// shown overlay's view (`tab_after`: its [`crate::ViewProps::tab_after`])

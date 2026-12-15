@@ -104,8 +104,11 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // deadline: the agent of `nsh test` does not wait for them, or no
         // step would end.
         let mut looping = false;
+        // Whether any tick of this run changed hit-test geometry (frame,
+        // transform or clip-path), so settling schedules one coalesced repick.
+        let mut geometry_moved = false;
         surface.add_frame_callback(move |surface, now| {
-            let next = tick(surface, &view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;
                 surface.cosmetic_frame(looping);
@@ -267,19 +270,26 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// One frame (`now` in ms, a display frame's or a deadline's) of
 /// `view`'s animations: what it has left, its next end in seconds.
-fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bool) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let step = {
+    let (step, deadline, repick) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        if s.live.is_none() {
+            return Next::Done;
+        }
+        let old_frame = s.frame;
+        let old_transform = s.transform();
+        let old_clip = s.style().clip_path().copied();
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let had_frame = live.frame_target().is_some();
         if inherited {
             live.leave_with_ancestor();
         }
@@ -293,13 +303,23 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         if was_none && !step.restyled {
             s.style = None;
         }
+        let frame_settled = had_frame && live.frame_target().is_none();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        if s.frame != old_frame
+            || s.transform() != old_transform
+            || s.style().clip_path().copied() != old_clip
+        {
+            *geometry_moved = true;
+        }
+        let repick = (step.finished || frame_settled) && *geometry_moved;
+        if repick {
+            *geometry_moved = false;
+        }
+        (step, deadline, repick)
     };
-    let (step, deadline) = step;
 
     if step.removed {
         view.unparent();
@@ -312,6 +332,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     if step.restyled {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
+    }
+    if repick {
+        // Re-evaluate hover and cursor once animated geometry lands, so views
+        // that slid under (or out from under) a stationary pointer update
+        // without mid-animation hit testing.
+        crate::input::content_moved(surface, None);
     }
     // Endless keyframes are cosmetic drawing work. While the view cannot
     // be seen, park the run without touching its wall-clock start: logical

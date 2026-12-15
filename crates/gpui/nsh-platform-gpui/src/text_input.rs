@@ -809,6 +809,9 @@ const HOLD: f64 = 3.0;
 /// up focused, ahead of text it receives later.
 fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     let old = focused(surface);
+    // Drop a queue whose wait already ended. The `arm` below starts a new
+    // wait, and `armed` skips the deadline while `changing` is set.
+    armed(surface);
     set_changing(surface, true);
     if old.as_ref() != view {
         move_focus(surface, view, old.as_ref());
@@ -3220,5 +3223,38 @@ mod tests {
         // the text.
         assert_eq!(m.text_at(2, false), 1);
         assert_eq!(m.text_at(4, false), 2);
+    }
+
+    /// Focusing a field after the hold window expired drops the stale
+    /// typed-ahead queue instead of re-arming and delivering it; text
+    /// queued within the window still lands in the new field.
+    #[test]
+    fn expired_typed_ahead_queue_is_dropped_on_focus() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let first = NshView::new(2, nsh_core::ViewKind::Input);
+        create(&surface, &first);
+        first.insert_before(&surface.root, None);
+        FOCUS.with(|f| {
+            let mut map = f.borrow_mut();
+            let focus = map.entry(surface.key()).or_default();
+            focus.pending.push_back(Held::Text("stale".into()));
+            focus.until = Some(surface.clock() - 1.0);
+        });
+        set_focus(&surface, Some(&first));
+        assert_eq!(input_of(&first).unwrap().model.borrow().text(), "");
+        assert!(FOCUS.with(|f| f.borrow()[&surface.key()].pending.is_empty()));
+
+        let second = NshView::new(3, nsh_core::ViewKind::Input);
+        create(&surface, &second);
+        second.insert_before(&surface.root, None);
+        FOCUS.with(|f| {
+            let mut map = f.borrow_mut();
+            let focus = map.entry(surface.key()).or_default();
+            focus.pending.push_back(Held::Text("fresh".into()));
+            focus.until = Some(surface.clock() + HOLD);
+        });
+        set_focus(&surface, Some(&second));
+        assert_eq!(input_of(&second).unwrap().model.borrow().text(), "fresh");
+        surface_stopped(surface.key());
     }
 }

@@ -3451,3 +3451,60 @@ fn container_queries_compare_the_container_width() {
     assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
     assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
 }
+
+#[test]
+fn non_positive_aspect_ratios_are_rejected() {
+    let theme = Theme::from_json(r#"{"aspect": {"zero": 0, "neg": -1, "photo": 1.5}}"#).unwrap();
+    for invalid in [
+        "aspect-0/1",
+        "aspect-1/0",
+        "aspect-[0]",
+        "aspect-[0/1]",
+        "aspect-[0.0]",
+        "aspect-[1e-50]",
+        "aspect-[10000000000000000000000000000000000000000/1]",
+        "aspect-zero",
+        "aspect-neg",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[invalid.into()],
+            "{invalid} should be rejected as unknown"
+        );
+    }
+
+    assert_eq!(
+        styled_in(&theme, "aspect-16/9").layout.aspect_ratio,
+        Some(16.0 / 9.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-[1.5]").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-photo").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(styled_in(&theme, "aspect-auto").layout.aspect_ratio, None);
+    // An invalid ratio must be reported unknown and must not overwrite an earlier valid one.
+    let list = parse(&theme, "aspect-video aspect-0/1");
+    assert_eq!(list.unknown(), &["aspect-0/1".into()]);
+    let group = |_: &str| 0;
+    let mut style = Style::default();
+    let context = Context {
+        env: ClassEnvironment::default(),
+        window: crate::geometry::size_pt(390.0, 844.0),
+        rtl: false,
+        states: 0,
+        position: 0,
+        group: &group,
+    };
+    list.apply(
+        &context,
+        &theme,
+        &mut style,
+        &mut ClassProps::default(),
+        |_| {},
+    );
+    assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
+}

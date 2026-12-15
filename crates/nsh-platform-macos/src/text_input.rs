@@ -555,6 +555,14 @@ impl Ctx {
         let composing = marked.is_some();
         if composing {
             self.compose(&input, marked);
+        } else if input.composition.borrow().is_some() {
+            // A commit (or a cancel that changed the text): the composition
+            // ends after the text, as above, but the core measures the
+            // text it leaves from now on, not the marked text it showed
+            // (`compose` then ends the composition there).
+            let id = view.id();
+            let shown = text.clone();
+            surface.control(|c| c.input_composing(id, Some(shown)));
         }
         // Always reported: the engine keeps the text for layout and for
         // dropping stale values, whether JS listens or not.
@@ -1323,8 +1331,21 @@ fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSVi
 /// the window's key view loop inside the focus scope
 /// ([`crate::navigation::focus_scope`]): the window's loop holds every
 /// field, those under a modal too. Wraps around; stays when there is no
-/// other.
+/// other. A native component reached hears the direction
+/// ([`crate::native::NativeComponent::focus`]).
 pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
+    tab_walk(surface, from, backward, false)
+}
+
+/// [`tab`] from a native component's view past the views in it: where
+/// the component's own controls hand the focus on
+/// ([`crate::ComponentContext::focus_next`]).
+pub(crate) fn tab_out(surface: &Surface, from: &NSView, backward: bool) -> bool {
+    tab_walk(surface, from, backward, true)
+}
+
+/// [`tab`]; with `leave`, no view inside `from` is a stop.
+fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bool {
     let Some(window) = from.window() else {
         return false;
     };
@@ -1378,8 +1399,16 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
             && crate::view::is_descendant(&next, &scope)
             && !from.isDescendantOf(&next)
             && !start.isDescendantOf(&next)
+            && !(leave && next.isDescendantOf(from))
         {
-            return crate::popup::make_first_responder(&window, Some(&target));
+            let direction = if backward {
+                nsh_core::FocusDirection::Backward
+            } else {
+                nsh_core::FocusDirection::Forward
+            };
+            return crate::native::moving_focus(direction, || {
+                crate::popup::make_first_responder(&window, Some(&target))
+            });
         }
         at = next;
     }
@@ -1436,15 +1465,23 @@ fn held_seen(view: &NSView) -> bool {
 /// Whether a view of the key view loop that is not ours is a stop of Tab
 /// by the props of the input holding it: a disabled input, or one with
 /// `focusable: false`, is not (as [`nsh_core::ViewProps::focus_stop`]
-/// decides for views). A hosted view is a stop as AppKit says.
+/// decides for views). A hosted view is a stop as AppKit says, but in a
+/// native component's `focusable` view that is a stop: that view stands
+/// for them, and its component moves the focus among them
+/// ([`crate::native::NativeComponent::focus`]).
 fn held_stop(view: &NSView) -> bool {
     let mut at = crate::view::superview(view);
     while let Some(ns) = at {
         // An input's pad, lifted to a host above transformed views
         // (`place_pad`), is held by its input, not by that host.
         if let Some(view) = pad_owner(&ns).or_else(|| NshView::from_ns(&ns)) {
+            let kind = view.kind();
+            if kind == ViewKind::Native {
+                let focusable = view.state().props().focusable == Some(true);
+                return !(focusable && crate::input::is_key_stop(&view));
+            }
             let state = view.state();
-            return state.kind != ViewKind::Input
+            return kind != ViewKind::Input
                 || (state.props().focusable != Some(false)
                     && !state.props().accessibility.state.disabled);
         }
@@ -1490,50 +1527,60 @@ macro_rules! define_field {
                 // element clients read, answers the same.
                 #[unsafe(method_id(accessibilityRole))]
                 fn accessibility_role(&self) -> Option<Retained<NSString>> {
-                    match self.combobox() {
-                        Some(_) => Some(NSString::from_str("AXComboBox")),
-                        // Forwarding this override to AppKit exposes AXUnknown,
-                        // for secure fields too. Both have the text-field role.
-                        None => Some(NSString::from_str("AXTextField")),
-                    }
+                    crate::access::on_main(|| {
+                        match self.combobox() {
+                            Some(_) => Some(NSString::from_str("AXComboBox")),
+                            // Forwarding this override to AppKit exposes AXUnknown,
+                            // for secure fields too. Both have the text-field role.
+                            None => Some(NSString::from_str("AXTextField")),
+                        }
+                    })
                 }
 
                 // The input's name ([`crate::access::editor_field`]); its
                 // cell, the element clients read, answers it too.
                 #[unsafe(method_id(accessibilityLabel))]
                 fn accessibility_label(&self) -> Option<Retained<NSString>> {
-                    match self.editor_field() {
-                        Some(field) => field.label.map(|l| NSString::from_str(&l)),
-                        // SAFETY: NSTextField's own label.
-                        None => unsafe { msg_send![super(self), accessibilityLabel] },
-                    }
+                    crate::access::on_main(|| {
+                        match self.editor_field() {
+                            Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                            // SAFETY: NSTextField's own label.
+                            None => unsafe { msg_send![super(self), accessibilityLabel] },
+                        }
+                    })
                 }
 
                 #[unsafe(method(isAccessibilityExpanded))]
                 fn is_accessibility_expanded(&self) -> bool {
-                    match self.combobox() {
-                        Some(field) => field.expanded,
-                        // SAFETY: NSTextField's own state.
-                        None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
-                    }
+                    crate::access::on_main(|| {
+                        match self.combobox() {
+                            Some(field) => field.expanded,
+                            // SAFETY: NSTextField's own state.
+                            None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
+                        }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilitySelectedChildren))]
                 fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
-                    match self.combobox().and_then(|f| f.active) {
-                        Some(active) => Some(NSArray::from_retained_slice(&[active])),
-                        // SAFETY: NSTextField's own answer.
-                        None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
-                    }
+                    crate::access::on_main(|| {
+                        match self.combobox().and_then(|f| f.active) {
+                            Some(active) => Some(NSArray::from_retained_slice(&[active])),
+                            // SAFETY: NSTextField's own answer.
+                            None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
+                        }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilityLinkedUIElements))]
                 fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
-                    match self.combobox().and_then(|f| f.controls) {
-                        Some(linked) => Some(linked),
-                        // SAFETY: NSTextField's own answer.
-                        None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
-                    }
+                    crate::access::on_main(|| {
+                        match self.combobox().and_then(|f| f.controls) {
+                            Some(linked) => Some(linked),
+                            // SAFETY: NSTextField's own answer.
+                            None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+                        }
+                    })
                 }
 
                 #[unsafe(method(acceptsFirstMouse:))]
@@ -1557,31 +1604,37 @@ macro_rules! define_field {
 
                 #[unsafe(method(isAccessibilitySelectorAllowed:))]
                 fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
-                    if selector == sel!(accessibilityPerformConfirm) {
-                        self.ivars().get().is_some_and(Ctx::can_confirm)
-                    } else {
-                        // SAFETY: NSTextField's own answer.
-                        unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-                    }
+                    crate::access::on_main(|| {
+                        if selector == sel!(accessibilityPerformConfirm) {
+                            self.ivars().get().is_some_and(Ctx::can_confirm)
+                        } else {
+                            // SAFETY: NSTextField's own answer.
+                            unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                        }
+                    })
                 }
 
                 #[unsafe(method(accessibilityPerformConfirm))]
                 fn accessibility_perform_confirm(&self) -> bool {
-                    self.ivars().get().is_some_and(Ctx::confirm)
+                    crate::access::on_main(|| {
+                        self.ivars().get().is_some_and(Ctx::confirm)
+                    })
                 }
 
                 #[unsafe(method(accessibilityPerformAction:))]
                 fn accessibility_perform_action(&self, action: &NSString) {
-                    if is_confirm_action(action) {
-                        if let Some(cx) = self.ivars().get() {
-                            let _ = cx.confirm();
+                    crate::access::on_main(|| {
+                        if is_confirm_action(action) {
+                            if let Some(cx) = self.ivars().get() {
+                                let _ = cx.confirm();
+                            }
+                        } else {
+                            // SAFETY: NSTextField's own handling of other actions.
+                            let _: () = unsafe {
+                                msg_send![super(self), accessibilityPerformAction: action]
+                            };
                         }
-                    } else {
-                        // SAFETY: NSTextField's own handling of other actions.
-                        let _: () = unsafe {
-                            msg_send![super(self), accessibilityPerformAction: action]
-                        };
-                    }
+                    })
                 }
 
                 #[unsafe(method(becomeFirstResponder))]
@@ -2269,133 +2322,159 @@ define_text_view!(
         // keyboard's context, a point wide at the caret.
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
-            match self.sink_text() {
-                Some(text) => Some(Retained::into_super(Retained::into_super(NSString::from_str(&text.value)))),
-                // SAFETY: NSTextView's own value.
-                None => unsafe { msg_send![super(self), accessibilityValue] },
-            }
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => Some(Retained::into_super(Retained::into_super(NSString::from_str(&text.value)))),
+                    // SAFETY: NSTextView's own value.
+                    None => unsafe { msg_send![super(self), accessibilityValue] },
+                }
+            })
         }
 
         #[unsafe(method(accessibilityNumberOfCharacters))]
         fn accessibility_number_of_characters(&self) -> objc2_foundation::NSInteger {
-            match self.sink_text() {
-                Some(text) => text.len() as objc2_foundation::NSInteger,
-                // SAFETY: NSTextView's own count.
-                None => unsafe { msg_send![super(self), accessibilityNumberOfCharacters] },
-            }
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => text.len() as objc2_foundation::NSInteger,
+                    // SAFETY: NSTextView's own count.
+                    None => unsafe { msg_send![super(self), accessibilityNumberOfCharacters] },
+                }
+            })
         }
 
         #[unsafe(method(accessibilitySelectedTextRange))]
         fn accessibility_selected_text_range(&self) -> NSRange {
-            match self.sink_text() {
-                Some(text) => {
-                    let (from, to) = text.selection;
-                    NSRange::new(from as usize, to.saturating_sub(from) as usize)
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => {
+                        let (from, to) = text.selection;
+                        NSRange::new(from as usize, to.saturating_sub(from) as usize)
+                    }
+                    // SAFETY: NSTextView's own range.
+                    None => unsafe { msg_send![super(self), accessibilitySelectedTextRange] },
                 }
-                // SAFETY: NSTextView's own range.
-                None => unsafe { msg_send![super(self), accessibilitySelectedTextRange] },
-            }
+            })
         }
 
         #[unsafe(method_id(accessibilitySelectedText))]
         fn accessibility_selected_text(&self) -> Option<Retained<NSString>> {
-            match self.sink_text() {
-                Some(text) => {
-                    let (from, to) = text.selection;
-                    let len = to.saturating_sub(from) as usize;
-                    Some(NSString::from_str(&text.string_for(from as usize, len)))
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => {
+                        let (from, to) = text.selection;
+                        let len = to.saturating_sub(from) as usize;
+                        Some(NSString::from_str(&text.string_for(from as usize, len)))
+                    }
+                    // SAFETY: NSTextView's own text.
+                    None => unsafe { msg_send![super(self), accessibilitySelectedText] },
                 }
-                // SAFETY: NSTextView's own text.
-                None => unsafe { msg_send![super(self), accessibilitySelectedText] },
-            }
+            })
         }
 
         #[unsafe(method(accessibilityVisibleCharacterRange))]
         fn accessibility_visible_character_range(&self) -> NSRange {
-            match self.sink_text() {
-                Some(text) => NSRange::new(0, text.len()),
-                // SAFETY: NSTextView's own range.
-                None => unsafe { msg_send![super(self), accessibilityVisibleCharacterRange] },
-            }
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => NSRange::new(0, text.len()),
+                    // SAFETY: NSTextView's own range.
+                    None => unsafe { msg_send![super(self), accessibilityVisibleCharacterRange] },
+                }
+            })
         }
 
         #[unsafe(method_id(accessibilityStringForRange:))]
         fn accessibility_string_for_range(&self, range: NSRange) -> Option<Retained<NSString>> {
-            match self.sink_text() {
-                Some(text) => Some(NSString::from_str(&text.string_for(range.location, range.length))),
-                // SAFETY: NSTextView's own text.
-                None => unsafe { msg_send![super(self), accessibilityStringForRange: range] },
-            }
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => Some(NSString::from_str(&text.string_for(range.location, range.length))),
+                    // SAFETY: NSTextView's own text.
+                    None => unsafe { msg_send![super(self), accessibilityStringForRange: range] },
+                }
+            })
         }
 
         #[unsafe(method(accessibilityFrame))]
         fn accessibility_frame(&self) -> NSRect {
-            match self.sink_text().and_then(|text| text.frame()) {
-                Some(frame) => frame,
-                // SAFETY: NSTextView's own frame.
-                None => unsafe { msg_send![super(self), accessibilityFrame] },
-            }
+            crate::access::on_main(|| {
+                match self.sink_text().and_then(|text| text.frame()) {
+                    Some(frame) => frame,
+                    // SAFETY: NSTextView's own frame.
+                    None => unsafe { msg_send![super(self), accessibilityFrame] },
+                }
+            })
         }
 
         #[unsafe(method(accessibilityFrameForRange:))]
         fn accessibility_frame_for_range(&self, range: NSRange) -> NSRect {
-            match self.sink_text() {
-                Some(text) => text
-                    .frame_for(range.location, range.length)
-                    .unwrap_or(NSRect::ZERO),
-                // SAFETY: NSTextView's own frame.
-                None => unsafe { msg_send![super(self), accessibilityFrameForRange: range] },
-            }
+            crate::access::on_main(|| {
+                match self.sink_text() {
+                    Some(text) => text
+                        .frame_for(range.location, range.length)
+                        .unwrap_or(NSRect::ZERO),
+                    // SAFETY: NSTextView's own frame.
+                    None => unsafe { msg_send![super(self), accessibilityFrameForRange: range] },
+                }
+            })
         }
 
         // The input's name and state are its text view's
         // ([`crate::access::editor_field`]).
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            match self.editor_field() {
-                Some(field) => field.label.map(|l| NSString::from_str(&l)),
-                // SAFETY: NSTextView's own label.
-                None => unsafe { msg_send![super(self), accessibilityLabel] },
-            }
+            crate::access::on_main(|| {
+                match self.editor_field() {
+                    Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                    // SAFETY: NSTextView's own label.
+                    None => unsafe { msg_send![super(self), accessibilityLabel] },
+                }
+            })
         }
 
         #[unsafe(method_id(accessibilityHelp))]
         fn accessibility_help(&self) -> Option<Retained<NSString>> {
-            match self.editor_field() {
-                Some(field) => field.help.map(|h| NSString::from_str(&h)),
-                // SAFETY: NSTextView's own help.
-                None => unsafe { msg_send![super(self), accessibilityHelp] },
-            }
+            crate::access::on_main(|| {
+                match self.editor_field() {
+                    Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                    // SAFETY: NSTextView's own help.
+                    None => unsafe { msg_send![super(self), accessibilityHelp] },
+                }
+            })
         }
 
         #[unsafe(method(isAccessibilityEnabled))]
         fn is_accessibility_enabled(&self) -> bool {
-            match self.editor_field() {
-                Some(field) => !field.disabled,
-                // SAFETY: NSTextView's own state.
-                None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
-            }
+            crate::access::on_main(|| {
+                match self.editor_field() {
+                    Some(field) => !field.disabled,
+                    // SAFETY: NSTextView's own state.
+                    None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+                }
+            })
         }
 
         #[unsafe(method_id(accessibilityAttributeNames))]
         fn accessibility_attribute_names(&self) -> Retained<NSArray> {
-            // SAFETY: NSTextView's own attributes.
-            let names: Retained<NSArray> =
-                unsafe { msg_send![super(self), accessibilityAttributeNames] };
-            with_invalid(names, self.editor_field().is_some_and(|f| f.invalid))
+            crate::access::on_main(|| {
+                // SAFETY: NSTextView's own attributes.
+                let names: Retained<NSArray> =
+                    unsafe { msg_send![super(self), accessibilityAttributeNames] };
+                with_invalid(names, self.editor_field().is_some_and(|f| f.invalid))
+            })
         }
 
         #[unsafe(method_id(accessibilityAttributeValue:))]
         fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
-            match self.editor_field() {
-                Some(field) if is_invalid_attribute(attribute) => Some(invalid_value(field.invalid)),
-                // An accessibility client's attribute reads come here, not
-                // to the methods above, which NSTextView's answer skips.
-                Some(field) if let Some(text) = &field.text
-                    && let Some(value) = sink_attribute(text, attribute) => Some(value),
-                // SAFETY: NSTextView's own answer.
-                _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
-            }
+            crate::access::on_main(|| {
+                match self.editor_field() {
+                    Some(field) if is_invalid_attribute(attribute) => Some(invalid_value(field.invalid)),
+                    // An accessibility client's attribute reads come here, not
+                    // to the methods above, which NSTextView's answer skips.
+                    Some(field) if let Some(text) = &field.text
+                        && let Some(value) = sink_attribute(text, attribute) => Some(value),
+                    // SAFETY: NSTextView's own answer.
+                    _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+                }
+            })
         }
 
         #[unsafe(method_id(accessibilityAttributeValue:forParameter:))]
@@ -2404,16 +2483,18 @@ define_text_view!(
             attribute: &NSString,
             parameter: Option<&AnyObject>,
         ) -> Option<Retained<AnyObject>> {
-            match self
-                .sink_text()
-                .and_then(|text| sink_parameterized(&text, attribute, parameter))
-            {
-                Some(value) => Some(value),
-                // SAFETY: NSTextView's own answer.
-                None => unsafe {
-                    msg_send![super(self), accessibilityAttributeValue: attribute, forParameter: parameter]
-                },
-            }
+            crate::access::on_main(|| {
+                match self
+                    .sink_text()
+                    .and_then(|text| sink_parameterized(&text, attribute, parameter))
+                {
+                    Some(value) => Some(value),
+                    // SAFETY: NSTextView's own answer.
+                    None => unsafe {
+                        msg_send![super(self), accessibilityAttributeValue: attribute, forParameter: parameter]
+                    },
+                }
+            })
         }
 
         // The editor's selection is not the sink's: a client setting a
@@ -2421,47 +2502,57 @@ define_text_view!(
         // in offsets of another text. Ignored until the editor takes them.
         #[unsafe(method(setAccessibilitySelectedTextRange:))]
         fn set_accessibility_selected_text_range(&self, range: NSRange) {
-            if self.sink_text().is_none() {
-                // SAFETY: NSTextView's own setter.
-                let _: () = unsafe { msg_send![super(self), setAccessibilitySelectedTextRange: range] };
-            }
+            crate::access::on_main(|| {
+                if self.sink_text().is_none() {
+                    // SAFETY: NSTextView's own setter.
+                    let _: () = unsafe { msg_send![super(self), setAccessibilitySelectedTextRange: range] };
+                }
+            })
         }
 
         #[unsafe(method(accessibilitySetValue:forAttribute:))]
         fn accessibility_set_value(&self, value: Option<&AnyObject>, attribute: &NSString) {
-            if self.sink_text().is_none() {
-                // SAFETY: NSTextView's own setter.
-                let _: () = unsafe {
-                    msg_send![super(self), accessibilitySetValue: value, forAttribute: attribute]
-                };
-            }
+            crate::access::on_main(|| {
+                if self.sink_text().is_none() {
+                    // SAFETY: NSTextView's own setter.
+                    let _: () = unsafe {
+                        msg_send![super(self), accessibilitySetValue: value, forAttribute: attribute]
+                    };
+                }
+            })
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
-            if selector == sel!(accessibilityPerformConfirm) {
-                self.ivars().get().is_some_and(Ctx::can_confirm)
-            } else {
-                // SAFETY: NSTextView's own answer.
-                unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-            }
+            crate::access::on_main(|| {
+                if selector == sel!(accessibilityPerformConfirm) {
+                    self.ivars().get().is_some_and(Ctx::can_confirm)
+                } else {
+                    // SAFETY: NSTextView's own answer.
+                    unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                }
+            })
         }
 
         #[unsafe(method(accessibilityPerformConfirm))]
         fn accessibility_perform_confirm(&self) -> bool {
-            self.ivars().get().is_some_and(Ctx::confirm)
+            crate::access::on_main(|| {
+                self.ivars().get().is_some_and(Ctx::confirm)
+            })
         }
 
         #[unsafe(method(accessibilityPerformAction:))]
         fn accessibility_perform_action(&self, action: &NSString) {
-            if is_confirm_action(action) {
-                if let Some(cx) = self.ivars().get() {
-                    let _ = cx.confirm();
+            crate::access::on_main(|| {
+                if is_confirm_action(action) {
+                    if let Some(cx) = self.ivars().get() {
+                        let _ = cx.confirm();
+                    }
+                } else {
+                    // SAFETY: NSTextView's own handling of other actions.
+                    let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
                 }
-            } else {
-                // SAFETY: NSTextView's own handling of other actions.
-                let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
-            }
+            })
         }
     }
 );
@@ -2738,29 +2829,35 @@ define_text_view!(
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
-            if selector == sel!(accessibilityPerformConfirm) {
-                field_ctx(self).is_some_and(|cx| cx.can_confirm())
-            } else {
-                // SAFETY: NSTextView's own answer.
-                unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-            }
+            crate::access::on_main(|| {
+                if selector == sel!(accessibilityPerformConfirm) {
+                    field_ctx(self).is_some_and(|cx| cx.can_confirm())
+                } else {
+                    // SAFETY: NSTextView's own answer.
+                    unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                }
+            })
         }
 
         #[unsafe(method(accessibilityPerformConfirm))]
         fn accessibility_perform_confirm(&self) -> bool {
-            field_ctx(self).is_some_and(|cx| cx.confirm())
+            crate::access::on_main(|| {
+                field_ctx(self).is_some_and(|cx| cx.confirm())
+            })
         }
 
         #[unsafe(method(accessibilityPerformAction:))]
         fn accessibility_perform_action(&self, action: &NSString) {
-            if is_confirm_action(action) {
-                if let Some(cx) = field_ctx(self) {
-                    let _ = cx.confirm();
+            crate::access::on_main(|| {
+                if is_confirm_action(action) {
+                    if let Some(cx) = field_ctx(self) {
+                        let _ = cx.confirm();
+                    }
+                } else {
+                    // SAFETY: NSTextView's own handling of other actions.
+                    let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
                 }
-            } else {
-                // SAFETY: NSTextView's own handling of other actions.
-                let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
-            }
+            })
         }
     }
 );
@@ -2882,75 +2979,91 @@ macro_rules! define_field_cell {
                 // ([`crate::access::editor_field`]).
                 #[unsafe(method_id(accessibilityLabel))]
                 fn accessibility_label(&self) -> Option<Retained<NSString>> {
-                    match cell_editor_field(self) {
-                        Some(field) => field.label.map(|l| NSString::from_str(&l)),
-                        // SAFETY: NSTextFieldCell's own label.
-                        None => unsafe { msg_send![super(self), accessibilityLabel] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_editor_field(self) {
+                            Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                            // SAFETY: NSTextFieldCell's own label.
+                            None => unsafe { msg_send![super(self), accessibilityLabel] },
+                        }
+                    })
                 }
 
                 // A combo box's cell is the combo box clients read, as the
                 // field says ([`crate::access::combobox_field`]).
                 #[unsafe(method_id(accessibilityRole))]
                 fn accessibility_role(&self) -> Option<Retained<NSString>> {
-                    match cell_combobox(self) {
-                        Some(_) => Some(NSString::from_str("AXComboBox")),
-                        // SAFETY: NSTextFieldCell's own role.
-                        None => unsafe { msg_send![super(self), accessibilityRole] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_combobox(self) {
+                            Some(_) => Some(NSString::from_str("AXComboBox")),
+                            // SAFETY: NSTextFieldCell's own role.
+                            None => unsafe { msg_send![super(self), accessibilityRole] },
+                        }
+                    })
                 }
 
                 #[unsafe(method(isAccessibilityExpanded))]
                 fn is_accessibility_expanded(&self) -> bool {
-                    match cell_combobox(self) {
-                        Some(field) => field.expanded,
-                        // SAFETY: NSTextFieldCell's own state.
-                        None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_combobox(self) {
+                            Some(field) => field.expanded,
+                            // SAFETY: NSTextFieldCell's own state.
+                            None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
+                        }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilitySelectedChildren))]
                 fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
-                    match cell_combobox(self).and_then(|f| f.active) {
-                        Some(active) => Some(NSArray::from_retained_slice(&[active])),
-                        // SAFETY: NSTextFieldCell's own answer.
-                        None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_combobox(self).and_then(|f| f.active) {
+                            Some(active) => Some(NSArray::from_retained_slice(&[active])),
+                            // SAFETY: NSTextFieldCell's own answer.
+                            None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
+                        }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilityLinkedUIElements))]
                 fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
-                    match cell_combobox(self).and_then(|f| f.controls) {
-                        Some(linked) => Some(linked),
-                        // SAFETY: NSTextFieldCell's own answer.
-                        None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_combobox(self).and_then(|f| f.controls) {
+                            Some(linked) => Some(linked),
+                            // SAFETY: NSTextFieldCell's own answer.
+                            None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+                        }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilityHelp))]
                 fn accessibility_help(&self) -> Option<Retained<NSString>> {
-                    match cell_editor_field(self) {
-                        Some(field) => field.help.map(|h| NSString::from_str(&h)),
-                        // SAFETY: NSTextFieldCell's own help.
-                        None => unsafe { msg_send![super(self), accessibilityHelp] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_editor_field(self) {
+                            Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                            // SAFETY: NSTextFieldCell's own help.
+                            None => unsafe { msg_send![super(self), accessibilityHelp] },
+                        }
+                    })
                 }
 
                 #[unsafe(method(isAccessibilityEnabled))]
                 fn is_accessibility_enabled(&self) -> bool {
-                    match cell_editor_field(self) {
-                        Some(field) => !field.disabled,
-                        // SAFETY: NSTextFieldCell's own state.
-                        None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
-                    }
+                    crate::access::on_main(|| {
+                        match cell_editor_field(self) {
+                            Some(field) => !field.disabled,
+                            // SAFETY: NSTextFieldCell's own state.
+                            None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+                        }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilityAttributeNames))]
                 fn accessibility_attribute_names(&self) -> Retained<NSArray> {
-                    // SAFETY: NSTextFieldCell's own attributes.
-                    let names: Retained<NSArray> =
-                        unsafe { msg_send![super(self), accessibilityAttributeNames] };
-                    with_invalid(names, cell_editor_field(self).is_some_and(|f| f.invalid))
+                    crate::access::on_main(|| {
+                        // SAFETY: NSTextFieldCell's own attributes.
+                        let names: Retained<NSArray> =
+                            unsafe { msg_send![super(self), accessibilityAttributeNames] };
+                        with_invalid(names, cell_editor_field(self).is_some_and(|f| f.invalid))
+                    })
                 }
 
                 #[unsafe(method_id(accessibilityAttributeValue:))]
@@ -2958,51 +3071,61 @@ macro_rules! define_field_cell {
                     &self,
                     attribute: &NSString,
                 ) -> Option<Retained<AnyObject>> {
-                    match cell_editor_field(self) {
-                        Some(field) if is_invalid_attribute(attribute) => {
-                            Some(invalid_value(field.invalid))
+                    crate::access::on_main(|| {
+                        match cell_editor_field(self) {
+                            Some(field) if is_invalid_attribute(attribute) => {
+                                Some(invalid_value(field.invalid))
+                            }
+                            // SAFETY: NSTextFieldCell's own answer.
+                            _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
                         }
-                        // SAFETY: NSTextFieldCell's own answer.
-                        _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
-                    }
+                    })
                 }
 
                 #[unsafe(method_id(accessibilityActionNames))]
                 fn accessibility_action_names(&self) -> Retained<NSArray<NSString>> {
-                    // SAFETY: NSTextFieldCell's own accessibility action names.
-                    let actions: Option<Retained<NSArray<NSString>>> =
-                        unsafe { msg_send![super(self), accessibilityActionNames] };
-                    let allowed = cell_ctx(self).is_some_and(|cx| cx.can_confirm());
-                    confirm_actions(actions, allowed)
+                    crate::access::on_main(|| {
+                        // SAFETY: NSTextFieldCell's own accessibility action names.
+                        let actions: Option<Retained<NSArray<NSString>>> =
+                            unsafe { msg_send![super(self), accessibilityActionNames] };
+                        let allowed = cell_ctx(self).is_some_and(|cx| cx.can_confirm());
+                        confirm_actions(actions, allowed)
+                    })
                 }
 
                 #[unsafe(method(isAccessibilitySelectorAllowed:))]
                 fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
-                    if selector == sel!(accessibilityPerformConfirm) {
-                        cell_ctx(self).is_some_and(|cx| cx.can_confirm())
-                    } else {
-                        // SAFETY: NSCell's own answer.
-                        unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-                    }
+                    crate::access::on_main(|| {
+                        if selector == sel!(accessibilityPerformConfirm) {
+                            cell_ctx(self).is_some_and(|cx| cx.can_confirm())
+                        } else {
+                            // SAFETY: NSCell's own answer.
+                            unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                        }
+                    })
                 }
 
                 #[unsafe(method(accessibilityPerformConfirm))]
                 fn accessibility_perform_confirm(&self) -> bool {
-                    cell_ctx(self).is_some_and(|cx| cx.confirm())
+                    crate::access::on_main(|| {
+                        cell_ctx(self).is_some_and(|cx| cx.confirm())
+                    })
                 }
 
                 #[unsafe(method(accessibilityPerformAction:))]
                 fn accessibility_perform_action(&self, action: &NSString) {
-                    if is_confirm_action(action) {
-                        if let Some(cx) = cell_ctx(self) {
-                            let _ = cx.confirm();
+                    crate::access::on_main(|| {
+                        if is_confirm_action(action) {
+                            if let Some(cx) = cell_ctx(self) {
+                                let _ = cx.confirm();
+                            }
+                        } else {
+                            // SAFETY: NSTextFieldCell's own handling of other actions.
+                            let _: () = unsafe {
+                                msg_send![super(self), accessibilityPerformAction: action]
+                            };
                         }
-                    } else {
-                        // SAFETY: NSTextFieldCell's own handling of other actions.
-                        let _: () = unsafe {
-                            msg_send![super(self), accessibilityPerformAction: action]
-                        };
-                    }
+                    })
                 }
             }
         );

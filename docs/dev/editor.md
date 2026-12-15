@@ -526,8 +526,12 @@ texts keep the app's values, which the core grows. A row's text is one line, cli
 
 ## Accessibility
 
-The sink carries `accessibilityLabel`; the rows are real texts, read in order. A decoration's label reads as its
-range's text; an empty-range label emits no accessible node so screen readers skip inline hints (matching Monaco).
+The sink carries `accessibilityLabel` and the document's accessibility value: its whole text, the primary selection
+as UTF-16 offsets into that text, and the selection's rects relative to the sink, clipped to the rows in view (the
+caret's rect when empty, none when the selection is off-screen). Platforms use it to expose the editor as a document
+rather than the keyboard's context, and Windows keeps the document out of help text. The rows are real texts, read
+in order. A decoration's label reads as its range's text; an empty-range label emits no accessible node so screen
+readers skip inline hints (matching Monaco).
 
 ## From GPUI Kit
 

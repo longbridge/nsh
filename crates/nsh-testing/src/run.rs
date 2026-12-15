@@ -828,6 +828,7 @@ impl Session {
                 locale_settings: LocaleSettings::of(locale.unwrap_or(Locale::EN_US)),
                 reduce_motion: launch.reduced_motion.unwrap_or(false),
                 font_scale: launch.font_scale.unwrap_or(1.0) as f32,
+                ui_scale: launch.ui_scale.unwrap_or(1.0) as f32,
                 os: match platform {
                     Platform::Ios => Os::Ios,
                     Platform::Android => Os::Android,
@@ -940,6 +941,7 @@ impl Session {
         // text size setting would change the layout from machine to machine.
         let attached = self.run.target.as_ref().is_some_and(|t| t.attached);
         environment.font_scale = (!attached).then(|| launch.font_scale.unwrap_or(1.0));
+        environment.ui_scale = launch.ui_scale;
         environment.safe_area = launch.safe_area.map(|safe_area| {
             [
                 safe_area.top.0,
@@ -1166,6 +1168,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             ),
             ("reducedMotion", launch.reduced_motion.is_some()),
             ("fontScale", launch.font_scale.is_some()),
+            ("uiScale", launch.ui_scale.is_some()),
             ("platform", launch.platform.is_some()),
             ("clock", launch.clock.is_some()),
             ("host.params", !launch.host.params().is_empty()),
@@ -1570,6 +1573,7 @@ mod tests {
             locale_settings: Default::default(),
             reduced_motion: None,
             font_scale: None,
+            ui_scale: None,
             platform: None,
             clock: None,
             host: nsh_engine::HostChannel::new(),

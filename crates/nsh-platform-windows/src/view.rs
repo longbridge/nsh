@@ -159,6 +159,18 @@ pub(crate) trait Hosted {
         false
     }
 
+    /// The keyboard focus came to the item's view, a stop (`focusable`), the
+    /// way `direction` says: an item with controls of its own (a native
+    /// component's child window) gives one of them the focus. True when it
+    /// did; the view holds NSH's focus either way.
+    fn focus(&self, direction: nsh_core::FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// The keyboard focus left the item's view.
+    fn blur(&self) {}
+
     /// True when this hosted item paints strictly within its hosted rectangle
     /// and does not manage a child HWND that needs placement clears (`placed`
     /// while out of sight): off-screen culling, partial-damage skipping, and

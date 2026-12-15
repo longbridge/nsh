@@ -135,6 +135,16 @@ pub trait UpdaterHost: Send + Sync + 'static {
         let _ = (file, updates, id, roots, newer_than);
         Err("this host runs no extensions".into())
     }
+
+    /// What the app offers the packages it runs (its runtime, the Rust nshm
+    /// it links, its runtime parts), the profile its launcher checks a
+    /// package against: `checkForPackage` and `checkForExtension` offer only
+    /// a feed entry it meets. `None` (the default): only an entry's minimum
+    /// runtime is compared, with this runtime's version.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
+    fn host_profile(&self) -> Option<nsh_updater::HostProfile> {
+        None
+    }
 }
 
 /// A signed package of the app's code: its version and build
@@ -450,7 +460,10 @@ impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer build of the
     /// app's code: a signed package newer than the running build (the
     /// running package's, else the one the app shipped with) that this
-    /// runtime runs. With `url`, asks that manifest instead, when the
+    /// app runs: its runtime, the Rust nshm it links and the runtime parts
+    /// it was built with meet what the feed entry says the package needs
+    /// (an entry this app cannot run gives `null`, and the reason is
+    /// logged). With `url`, asks that manifest instead, when the
     /// app lets its code choose (`updater.source` or
     /// `updater.packages.source` set to `"runtime"`). Resolves with it,
     /// or `null` when there is none, the
@@ -1757,14 +1770,18 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
-            let available = config
-                .check_package(
+            let available = match worker.host_profile() {
+                Some(host) => {
+                    config.check_package_for(&manifest, signature.as_deref(), running_build, &host)
+                }
+                None => config.check_package(
                     &manifest,
                     signature.as_deref(),
                     running_build,
                     env!("CARGO_PKG_VERSION"),
-                )
-                .map_err(|e| e.to_string())?;
+                ),
+            }
+            .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
                 if let Some(notes) = localized(&*worker, &available.localized_notes, locale) {
                     available.notes = Some(notes);
@@ -1930,15 +1947,23 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
-            let available = config
-                .check_extension(
+            let available = match worker.host_profile() {
+                Some(host) => config.check_extension_for(
+                    &wanted,
+                    &manifest,
+                    signature.as_deref(),
+                    installed_build,
+                    &host,
+                ),
+                None => config.check_extension(
                     &wanted,
                     &manifest,
                     signature.as_deref(),
                     installed_build,
                     env!("CARGO_PKG_VERSION"),
-                )
-                .map_err(|e| e.to_string())?;
+                ),
+            }
+            .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
                 if let Some(notes) = localized(&*worker, &available.localized_notes, locale) {
                     available.notes = Some(notes);
@@ -2567,6 +2592,8 @@ mod native {
             installed: Vec<crate::runtime::ExtensionInfo>,
             /// `verify_extension`'s (id, newer than) calls.
             extension_verified: std::sync::Mutex<Vec<(String, u64)>>,
+            /// The profile it reports (`host_profile`).
+            profile: Option<nsh_updater::HostProfile>,
         }
 
         enum ScriptedResponse {
@@ -2597,6 +2624,7 @@ mod native {
                     urls: std::sync::Mutex::new(Vec::new()),
                     installed: Vec::new(),
                     extension_verified: std::sync::Mutex::new(Vec::new()),
+                    profile: None,
                 }
             }
 
@@ -2692,6 +2720,10 @@ mod native {
                     version: "2.0.1".into(),
                     build: 5,
                 })
+            }
+
+            fn host_profile(&self) -> Option<nsh_updater::HostProfile> {
+                self.profile.clone()
             }
         }
 
@@ -3459,6 +3491,48 @@ mod native {
                     format!("{next}.sig")
                 ]
             );
+        }
+
+        #[test]
+        fn a_package_check_offers_only_what_the_host_runs() {
+            let entry = |requires: serde_json::Value| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "dev.noop.app",
+                    "version": "1.0.1",
+                    "package": {
+                        "version": "1.0.1", "build": 2, "url": "app-2.nshpkg",
+                        "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+                        "requires": requires,
+                    },
+                }))
+                .unwrap()
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("package-needs");
+            let check = |manifest: Vec<u8>, profile: Option<nsh_updater::HostProfile>| {
+                let mut host = ScriptedHost::new(b"", []);
+                host.package_config = Some(
+                    format!(
+                        r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+                    )
+                    .into_bytes(),
+                );
+                host.package_manifest = Some(manifest);
+                host.profile = profile;
+                let mut sys = System::default().with_updater(Some(Arc::new(host)));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                rt.block_on(check_package(sys, None, None)).unwrap()
+            };
+            let profile = nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"))
+                .link(nsh_updater::LinkedNshm::new("acme-ui", "0.3.2"));
+            let fits = entry(serde_json::json!({ "acme-ui": { "version": "0.3.0" } }));
+            let newer = entry(serde_json::json!({ "acme-ui": { "version": "0.4.0" } }));
+            assert_eq!(check(fits, Some(profile.clone())).unwrap().build, 2.0);
+            assert!(check(newer.clone(), Some(profile)).is_none());
+            // A host that reports no profile compares the minimum runtime only.
+            assert!(check(newer, None).is_some());
         }
 
         #[test]

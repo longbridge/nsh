@@ -17,6 +17,7 @@ mod entry;
 mod extension;
 mod icon_resize;
 mod init;
+mod ios_device;
 mod linux_pkg;
 mod linux_store;
 mod logger;
@@ -31,6 +32,7 @@ mod play;
 mod provisioning;
 mod publish_ios;
 mod publish_windows;
+mod requires;
 mod run;
 mod runner_link;
 mod runtime;
@@ -243,14 +245,26 @@ enum Command {
         #[arg(long, value_name = "JS")]
         web_host: Option<PathBuf>,
         /// With `--target ios`: the simulator the apps run in (name or
-        /// UDID); default: a booted one, else the newest iPhone. With
-        /// `--target android`: the device or emulator (its serial, as `adb
-        /// devices` lists it); default: the one `ANDROID_SERIAL` names, else
-        /// the first one. With `--attach`: the session's host (its name, or
-        /// its platform as `--target` names it); default: the one that
-        /// connected last.
+        /// UDID), or a paired iPhone or iPad (its name or UDID, as `xcrun
+        /// devicectl list devices` lists it; needs `--sign` and
+        /// `--profile`); default: a booted simulator, else the newest
+        /// iPhone. With `--target android`: the device or emulator (its
+        /// serial, as `adb devices` lists it); default: the one
+        /// `ANDROID_SERIAL` names, else the first one. With `--attach`: the
+        /// session's host (its name, or its platform as `--target` names
+        /// it); default: the one that connected last.
         #[arg(long, value_name = "DEVICE")]
         device: Option<String>,
+        /// With `--target ios` and a physical `--device`: the code signing
+        /// identity of the development host, as `nsh package --sign` takes
+        /// it, e.g. "Apple Development: …".
+        #[arg(long)]
+        sign: Option<String>,
+        /// With `--target ios` and a physical `--device`: the development
+        /// provisioning profile (`.mobileprovision`) listing the device, for
+        /// the host's bundle id (a wildcard profile signs any).
+        #[arg(long)]
+        profile: Vec<PathBuf>,
         /// With `--target macos` or `gpui`: the display the apps' windows
         /// open on, centered: 1 is the primary display (on macOS the one with
         /// the menu bar), 2 the next, and so on; the main one when there is
@@ -360,6 +374,9 @@ enum Command {
         /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
+        /// Arguments for the desktop app after --, excluding the host's options.
+        #[arg(last = true, value_name = "ARG")]
+        app_args: Vec<String>,
         /// Dev server port (replaces the previous NSH development session on
         /// it). Default: the port this app had last, else the first free one
         /// from 8790; with --server-only, 8790.
@@ -391,11 +408,19 @@ enum Command {
         #[arg(long, value_enum, default_value_t = run::Target::native())]
         target: run::Target,
         /// The iOS simulator to use (name or UDID; default: a booted one,
-        /// else the newest iPhone), or the Android device or emulator (its
-        /// serial, as `adb devices` lists it; default: the one
-        /// `ANDROID_SERIAL` names, else the first one).
+        /// else the newest iPhone) or a paired iPhone or iPad (its name or
+        /// UDID, as `xcrun devicectl list devices` lists it; needs `--sign`
+        /// and `--profile`), or the Android device or emulator (its serial,
+        /// as `adb devices` lists it; default: the one `ANDROID_SERIAL`
+        /// names, else the first one).
         #[arg(long)]
         device: Option<String>,
+        /// With `--target ios` and a physical `--device`: the development
+        /// provisioning profile (`.mobileprovision`) listing the device, for
+        /// the app's `nsh.json` `"id"` (a wildcard profile signs any); the
+        /// identity is `--sign`'s.
+        #[arg(long)]
+        profile: Vec<PathBuf>,
         /// Points per terminal Cell, overriding nsh.json tui.pointsPerCell (default: 8x16).
         #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = run::parse_points_per_cell)]
         points_per_cell: Option<String>,
@@ -424,7 +449,9 @@ enum Command {
         /// `nsh package --sign` takes it, e.g. "Apple Development: …": the
         /// host's signature then stays the same across rebuilds, so what
         /// macOS ties to it (the app's keychain items) stays the app's.
-        /// Default: signed ad hoc.
+        /// Default: signed ad hoc. With `--target ios` and a physical
+        /// `--device`: the identity the host is signed with for the device
+        /// (required, with `--profile`).
         #[arg(long)]
         sign: Option<String>,
         /// An extension package's entry (or directory) to run on top of the
@@ -686,10 +713,12 @@ enum Command {
         /// with `--extend`: that list's plus one).
         #[arg(long)]
         sequence: Option<u64>,
-        /// A release key id to revoke (repeatable).
+        /// A release key id to revoke (repeatable; 16 hex digits, as `nsh
+        /// keygen` prints it).
         #[arg(long = "key")]
         keys: Vec<String>,
-        /// A package SHA-256 to revoke (repeatable; `nsh verify` prints it).
+        /// A package SHA-256 to revoke (repeatable; 64 hex digits, as `nsh
+        /// verify` prints it).
         #[arg(long = "package")]
         packages: Vec<String>,
         /// The list to write.
@@ -816,7 +845,9 @@ struct PackageArgs {
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.
-    /// "Apple Development: …" or "Developer ID Application: …"; for a
+    /// "Apple Development: …" or "Developer ID Application: …", or `-` to
+    /// sign a macOS package ad hoc; without it iOS and macOS packages are
+    /// unsigned (and a macOS one has no update archive). For a
     /// Windows MSIX package, a certificate (`.pfx`, its password in
     /// `NSH_WINDOWS_CERT_PASSWORD`) to sign it for installing outside the
     /// Store.
@@ -1494,10 +1525,13 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             browser,
             web_host,
             device,
+            sign,
+            profile,
             display,
             foreground,
             attach,
         } => {
+            ios_device::set_signing(sign, profile);
             return test::test(
                 &path,
                 &entry,
@@ -1541,6 +1575,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     listen,
                     release,
                     run::HostFlags {
+                        app_args: Vec::new(),
                         limits,
                         trace: false,
                         fps: false,
@@ -1610,6 +1645,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             })
         }
         Command::Run {
+            app_args,
             entry,
             port,
             release,
@@ -1624,10 +1660,14 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             background,
             points_per_cell,
             sign,
+            profile,
             extensions,
             auto_reload,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            if target == run::Target::Ios {
+                ios_device::set_signing(sign.clone(), profile);
+            }
             dev::set_auto_reload(auto_reload);
             extension::set_dev_entries(
                 extensions
@@ -1640,6 +1680,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 dev_listen(port, target, false, None),
                 release,
                 run::HostFlags {
+                    app_args,
                     limits,
                     trace,
                     fps,
@@ -1766,6 +1807,16 @@ mod command_tests {
     use clap::Parser as _;
 
     use super::{Cli, Command, checkout_of, run::Target, stale};
+
+    #[test]
+    fn run_keeps_app_arguments_separate_from_host_options() {
+        let cli = Cli::try_parse_from(["nsh", "run", "--", "--port", "a b", "", "--"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run { app_args, port: None, entry, .. }
+                if app_args == ["--port", "a b", "", "--"] && entry == std::path::Path::new(".")
+        ));
+    }
 
     #[test]
     fn extensions_publish_and_run_parse() {

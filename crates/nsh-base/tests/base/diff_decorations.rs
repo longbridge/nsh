@@ -54,6 +54,7 @@ fn green(side: DiffSide, range: EditorRange) -> DiffDecoration {
 enum Case {
     #[default]
     Sides,
+    Nested,
     Collapse,
     Toggle,
     TokensOnly,
@@ -63,6 +64,19 @@ enum Case {
 
 fn decorations(case: Case) -> Vec<DiffDecoration> {
     match case {
+        // The inner range comes first and runs backwards. On the middle
+        // line both ranges cover every column.
+        Case::Nested => vec![
+            red(
+                DiffSide::New,
+                EditorRange::new(EditorPosition::new(3, 2), EditorPosition::new(1, 0)),
+            ),
+            DiffDecoration::new(
+                DiffSide::New,
+                EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(4, 2)),
+            )
+            .style(StyleRefinement::default().text_color(rgb(0x00ff00))),
+        ],
         Case::Sides => vec![
             red(DiffSide::Old, on(1, 4..9)),
             green(DiffSide::New, on(1, 4..9)),
@@ -428,6 +442,22 @@ fn without_the_highlighting_only_the_decorations_color_the_texts() {
     assert_eq!(color(screen, "kw fresh"), plain);
     assert_eq!(color(screen, "fresh"), GREEN);
     assert_eq!(OFF_PARSED.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn nested_colors_keep_their_priority_across_line_breaks() {
+    let mut app = start(texts(
+        "old\n",
+        "outer\ninner\nmiddle\nendline\nlast\n",
+        Case::Nested,
+    ));
+    see(&mut app, "middle");
+    let screen = app.screen();
+    assert_eq!(color(screen, "outer"), GREEN);
+    assert_eq!(color(screen, "inner"), RED);
+    assert_eq!(color(screen, "middle"), RED);
+    assert_eq!(color(screen, "endline"), RED);
+    assert_eq!(color(screen, "last"), GREEN);
 }
 
 /// Ranges past their line's end stop at it, ranges past the text style

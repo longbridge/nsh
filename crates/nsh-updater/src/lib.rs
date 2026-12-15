@@ -11,16 +11,20 @@
 //! A manifest may also offer a signed package (`.nshpkg`) of the app's TSX
 //! ([`PackageAsset`]): an app whose `nsh.json` trusts package roots
 //! ([`Packages`]) runs a newer build of its code without a new app
-//! ([`Config::check_package`]; verifying and running it is `nsh-engine`'s
-//! `updates`).
+//! ([`Config::check_package_for`]; verifying and running it is
+//! `nsh-engine`'s `updates`). Its entry states what it needs of the host as
+//! its header does (minimum runtime, nshm, runtime parts), so the client and
+//! any service distributing packages decide with the same
+//! [`HostProfile::check`] which hosts it runs on.
 //!
 //! No network here: the caller brings the bytes (the JS module `nsh/updater`
 //! over the platform's HTTP stack, or a Rust app over its own), and no UI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+pub use nsh_package::{HostProfile, LinkedNshm, NshmRequirement, Requirements, Unmet, Unsatisfied};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -504,16 +508,43 @@ impl Config {
 
     /// The package the manifest offers, if the app takes packages, its
     /// build is newer than `running_build` (the running package's, or the
-    /// shipped bundle's) and `runtime` (this runtime's version) runs it.
-    /// Fails as [`Config::check`] does, and on a package entry without a
-    /// SHA-256. The package itself is not trusted from this: whoever
-    /// downloads it verifies its signature against [`Packages::roots`].
+    /// shipped bundle's) and `runtime` (this runtime's version) is at least
+    /// its minimum runtime. Its other needs (nshm, runtime parts) are not
+    /// compared: [`Config::check_package_for`] compares everything. Fails as
+    /// [`Config::check`] does, and on a package entry without a SHA-256. The
+    /// package itself is not trusted from this: whoever downloads it
+    /// verifies its signature against [`Packages::roots`].
     pub fn check_package(
         &self,
         manifest: &[u8],
         signature: Option<&[u8]>,
         running_build: u64,
         runtime: &str,
+    ) -> Result<Option<AvailablePackage>, Error> {
+        self.package_on(manifest, signature, running_build, RunsOn::Runtime(runtime))
+    }
+
+    /// [`Config::check_package`] for a host that offers `host`: the package
+    /// is offered only if `host` meets everything its entry says it needs
+    /// ([`PackageAsset::requirements`], compared by [`HostProfile::check`],
+    /// as the runtime compares the package's header before running it). An
+    /// entry the host cannot run is not offered, and the reason is logged.
+    pub fn check_package_for(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        running_build: u64,
+        host: &HostProfile,
+    ) -> Result<Option<AvailablePackage>, Error> {
+        self.package_on(manifest, signature, running_build, RunsOn::Host(host))
+    }
+
+    fn package_on(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        running_build: u64,
+        on: RunsOn<'_>,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.package_roots().is_empty() {
             return Ok(None);
@@ -522,7 +553,7 @@ impl Config {
         let parsed = self.open(manifest, signature)?;
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
             || self.packages.as_ref().is_some_and(|p| p.allow_http);
-        self.offered_package(parsed, running_build, runtime, allow_http)
+        self.offered_package(parsed, running_build, on, allow_http)
     }
 
     /// This configuration with `url` as the feed of an extension's newer
@@ -546,11 +577,12 @@ impl Config {
 
     /// The build of extension `id` the manifest offers (its `package`), if
     /// the app runs extensions, the manifest is that extension's, its build
-    /// is newer than `installed_build` and `runtime` runs it. Fails as
-    /// [`Config::check_package`] does, and on a manifest of another id. The
-    /// package itself is not trusted from this: whoever downloads it
-    /// verifies its signature against [`Extensions::roots`], and its host and
-    /// API against the app's.
+    /// is newer than `installed_build` and `runtime` is at least its minimum
+    /// runtime (its other needs are compared by
+    /// [`Config::check_extension_for`]). Fails as [`Config::check_package`]
+    /// does, and on a manifest of another id. The package itself is not
+    /// trusted from this: whoever downloads it verifies its signature
+    /// against [`Extensions::roots`], and its host and API against the app's.
     pub fn check_extension(
         &self,
         id: &str,
@@ -558,6 +590,36 @@ impl Config {
         signature: Option<&[u8]>,
         installed_build: u64,
         runtime: &str,
+    ) -> Result<Option<AvailablePackage>, Error> {
+        self.extension_on(
+            id,
+            manifest,
+            signature,
+            installed_build,
+            RunsOn::Runtime(runtime),
+        )
+    }
+
+    /// [`Config::check_extension`] for a host that offers `host`, compared
+    /// as [`Config::check_package_for`] compares a package.
+    pub fn check_extension_for(
+        &self,
+        id: &str,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        installed_build: u64,
+        host: &HostProfile,
+    ) -> Result<Option<AvailablePackage>, Error> {
+        self.extension_on(id, manifest, signature, installed_build, RunsOn::Host(host))
+    }
+
+    fn extension_on(
+        &self,
+        id: &str,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        installed_build: u64,
+        on: RunsOn<'_>,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.extension_roots().is_empty() {
             return Ok(None);
@@ -571,22 +633,32 @@ impl Config {
             )));
         }
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
-        self.offered_package(parsed, installed_build, runtime, allow_http)
+        self.offered_package(parsed, installed_build, on, allow_http)
     }
 
     /// The package `parsed` offers, if it is newer than `running_build` and
-    /// `runtime` runs it, its URLs checked.
+    /// runs `on` this host, its URLs checked.
     fn offered_package(
         &self,
         parsed: Manifest,
         running_build: u64,
-        runtime: &str,
+        on: RunsOn<'_>,
         allow_http: bool,
     ) -> Result<Option<AvailablePackage>, Error> {
         let Some(package) = parsed.package else {
             return Ok(None);
         };
-        if package.build <= running_build || !version_at_least(runtime, &package.min_runtime) {
+        if package.build <= running_build {
+            return Ok(None);
+        }
+        if let Err(why) = on.runs(&package) {
+            // A feed offers one package: when this host cannot run it there
+            // is nothing to offer, and the reason is all a developer gets.
+            log::warn!(
+                "updates: not offering {} build {}: {why}",
+                parsed.id,
+                package.build
+            );
             return Ok(None);
         }
         if package.sha256.is_empty() {
@@ -675,6 +747,31 @@ impl Config {
     }
 }
 
+/// What a feed's package entry is compared with.
+#[derive(Debug, Clone, Copy)]
+enum RunsOn<'a> {
+    /// This runtime's version, against the minimum runtime only.
+    Runtime(&'a str),
+    /// Everything the host offers, against everything the entry needs.
+    Host(&'a HostProfile),
+}
+
+impl RunsOn<'_> {
+    /// `Ok` when `package` runs here, or why not.
+    fn runs(self, package: &PackageAsset) -> Result<(), String> {
+        match self {
+            RunsOn::Runtime(runtime) if version_at_least(runtime, &package.min_runtime) => Ok(()),
+            RunsOn::Runtime(runtime) => Err(format!(
+                "this host cannot run the package: it needs runtime {} or newer; the host runs {runtime}",
+                package.min_runtime
+            )),
+            RunsOn::Host(host) => host
+                .check(&package.requirements())
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`, as packages
 /// compare their minimum runtime: missing parts count as 0, pre-release
 /// and build suffixes are ignored.
@@ -733,6 +830,26 @@ pub struct PackageAsset {
     /// The lowest runtime that runs it (`MAJOR.MINOR.PATCH`), as its
     /// header says.
     pub min_runtime: String,
+    /// The Rust nshm it calls into, by crate name, as its header says.
+    /// Omitted when empty; an entry without it needs none (older feeds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, NshmRequirement>,
+    /// The optional runtime parts it does not load without, as its header
+    /// says. Omitted when empty; an entry without it needs none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub parts: BTreeSet<String>,
+}
+
+impl PackageAsset {
+    /// Its requirements of a host, for [`HostProfile::check`]: what a
+    /// client compares before offering it, and what a service distributing
+    /// packages compares with the profile a host sends it.
+    pub fn requirements(&self) -> Requirements {
+        let mut needs = Requirements::new(self.min_runtime.clone());
+        needs.requires = self.requires.clone();
+        needs.parts = self.parts.clone();
+        needs
+    }
 }
 
 /// A newer package of the app's code ([`Config::check_package`]).
@@ -1555,6 +1672,178 @@ mod tests {
                 .check(&package_manifest(5, "0.5.0"), None, "linux-x86_64")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// A package entry that needs `requires` and `parts` beside its
+    /// minimum runtime, as `nsh update-manifest` writes it.
+    fn needy_manifest(build: u64, requires: serde_json::Value, parts: &[&str]) -> Vec<u8> {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&package_manifest(build, "0.5.0")).unwrap();
+        manifest["package"]["requires"] = requires;
+        manifest["package"]["parts"] = serde_json::json!(parts);
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    /// A host on runtime 0.5.0 linking `acme-ui` 0.3.2 with part `plot`.
+    fn acme_host() -> HostProfile {
+        HostProfile::new("0.5.0")
+            .link(LinkedNshm::new("acme-ui", "0.3.2"))
+            .part("plot")
+    }
+
+    #[test]
+    fn only_a_package_the_host_runs_is_offered() {
+        let check = |manifest: &[u8], host: &HostProfile| {
+            takes_packages()
+                .check_package_for(manifest, None, 3, host)
+                .unwrap()
+        };
+        let host = acme_host();
+        // Met: an older compatible nshm version and a part the host has.
+        let fits = needy_manifest(
+            5,
+            serde_json::json!({ "acme-ui": { "version": "0.3.0" } }),
+            &["plot"],
+        );
+        assert_eq!(check(&fits, &host).unwrap().build, 5);
+        // An optional nshm the host does not link.
+        let optional = needy_manifest(
+            5,
+            serde_json::json!({ "acme-charts": { "version": "1.0.0", "optional": true } }),
+            &[],
+        );
+        assert!(check(&optional, &host).is_some());
+        // Not met: a newer nshm, another compatibility range, an nshm or a
+        // part the host lacks, a newer runtime.
+        for (requires, parts) in [
+            (
+                serde_json::json!({ "acme-ui": { "version": "0.3.5" } }),
+                &[][..],
+            ),
+            (
+                serde_json::json!({ "acme-ui": { "version": "0.4.0" } }),
+                &[],
+            ),
+            (
+                serde_json::json!({ "acme-charts": { "version": "1.0.0" } }),
+                &[],
+            ),
+            (serde_json::json!({}), &["rich-editor"]),
+        ] {
+            let manifest = needy_manifest(5, requires.clone(), parts);
+            assert!(check(&manifest, &host).is_none(), "{requires} {parts:?}");
+        }
+        assert!(check(&package_manifest(5, "0.6.0"), &host).is_none());
+        // Only a newer build is offered, as without needs.
+        assert!(
+            takes_packages()
+                .check_package_for(&fits, None, 5, &host)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entries_without_needs_are_offered_as_before() {
+        // A feed written before entries carried needs: only the minimum
+        // runtime counts, whatever the host links.
+        let old = package_manifest(5, "0.5.0");
+        for host in [HostProfile::new("0.5.0"), acme_host()] {
+            assert_eq!(
+                takes_packages()
+                    .check_package_for(&old, None, 3, &host)
+                    .unwrap()
+                    .unwrap()
+                    .build,
+                5
+            );
+        }
+        assert!(
+            takes_packages()
+                .check_package_for(&package_manifest(5, "0.6.0"), None, 3, &acme_host())
+                .unwrap()
+                .is_none()
+        );
+        // The runtime-only check still compares only the minimum runtime.
+        let needy = needy_manifest(
+            5,
+            serde_json::json!({ "acme-ui": { "version": "9.0.0" } }),
+            &["x"],
+        );
+        assert!(
+            takes_packages()
+                .check_package(&needy, None, 3, "0.5.0")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn package_entries_carry_their_needs_only_when_there_are_some() {
+        let mut asset = PackageAsset {
+            version: "1.2.1".into(),
+            build: 5,
+            url: "app-5.nshpkg".into(),
+            sha256: "ab".into(),
+            min_runtime: "0.5.0".into(),
+            ..PackageAsset::default()
+        };
+        let json = serde_json::to_value(&asset).unwrap();
+        assert!(json.get("requires").is_none() && json.get("parts").is_none());
+        assert_eq!(asset.requirements(), Requirements::new("0.5.0"));
+
+        let needs = Requirements::new("0.5.0")
+            .require("acme-ui", NshmRequirement::new("0.3.0"))
+            .require("acme-charts", NshmRequirement::new("1.0.0").optional(true))
+            .part("plot");
+        asset.requires = needs.requires.clone();
+        asset.parts = needs.parts.clone();
+        let json = serde_json::to_value(&asset).unwrap();
+        // The same shape as the package header's fields.
+        let header = serde_json::to_value(&needs).unwrap();
+        for field in ["minRuntime", "requires", "parts"] {
+            assert_eq!(json[field], header[field], "{field}");
+        }
+        let back: PackageAsset = serde_json::from_value(json).unwrap();
+        assert_eq!(back.requirements(), needs);
+        assert!(acme_host().check(&back.requirements()).is_ok());
+    }
+
+    #[test]
+    fn an_extension_the_host_cannot_run_is_not_offered() {
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        let entry = |requires: serde_json::Value| {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&extension_at("com.example.tools", 5, "tools-5.nshpkg"))
+                    .unwrap();
+            manifest["package"]["requires"] = requires;
+            serde_json::to_vec(&manifest).unwrap()
+        };
+        let check = |bytes: &[u8]| {
+            let signature = signed(bytes);
+            feed.check_extension_for(
+                "com.example.tools",
+                bytes,
+                Some(signature.as_bytes()),
+                3,
+                &acme_host(),
+            )
+            .unwrap()
+        };
+        assert!(
+            check(&entry(
+                serde_json::json!({ "acme-ui": { "version": "0.3.0" } })
+            ))
+            .is_some()
+        );
+        assert!(
+            check(&entry(
+                serde_json::json!({ "acme-ui": { "version": "0.4.0" } })
+            ))
+            .is_none()
         );
     }
 

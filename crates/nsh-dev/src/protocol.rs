@@ -254,6 +254,13 @@ pub struct TestEnvironment {
         deserialize_with = "float::option_f64"
     )]
     pub font_scale: Option<f64>,
+    /// The embedding app's interface zoom (`Core::set_ui_scale`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub ui_scale: Option<f64>,
     /// The safe area insets in points: top, right, bottom, left.
     #[serde(
         default,

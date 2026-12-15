@@ -356,7 +356,9 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if resigned {
+            // A component's view handing the focus to its component's own
+            // views keeps NSH's focus.
+            if resigned && !crate::component::handing_in(self.id()) {
                 self.focus_changed(false);
                 if let Some(target) = self.keyboard_target() {
                     // On the next turn the root takes the keys back only if

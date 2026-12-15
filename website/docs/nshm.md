@@ -654,7 +654,7 @@ function toggle() {
 - `start` returns the session at once. It reports, in this order: `start` when the microphone is on and the recognizer
   listens, `result` each time the transcript changes (`text` is always the whole transcript so far, so the app shows
   it as it is), and one `end`, after which nothing comes. `stop()` stops listening and lets the recognizer finish
-  what it heard: a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
+  what it heard: on success, a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
   error. One session runs at a time, as there is one microphone: starting another ends the one running. A new
   session of the same app in the same view ends it as `abort()` does, without an error; one that another app or
   view of the process starts (an embedding app's other `AppView`) ends it with `"audio-capture"`, as the microphone
@@ -669,6 +669,9 @@ function toggle() {
   dictation language and a microphone, in browsers with the Web Speech API (Chromium-based browsers such as Chrome
   and Edge, and Safari), and wherever the app gave the module a recognizer of its own. It is `false` on Linux and in
   terminal apps.
+- On iOS, an interruption or a change of audio device ends capture with `"audio-capture"`.
+  If recognition fails or `stop()` times out, check `end.error`: `end.text` can still contain interim text.
+  Only a `result` with `isFinal: true` confirms the transcript.
 - On the web the page needs a secure context (HTTPS, or `localhost` while developing) for the microphone, and a page
   that embeds the app in an iframe allows it (`allow="microphone"`). Chrome recognizes with its online service, so
   `"network"` reports a lost connection.
@@ -695,7 +698,7 @@ async fn dictate() -> String {
     let mut text = String::new();
     while let Some(event) = recognition.next().await {
         match event {
-            SpeechEvent::Result { text: heard, .. } => text = heard,
+            SpeechEvent::Result { text: heard, is_final: true } => text = heard,
             SpeechEvent::End { .. } => break,
             _ => {}
         }
@@ -843,6 +846,14 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
+
+An app reports the Rust nshm it links by the crate each `#[native_module]` set comes from: its package name and
+version. Together with the runtime's version and the optional parts it serves (`plot`,
+`rich-editor`, the `zlib` module, `nsh-extra`'s `extra-camera`…), this is the app's host profile (`nsh_engine::host_profile`), which a package's needs
+are checked against before it runs ([Signed packages](./signed-packages.md)). Publish an nshm with a version that says
+what changed, as for any crate: an app linking `0.3.4` runs packages built against `0.3.0` up to `0.3.4`; publish
+`0.4.0` for a breaking change.
+`nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
 
 ### What the packaged app needs
 

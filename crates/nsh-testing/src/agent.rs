@@ -307,6 +307,7 @@ impl Model {
             .and_then(nsh_core::platform::TemperatureUnit::parse);
         pins.reduce_motion = environment.reduced_motion;
         pins.font_scale = environment.font_scale.map(|s| s as f32);
+        pins.ui_scale = environment.ui_scale.map(|s| s as f32);
         pins.safe_area =
             environment
                 .safe_area
