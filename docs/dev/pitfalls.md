@@ -499,6 +499,14 @@ Things that were found the hard way. Read the section of the area you change bef
   configured whole before it is set, whenever its size or radii change (`visual.rs` `set_backdrop`); one with a
   single radius uses the layer's corners. A view with `overflow: hidden` and unequal radii still masks its own layer
   (`decor.rs`), which is its effect view's superview: the case the documentation names, not changed yet.
+- **iOS, a horizontal scroll view in a pager**: UIKit hands a nested drag over only for zoomable scroll views. A drag
+  that starts at an inner view's edge and moves out goes to the pager (the inner pan does not begin), but one that
+  reaches the edge on the way rubber-bands the inner view, and UIKit passes only that rubber band on to the pager, which
+  bounces back as the finger lifts: the drag never pages. Turning `bounces` off does not help. `scroll_handoff.rs`
+  holds the inner view at its edge with `bounces` off for the rest of the drag and moves the pager itself, from where
+  it last left it, since UIKit may still move it too.
+  `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
+  finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
 
 ## Android
 

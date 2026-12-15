@@ -36,6 +36,8 @@
 //! focused field scrolls, and the frame clock.
 
 #[doc(hidden)]
+pub mod handoff;
+#[doc(hidden)]
 pub mod wheel_glide;
 
 use std::f32::consts::PI;
