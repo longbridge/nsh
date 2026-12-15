@@ -16,6 +16,9 @@ mod input_confirm;
 #[path = "accessibility/leaf_frames.rs"]
 mod leaf_frames;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/other_thread.rs"]
+mod other_thread;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/rich_editor.rs"]
 mod rich_editor;
 #[cfg(target_os = "macos")]
@@ -35,6 +38,7 @@ fn main() {
     sink_text::run();
     rich_editor::run();
     editor::run();
+    other_thread::run();
 }
 
 #[cfg(not(target_os = "macos"))]
