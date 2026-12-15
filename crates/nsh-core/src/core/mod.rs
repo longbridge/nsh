@@ -11565,6 +11565,9 @@ impl<M: TextEngine> Core<M> {
         }
         let parent_id = p.id;
         let before = self.native_before(parent, key);
+        // Paint order changes, the tree's does not: a backend that takes Tab
+        // in its native order needs the tree's again to correct it (#6276).
+        self.tree_order_changed |= self.track_tree_order;
         self.mount.push(MountItem::Insert {
             parent: parent_id,
             child: id,

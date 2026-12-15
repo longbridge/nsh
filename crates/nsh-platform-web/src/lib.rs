@@ -713,6 +713,11 @@ struct Running {
 struct Sink;
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the DOM order `zIndex` changes (#6276).
+    fn needs_tree_order(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         #[cfg(feature = "dev")]
         TEST_MODEL.with(|m| {

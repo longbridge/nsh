@@ -215,6 +215,10 @@ pub(crate) struct ViewState {
     pub(crate) fade: f32,
     /// Not drawn and not hit (screens below the top one of a stack).
     pub(crate) concealed: bool,
+    /// Place in the logical tree order (`MountItem::TreeOrder`): Tab goes
+    /// through siblings in it, not in their paint order, which `zIndex`
+    /// changes (#6276).
+    pub(crate) tree_order: usize,
     /// Scroll state (scroll views).
     pub(crate) scroll: Option<ScrollState>,
     /// Text content (text views).
@@ -257,6 +261,7 @@ impl ViewState {
             shift: (0.0, 0.0),
             fade: 1.0,
             concealed: false,
+            tree_order: usize::MAX,
             // Its children are drawn, hit and exposed through the zoom
             // ([`ViewState::child_place`]).
             scroll: matches!(kind, ViewKind::Scroll).then(|| {
@@ -980,7 +985,8 @@ impl NshView {
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's
     /// recycled cells are not in their rows' order in the tree:
-    /// [`nsh_core::scroll::reading_order`]), any other view's bottom to top.
+    /// [`nsh_core::scroll::reading_order`]), any other view's in tree order
+    /// (`ViewState::tree_order`), whatever their `zIndex`.
     pub(crate) fn with_children_in_reading_order<R>(&self, f: impl FnOnce(&[NshView]) -> R) -> R {
         let sorted = self.try_state().and_then(|s| {
             let axis = match &s.scroll {
@@ -997,7 +1003,17 @@ impl NshView {
         });
         match sorted {
             Some(kids) => f(&kids),
-            None => self.with_children(f),
+            None => self.with_children(|kids| {
+                // Paint order, which `zIndex` changes; Tab follows the
+                // tree's (#6276).
+                let order = |v: &NshView| v.try_state().map_or(usize::MAX, |s| s.tree_order);
+                if kids.windows(2).all(|w| order(&w[0]) <= order(&w[1])) {
+                    return f(kids);
+                }
+                let mut kids = kids.to_vec();
+                kids.sort_by_key(order);
+                f(&kids)
+            }),
         }
     }
 

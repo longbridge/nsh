@@ -485,8 +485,14 @@ impl Mounter {
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
             | MountItem::ComponentPropSlots { .. }
-            | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. } => {}
+            MountItem::TreeOrder(nodes) => {
+                for (order, id) in nodes.iter().enumerate() {
+                    if let Some(view) = self.get(*id) {
+                        view.state_mut().tree_order = order;
+                    }
+                }
+            }
         }
         // What the item may change on screen is drawn again, whether or not
         // what applied it said so: a partial frame draws only that.

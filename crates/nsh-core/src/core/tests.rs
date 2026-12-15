@@ -9204,7 +9204,9 @@ fn tracked_tree_order_follows_logical_moves_without_following_stacking() {
     .unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(insert_items(&batch), vec![(ROOT_ID, 3, None)]);
-    assert_eq!(order(&batch), None, "restacking preserves logical order");
+    // Restacking keeps the logical order, and sends it again for a backend
+    // whose Tab follows its native order to correct that (#6276).
+    assert_eq!(order(&batch), Some(vec![ROOT_ID, 2, 4, 3]));
     for (op, expected) in [
         (
             Op::Insert {
