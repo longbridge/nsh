@@ -1661,6 +1661,11 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   display at 60 Hz; Tailwind's hero `animate-ping` with `animationFrameRate: 30` added locally, against none; 6 s of
   `top` for the app and SurfaceFlinger, two rounds each, alternated): 320–324 → 166–168 frames, the app 26.0–27.5 →
   17.8–18.3%, SurfaceFlinger 20.8–21.3 → 18.0–18.5% (`Mounter.keyframes`, `Effects.animationFrameRate`).
+- Android, endless keyframes out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; the
+  gallery's Tailwind page scrolled two screens down, its `animate-ping` above and its `animate-spin` / `-ping` /
+  `-pulse` / `-bounce` below out of sight; 6 s of `top` each, two rounds each, alternated): ~50 fps → no frames, the
+  process 31.6–31.8 → 0–0.1%, SurfaceFlinger 21–22 → 0.1–1.1% (`Mounter.heldKeyframes`). At its top (the ping in
+  sight) ~45 fps both; scrolled to them, they play on.
 - Android, animated images out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; the
   gallery's Image page at its top, its GIF and animated WebP below the fold; a fresh process per round, 6 s of `top -H`,
   two rounds each, alternated): 63–64 fps → no frames, the process 48–51 → 0%, RenderThread 31–32.5 → 0%
