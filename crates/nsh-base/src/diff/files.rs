@@ -1136,7 +1136,7 @@ deleted file mode 100644
         println!("diff join ({lines} patch lines): join {whole:.3}ms, parse {parse:.3}ms");
     }
 
-    /// `NSH_E7_PATCHES=<dir> cargo test --release -p nsh-base --lib measure_block_diff_against_full_diff -- --ignored
+    /// `NSH_DIFF_PATCHES=<dir> cargo test --release -p nsh-base --lib measure_block_diff_against_full_diff -- --ignored
     /// --nocapture`: how often `DiffModel::within` (the patch's own blocks) differs from `DiffModel::compute_with`
     /// (the full diff) over every non-binary file section of the patch files in `<dir>`.
     #[test]
@@ -1146,8 +1146,8 @@ deleted file mode 100644
 
         type Row = (String, String, (Vec<Range<usize>>, Vec<Range<usize>>));
 
-        let dir = std::env::var("NSH_E7_PATCHES")
-            .expect("set NSH_E7_PATCHES to a directory of patch files");
+        let dir = std::env::var("NSH_DIFF_PATCHES")
+            .expect("set NSH_DIFF_PATCHES to a directory of patch files");
         let mut paths: Vec<_> = std::fs::read_dir(&dir)
             .expect("read the patch directory")
             .map(|entry| entry.expect("directory entry").path())
