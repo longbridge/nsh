@@ -24,8 +24,8 @@ struct Dock {
     /// Its items, kept to relabel when the language changes.
     items: Arc<[MenuItem]>,
     menu: Retained<NSMenu>,
-    /// The loads of its items' icons, given up with it.
-    icons: Vec<Load>,
+    /// The loads of its items' icons, held only to be given up with it.
+    _icons: Vec<Load>,
 }
 
 thread_local! {
@@ -51,7 +51,7 @@ fn build(surface: &Surface, items: Arc<[MenuItem]>) {
         owner: surface.key(),
         items,
         menu,
-        icons,
+        _icons: icons,
     };
     let old = DOCK.with(|d| d.borrow_mut().replace(dock));
     drop(old);

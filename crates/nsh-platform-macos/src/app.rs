@@ -1013,7 +1013,7 @@ define_class!(
 
         // The Dock icon's menu the app set (`Menu.setDockMenu`), asked
         // each time it opens.
-        #[unsafe(method(applicationDockMenu:))]
+        #[unsafe(method_id(applicationDockMenu:))]
         fn dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
             crate::dock::menu()
         }
