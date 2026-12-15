@@ -31,6 +31,7 @@ mod play;
 mod provisioning;
 mod publish_ios;
 mod publish_windows;
+mod requires;
 mod run;
 mod runner_link;
 mod runtime;
@@ -635,6 +636,11 @@ enum Command {
         /// this CLI's version); older runtimes refuse it.
         #[arg(long, value_name = "VERSION")]
         min_runtime: Option<String>,
+        /// A lower minimum version of a Rust nshm the package requires,
+        /// `<crate>@<version>` (repeatable; default: the version `nsh.lock`
+        /// pins). Hosts with an older version refuse the package.
+        #[arg(long, value_name = "CRATE@VERSION")]
+        min_nshm: Vec<String>,
         /// Build an extension package of a host app instead of an app's
         /// package: the entry's default export is the `activate` the host
         /// calls with its API (`docs/dev/extensions.md`).
@@ -1178,6 +1184,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         source_map,
         strip_debug,
         min_runtime,
+        min_nshm,
         extension,
         ..
     } = &command
@@ -1191,6 +1198,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             ("--source-map", source_map.is_some()),
             ("--strip-debug", *strip_debug),
             ("--min-runtime", min_runtime.is_some()),
+            ("--min-nshm", !min_nshm.is_empty()),
         ];
         if let Some((flag, _)) = build_flags.iter().find(|(_, given)| *given) {
             anyhow::bail!(
@@ -1717,6 +1725,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             source_map,
             strip_debug,
             min_runtime,
+            min_nshm,
             extension,
             host,
             api,
@@ -1727,6 +1736,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             config.version = version.or(config.version);
             config.build = build.or(config.build);
             config.min_runtime = min_runtime.or(config.min_runtime);
+            config.min_nshm_flags = requires::flags(&min_nshm)?;
             let (Some(key), Some(cert)) = (key, cert) else {
                 anyhow::bail!("nsh publish needs --key and --cert");
             };
@@ -1994,6 +2004,7 @@ mod command_tests {
             ("--source-map", &["--source-map", "package"]),
             ("--strip-debug", &["--strip-debug"]),
             ("--min-runtime", &["--min-runtime", "0.2.0"]),
+            ("--min-nshm", &["--min-nshm", "acme-ui@0.3.0"]),
         ] {
             let mut line = vec!["nsh", "publish", "a.nshpkg", "--key", "k", "--cert", "c"];
             line.extend_from_slice(args);

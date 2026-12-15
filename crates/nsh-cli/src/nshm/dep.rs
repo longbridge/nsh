@@ -324,7 +324,7 @@ pub(crate) fn read_all(config: &serde_json::Value) -> anyhow::Result<Vec<Dep>> {
 
 /// The targets a dependency can be linked for, as `platform.os` names
 /// them: Mac Catalyst is `ios`, a GPUI or terminal host its machine's OS.
-const OSES: [Os; 6] = [
+pub(crate) const OSES: [Os; 6] = [
     Os::MacOs,
     Os::Windows,
     Os::Linux,

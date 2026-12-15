@@ -419,6 +419,7 @@ Certifies a release key with a root key for some app ids and a time window; pack
 ```sh
 nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--app-version <V>] [--build <N>]
             [--source-map package|file|none] [--strip-debug] [--min-runtime <VERSION>]
+            [--min-nshm <CRATE@VERSION>]...
             [--extension [--host <APP_ID>] [--api <MAJOR.MINOR>] [--app <DIR>]]
 ```
 
@@ -443,6 +444,7 @@ may name the package read, and only `--key`, `--cert` and `-o` apply.
 | `--source-map <WHERE>` | Where the source map goes: `package` (default), `file` (`<package>.map` next to the package) or `none` ([Signed packages](./signed-packages.md#errors-from-published-packages)). |
 | `--strip-debug` | Leave the line and column tables out of the bytecode: smaller, but error stacks have no positions. |
 | `--min-runtime <VERSION>` | The lowest runtime that runs the package, e.g. `0.2.0`; older runtimes refuse it. Default: this CLI's version ([Signed packages](./signed-packages.md#which-runtimes-run-a-package)). |
+| `--min-nshm <CRATE@VERSION>` | A lower minimum version of a Rust nshm the package requires, e.g. `acme-ui@0.3.0` (repeatable). Default: the version `nsh.lock` pins ([Signed packages](./signed-packages.md#native-code-a-package-needs)). |
 | `--extension` | Build an extension package ([Extension packages](./extensions.md#publish)). |
 | `--host <APP_ID>` | With `--extension`: the host app's id. Default: `--app`'s. |
 | `--api <MAJOR.MINOR>` | With `--extension`: the host API it is built for. Default: what `--app` offers. |

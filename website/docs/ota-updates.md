@@ -38,8 +38,11 @@ the stores on iOS and Android, and through [App Updates](./app-updates.md) or th
 Each package names the lowest NSH runtime that runs it (`minRuntime`), by default the version of the `nsh` that
 published it, and an app with an older runtime is not offered it. Publish OTA releases with the `nsh` version the apps
 in the field were built with, or with `--min-runtime` when the TSX uses only what that runtime has ([Which runtimes run
-a package](./signed-packages.md#which-runtimes-run-a-package)). When the app needs a newer runtime, ship a new app
-build; the app below checks for a package first and for a new app when there is none.
+a package](./signed-packages.md#which-runtimes-run-a-package)). A package also names the Rust nshm it imports, at the
+versions `nsh.lock` pins, and the runtime parts it needs: when the apps in the field link an older version of an nshm,
+publish with `--min-nshm` ([Native code a package needs](./signed-packages.md#native-code-a-package-needs)). When the
+app needs a newer runtime, ship a new app build; the app below checks for a package first and for a new app when there
+is none.
 
 ## Set up once
 

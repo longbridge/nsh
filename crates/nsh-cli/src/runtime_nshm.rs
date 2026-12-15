@@ -72,8 +72,12 @@ const ICON_GATE: &str = "nsh_part_icon";
 /// the features the app turns on.
 static SERVED: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
+/// The specifier apps import `nsh-extra`'s modules from, its package's
+/// name.
+pub(crate) const EXTRA_SPECIFIER: &str = "nsh-extra";
+
 /// Each export of `nsh-extra` and the feature that makes it.
-const EXTRA_EXPORTS: &[(&str, &str)] = &[
+pub(crate) const EXTRA_EXPORTS: &[(&str, &str)] = &[
     ("Camera", "camera"),
     ("Location", "location"),
     ("Photos", "photos"),
@@ -450,10 +454,7 @@ mod tests {
                 "a host does not report `{part}`"
             );
             let served = [("nsh-extra".to_owned(), vec![(*feature).to_owned()])];
-            assert_eq!(
-                gates_of(&served),
-                [crate::native_features::tests::gate_of(&part)]
-            );
+            assert_eq!(gates_of(&served), [crate::native_features::gate_of(&part)]);
         }
         for part in nsh_engine::HOST_PARTS {
             if let Some(module) = part.strip_prefix("extra-") {

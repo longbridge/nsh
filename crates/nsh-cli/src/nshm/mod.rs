@@ -193,6 +193,54 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         .collect())
 }
 
+/// A Rust nshm the lock of an app pins ([`locked_rust`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockedRust {
+    /// Its package (crate) name.
+    pub name: String,
+    /// The version the lock pins.
+    pub version: String,
+    /// Its `#[native_module]` specifier; its submodules are under it.
+    pub module: String,
+    /// Some target does not link it (`"targets"` leaves it out there).
+    pub not_everywhere: bool,
+}
+
+/// The Rust nshm the lock of the app in `dir` pins, by name, each with
+/// whether some target leaves it out ([`linked_for`]): what a package
+/// built from the app may call into. Nothing without an `nsh.json`.
+pub(crate) fn locked_rust(dir: &Path) -> anyhow::Result<Vec<LockedRust>> {
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
+    let deps = dep::read_all(&config)?;
+    let lock = Lock::read(dir)?;
+    Ok(rust_of_lock(&deps, &lock))
+}
+
+/// [`locked_rust`] of `deps`, the app's entries, and `lock`.
+fn rust_of_lock(deps: &[Dep], lock: &Lock) -> Vec<LockedRust> {
+    let packages: Vec<&Locked> = lock.packages.iter().collect();
+    let each: Vec<BTreeSet<String>> = dep::OSES
+        .into_iter()
+        .map(|os| linked_for(deps, &packages, Some(os)))
+        .collect();
+    lock.packages
+        .iter()
+        .filter_map(|p| {
+            Some(LockedRust {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                module: p.module.clone()?,
+                not_everywhere: each.iter().any(|linked| !linked.contains(&p.name)),
+            })
+        })
+        .collect()
+}
+
 /// Refuses `"targets"` on an entry whose nshm has no Rust: its TSX is in
 /// the bundle, which is the same on every target.
 fn check_targets(resolved: &[Resolved], deps: &[Dep]) -> anyhow::Result<()> {

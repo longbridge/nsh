@@ -407,6 +407,7 @@ nsh certify --root <ROOT.secret> --key <KEY.pub> --apps <PATTERN>... [--days <DA
 ```sh
 nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--app-version <V>] [--build <N>]
             [--source-map package|file|none] [--strip-debug] [--min-runtime <VERSION>]
+            [--min-nshm <CRATE@VERSION>]...
             [--extension [--host <APP_ID>] [--api <MAJOR.MINOR>] [--app <DIR>]]
 ```
 
@@ -429,6 +430,7 @@ nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--a
 | `--source-map <WHERE>` | source map 放在哪里：`package`（默认）、`file`（包旁边的 `<package>.map`）或 `none`（[签名包](./signed-packages.md#已发布包的报错)）。 |
 | `--strip-debug` | 字节码中不保留行号和列号表：更小，但报错调用栈里没有位置。 |
 | `--min-runtime <VERSION>` | 能运行该包的最低运行时版本，例如 `0.2.0`；更旧的运行时会拒绝它。默认：本 CLI 的版本（[签名包](./signed-packages.md#哪些运行时能运行包)）。 |
+| `--min-nshm <CRATE@VERSION>` | 调低包所需某个 Rust nshm 的最低版本，例如 `acme-ui@0.3.0`（可重复）。默认：`nsh.lock` 锁定的版本（[签名包](./signed-packages.md#包需要的原生代码)）。 |
 | `--extension` | 构建扩展包（[扩展包](./extensions.md#发布)）。 |
 | `--host <APP_ID>` | 配合 `--extension`：宿主应用的 id。默认取 `--app` 的。 |
 | `--api <MAJOR.MINOR>` | 配合 `--extension`：扩展针对的宿主 API。默认取 `--app` 提供的。 |

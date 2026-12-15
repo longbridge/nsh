@@ -108,6 +108,7 @@ next to the entry, overridden by the flags:
 | `--source-map <where>` | `package` (the default): in the package. `file`: in `<package>.map` next to it, not in the package. `none`: left out. See [Errors from published packages](#errors-from-published-packages). |
 | `--strip-debug` | Leave the line and column tables out of the bytecode: a smaller package whose error stacks have no positions. |
 | `--min-runtime <version>` | The lowest runtime that runs the package, such as `0.2.0` (`nsh.json` `minRuntime`). Default: this CLI's version. See [Which runtimes run a package](#which-runtimes-run-a-package). |
+| `--min-nshm <crate>@<version>` | A lower minimum version of a Rust nshm the package requires, such as `acme-ui@0.3.0` (repeatable; `nsh.json` `minNshm`). Default: the version `nsh.lock` pins. See [Native code a package needs](#native-code-a-package-needs). |
 
 `nsh publish` refuses to sign what a device would refuse: the app id must be one path segment, and the certificate must cover it and the current time.
 
@@ -151,7 +152,42 @@ running anything:
   the package does not load. Parts whose absence only degrades it are not listed.
 
 Both are left out when a package needs none. A runtime that does not know them runs the package as before (the
-minimum runtime still applies). A host describes what it offers as a host profile: its runtime version, the nshm it
+minimum runtime still applies).
+
+`nsh publish` fills both from what the bundle imports, in every chunk:
+
+- `requires` lists each Rust nshm of `nsh.lock` whose modules the bundle imports, at the version the lock pins: the
+  one the bundle was compiled against. An nshm that `"targets"` links on some targets only is marked optional. Only
+  the nshm of `nsh.lock` are listed. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime
+  at its version, which the minimum runtime already covers.
+- `features` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
+  `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
+  of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).
+
+Both come from the imports the bundle names: a module loaded by a computed name (`import(name)`), or `nsh/base` or
+`nsh-extra` taken whole (`import * as`), adds nothing, and `nsh publish` warns that the package's needs do not cover it. A host that
+lacks what such a module needs refuses the package with an error when it loads it.
+
+It prints them after the package:
+
+```text
+.nsh/out/com.example.notes-12.nshpkg: com.example.notes 1.4.0 (build 12), 3 assets, 412 KB, signed by …, for runtime 0.9.0 or newer
+  needs runtime >= 0.9.0, nshm acme-maps ^1.2.0 (optional), acme-ui ^0.3.4, parts editor, extra-camera
+```
+
+When host apps in the field link an older version of an nshm and the package uses only what that version has, lower
+it with `--min-nshm <crate>@<version>` (repeatable) or `minNshm` in `nsh.json`; the flag wins for a crate both name:
+
+```json
+{ "minNshm": { "acme-ui": "0.3.0" } }
+```
+
+The version is `MAJOR.MINOR.PATCH`, no higher than the locked one and compatible with it (`0.3.0` for a locked
+`0.3.4`, not `0.2.0`). A `--min-nshm` for an nshm the package does not require is an error; a `minNshm` entry for one
+is left out with a warning, since a later release may stop importing it. NSH's own nshm take no minimum of their own:
+lower the runtime with `--min-runtime` instead. As with
+`--min-runtime`, try the package on a host app that links that version before you upload it: an export or a prop
+the older nshm lacks fails or is ignored when the package runs. A host describes what it offers as a host profile: its runtime version, the nshm it
 links and the parts it was built with. Rust hosts and distribution services compare a profile with a package's
 requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
 

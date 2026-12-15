@@ -123,7 +123,7 @@ nsh publish --extension --host com.example.notes --api 1.0 \
 | `--api <MAJOR.MINOR>` | 扩展针对的应用 API。 |
 | `--app <dir>` | 宿主应用的目录。它的 Rust crate 提供的模块保留为导入；不写 `--host` 和 `--api` 时，从它的 `nsh.json` 读取。如果该应用不能运行给定的 `--api`，`nsh publish` 会拒绝。 |
 
-`--id`、`--app-version`、`--build`、`--source-map`、`--strip-debug` 和 `--min-runtime` 的用法和应用包相同（[`nsh publish`](./cli.md#nsh-publish)）。发布密钥的证书必须覆盖扩展的 id：
+`--id`、`--app-version`、`--build`、`--source-map`、`--strip-debug`、`--min-runtime` 和 `--min-nshm` 的用法和应用包相同（[`nsh publish`](./cli.md#nsh-publish)）；扩展所需的 Rust nshm 是宿主应用 `nsh.lock`（`--app`）中被扩展导入了模块的那些。发布密钥的证书必须覆盖扩展的 id：
 
 ```sh
 nsh keygen keys/extensions-root     # 宿主应用信任它

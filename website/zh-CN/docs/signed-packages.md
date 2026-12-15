@@ -100,6 +100,7 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert
 | `--source-map <where>` | `package`（默认）：放进包里。`file`：写到包旁边的 `<package>.map`，不放进包里。`none`：不输出。见[已发布包的报错](#已发布包的报错)。 |
 | `--strip-debug` | 字节码中不保留行号和列号表：包更小，但报错调用栈里没有位置。 |
 | `--min-runtime <version>` | 能运行该包的最低运行时版本，例如 `0.2.0`（`nsh.json` 中的 `minRuntime`）。默认：本 CLI 的版本。见[哪些运行时能运行包](#哪些运行时能运行包)。 |
+| `--min-nshm <crate>@<version>` | 调低包所需某个 Rust nshm 的最低版本，例如 `acme-ui@0.3.0`（可重复；`nsh.json` 中的 `minNshm`）。默认：`nsh.lock` 锁定的版本。见[包需要的原生代码](#包需要的原生代码)。 |
 
 凡是设备会拒绝的包，`nsh publish` 也拒绝签名：app id 必须是单独一级路径，且证书必须覆盖该 app id 和当前时间。
 
@@ -136,7 +137,39 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 - **运行时部件**（`features`）：缺了就无法加载包的可选运行时部件，例如 `plot`、`rich-editor`。缺了只会让包功能变弱的部件
   不列出。
 
-包不需要时，这两项都不写。不认识它们的运行时照旧运行该包（最低运行时版本依然有效）。宿主用宿主描述（host profile）说明自己
+包不需要时，这两项都不写。不认识它们的运行时照旧运行该包（最低运行时版本依然有效）。
+
+`nsh publish` 根据 bundle（包括所有 chunk）的导入填写这两项：
+
+- `requires` 列出 `nsh.lock` 中被 bundle 导入了模块的每个 Rust nshm，版本取锁定的版本，也就是 bundle 编译时用的版本。
+  `"targets"` 只在部分目标上链接的 nshm 标为可选。只列出 `nsh.lock` 中的 nshm。NSH 自己的 nshm（例如 `nsh-extra`）不列出：
+  它们随运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
+- `features` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
+  `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
+  `extra-camera`，`Speech` 对应 `extra-speech`）。
+
+两项都只根据 bundle 写明的导入得出：用计算出的名字加载的模块（`import(name)`），或整体导入的 `nsh/base`、`nsh-extra`
+（`import * as`），不会加进任何一项，`nsh publish` 会警告包的需求没有覆盖它们。宿主缺少这类模块需要的东西时，会在加载
+包时报错拒绝。
+
+它在包之后打印这些需求：
+
+```text
+.nsh/out/com.example.notes-12.nshpkg: com.example.notes 1.4.0 (build 12), 3 assets, 412 KB, signed by …, for runtime 0.9.0 or newer
+  needs runtime >= 0.9.0, nshm acme-maps ^1.2.0 (optional), acme-ui ^0.3.4, parts editor, extra-camera
+```
+
+如果线上的宿主应用链接的是某个 nshm 的旧版本，而包只用到了那个版本已有的功能，就用 `--min-nshm <crate>@<version>`
+（可重复）或 `nsh.json` 中的 `minNshm` 调低它；两者都写了同一个 crate 时以参数为准：
+
+```json
+{ "minNshm": { "acme-ui": "0.3.0" } }
+```
+
+版本号的格式是 `MAJOR.MINOR.PATCH`，不能高于锁定的版本，且要与它兼容（锁定 `0.3.4` 时可以是 `0.3.0`，不能是 `0.2.0`），
+`--min-nshm` 指定了包不需要的 nshm 时会报错；`minNshm` 中这样的条目会被跳过并给出警告，因为以后的版本可能不再导入它。
+NSH 自己的 nshm 没有单独的最低版本：请改用 `--min-runtime` 调低运行时版本。与 `--min-runtime` 一样，上传之前先在链接了
+该版本的宿主应用上试一下这个包：旧 nshm 缺少的导出会出错，缺少的属性会被忽略。宿主用宿主描述（host profile）说明自己
 提供什么：运行时版本、链接的 nshm、构建时带上的部件。Rust 宿主和分发服务用 `nsh_package::HostProfile::check` 把宿主描述
 与包的需求相比较，它会列出宿主没有满足的每一项。
 

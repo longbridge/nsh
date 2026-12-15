@@ -225,6 +225,15 @@ pub(crate) struct AppConfig {
     pub(crate) icon: Option<AppIcon>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
     pub(crate) min_runtime: Option<String>,
+    /// Lower minimum versions of the Rust nshm a signed package requires,
+    /// by crate name (`"minNshm": { "acme-ui": "0.3.0" }`; `nsh publish`,
+    /// `requires.rs`): by default the versions `nsh.lock` pins.
+    #[serde(default)]
+    pub(crate) min_nshm: std::collections::BTreeMap<String, String>,
+    /// `--min-nshm` over [`AppConfig::min_nshm`] (`requires::Lowered`):
+    /// not read from `nsh.json`.
+    #[serde(skip)]
+    pub(crate) min_nshm_flags: std::collections::BTreeMap<String, String>,
     /// The NSH versions the app is written for (`">=0.5"`), which every
     /// command checks this CLI against first ([`check_nsh_version`]).
     #[serde(default, rename = "nsh")]
@@ -741,6 +750,15 @@ pub(crate) struct WatchConfig {
 }
 
 impl AppConfig {
+    /// The lower minimum nshm versions of `nsh publish`: `"minNshm"` and
+    /// `--min-nshm`.
+    pub(crate) fn lowered_nshm(&self) -> crate::requires::Lowered<'_> {
+        crate::requires::Lowered {
+            config: &self.min_nshm,
+            flags: &self.min_nshm_flags,
+        }
+    }
+
     /// The first key that gives the app Rust code of its own (`"rust"`,
     /// `"root"`): what an extension, which runs in its host's binary,
     /// cannot have. (Its nshm's Rust modules are refused as imports the

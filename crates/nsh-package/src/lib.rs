@@ -215,8 +215,10 @@ pub(crate) fn version_parts(version: &str) -> Option<[u64; 3]> {
 
 /// Whether `version` is written as signers write versions:
 /// `MAJOR.MINOR.PATCH`, optionally with a pre-release (`-beta.1`) or build
-/// (`+abc`) suffix, each part a number a `u64` holds.
-pub(crate) fn is_full_version(version: &str) -> bool {
+/// (`+abc`) suffix, each part a number a `u64` holds. Signing refuses a
+/// `minRuntime` or a `requires` version that is not; tools check their
+/// input with it to say so before signing.
+pub fn is_full_version(version: &str) -> bool {
     let core = version.split(['-', '+']).next().unwrap_or_default();
     let parts: Vec<&str> = core.split('.').collect();
     let numeric = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());

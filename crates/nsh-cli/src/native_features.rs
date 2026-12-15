@@ -225,6 +225,59 @@ pub(crate) fn choose(
     out
 }
 
+/// The gate a bundle links a part a host reports by
+/// (`nsh_engine::HOST_PARTS`): `nsh_std_<module>` for a standard module,
+/// `nsh_part_<part>` for `nsh/base`'s parts and `nsh-extra`'s modules
+/// (`rich-editor`: `nsh_part_rich_editor`; `extra-camera`:
+/// `nsh_part_extra_camera`).
+pub(crate) fn gate_of(part: &str) -> String {
+    let name = part.replace('-', "_");
+    if ["zlib", "crypto"].contains(&part) {
+        format!("nsh_std_{name}")
+    } else {
+        format!("nsh_part_{name}")
+    }
+}
+
+/// The parts a host reports (`nsh_engine::HOST_PARTS`) whose modules a
+/// bundle using `uses` imports by name: `zlib` and `crypto` imported,
+/// `nsh/base/plot`, `nsh/base`'s parts by the exports imported (`editor`
+/// for an `Editor`, `diff` for a `DiffView`) and `nsh-extra`'s modules by
+/// theirs (`extra-speech` for `Speech`). What [`choose`] keeps on guesses
+/// is left out: a computed `import()`, the global `crypto`, and
+/// `nsh/base` or `nsh-extra` taken whole.
+pub(crate) fn imported_parts(uses: &nsh_bundler::NativeUse) -> Vec<&'static str> {
+    let mut named = uses.clone();
+    named.computed_import = false;
+    named.global_crypto = false;
+    named.global_websocket = false;
+    if matches!(
+        named.imports.get(nsh_base::SPECIFIER),
+        Some(nsh_bundler::Imported::All)
+    ) {
+        named.imports.remove(nsh_base::SPECIFIER);
+    }
+    let gates = linked_gates(Some(&named));
+    let mut parts: Vec<&'static str> = nsh_engine::HOST_PARTS
+        .iter()
+        .copied()
+        .filter(|part| gates.contains(&gate_of(part)))
+        .collect();
+    if let Some(nsh_bundler::Imported::Names(names)) =
+        uses.imports.get(crate::runtime_nshm::EXTRA_SPECIFIER)
+    {
+        for (export, module) in crate::runtime_nshm::EXTRA_EXPORTS {
+            let part = nsh_engine::HOST_PARTS
+                .iter()
+                .find(|p| p.strip_prefix("extra-") == Some(*module));
+            if let Some(part) = part.filter(|p| names.contains(*export) && !parts.contains(p)) {
+                parts.push(part);
+            }
+        }
+    }
+    parts
+}
+
 /// The features that are parts of `nsh/base` of their own: a Windows
 /// or macOS runner linked for an app ([`crate::runner_link`]) has a part when
 /// [`choose`] keeps its feature.
@@ -281,7 +334,7 @@ pub(crate) fn part_gates(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     fn bundle(code: &str) -> nsh_bundler::NativeUse {
@@ -296,19 +349,6 @@ pub(crate) mod tests {
         RustCodeUse {
             web_view: true,
             ..Default::default()
-        }
-    }
-
-    /// The gate a bundle links a part a host reports by
-    /// (`nsh_engine::HOST_PARTS`): `nsh_std_<module>` for a standard module,
-    /// `nsh_part_<part>` for `nsh/base`'s parts and `nsh-extra`'s modules
-    /// (`extra-camera`: `nsh_part_extra_camera`).
-    pub(crate) fn gate_of(part: &str) -> String {
-        let name = part.replace('-', "_");
-        if ["zlib", "crypto"].contains(&part) {
-            format!("nsh_std_{name}")
-        } else {
-            format!("nsh_part_{name}")
         }
     }
 

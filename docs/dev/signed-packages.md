@@ -35,6 +35,20 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   distribution service. `HostProfile::check` is the single comparison (minimum runtime included) shared by every
   consumer; it returns `Unsatisfied` with every unmet requirement. `build` checks crate names, part names and versions
   before signing; `resign` keeps both fields as written.
+- **Filling them** (`nsh-cli` `requires.rs`, called by `nsh publish` for apps and extensions): `requires` maps the
+  specifiers the bundle imports (`NativeUse`, all chunks) to the Rust nshm of `nsh.lock` that registers them (the
+  locked `module` or a path under it), at the locked version; an extension uses its host's lock (`--app`). Optional
+  when some target does not link it (`nshm::locked_rust`). Only the nshm of `nsh.lock` are covered so far: one linked
+  through the app crate's `Cargo.toml` alone is not listed. NSH's own nshm (`rust_app::OWN_NSHM`) are never in
+  `requires`: their version is the runtime's, which `minRuntime` and its lowering cover. `features` is
+  `native_features::imported_parts`: the `HOST_PARTS` whose gates the bundle links by named imports (`nsh/base`'s parts
+  one by one) and `extra-<module>` for the `nsh-extra` exports it imports (`runtime_nshm::EXTRA_EXPORTS`), never a
+  global (a missing global fails the call, not the load). Only what the imports tell is listed, as listing more would
+  refuse hosts that run the package: a computed `import()`, or `nsh/base` or `nsh-extra` taken whole, adds nothing and
+  `nsh publish` warns (`Needs::uncovered`). `nsh.json` `minNshm` / `--min-nshm` lower a version; the lowered one must
+  be met by a host with the locked version (checked with `HostProfile::check`). An entry naming a crate the package
+  does not require, or an own nshm, is an error from the flag and skipped with a warning from `nsh.json`, where it may
+  be left over from an earlier release.
 - **A host's profile** (`nsh_engine::host_profile`, `crates/nsh-engine/src/host_profile.rs`): built from the UI sets a
   host serves, so every platform and embedder gets it the same way. Linked nshm come from the crate each
   `#[native_module]` set records (`Registry::defining_crate`: package name and version from Cargo where the attribute

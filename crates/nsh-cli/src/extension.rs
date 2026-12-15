@@ -98,6 +98,9 @@ pub(crate) struct Built {
     pub(crate) assets: Vec<(String, PathBuf)>,
     /// What it declares it may reach (its `nsh.json` `capabilities`).
     pub(crate) capabilities: Option<nsh_core::access::Capabilities>,
+    /// What its code uses of the native modules
+    /// (`nsh_bundler::Bundle::native_use`).
+    pub(crate) native_use: nsh_bundler::NativeUse,
 }
 
 /// Bundles extension `id` from `entry` and compiles it to bytecode under
@@ -135,6 +138,7 @@ pub(crate) fn compile(
         source_map: bundle.source_map,
         assets,
         capabilities: bundle.capabilities,
+        native_use: bundle.native_use,
     })
 }
 
@@ -207,16 +211,25 @@ pub(crate) fn compile_dev(entry: &Path, api: ApiVersion) -> Result<DevBuilt, Bui
 }
 
 /// `nsh publish --extension`'s contents: extension `app` of `host`, built
-/// from `entry`.
+/// from `entry`. The host app's directory `host_dir` (`--app`) names the
+/// Rust nshm its native modules come from, which the package requires
+/// as an app's does (`requires.rs`); without it, none.
 pub(crate) fn contents(
     entry: &Path,
     app: nsh_package::App,
     host: Extension,
+    host_dir: Option<&Path>,
     config: &AppConfig,
     strip: nsh_js::Strip,
 ) -> anyhow::Result<(nsh_package::Contents, String)> {
     check_config(config)?;
     let built = compile(entry, &app.id, true, strip).map_err(|e| e.into_error(entry))?;
+    let linked = match host_dir {
+        Some(dir) => crate::nshm::locked_rust(dir)?,
+        None => Vec::new(),
+    };
+    let needs = crate::requires::needs(Some(&built.native_use), &linked, config.lowered_nshm())?;
+    needs.warn();
     let mut assets = Vec::with_capacity(built.assets.len());
     for (path, source) in &built.assets {
         let bytes = fs::read(source).with_context(|| format!("read {path}"))?;
@@ -237,8 +250,8 @@ pub(crate) fn contents(
         assets,
         min_runtime: config.min_runtime.clone(),
         extension: Some(host),
-        requires: Default::default(),
-        features: Default::default(),
+        requires: needs.requires,
+        features: needs.features,
     };
     Ok((contents, summary))
 }
@@ -317,8 +330,17 @@ mod tests {
             build: 3,
         };
         let host = Extension::new("com.example.app", ApiVersion::new(1, 2));
-        let (contents, _) =
-            contents(&entry, app, host.clone(), &config, nsh_js::Strip::Source).unwrap();
+        let (contents, _) = contents(
+            &entry,
+            app,
+            host.clone(),
+            None,
+            &config,
+            nsh_js::Strip::Source,
+        )
+        .unwrap();
+        // `nsh` only: no nshm, no part.
+        assert!(contents.requires.is_empty() && contents.features.is_empty());
         let root = nsh_package::SecretKey::generate().unwrap();
         let key = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &key.public(), &["*".into()], 0, u64::MAX);

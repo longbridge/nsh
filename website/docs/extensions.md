@@ -137,8 +137,9 @@ nsh publish --extension --host com.example.notes --api 1.0 \
 | `--api <MAJOR.MINOR>` | The app API it is built for. |
 | `--app <dir>` | The host app's directory. Its Rust crates' modules stay imports, and its `nsh.json` gives `--host` and `--api` when you leave them out. `nsh publish` refuses an `--api` that app does not run. |
 
-`--id`, `--app-version`, `--build`, `--source-map`, `--strip-debug` and `--min-runtime` work as they do for an app's
-package ([`nsh publish`](./cli.md#nsh-publish)). The release key's certificate must cover the extension's id:
+`--id`, `--app-version`, `--build`, `--source-map`, `--strip-debug`, `--min-runtime` and `--min-nshm` work as they do
+for an app's package ([`nsh publish`](./cli.md#nsh-publish)); the Rust nshm the extension requires are those of the
+host app's `nsh.lock` (`--app`) whose modules it imports. The release key's certificate must cover the extension's id:
 
 ```sh
 nsh keygen keys/extensions-root     # the host app trusts it
