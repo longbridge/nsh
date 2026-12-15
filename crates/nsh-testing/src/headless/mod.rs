@@ -8376,6 +8376,21 @@ mod tests {
         app.wait_for("next true").unwrap();
     }
 
+    #[test]
+    fn shift_f10_opens_the_context_menu_on_windows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<KeyDefaults>());
+        config.environment.os = nsh_core::platform::Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_key("tab").unwrap();
+        app.wait_for("menu false").unwrap();
+        // As the Windows host does, Shift+F10 asks the view around the
+        // focus for its context menu.
+        app.press_key("shift+f10").unwrap();
+        app.wait_for("menu true").unwrap();
+    }
+
     /// A pad that disables itself on Delete while it has the keyboard
     /// focus, and a button that enables it again.
     #[component]
