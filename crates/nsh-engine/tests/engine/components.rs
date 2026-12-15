@@ -2068,9 +2068,10 @@ import { Picker } from "nsh";
 const shown = signal("");
 setTimeout(async () => {
   const refused = await Picker.pickFolder({ limit: 0 }).catch((e) => e.name);
-  const files = await Picker.pickFolder({ limit: 2 }).catch((e) => e.code);
+  const over = await Picker.pickFolder({ limit: 2 }).then(() => "answered", (e) => e.name);
+  const files = await Picker.pickFolder({ limit: 3 }).catch((e) => e.code);
   shown.set(
-    `${refused} ` +
+    `${refused} ${over} ` +
       (typeof files === "string"
         ? files
         : files.map((f) => `${f.relativePath}:${f.name}:${f.file === null ? "none" : f.file.size}`).join(" ")),
@@ -2080,11 +2081,12 @@ setTimeout(async () => {
 mount(() => <Text>{shown()}</Text>);
 "#;
 
-const FOLDER_PICKED: &str =
-    "RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5";
+const FOLDER_PICKED: &str = "RangeError RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5 skills/review/refs.md:refs.md:5";
 
 /// `Picker.pickFolder` on a desktop: one folder asked for, its files
-/// reaching JS with their paths in it, at most `limit`.
+/// reaching JS with their paths in it; one more than `limit` is asked for,
+/// and a folder holding more than `limit` rejects instead of answering a
+/// part of it.
 #[test]
 fn picked_folders_reach_js_with_their_relative_paths() {
     let (engine, rx) = start_in(
@@ -2095,7 +2097,7 @@ fn picked_folders_reach_js_with_their_relative_paths() {
         },
     );
     let control = engine.control();
-    let mut asked = None;
+    let mut asked = Vec::new();
     let batches = until(&rx, |batch| {
         for item in &batch.items {
             if let MountItem::Command {
@@ -2103,7 +2105,7 @@ fn picked_folders_reach_js_with_their_relative_paths() {
                 command: Command::PickFiles { id, request },
             } = item
             {
-                asked = Some(request.clone());
+                asked.push((request.folder, request.multiple(), request.limit));
                 let file = |path: &str| {
                     let mut file = nsh_core::picker::PickedFile::default();
                     file.name = path.rsplit('/').next().unwrap().into();
@@ -2129,9 +2131,7 @@ fn picked_folders_reach_js_with_their_relative_paths() {
         batches.iter().any(|b| shows(b, FOLDER_PICKED)),
         "{batches:?}"
     );
-    let asked = asked.expect("a pick");
-    assert!(asked.folder && !asked.multiple());
-    assert_eq!(asked.limit, 2);
+    assert_eq!(asked, [(true, false, 3), (true, false, 4)]);
 }
 
 /// iOS and Android pick no folder: `pickFolder` rejects at once, and no
@@ -2139,7 +2139,7 @@ fn picked_folders_reach_js_with_their_relative_paths() {
 #[test]
 fn picked_folders_are_unavailable_on_mobile() {
     let (_engine, rx) = start(FOLDER_PICKER);
-    let unavailable = "RangeError ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    let unavailable = "RangeError Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
     let batches = until(&rx, |batch| {
         assert!(
             !batch.items.iter().any(|item| matches!(

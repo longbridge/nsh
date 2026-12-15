@@ -2257,11 +2257,12 @@ Shows the system's picker for a folder and resolves with the files in the folder
 or `[]` when the user cancels. Each comes as `pickFiles` gives it, with `relativePath`: its path from the folder's own
 name, its folders separated by `/` (`"skills/review/SKILL.md"` for a folder named `skills`), as a browser's
 `File.webkitRelativePath`. On the desktops a folder's files come in name order, then its subfolders' in name order; a
-browser gives them in its own order. At most `limit` files come (100 when not given, and never more); a file larger than
-`maxSize` comes unread, as with `pickFiles`. It rejects as `pickFiles` does (a `RangeError` for `limit: 0` or a
+browser gives them in its own order. At most `limit` files come (100 when not given, and never more): a folder holding more
+rejects with a `RangeError` instead of giving part of its files, so the app never mistakes a partial folder for the whole
+one (hidden files such as `.git/` count too). A file larger than `maxSize` comes unread, as with `pickFiles`. It rejects as `pickFiles` does (a `RangeError` for `limit: 0` or a
 negative `maxSize`, `ERR_ACCESS_DENIED` without the `picker` capability), and with
 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android. Rust: `pick_files(FilePickRequest::folder(limit))`, which
-answers no files on iOS and Android.
+answers no files on iOS and Android and at most `limit` files; to tell a larger folder, ask for one more than you keep.
 
 ```tsx
 const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });

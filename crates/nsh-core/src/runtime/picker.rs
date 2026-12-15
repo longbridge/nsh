@@ -88,7 +88,9 @@ impl Picker {
     /// the folder the user picked and in its subfolders, as `pickFiles`
     /// gives them, each with its path in the folder (`relativePath`, from
     /// the folder's own name: `"skills/review/SKILL.md"`); `[]` when the
-    /// user cancels. At most `limit` files (100, also the most) answer; a
+    /// user cancels. At most `limit` files (100, also the most) answer: a
+    /// folder holding more rejects with a `RangeError`, none of it read
+    /// past the limit, so the app never gets a part of a folder; a
     /// file larger than `maxSize` (or 512 MiB) comes unread, as with
     /// `pickFiles`. Needs no permission. Rejects with
     /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android, which pick
@@ -117,8 +119,18 @@ impl Picker {
             ))
             .with_code(codes::UNAVAILABLE));
         }
+        // One file past the limit is asked for, so a folder holding more
+        // than the app takes rejects instead of answering a part of it.
+        let most = request.limit as usize;
+        let mut request = request;
+        request.limit += 1;
         Ok(Later::new(async move {
             let files = crate::prelude::pick_files(request).await;
+            if files.len() > most {
+                return Err(JsError::Range(format!(
+                    "Picker.pickFolder: the picked folder holds more than {most} files"
+                )));
+            }
             Ok::<_, JsError>(files.into_iter().map(PickedDocument).collect())
         }))
     }

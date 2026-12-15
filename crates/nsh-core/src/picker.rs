@@ -226,7 +226,9 @@ impl FilePickRequest {
 
     /// A request for one folder, whose files answer with their paths in it
     /// ([`PickedFile::relative_path`]), at most `limit` of them (0: as many
-    /// as [`MAX_PICKED`]).
+    /// as [`MAX_PICKED`]); the others are left out, so ask for one more
+    /// than the app keeps to tell a folder holding more (TS `pickFolder`
+    /// does, and rejects then).
     pub fn folder(limit: u32) -> Self {
         Self {
             folder: true,

@@ -2184,10 +2184,11 @@ pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
 显示系统的文件夹选择器，resolve 为用户所选文件夹及其子文件夹中的文件；用户取消时 resolve 为 `[]`。每个文件与 `pickFiles`
 给出的相同，另带 `relativePath`：从文件夹自身名称开始的路径，各级以 `/` 分隔（文件夹名为 `skills` 时是
 `"skills/review/SKILL.md"`），与浏览器的 `File.webkitRelativePath` 相同。桌面上先按名称顺序给出文件夹里的文件，再按名称顺序
-给出各子文件夹的文件；浏览器按它自己的顺序给出。最多给出 `limit` 个文件（不给时 100，给了也不超过它）；超过 `maxSize`
+给出各子文件夹的文件；浏览器按它自己的顺序给出。最多给出 `limit` 个文件（不给时 100，给了也不超过它）：文件夹里的文件更多时以 `RangeError`
+reject，而不是只给出一部分，应用不会把不完整的文件夹当成完整的（`.git/` 等隐藏文件也计入）。超过 `maxSize`
 的文件不读入，与 `pickFiles` 相同。reject 的情况与 `pickFiles` 相同（`limit: 0` 或负的 `maxSize` 以 `RangeError` reject，
 没有 `picker` 能力时以 `ERR_ACCESS_DENIED` reject），在 iOS 和 Android 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject。
-Rust：`pick_files(FilePickRequest::folder(limit))`，在 iOS 和 Android 上不返回文件。
+Rust：`pick_files(FilePickRequest::folder(limit))`，在 iOS 和 Android 上不返回文件，最多返回 `limit` 个文件；要判断文件夹是否更大，多请求一个即可。
 
 ```tsx
 const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });
