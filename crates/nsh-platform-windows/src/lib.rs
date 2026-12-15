@@ -81,7 +81,7 @@ mod window_close;
 mod window_state;
 
 pub use nsh_core::{
-    Cursor, file_type,
+    Cursor, FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{
@@ -99,8 +99,8 @@ pub use crate::{
     compose::Placement,
     image::AssetBase,
     native::{
-        ComponentContext, ComponentFactory, Components, FocusDirection, NativeComponent, Pointer,
-        PointerKind, Wheel,
+        ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
+        Wheel,
     },
     presenting::{ElementBounds, element_bounds, presenting_window},
     text::DWriteTextEngine,
