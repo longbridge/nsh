@@ -1965,6 +1965,10 @@ impl Rv {
         if self.sink.borrow().composing {
             return;
         }
+        // An answer no press of this view took is not this press's.
+        for plugin in self.session.state().plugins() {
+            take_key_answer(plugin);
+        }
         self.sync_state();
         self.key_inner(event);
         self.sync_state();
@@ -2040,7 +2044,7 @@ impl Rv {
             let mut handed_back = false;
             for answer in answers {
                 match answer.await {
-                    Ok(Some(false)) => handed_back = true,
+                    Ok(serde_json::Value::Bool(false)) => handed_back = true,
                     Ok(_) => {}
                     Err(e) => log::warn!("RichEditor: captureKeys' handler threw: {e}"),
                 }

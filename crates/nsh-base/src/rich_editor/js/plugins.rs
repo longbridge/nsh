@@ -93,7 +93,7 @@ type AppendHook = Callback<(Vec<TransactionJson>, StateJson), Option<Transaction
 pub(crate) struct Hooks {
     pub(crate) filter: Option<Callback<TransactionJson, bool>>,
     pub(crate) append: Option<AppendHook>,
-    pub(crate) keys: Option<Callback<String, Option<bool>>>,
+    pub(crate) keys: Option<Callback<String, JsonValue>>,
     /// The answer of `keys` to the last key it took, until the view that
     /// had the press takes it ([`take_key_answer`]).
     pub(crate) key_answer: Rc<RefCell<Option<KeyAnswer>>>,
@@ -102,8 +102,9 @@ pub(crate) struct Hooks {
     pub(crate) paste: PasteHooks,
 }
 
-// What a `captureKeys` handler returned: `false` hands the key back.
-type KeyAnswer = nsh_core::element::Answer<Result<Option<bool>, String>>;
+// What a `captureKeys` handler returned (any value; a promise settled):
+// only `false` hands the key back.
+type KeyAnswer = nsh_core::element::Answer<Result<JsonValue, String>>;
 
 thread_local! {
     static HOOKS: RefCell<HashMap<u64, Hooks>> = RefCell::new(HashMap::new());
@@ -1036,7 +1037,7 @@ impl RichEditorPlugin {
     pub(crate) fn capture_keys(
         this: Instance<Self>,
         keys: Vec<String>,
-        #[args(key)] handler: Callback<String, Option<bool>>,
+        #[args(key)] handler: Callback<String, JsonValue>,
     ) -> Result<Instance<Self>, String> {
         let hooks = this.with(|p| p.hooks.clone());
         let bindings = keys
