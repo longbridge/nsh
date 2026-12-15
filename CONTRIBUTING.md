@@ -17,6 +17,17 @@ them. It is not an all-in-one application platform in the manner of Electron. Sm
 start-up are part of its design, and every feature added to NSH costs all of them for every app, including the
 apps that never use it.
 
+### Principles
+
+- **NSH has its own direction.** Its design does not follow Electron, React Native, Flutter or other
+  frameworks. "Framework X has it" is not a reason to add a feature or match an API; a proposal stands on what
+  NSH apps need.
+- **Lightweight and minimal.** NSH keeps only what a cross-platform GUI framework must have. A feature that is
+  not essential stays out of NSH, even when it is useful.
+- **Grow nshm, not NSH.** Complex extensions are written in Rust as nshm. When an extension is hard to build,
+  the fix is to improve nshm and the extension points it uses, so apps can build it themselves, rather than to
+  move the feature into NSH.
+
 Apps extend NSH in Rust. An app's own crate can export Rust components, modules and classes to its TSX, register
 native components, and call any platform API directly ([Building with Rust](website/docs/rust.md),
 [Native components](website/docs/native-components.md), [Platform extensions](website/docs/platform-extensions.md)).
