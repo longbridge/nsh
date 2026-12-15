@@ -46,12 +46,13 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    `nsh_package::Requirements`; absent means none, so older manifests read as before). `platforms` may be empty: a
    release can be a package alone.
 3. `checkForPackage` offers it when its build is newer than the running one (the running package's, else
-   `Config::build`) and the host meets the entry's needs (`Config::check_package_for` with
+   `Config::build`) and the host meets the entry's needs (`Config::check_package` with
    `UpdaterHost::host_profile`, the profile the engine's download verification uses; one `HostProfile::check` for
-   the client, the launcher and any distribution service). A host without a profile compares `minRuntime` only
-   (`Config::check_package`). An unmet entry is not offered and the reason is logged; a manifest has one package
+   the client, the launcher and any distribution service). A host always states what it offers: one that knows only
+   its runtime passes `HostProfile::new(runtime)` (no nshm, no parts, the trait's default), so it is never offered an
+   entry it would refuse to download. An unmet entry is not offered and the reason is logged; a manifest has one package
    entry, so there is no older one to fall back to. A `minRuntime` the runtime cannot read as a version is not met.
-   `checkForExtension` filters the same way (`Config::check_extension_for`).
+   `checkForExtension` filters the same way (`Config::check_extension`).
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
    the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the

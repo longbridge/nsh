@@ -1303,8 +1303,8 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     }
 
     #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
-    fn host_profile(&self) -> Option<nsh_package::HostProfile> {
-        Some(self.host.clone())
+    fn host_profile(&self) -> nsh_package::HostProfile {
+        self.host.clone()
     }
 
     fn get(
