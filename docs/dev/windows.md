@@ -263,6 +263,9 @@ when the pixel scale changes.
   that comes anyway with a composition pending only completes it (`CPS_COMPLETE`), and the commit is reported as the
   IME's are. Escape is reported and goes on.
   Characters come as `WM_CHAR`; control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab) are dropped there.
+  Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
+  scroll suppression and caret activation all apply only to a focused field in the window receiving the input
+  (`Surface::input_root`, or the IME message's window).
 - **Selectable text** (`text.rs`) with a selection: Ctrl+A, Ctrl+C / Ctrl+Insert, Escape.
 - **Navigation** (`navigation::key_pressed`): Escape (which leaves a focused field instead), Alt+Left and the Browser
   Back key (also from a field) go back.
