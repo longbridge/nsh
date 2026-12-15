@@ -1266,8 +1266,9 @@ impl DatePattern {
 
     /// The ICU pattern of a Windows date picture (`LOCALE_SSHORTDATE`'s
     /// `M/d/yyyy`, `dd.MM.yyyy`): `d`, `dd`, `M` to `MMMM` and `ddd` /
-    /// `dddd` (the weekday: `EEE` / `EEEE`) as they are, `y` and `yyyy`
-    /// (or `yyyyy`) the year (`y`), `yy` its last two digits, `g` / `gg`
+    /// `dddd` (the weekday: `EEE` / `EEEE`) as they are, `yyyy` (or
+    /// `yyyyy`) the year (`y`), `yy` its last two digits, `y` (Windows'
+    /// last digit, which ICU has no field for) the year too, `g` / `gg`
     /// the era (`G`), text in single quotes literal (`''` a quote), and
     /// letters outside quotes quoted, as ICU reads them as fields. `None`
     /// for what [`Self::parse`] refuses.
@@ -1289,6 +1290,12 @@ impl DatePattern {
             let c = chars[i];
             let run = chars[i..].iter().take_while(|&&d| d == c).count();
             match c {
+                '\'' if chars.get(i + 1) == Some(&'\'') => {
+                    // `''` outside quotes: a quote.
+                    literal.push('\'');
+                    i += 2;
+                    continue;
+                }
                 '\'' => {
                     // Quoted text, to the next lone quote; `''` a quote.
                     let mut j = i + 1;
@@ -1662,7 +1669,6 @@ const SHORT_DATES: &[(&str, &str, &str)] = &[
     ("de", "", "dd.MM.yy"),
     ("el", "", "d/M/yy"),
     ("en", "", "M/d/yy"),
-    ("en", "001", "dd/MM/y"),
     ("en", "AU", "d/M/yy"),
     ("en", "CA", "y-MM-dd"),
     ("en", "GB", "dd/MM/y"),
@@ -2576,6 +2582,7 @@ mod tests {
             ("d' de 'MMMM' de 'yyyy", "d' de 'MMMM' de 'y"),
             ("yyyy'年'M'月'd'日'", "y'年'M'月'd'日'"),
             ("dd 'o''clock' MM", "dd 'o''clock' MM"),
+            ("d''MM", "d''''MM"),
             // Letters that are not Windows fields are quoted for ICU.
             ("dd h MM", "dd 'h' MM"),
             // Non-ASCII text needs no quotes in ICU.
