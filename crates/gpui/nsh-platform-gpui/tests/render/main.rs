@@ -1,9 +1,9 @@
 //! Views drawn by GPUI's renderer offscreen and read back as pixels
-//! (feature `shot`: GPUI's headless renderer, Metal on macOS, wgpu on
-//! Linux; skipped where the machine has none). A test binary of its own,
-//! run on the main thread (no test harness): nsh's main-thread queue
-//! belongs to the first app a process makes, and the macOS platform that
-//! gives the text system is made on the main thread.
+//! (feature `shot`: GPUI's headless renderer, Metal on macOS, Direct3D 11
+//! on Windows, wgpu on Linux; skipped where the machine has none), with
+//! the system's real text system. A test binary of its own, run on the
+//! main thread (no test harness): nsh's main-thread queue belongs to the
+//! first app a process makes.
 
 use std::{
     collections::BTreeMap,
@@ -338,7 +338,8 @@ fn main() {
         return;
     }
     drop(probe);
-    let text = gpui_platform::current_platform(true).text_system();
+    // Not a headless platform's text system: on Windows it shapes no text.
+    let text = gpui_platform::current_text_system();
     let mut cx = HeadlessAppContext::with_platform(
         text,
         std::sync::Arc::new(()),
