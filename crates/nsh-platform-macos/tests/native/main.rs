@@ -27,6 +27,8 @@ mod caret_report;
 #[cfg(target_os = "macos")]
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
+mod component_focus;
+#[cfg(target_os = "macos")]
 mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
@@ -333,6 +335,8 @@ fn main() {
                 input_line_height::run();
             } else if std::env::var_os("NSH_INPUT_TAB_STOPS_CHECK_ONLY").is_some() {
                 input_tab_stops::run();
+            } else if std::env::var_os("NSH_COMPONENT_FOCUS_CHECK_ONLY").is_some() {
+                component_focus::run();
             } else if std::env::var_os("NSH_DISABLED_REGION_TAB_CHECK_ONLY").is_some() {
                 disabled_region_tab::run();
             } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
@@ -487,6 +491,7 @@ fn main() {
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
+                component_focus::run();
                 disabled_region_tab::run();
                 raised_input_tab::run();
                 input_clip::run();

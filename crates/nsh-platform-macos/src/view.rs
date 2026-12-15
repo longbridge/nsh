@@ -1038,6 +1038,9 @@ define_class!(
             let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
+                // A component whose own views had the focus loses it
+                // (AppKit's key view loop moved it here).
+                crate::native::focus_moved(Some(self));
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
                 if view.id() != ROOT_ID {
@@ -1057,7 +1060,14 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
+            // A component's view handing the focus to its component's own
+            // views keeps NSH's focus (`native::focus_moved` reports the
+            // blur once the focus leaves them).
+            if accepted
+                && !crate::popup::refocusing()
+                && !crate::native::handing_in(&NshView(self.retain()))
+                && let Some(surface) = self.keyboard_surface()
+            {
                 let view = NshView(self.retain());
                 // Not when leaving the tree: its focus went unannounced
                 // (`input::removed`).

@@ -1323,8 +1323,21 @@ fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSVi
 /// the window's key view loop inside the focus scope
 /// ([`crate::navigation::focus_scope`]): the window's loop holds every
 /// field, those under a modal too. Wraps around; stays when there is no
-/// other.
+/// other. A native component reached hears the direction
+/// ([`crate::native::NativeComponent::focus`]).
 pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
+    tab_walk(surface, from, backward, false)
+}
+
+/// [`tab`] from a native component's view past the views in it: where
+/// the component's own controls hand the focus on
+/// ([`crate::ComponentContext::focus_next`]).
+pub(crate) fn tab_out(surface: &Surface, from: &NSView, backward: bool) -> bool {
+    tab_walk(surface, from, backward, true)
+}
+
+/// [`tab`]; with `leave`, no view inside `from` is a stop.
+fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bool {
     let Some(window) = from.window() else {
         return false;
     };
@@ -1378,8 +1391,16 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
             && crate::view::is_descendant(&next, &scope)
             && !from.isDescendantOf(&next)
             && !start.isDescendantOf(&next)
+            && !(leave && next.isDescendantOf(from))
         {
-            return crate::popup::make_first_responder(&window, Some(&target));
+            let direction = if backward {
+                nsh_core::FocusDirection::Backward
+            } else {
+                nsh_core::FocusDirection::Forward
+            };
+            return crate::native::moving_focus(direction, || {
+                crate::popup::make_first_responder(&window, Some(&target))
+            });
         }
         at = next;
     }
@@ -1436,15 +1457,23 @@ fn held_seen(view: &NSView) -> bool {
 /// Whether a view of the key view loop that is not ours is a stop of Tab
 /// by the props of the input holding it: a disabled input, or one with
 /// `focusable: false`, is not (as [`nsh_core::ViewProps::focus_stop`]
-/// decides for views). A hosted view is a stop as AppKit says.
+/// decides for views). A hosted view is a stop as AppKit says, but in a
+/// native component's `focusable` view that is a stop: that view stands
+/// for them, and its component moves the focus among them
+/// ([`crate::native::NativeComponent::focus`]).
 fn held_stop(view: &NSView) -> bool {
     let mut at = crate::view::superview(view);
     while let Some(ns) = at {
         // An input's pad, lifted to a host above transformed views
         // (`place_pad`), is held by its input, not by that host.
         if let Some(view) = pad_owner(&ns).or_else(|| NshView::from_ns(&ns)) {
+            let kind = view.kind();
+            if kind == ViewKind::Native {
+                let focusable = view.state().props().focusable == Some(true);
+                return !(focusable && crate::input::is_key_stop(&view));
+            }
             let state = view.state();
-            return state.kind != ViewKind::Input
+            return kind != ViewKind::Input
                 || (state.props().focusable != Some(false)
                     && !state.props().accessibility.state.disabled);
         }

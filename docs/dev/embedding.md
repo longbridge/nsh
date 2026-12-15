@@ -167,6 +167,16 @@
   the box is empty, so a component can size itself. Content masks are
   rectangles: rounded corners do not cut a component (videos follow them).
   `crates/gpui/nsh-platform-gpui/examples/embed.rs` runs `examples/embedded` with its badge as a GPUI element.
+- **Native component keyboard focus** (#5404): the Rust `NativeComponent` traits of Windows, macOS, iOS, Android
+  and Linux have `focus(nsh_core::FocusDirection) -> bool` and `blur()`, and `ComponentContext` has `focus_next()` /
+  `focus_previous()`. A component is a Tab stop only when its element is `focusable` (`ViewProps::focus_stop`;
+  components declare nothing by default, so existing ones are unchanged). When NSH's keyboard focus comes to its view
+  the backend calls `focus` with `Forward` (Tab), `Backward` (Shift + Tab) or `Programmatic` (`ref.focus()`, a press);
+  a component with native controls of its own focuses the first, last or current one and returns true. Leaving the
+  view calls `blur`. While its own control has the keys, the component calls `focus_next` / `focus_previous` when
+  Tab leaves its last or first control: the backend moves NSH's focus to the stop after or before the component's
+  view, as Tab from it would (WinUI `TakeFocusRequested` / `NavigateFocus`, AppKit's key view loop, Android
+  `focusSearch`). GPUI keeps its own `focus_handle`.
 - **Watched scroll views** (`NshView.watchScroll`, `NshScrollHandle`): native UI of the host that moves with the
   app's content in every frame (a sheet the end of the content pulls up) follows a `<Scroll>` by its `nativeID`, on
   the UI thread, in the frame of the scroll: `onScroll` through JS would be a frame late. `nativeID` (not `testID`,

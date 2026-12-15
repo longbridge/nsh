@@ -811,7 +811,8 @@ impl EventTarget {
         if !focused {
             self.ivars().keyboard.clear();
         }
-        self.with_mounter(move |m| m.view_focused(id, focused));
+        let direction = crate::component::direction();
+        self.with_mounter(move |m| m.view_focused(id, focused, direction));
         let kind = if focused {
             EventKind::Focus
         } else {

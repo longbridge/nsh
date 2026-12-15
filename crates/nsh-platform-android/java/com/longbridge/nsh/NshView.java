@@ -634,6 +634,16 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * A component's {@link NshComponentContext#focusNext} / {@code focusPrevious}: any thread, as
+     * {@link #componentEvent}; the focus moves on the UI thread.
+     */
+    void componentFocusMove(int id, boolean forward) {
+        main.post(() -> {
+            if (handle != 0) mounter.focusFrom(id, forward);
+        });
+    }
+
+    /**
      * Handles the app's calls ({@code await host.call(name, data)}) and posts
      * ({@code host.post(name, data)}) of {@code name} on the UI thread,
      * replacing the handler it had; null removes it. The app's calls of a

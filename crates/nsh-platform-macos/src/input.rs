@@ -1590,7 +1590,7 @@ pub(crate) fn is_key_control(view: &NshView) -> bool {
 /// it as Tab moves it there (its `becomeFirstResponder` sets `focus:` and
 /// reports `onFocus`), if it is a stop of Tab ([`is_key_stop`]).
 pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
-    if !is_key_stop(view) || has_key_focus(view) {
+    if !is_key_stop(view) || has_key_focus(view) || crate::native::holds_focus(view) {
         return;
     }
     let Some(window) = view.key_window() else {
@@ -1604,11 +1604,12 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
     crate::popup::make_first_responder(&window, Some(view.ns()));
 }
 
-/// `blur()` on a view that is not an input and has the keyboard focus:
-/// the surface's root takes it, as when an input is blurred.
+/// `blur()` on a view that is not an input and has the keyboard focus
+/// (a native component's: or one of its component's views has it): the
+/// surface's root takes it, as when an input is blurred.
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
-        && has_key_focus(view)
+        && (has_key_focus(view) || crate::native::holds_focus(view))
     {
         crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
     }

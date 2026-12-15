@@ -217,3 +217,4 @@ pub use crate::{
     text::CoreTextEngine,
     view::AppView,
 };
+pub use nsh_core::FocusDirection;

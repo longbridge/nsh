@@ -1849,21 +1849,37 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if event.vk != VK_TAB || m.ctrl || m.alt || m.meta {
         return false;
     }
+    tab_from(surface, None, m.shift)
+}
+
+/// Moves the keyboard focus to the stop after (before, with `back`) `from`,
+/// or the focused stop when `None`, as Tab does: a native component hands
+/// the focus back with it ([`crate::ComponentContext::focus_next`]). True
+/// when there was a stop to move to.
+pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool) -> bool {
     let mut stops = Vec::new();
-    collect_stops(&crate::navigation::focus_scope(surface), &mut stops);
-    let current = crate::keyboard::focused_in(surface, surface.input_root().id())
-        .and_then(|f| stops.iter().position(|v| *v == f))
-        .or_else(|| {
-            crate::text_input::focused(surface).and_then(|f| stops.iter().position(|v| *v == f))
-        });
-    let Some(next) = input::tab_stop(current, stops.len(), m.shift, true) else {
+    collect_stops(&crate::navigation::focus_scope(surface), from, &mut stops);
+    let current = match from {
+        Some(from) => stops.iter().position(|v| v == from),
+        None => crate::keyboard::focused_in(surface, surface.input_root().id())
+            .and_then(|f| stops.iter().position(|v| *v == f))
+            .or_else(|| {
+                crate::text_input::focused(surface).and_then(|f| stops.iter().position(|v| *v == f))
+            }),
+    };
+    let Some(next) = input::tab_stop(current, stops.len(), back, true) else {
         return false;
     };
     let target = &stops[next];
     if target.kind() == ViewKind::Input {
         crate::text_input::tab_to(target);
     } else {
-        crate::keyboard::focus_control(surface, target);
+        let direction = if back {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        crate::keyboard::focus_control_toward(surface, target, direction);
     }
     true
 }
@@ -1871,7 +1887,9 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// The enabled focus stops shown under `view`, in tree order (a scroll
 /// view's content as it is on screen; a shown overlay's content after the
 /// view it follows, [`input::tab_order`]).
-fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
+/// `from`, when it is shown, is among them where it is in the order (a
+/// component that is no stop hands the focus on from its place).
+fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>) {
     let skipped = |view: &NshView| {
         let s = view.state();
         // A disabled view takes everything in it out of the order, as a
@@ -1895,6 +1913,9 @@ fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
     out.extend(order.into_iter().filter(|view| {
         if skipped(view) {
             return false;
+        }
+        if from == Some(view) {
+            return true;
         }
         let field = view.state().kind == ViewKind::Input;
         // A field in a `display: none` view has no area, as a custom stop
