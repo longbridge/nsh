@@ -4267,9 +4267,9 @@ class Player {
       const v = isNaN(Number(value)) ? value : Number(value);
       // The animator sends every bound value with each batch: a value
       // that stayed draws nothing again. Only a canvas view creates
-      // `_slots`: a shader view whose layer drew nothing (a runtime
-      // without the shader gate) reaches this branch too, and keeps its
-      // slots nowhere instead of throwing out of the batch.
+      // `_slots`: a shader view whose shader has not mounted yet (a lazily
+      // loaded `feature:shader`, #6235) keeps them until `op_sh` writes
+      // them, instead of throwing out of the batch.
       const slots = (el._slots ??= []);
       if (slots[slot] === v) return;
       slots[slot] = v;
@@ -5400,6 +5400,14 @@ class Player {
       textures: kept0?.textures ?? [null, null, null, null],
       stale: 0,
     };
+    // Animated values that arrived before the shader did (a lazily loaded
+    // `feature:shader` mounts it later) were kept in `_slots`: write them
+    // now: once an animation settles its value is not sent again.
+    if (!el._canvas && el._slots) {
+      const pending = el._slots;
+      el._slots = undefined;
+      pending.forEach((v, slot) => this.shaderSlot(el, slot, v));
+    }
     // Bits of the pictures it reads: 1 content, 2 backdrop, 4 from, 8 to.
     el._shader.reads = layer.pictures.reduce((bits, [, input]) => bits | (1 << input), 0);
     const role = layer.role;
