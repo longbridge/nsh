@@ -1259,6 +1259,7 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::Notification,
     EventKind::UrlScheme,
     EventKind::SecondInstance,
+    EventKind::ShareText,
     EventKind::Audio,
     EventKind::Window,
     EventKind::EditAction,
