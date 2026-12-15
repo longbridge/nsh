@@ -1364,7 +1364,8 @@ impl Nav {
         let Some(view) = m.view.take() else { return };
         let restore = m.restore.take();
         let restore_focus = m.restore_focus.take();
-        let host = m.host.take().unwrap_or_else(|| surface.root.clone());
+        let host_window = m.host.take();
+        let host = host_window.clone().unwrap_or_else(|| surface.root.clone());
         let own = modal_motion(m.config.animation, reduce_motion(surface));
         let shader = self.shader(surface, id);
         let frame = view.state().frame;
@@ -1382,6 +1383,7 @@ impl Nav {
         view.unparent();
         set_shift(&view, (0.0, 0.0));
         set_fade(&view, 1.0);
+        let scope = self.focus_scope_in(surface, host_window);
         let mut restored = false;
         // A field hidden meanwhile (`display: none` around it) is not given
         // the focus back, as a custom view that is no stop is not.
@@ -1389,7 +1391,7 @@ impl Nav {
             && field.attached()
             && crate::keyboard::seen(&field)
             && crate::text_input::focused(surface).is_none()
-            && is_ancestor(&self.focus_scope(surface), &field)
+            && is_ancestor(&scope, &field)
         {
             // Not while another modal still covers it.
             crate::text_input::focus(&field);
@@ -1403,7 +1405,7 @@ impl Nav {
             && focus.attached()
             && crate::keyboard::is_stop(&focus)
             && crate::text_input::focused(surface).is_none()
-            && is_ancestor(&self.focus_scope(surface), &focus)
+            && is_ancestor(&scope, &focus)
         {
             crate::keyboard::focus_control(surface, &focus);
         }
@@ -1818,9 +1820,11 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     if m.view.is_some() {
         return;
     }
+    let window = m.config.window;
     // The field being typed in under the modal leaves it (until the modal
-    // closes); one of the modal's own keeps it.
-    let field = crate::text_input::focused(surface).filter(|f| !is_ancestor(view, f));
+    // closes); one of the modal's own, or of another window, keeps it.
+    let field = crate::text_input::focused(surface)
+        .filter(|f| !is_ancestor(view, f) && crate::app_window::window_of(surface, f) == window);
     if let Some(field) = &field {
         crate::text_input::blur(field);
     }
@@ -1828,7 +1832,6 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     // (the modal's own stops take the focus as Tab reaches them). It gets
     // the focus back when the modal closes, as the field does; another
     // window keeps its own focus throughout.
-    let window = m.config.window;
     let focus = crate::keyboard::focused_in(surface, window);
     crate::keyboard::blur_window(surface, window);
     m.restore = field;
@@ -2516,5 +2519,108 @@ mod tests {
         assert_eq!(draw_at(1.0), [200, 40, 40, 255]);
         // Different scale (1.5x): skips nearest-neighbor blit and replays the red command list.
         assert_eq!(draw_at(1.5), [40, 40, 200, 255]);
+    }
+
+    #[test]
+    fn closing_a_modal_in_an_app_window_restores_that_windows_focus() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+        let make_button = |parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::View);
+            v.state_mut().frame = rect(0.0, 0.0, 80.0, 32.0);
+            v.state_mut().props.focusable = Some(true);
+            v
+        };
+        let make_modal = |id: NodeId, window: NodeId| {
+            let v = NshView::new(id, ViewKind::Modal);
+            v.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            modal_config(
+                surface,
+                &v,
+                &ModalConfig {
+                    window,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            v
+        };
+
+        // 1. Custom focusable view in app window 7 restores when its modal
+        //    dismisses during a batch (`surface.input_root()` is `surface.root`).
+        assert_eq!(surface.input_root(), surface.root);
+        let button = make_button(&win7, 70);
+        assert!(crate::keyboard::focus_control(surface, &button));
+        let modal1 = make_modal(71, 7);
+        present(surface, &modal1);
+        assert!(crate::keyboard::focused_in(surface, 7).is_none());
+        dismiss(surface, &modal1);
+        assert_eq!(
+            crate::keyboard::focused_in(surface, 7),
+            Some(button.clone()),
+            "custom focus in app window should restore after its modal closes"
+        );
+
+        // 2. Nested modals in app window 7: closing the upper modal restores
+        //    focus inside the lower modal; closing the lower modal while an
+        //    upper modal still covers window 7 must not restore behind it.
+        let lower = make_modal(72, 7);
+        let lower_btn = make_button(&lower, 73);
+        present(surface, &lower);
+        assert!(crate::keyboard::focus_control(surface, &lower_btn));
+        let upper = make_modal(74, 7);
+        present(surface, &upper);
+        assert!(crate::keyboard::focused_in(surface, 7).is_none());
+        dismiss(surface, &upper);
+        assert_eq!(
+            crate::keyboard::focused_in(surface, 7),
+            Some(lower_btn),
+            "closing upper modal should restore focus inside lower modal"
+        );
+        let covering = make_modal(75, 7);
+        present(surface, &covering);
+        dismiss(surface, &lower);
+        assert!(
+            crate::keyboard::focused_in(surface, 7).is_none(),
+            "closing covered lower modal must not restore focus behind covering modal"
+        );
+        dismiss(surface, &covering);
+
+        // 3. Text input in app window 7: another window's modal leaves it alone;
+        //    window 7's own modal blurs it and restores it on dismiss.
+        let field = child(&win7, 76, ViewKind::Input);
+        field.state_mut().frame = rect(0.0, 0.0, 120.0, 32.0);
+        crate::text_input::create(surface, &field);
+        crate::text_input::config(surface, &field, &nsh_core::InputConfig::default());
+        crate::text_input::focus(&field);
+        assert_eq!(crate::text_input::focused(surface), Some(field.clone()));
+
+        let other_modal = make_modal(77, 8);
+        present(surface, &other_modal);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(field.clone()),
+            "a modal in another window must not blur window 7's focused field"
+        );
+        dismiss(surface, &other_modal);
+
+        let win7_modal = make_modal(78, 7);
+        present(surface, &win7_modal);
+        assert!(crate::text_input::focused(surface).is_none());
+        dismiss(surface, &win7_modal);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(field),
+            "field in app window should restore focus after its modal closes"
+        );
+
+        crate::text_input::stopped(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 }
