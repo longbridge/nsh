@@ -615,6 +615,29 @@ fn a_preset_is_the_value_and_closes_the_popup() {
 }
 
 #[test]
+fn the_presets_are_one_stop_of_tab_and_the_arrows_move_between_them() {
+    let mut app = start(HarnessProps {
+        presets: true,
+        range: true,
+        apply: true,
+        ..props()
+    });
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.see("10-28^");
+    assert_eq!(tab_to(&mut app, "shift+tab"), "Header");
+    // After the header, the presets' column is one stop, entered at its
+    // first preset; Down moves to the next and Return chooses it, which
+    // reports it and asks to close as a press does.
+    app.press_key("tab").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    app.press_key("down").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    app.press_key("enter").unwrap();
+    app.log_ends("focus:Header 2026-10-19..2026-10-25 open:false:Select");
+}
+
+#[test]
 fn kept_open_picks_are_pending_until_the_footer_s_apply() {
     let mut app = start(HarnessProps {
         apply: true,
