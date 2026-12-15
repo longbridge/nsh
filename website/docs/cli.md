@@ -569,8 +569,8 @@ Signs a revocation list: release keys and packages that must not load any more.
 | `--root <ROOT>` | The root's secret key. |
 | `--extend <EXTEND>` | Keep the entries of this list (the last one published). |
 | `--sequence <N>` | The list's number, higher than any published before. Default with `--extend`: that list's plus one. |
-| `--key <ID>` | A release key id to revoke. Repeatable. |
-| `--package <SHA256>` | A package SHA-256 to revoke. Repeatable. |
+| `--key <ID>` | A release key id to revoke: the 16 hex digits `nsh keygen`, `nsh certify` and `nsh verify` print. Repeatable. |
+| `--package <SHA256>` | A package SHA-256 to revoke: the 64 hex digits `nsh verify` prints. Repeatable. |
 | `-o, --out <OUT>` | The list to write. |
 
 ## Environment variables

@@ -713,10 +713,12 @@ enum Command {
         /// with `--extend`: that list's plus one).
         #[arg(long)]
         sequence: Option<u64>,
-        /// A release key id to revoke (repeatable).
+        /// A release key id to revoke (repeatable; 16 hex digits, as `nsh
+        /// keygen` prints it).
         #[arg(long = "key")]
         keys: Vec<String>,
-        /// A package SHA-256 to revoke (repeatable; `nsh verify` prints it).
+        /// A package SHA-256 to revoke (repeatable; 64 hex digits, as `nsh
+        /// verify` prints it).
         #[arg(long = "package")]
         packages: Vec<String>,
         /// The list to write.
