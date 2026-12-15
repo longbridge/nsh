@@ -101,6 +101,80 @@ fn a_drag_resizes_the_terminal_once_it_settles_not_at_every_column() {
     app.wait_for("text:Sizes 80x24, 90x24").unwrap();
 }
 
+#[component]
+fn FontResize(_props: HarnessProps) -> impl IntoElement {
+    let font_size = signal(px(13.0));
+    let line_height = signal(px(18.0));
+    let narrow = signal(false);
+    let rows = signal(Vec::<String>::new());
+    view()
+        .child(
+            view()
+                .w(move || px(if narrow.get() { 500.0 } else { 800.0 }))
+                .h(px(18.0 * 24.5))
+                .child(
+                    terminal()
+                        .font_family("monospace")
+                        .font_size(font_size)
+                        .line_height(line_height)
+                        .flex_1()
+                        .on_resize(move |event: &TerminalEvent| {
+                            if let TerminalEvent::Resize(_, height) = event {
+                                rows.update(|reports| reports.push(height.to_string()));
+                            }
+                        }),
+                ),
+        )
+        .child(
+            view()
+                .test_id("larger-font")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    font_size.set(px(16.0));
+                    line_height.set(px(22.0));
+                }),
+        )
+        .child(
+            view()
+                .test_id("taller-rows")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || line_height.set(px(24.0))),
+        )
+        .child(
+            view()
+                .test_id("narrower-box")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || narrow.set(true)),
+        )
+        .child(text(move || format!("Rows {}", rows.get().join(", "))))
+}
+
+#[test]
+fn changing_the_font_twice_keeps_the_pending_terminal_resize() {
+    use std::time::{Duration, SystemTime};
+
+    let config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<FontResize>(|| {
+            HarnessProps { cols: 80 }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Rows 24").unwrap();
+    app.press("id:larger-font").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    app.press("id:taller-rows").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    app.wait_for("text:Rows 24, 18").unwrap();
+    app.press("id:narrower-box").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    app.wait_for("text:Rows 24, 18, 18").unwrap();
+}
+
 /// A terminal whose ref takes raw byte slices split mid-character and
 /// mid-escape-sequence, displaying the emulator text and last title.
 #[component]
