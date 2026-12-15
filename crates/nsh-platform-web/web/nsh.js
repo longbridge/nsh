@@ -926,10 +926,14 @@ const SWEEP_MIN = 256;
  * front) is replaced as the view's style changes. The engine releases the
  * classes its views no longer use (`op_uncss`). Name -> its CSS text.
  */
+const HIDDEN_VISIBILITY_RE = /(?:^|;)\s*visibility\s*:\s*hidden\b/;
+
 const CLASSES = {
   sheets: {},
   rules: new Map(),
   texts: new Map(),
+  /** Class names whose CSS declaration sets `visibility: hidden`. */
+  hidden: new Set(),
   /** Shared class -> how many players' engines have it defined (`op_css`
    * until `op_uncss`). */
   holds: new Map(),
@@ -961,6 +965,7 @@ function sweepClasses() {
     const rule = CLASSES.rules.get(name);
     CLASSES.rules.delete(name);
     CLASSES.texts.delete(name);
+    CLASSES.hidden.delete(name);
     CLASSES.holds.delete(name);
     const sheet = rule?.parentStyleSheet;
     if (!sheet) continue;
@@ -1049,6 +1054,8 @@ function defineClass(name, text, replace, weight = 2) {
     if (replace) {
       rule.style.cssText = text;
       CLASSES.texts.set(name, text);
+      if (HIDDEN_VISIBILITY_RE.test(text)) CLASSES.hidden.add(name);
+      else CLASSES.hidden.delete(name);
     } else if (CLASSES.texts.get(name) !== text) {
       console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
     }
@@ -1059,6 +1066,7 @@ function defineClass(name, text, replace, weight = 2) {
     const i = sheet.insertRule(`${`.${name}`.repeat(weight)}{${text}}`, sheet.cssRules.length);
     CLASSES.rules.set(name, sheet.cssRules[i]);
     CLASSES.texts.set(name, text);
+    if (HIDDEN_VISIBILITY_RE.test(text)) CLASSES.hidden.add(name);
   } catch (err) {
     console.warn("[nsh] style rule not accepted:", text, err);
   }
@@ -4388,6 +4396,7 @@ class Player {
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
+      span._styleClass = name || null;
       this.placeRun(span, name, cx + x, cy + y, height);
       if (span.firstChild.data !== text) span.firstChild.data = text;
       span._start = start;
@@ -4448,6 +4457,7 @@ class Player {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
+      span._styleClass = name || null;
       this.placeRun(span, name, cx + x, cy + y, height);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
@@ -12660,21 +12670,169 @@ class Player {
     return el?.closest(".nsh-selectable") ?? this.textAt(el);
   }
 
+  /** Per-pass caches shared across selection text, bounds and start helpers. */
+  _selectionContext(knownArea = null) {
+    const rects = new Map();
+    const areaScales = new Map();
+    const areas = new Map();
+    const selectable = new Map();
+    const ancestorHidden = new Map();
+    return {
+      rect(el) {
+        let r = rects.get(el);
+        if (!r) { r = el.getBoundingClientRect(); rects.set(el, r); }
+        return r;
+      },
+      areaScale(area) {
+        let s = areaScales.get(area);
+        if (s === undefined) {
+          s = area.offsetHeight ? this.rect(area).height / area.offsetHeight : 1;
+          areaScales.set(area, s);
+        }
+        return s;
+      },
+      areaOf: (el) => {
+        if (knownArea) return knownArea;
+        if (areas.has(el)) return areas.get(el);
+        const a = this.areaOf(el);
+        areas.set(el, a);
+        return a;
+      },
+      isSelectable: (run) => {
+        const parent = run.parentNode;
+        if (parent && selectable.has(parent)) return selectable.get(parent);
+        const ok = !!this.selectableText(run);
+        if (parent) selectable.set(parent, ok);
+        return ok;
+      },
+      ancestorHidden,
+    };
+  }
+
+  /** Whether `run` is hidden via `visibility: hidden` without forcing a
+   * `getComputedStyle` layout/style recalc per run. */
+  _isRunHidden(run, ancestorHidden) {
+    const own = run.style?.visibility;
+    if (own === "hidden") return true;
+    if (own === "visible") return false;
+    if (run._styleClass && CLASSES.hidden.has(run._styleClass)) return true;
+    let el = run.parentNode;
+    const chain = [];
+    let hidden = false;
+    while (el && el !== this.root) {
+      if (ancestorHidden?.has(el)) {
+        hidden = ancestorHidden.get(el);
+        break;
+      }
+      const v = el.style?.visibility;
+      if (v === "hidden" || el.classList?.contains("nsh-hidden") || (el._class && CLASSES.hidden.has(el._class))) {
+        hidden = true;
+        break;
+      }
+      if (v === "visible") {
+        hidden = false;
+        break;
+      }
+      if (ancestorHidden) chain.push(el);
+      el = el.parentNode;
+    }
+    if (ancestorHidden) for (const node of chain) ancestorHidden.set(node, hidden);
+    return hidden;
+  }
+
+  /** Whether `run` is the first `.nsh-run` child of its parent element. */
+  _isFirstRun(run) {
+    if (run._run != null) return run._run === 0;
+    const parent = run.parentNode;
+    if (!parent) return false;
+    for (let el = parent.firstElementChild; el; el = el.nextElementSibling) {
+      if (el.classList?.contains("nsh-run")) return el === run;
+    }
+    return false;
+  }
+
+  /** The last `.nsh-run` inside `root` in document order, or null. */
+  _lastRunInside(root) {
+    let cur = root.lastElementChild;
+    while (cur) {
+      if (cur.classList?.contains("nsh-run")) return cur;
+      if (cur.lastElementChild) {
+        cur = cur.lastElementChild;
+        continue;
+      }
+      while (cur && cur !== root && !cur.previousElementSibling) cur = cur.parentElement;
+      if (!cur || cur === root) break;
+      cur = cur.previousElementSibling;
+    }
+    return null;
+  }
+
+  /** The immediately preceding `.nsh-run` before `el` inside `stop` in
+   * document order, or null. */
+  _previousRunBefore(el, stop) {
+    let cur = el;
+    while (cur && cur !== stop) {
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.classList?.contains("nsh-run")) return sib;
+        const last = this._lastRunInside(sib);
+        if (last) return last;
+        sib = sib.previousElementSibling;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  /** The list marker of a single selectable text `el` in `area` (same rule
+   * as {@link listMarkers}), found in O(1) via reverse sibling walk instead
+   * of scanning every `.nsh-run` in the document. */
+  _markerFor(el, area, ctx) {
+    if (!area) return null;
+    const prevRun = this._previousRunBefore(el, area);
+    if (!prevRun) return null;
+    const c = prevRun.parentNode;
+    if (!c || ctx.areaOf(c) !== area || ctx.isSelectable(prevRun)) return null;
+    const text = c.textContent.trim();
+    if (!text || [...text].length > 4 || text.includes("\n")) return null;
+    const scale = ctx.areaScale(area);
+    const at = ctx.rect(c);
+    const frame = ctx.rect(el);
+    const beside = at.right <= frame.left + scale && at.top < frame.top + 24 * scale && frame.top < at.bottom;
+    return beside ? text : null;
+  }
+
+  /** Narrowest list of `.nsh-run` elements under `scope` that can intersect
+   * `range`, using `range.commonAncestorContainer` when it lies within `scope`. */
+  _runsForRange(scope, range) {
+    const common = range.commonAncestorContainer;
+    if (common && scope.contains(common)) {
+      const commonEl = common.nodeType === 1 ? common : common.parentElement;
+      if (commonEl) {
+        const single = commonEl.closest?.(".nsh-run");
+        if (single && scope.contains(single)) return [single];
+        return commonEl.querySelectorAll(".nsh-run");
+      }
+    }
+    return scope.querySelectorAll(".nsh-run");
+  }
+
   /** The list marker of each selectable text (as
    * `nsh_core::selection::marker_of`): the last unselectable text of its
    * area before it, when that is short (up to 4 characters, one line) and
    * drawn to its left on its first row (a list item's `•`, `2.` or `a)`). */
-  listMarkers() {
+  listMarkers(only = null) {
     const out = new Map();
+    const ctx = this._selectionContext(only && only.classList?.contains("nsh-area") ? only : null);
     let chrome = null;
     let last = null;
-    for (const run of this.root.querySelectorAll(".nsh-run")) {
+    for (const run of (only ?? this.root).querySelectorAll(".nsh-run")) {
       const el = run.parentNode;
       if (el === last) continue;
       last = el;
-      const area = this.areaOf(el);
+      const area = ctx.areaOf(el);
       if (!area) continue;
-      if (!this.selectableText(run)) {
+      if (!ctx.isSelectable(run)) {
         chrome = { el, area };
         continue;
       }
@@ -12684,9 +12842,9 @@ class Player {
       if (chromeArea !== area) continue;
       const text = c.textContent.trim();
       if (!text || [...text].length > 4 || text.includes("\n")) continue;
-      const scale = area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
-      const at = c.getBoundingClientRect();
-      const frame = el.getBoundingClientRect();
+      const scale = ctx.areaScale(area);
+      const at = ctx.rect(c);
+      const frame = ctx.rect(el);
       const beside = at.right <= frame.left + scale && at.top < frame.top + 24 * scale && frame.top < at.bottom;
       if (beside) out.set(el, text);
     }
@@ -12712,52 +12870,43 @@ class Player {
     e.clipboardData.setData("text/plain", out);
   }
 
-  /** The selected text as {@link copyText} copies it, or null when nothing
-   * selectable in this player is selected; within `only` (an element)
-   * when given, of `given` (a range) instead of the selection when given. */
-  selectedText(only = null, given = null) {
-    let range = given;
-    if (!range) {
-      const sel = getSelection();
-      if (!sel?.rangeCount || sel.isCollapsed || !this.root.contains(sel.anchorNode)) return null;
-      range = sel.getRangeAt(0);
-    }
-    // The copy's rows, each its texts' cells (side by side texts are a
-    // tab apart) and whether a block gap lies above it: a blank line
-    // goes between two single-text rows a gap of `BLOCK_BREAK` or more
-    // apart (two paragraphs), as on the native platforms.
+  /** Internal selection extraction returning both the copied text and the
+   * visible reached runs so `areaSelectionChanged` can compute bounds and
+   * start offset without re-scanning the DOM. */
+  _selectedText(only, range, trim, ctx, stopAt = null) {
+    const scope = only ?? this.root;
     const rows = [];
     let last = null;
     let lastArea = null;
     let lastBox = null;
     let found = false;
-    // The runs the selection reaches, and the UTF-16 range it covers in
-    // each text: the attachments in it are copied (as their `copyText`).
-    // A run that starts with a truncated line's `…` has no offset and
-    // leaves the range as it is: an attachment between it and the next
-    // run of its line is copied only when the selection goes on past it.
     const reached = [];
     const covered = new Map();
-    for (const run of (only ?? this.root).querySelectorAll(".nsh-run")) {
-      // Text that cannot be selected is not copied, as by the browser.
-      if (!range.intersectsNode(run) || !this.selectableText(run)) continue;
-      // A link's characters are in a span inside the run.
-      const text = run.textContent;
-      if (!text) continue;
-      const from = run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0;
-      const to = run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : text.length;
-      reached.push([run, text, from, to]);
-      if (run._start == null || !run.parentNode._copyTexts) continue;
-      const span = covered.get(run.parentNode);
-      const start = run._start + from, end = run._start + Math.max(from, to);
-      covered.set(run.parentNode, span ? [Math.min(span[0], start), Math.max(span[1], end)] : [start, end]);
+    const candidates = stopAt ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range);
+    for (const run of candidates) {
+      const hit = stopAt ? true : range.intersectsNode(run);
+      if (hit && ctx.isSelectable(run)) {
+        // A link's characters are in a span inside the run.
+        const text = run.textContent;
+        if (text) {
+          const from = stopAt ? 0 : (run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0);
+          const to = run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : text.length;
+          reached.push([run, text, from, to]);
+          if (run._start != null && run.parentNode._copyTexts) {
+            const span = covered.get(run.parentNode);
+            const start = run._start + from, end = run._start + Math.max(from, to);
+            covered.set(run.parentNode, span ? [Math.min(span[0], start), Math.max(span[1], end)] : [start, end]);
+          }
+        }
+      }
+      if (stopAt && run === stopAt) break;
     }
     const write = (run, s) => {
       if (!s) return;
       found = true;
-      const area = this.areaOf(run.parentNode);
+      const area = ctx.areaOf(run.parentNode);
       if (last !== run.parentNode) {
-        const box = area ? run.parentNode.getBoundingClientRect() : null;
+        const box = area ? ctx.rect(run.parentNode) : null;
         const cells = rows.at(-1)?.cells;
         if (last && area && area === lastArea && run.parentNode._props?.continuesText) {
           cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
@@ -12765,7 +12914,7 @@ class Player {
           cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
           cells.push("");
         } else {
-          const scale = area && area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+          const scale = area ? ctx.areaScale(area) : 1;
           const gap = !!last && !!area && area === lastArea && (box.top - lastBox.bottom) / scale >= BLOCK_BREAK - 0.5;
           rows.push({ cells: [""], gap });
         }
@@ -12776,14 +12925,14 @@ class Player {
       const cells = rows.at(-1).cells;
       cells[cells.length - 1] += s;
     };
-    let markers = null;
+    const visibleRuns = [];
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
       // A text taken from its start gets its list marker before it.
-      if (from === 0 && from < to) {
-        markers ??= this.listMarkers();
-        const marker = markers.get(run.parentNode);
-        if (marker && run === run.parentNode.querySelector(".nsh-run")) write(run, marker + " ");
+      if (from === 0 && from < to && this._isFirstRun(run)) {
+        const area = ctx.areaOf(run.parentNode);
+        const marker = this._markerFor(run.parentNode, area, ctx);
+        if (marker) write(run, marker + " ");
       }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));
@@ -12791,9 +12940,10 @@ class Player {
         found = true;
         // A hidden run (`visibility: hidden` on a span) keeps its place
         // but is not copied; the line's break after it still is.
-        if (getComputedStyle(run).visibility !== "hidden") {
+        if (!this._isRunHidden(run, ctx.ancestorHidden)) {
+          visibleRuns.push(run);
           const part = text.slice(from, to);
-          write(run, this.areaOf(run.parentNode) ? part.replaceAll(ATTACHMENT, "") : part);
+          write(run, ctx.areaOf(run.parentNode) ? part.replaceAll(ATTACHMENT, "") : part);
         }
       }
       write(run, copies(false));
@@ -12809,7 +12959,28 @@ class Player {
       }
       out += row.cells.join("\t");
     });
-    return given ? out : out.replace(/\s+$/, "");
+    return {
+      text: trim ? out.replace(/\s+$/, "") : out,
+      rawLength: out.length,
+      visibleRuns,
+      firstRun: reached[0]?.[0] ?? null,
+      firstFrom: reached[0]?.[2] ?? 0,
+      lastRun: reached.at(-1)?.[0] ?? null,
+    };
+  }
+
+  /** The selected text as {@link copyText} copies it, or null when nothing
+   * selectable in this player is selected; within `only` (an element)
+   * when given, of `given` (a range) instead of the selection when given. */
+  selectedText(only = null, given = null) {
+    let range = given;
+    if (!range) {
+      const sel = getSelection();
+      if (!sel?.rangeCount || sel.isCollapsed || !this.root.contains(sel.anchorNode)) return null;
+      range = sel.getRangeAt(0);
+    }
+    const ctx = this._selectionContext(only && only.classList?.contains("nsh-area") ? only : null);
+    return this._selectedText(only, range, !given, ctx)?.text ?? null;
   }
 
   /** Where the selection starts in the copy of all of `area` (UTF-16
@@ -12818,37 +12989,34 @@ class Player {
    * text, the break a copy puts before that text comes before it, as on
    * the native platforms (a copy only up to the start would leave it
    * out). */
-  selectionStart(area) {
-    const sel = getSelection();
-    if (!sel?.rangeCount) return 0;
-    const range = sel.getRangeAt(0);
+  _selectionStart(area, range, selInfo, ctx) {
     if (!area.contains(range.startContainer)) return 0;
+    const own = selInfo ? selInfo.rawLength : (this._selectedText(area, range, false, ctx)?.rawLength ?? 0);
+    const stopAt = selInfo?.lastRun && area.contains(range.endContainer) ? selInfo.lastRun : null;
     const upTo = document.createRange();
     upTo.setStart(area, 0);
     if (area.contains(range.endContainer)) upTo.setEnd(range.endContainer, range.endOffset);
     else upTo.setEnd(area, area.childNodes.length);
-    const all = (this.selectedText(area, upTo) ?? "").length;
-    const own = (this.selectedText(area, range) ?? "").length;
+    const all = this._selectedText(area, upTo, false, ctx, stopAt)?.rawLength ?? 0;
     return Math.max(0, all - own);
   }
 
-  /** The box around the selection's characters in `area` (`[x, y, width,
-   * height]` in the area, from its top left corner, as its layout places
-   * it), or null when they show nowhere: the boxes of the selected parts of
-   * the texts it reaches, united, as the native platforms report it
-   * (`SelectionModel::selected_bounds`). */
-  selectionBounds(area) {
+  selectionStart(area) {
     const sel = getSelection();
-    if (!sel?.rangeCount || sel.isCollapsed) return null;
+    if (!sel?.rangeCount) return 0;
     const range = sel.getRangeAt(0);
+    const ctx = this._selectionContext(area);
+    return this._selectionStart(area, range, null, ctx);
+  }
+
+  /** The box around `runs` inside `range` in `area` (`[x, y, width, height]`
+   * in the area's own points), or null when they show nowhere. */
+  _selectionBoundsForRuns(area, range, runs, ctx) {
     let left = Infinity;
     let top = Infinity;
     let right = -Infinity;
     let bottom = -Infinity;
-    for (const run of area.querySelectorAll(".nsh-run")) {
-      // The runs a copy takes (`selectedText`).
-      if (!range.intersectsNode(run) || !this.selectableText(run)) continue;
-      if (getComputedStyle(run).visibility === "hidden") continue;
+    for (const run of runs) {
       const part = document.createRange();
       part.selectNodeContents(run);
       if (run.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
@@ -12865,10 +13033,29 @@ class Player {
     if (left > right) return null;
     // In the area's own points: a transform around it (a scaled player,
     // a zoomed scroll view) scales what the browser measures on screen.
-    const box = area.getBoundingClientRect();
+    const box = ctx.rect(area);
     const sx = area.offsetWidth ? box.width / area.offsetWidth : 1;
     const sy = area.offsetHeight ? box.height / area.offsetHeight : 1;
     return [(left - box.left) / sx, (top - box.top) / sy, (right - left) / sx, (bottom - top) / sy];
+  }
+
+  /** The box around the selection's characters in `area` (`[x, y, width,
+   * height]` in the area, from its top left corner, as its layout places
+   * it), or null when they show nowhere: the boxes of the selected parts of
+   * the texts it reaches, united, as the native platforms report it
+   * (`SelectionModel::selected_bounds`). */
+  selectionBounds(area) {
+    const sel = getSelection();
+    if (!sel?.rangeCount || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    const ctx = this._selectionContext(area);
+    const runs = [];
+    for (const run of this._runsForRange(area, range)) {
+      if (!range.intersectsNode(run) || !ctx.isSelectable(run)) continue;
+      if (this._isRunHidden(run, ctx.ancestorHidden)) continue;
+      runs.push(run);
+    }
+    return this._selectionBoundsForRuns(area, range, runs, ctx);
   }
 
   /** The document's selection changed: the selectable view it is in (the
@@ -12894,8 +13081,16 @@ class Player {
     if (!area) return;
     this._selectedArea = area;
     if (!area._events?.has("onSelectionChange")) return;
-    const text = this.selectedText(area) ?? "";
-    const box = text ? this.selectionBounds(area) : null;
+    const collapsed = !sel?.rangeCount || sel.isCollapsed;
+    const range = collapsed ? null : sel.getRangeAt(0);
+    const customText = this.selectedText !== Player.prototype.selectedText;
+    const customStart = this.selectionStart !== Player.prototype.selectionStart;
+    const ctx = range ? this._selectionContext(area) : null;
+    const selInfo = !customText && range ? this._selectedText(area, range, true, ctx) : null;
+    const text = customText ? (this.selectedText(area) ?? "") : (selInfo?.text ?? "");
+    const box = text
+      ? (selInfo ? this._selectionBoundsForRuns(area, range, selInfo.visibleRuns, ctx) : this.selectionBounds(area))
+      : null;
     const key = box ? box.join() : "";
     const dragging = Boolean(text && this._selectionDrag?.area === area);
     if (
@@ -12906,7 +13101,8 @@ class Player {
     area._selectedText = text;
     area._selectedBox = key;
     area._selectedDragging = dragging;
-    const payload = { text, start: text ? this.selectionStart(area) : 0, dragging };
+    const start = !text ? 0 : customStart ? this.selectionStart(area) : this._selectionStart(area, range, selInfo, ctx);
+    const payload = { text, start, dragging };
     if (box) {
       const [x, y, width, height] = box;
       payload.bounds = { origin: { x, y }, size: { width, height } };

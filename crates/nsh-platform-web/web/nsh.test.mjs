@@ -11295,3 +11295,120 @@ test("single, batch, and metric probes share one contain:strict root and leave n
     globalThis.document = savedDocument;
   }
 });
+
+test("areaSelectionChanged avoids full-DOM scans and getComputedStyle per run", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let computedStyleCalls = 0;
+  globalThis.getComputedStyle = () => {
+    computedStyleCalls++;
+    return { visibility: "visible" };
+  };
+
+  const { player, sent } = fakePlayer();
+  let areaQueries = 0;
+  let rootQueries = 0;
+  let rectCalls = 0;
+
+  const paragraphs = [];
+  const allRuns = [];
+  const area = {
+    _id: 9,
+    _events: new Set(["onSelectionChange"]),
+    isConnected: true,
+    nodeType: 1,
+    offsetWidth: 400,
+    offsetHeight: 2000,
+    classList: { contains: (c) => c === "nsh-area" },
+    getBoundingClientRect() {
+      rectCalls++;
+      return { left: 0, top: 0, right: 400, bottom: 2000, width: 400, height: 2000 };
+    },
+    contains: (node) => node === area || paragraphs.includes(node) || allRuns.includes(node),
+    querySelectorAll(sel) {
+      if (sel === ".nsh-run") areaQueries++;
+      return allRuns;
+    },
+  };
+  for (let i = 0; i < 100; i++) {
+    const p = {
+      nodeType: 1,
+      parentElement: area,
+      parentNode: area,
+      classList: { contains: () => false },
+      style: {},
+      getBoundingClientRect() {
+        rectCalls++;
+        return { left: 20, top: i * 24, right: 380, bottom: i * 24 + 20, width: 360, height: 20 };
+      },
+      closest: (s) => (s === ".nsh-area" ? area : s === ".nsh-selectable" ? p : null),
+    };
+    const run = {
+      nodeType: 1,
+      _run: 0,
+      textContent: `Paragraph ${i}`,
+      parentNode: p,
+      parentElement: p,
+      style: i === 2 ? { visibility: "hidden" } : {},
+      classList: { contains: (c) => c === "nsh-run" },
+      contains: (n) => n === run,
+      closest: (s) => (s === ".nsh-run" ? run : s === ".nsh-selectable" ? p : s === ".nsh-area" ? area : null),
+    };
+    p.firstElementChild = run;
+    p.lastElementChild = run;
+    if (paragraphs.length) {
+      const prev = paragraphs.at(-1);
+      prev.nextElementSibling = p;
+      p.previousElementSibling = prev;
+    }
+    paragraphs.push(p);
+    allRuns.push(run);
+  }
+  area.childNodes = paragraphs;
+  area.firstElementChild = paragraphs[0];
+  area.lastElementChild = paragraphs.at(-1);
+
+  const root = {
+    contains: (n) => n === root || area.contains(n),
+    querySelectorAll(sel) {
+      if (sel === ".nsh-run") rootQueries++;
+      return allRuns;
+    },
+  };
+  player.root = root;
+
+  const targetRun = allRuns[5];
+  const at = (node, offset) => (node === area ? (offset === 0 ? -1 : Infinity) : allRuns.indexOf(node) * 1000 + offset);
+  class FakeRange {
+    constructor(sc, so, ec, eo) {
+      this.startContainer = sc;
+      this.startOffset = so;
+      this.endContainer = ec;
+      this.endOffset = eo;
+      this.commonAncestorContainer = sc === ec ? sc : area;
+    }
+    selectNodeContents(run) { this.run = run; }
+    setStart(n, o) { this.startContainer = n; this.startOffset = o; }
+    setEnd(n, o) { this.endContainer = n; this.endOffset = o; }
+    intersectsNode(run) {
+      const from = allRuns.indexOf(run) * 1000;
+      return from <= at(this.endContainer, this.endOffset) && from + run.textContent.length >= at(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+    getClientRects() { return [{ left: 20, top: 120, right: 120, bottom: 140, width: 100, height: 20 }]; }
+  }
+  globalThis.document = { createRange: () => new FakeRange(null, 0, null, 0) };
+  const activeRange = new FakeRange(targetRun, 0, targetRun, targetRun.textContent.length);
+  globalThis.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: targetRun, getRangeAt: () => activeRange });
+
+  player.areaSelectionChanged();
+  const events = sent.filter(([name]) => name === "onSelectionChange").map(([, p]) => p);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, "Paragraph 5");
+  assert.equal(computedStyleCalls, 0, "selectionchange must not call getComputedStyle");
+  assert.equal(rootQueries, 0, "selectionchange must not scan this.root for list markers");
+  assert.equal(areaQueries, 1, "only selectionStart upTo should query area runs, stopping at lastRun");
+  assert.ok(rectCalls <= 10, `expected bounded rect queries (stopped at run 5), got ${rectCalls}`);
+});
