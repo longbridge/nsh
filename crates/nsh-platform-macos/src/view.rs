@@ -3004,6 +3004,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        crate::access::table::invalidate();
         self.ivars().state.borrow_mut()
     }
 
@@ -4289,6 +4290,7 @@ impl NshView {
     /// children without one; hosted native views stay above:
     /// [`first_foreign`]).
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        crate::access::table::invalidate();
         self.box_child_views(parent);
         if parent.kind() == ViewKind::View {
             self.note_order(parent, before);
@@ -5074,6 +5076,7 @@ impl NshView {
 
     /// Takes it out of its parent.
     pub(crate) fn unparent(&self) {
+        crate::access::table::invalidate();
         if let Some(p) = self.parent_view() {
             p.forget_order(self);
         }

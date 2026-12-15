@@ -789,6 +789,7 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
 
 /// A view was created: it is no element until its props say so.
 pub(crate) fn created(view: &NshView) {
+    table::invalidate();
     view.ns().setAccessibilityElement(false);
 }
 
@@ -1238,6 +1239,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         || was.role != Some(spec.role as u8)
         || was.help != help
     {
+        table::invalidate();
         view.setAccessibilityElement(element);
         view.setAccessibilityHidden(spec.hidden);
         let (role_name, subrole) = ax_role(spec.role);
