@@ -81,6 +81,8 @@ mod input_press;
 #[cfg(target_os = "macos")]
 mod input_restyle;
 #[cfg(target_os = "macos")]
+mod input_smoothing;
+#[cfg(target_os = "macos")]
 mod input_tab_stops;
 #[cfg(target_os = "macos")]
 mod input_wheel_chain;
@@ -329,6 +331,8 @@ fn main() {
                 scrollbar_pinning::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
+            } else if std::env::var_os("NSH_INPUT_SMOOTHING_CHECK_ONLY").is_some() {
+                input_smoothing::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
@@ -512,6 +516,7 @@ fn main() {
                 input_align::run();
                 input_line_height::run();
                 input_restyle::run();
+                input_smoothing::run();
                 input_press::run();
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
