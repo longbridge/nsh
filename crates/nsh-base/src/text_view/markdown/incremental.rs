@@ -3419,7 +3419,7 @@ mod tests {
         at
     }
 
-    const HEADINGS: &str = "# Intro\n\nSome text with **bold** and `code`.\n\n## Usage\n\nFirst.\n\n## Usage\n\nSecond, same name.\n\n### Usage\n\nThird.\n\nSetext\n======\n\nMore\n----\n\n## Intro\n\n#hashtag is text, # alone is a heading\n\npara\n#\n\npara\n#tag\n\n## Usage\n\nThe end.\n";
+    const HEADINGS: &str = "# Intro\n\nSome text with **bold** and `code`.\n\n## Usage\n\nFirst.\n\n## Usage\n\nSecond, same name.\n\n### Usage\n\nThird.\n\nSetext\n======\n\nMore\n----\n\n## Intro\n\n#hashtag is text, # alone is a heading\n\npara\n#\n\npara\n#tag\n\n```\ncode\n```\n### After a fence\n\n## Usage\n\nThe end.\n";
 
     const LISTS: &str = "Tight:\n\n- one\n- two with *emphasis*\n- three\n\nLoose once a blank line comes:\n\n- one\n- two\n\n- three\n\nNested:\n\n1. first\n   - inner a\n   - inner b\n\n     a paragraph of inner b\n2. second\n\n   ```rust\n   let x = 1;\n\n   let y = 2;\n   ```\n3. third\n\nTasks:\n\n- [ ] open\n- [x] done\n\n* another list\n+ and another\n\n10. ten\n11. eleven\n\nAfter the lists.\n";
 
