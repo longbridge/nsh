@@ -7,6 +7,9 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/editor.rs"]
+mod editor;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
@@ -31,6 +34,7 @@ fn main() {
     leaf_frames::run();
     sink_text::run();
     rich_editor::run();
+    editor::run();
 }
 
 #[cfg(not(target_os = "macos"))]

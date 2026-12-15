@@ -14,6 +14,8 @@
 //! move the text, its backgrounds and the blocks together in the frame they
 //! scroll.
 
+use std::sync::Arc;
+
 use nsh_core::{
     element::{ContextMenuEvent, Cursor, EventKind, EventPayload, Style},
     prelude::*,
@@ -1676,6 +1678,41 @@ fn sink(ed: Ed) -> impl IntoElement {
             (at, height)
         })
     };
+    let document_text = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            Arc::<str>::from(ed.text())
+        })
+    };
+    // The rows in view, so selection changes rebuild rects for the
+    // viewport only, not for the whole document.
+    let accessible_rows = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            let st = ed.st.borrow();
+            super::hooks::rows_in_view(
+                &st,
+                ed.scroll_y.get(),
+                ed.rows_top.get(),
+                ed.viewport.get().height,
+            )
+        })
+    };
+    let selection_accessibility = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            ed.sel_rev.get();
+            let rows = accessible_rows.get();
+            let st = ed.st.borrow();
+            (
+                super::hooks::selection_utf16(&st),
+                accessible_selection_rects(&st, rows),
+            )
+        })
+    };
     let props = ed.props;
     let (change, composition, key, paste, focus, blur) = (
         ed.clone(),
@@ -1686,7 +1723,6 @@ fn sink(ed: Ed) -> impl IntoElement {
         ed.clone(),
     );
     let value = ed.sink_value;
-    let content = ed.clone();
     let moved = ed.clone();
     input()
         .element_ref(&ed.input)
@@ -1730,9 +1766,11 @@ fn sink(ed: Ed) -> impl IntoElement {
         // The native field is only a keyboard sink; its semantic value is
         // the document, including off-screen rows and external updates.
         .accessibility_value(move || {
-            content.text_rev.get();
+            let (text_selection, text_selection_rects) = selection_accessibility.get();
             Some(nsh_core::AccessibilityValue {
-                text: Some(content.text().into()),
+                text: Some(document_text.get()),
+                text_selection: Some(text_selection),
+                text_selection_rects,
                 ..Default::default()
             })
         })
@@ -1750,6 +1788,30 @@ fn sink(ed: Ed) -> impl IntoElement {
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_focus(move || focus.focus_changed(true))
         .on_blur(move || blur.focus_changed(false))
+}
+
+/// Where the primary selection is drawn, relative to the sink at the
+/// primary caret: the caret's rect for an empty selection, else one rect
+/// per visible display row it covers. A selection outside `rows` has none.
+fn accessible_selection_rects(
+    st: &super::state::State,
+    rows: std::ops::Range<usize>,
+) -> Arc<[Bounds<Points>]> {
+    let selection = st.selections.primary();
+    if selection.is_empty() {
+        let (_, height) = st.caret_box(st.primary_head());
+        return Arc::from([Bounds::new(Point::default(), Size::new(px(0.0), height))]);
+    }
+    let mut rects = st.range_rects(selection.range(), rows, true);
+    if rects.is_empty() {
+        return Arc::from(rects);
+    }
+    let (caret, _) = st.caret_box(st.primary_head());
+    for rect in &mut rects {
+        rect.origin.x -= caret.x;
+        rect.origin.y -= caret.y;
+    }
+    Arc::from(rects)
 }
 
 /// The lines of `rulers`, the rows' box's height.
@@ -1840,4 +1902,67 @@ fn whitespace_marks(ed: Ed) -> impl IntoElement {
             })
             .collect::<Vec<_>>()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use nsh_core::prelude::*;
+
+    use super::accessible_selection_rects;
+    use crate::editor::{
+        commands::EditOptions,
+        hooks::rows_in_view,
+        language,
+        state::{Font, State},
+        types::{Selection, Selections},
+    };
+
+    fn state(text: &str) -> State {
+        let font = Font {
+            family: "monospace".into(),
+            size: px(13.0),
+            line_height: px(20.0),
+        };
+        let measure: Rc<dyn Fn(&str) -> Points> =
+            Rc::new(|text: &str| px(10.0 * text.chars().count() as f32));
+        State::new(
+            text,
+            language::language("rust"),
+            EditOptions::default(),
+            font,
+            measure,
+        )
+    }
+
+    #[test]
+    fn accessible_selection_rects_cover_only_visible_rows() {
+        let text = (0..5_000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut st = state(&text);
+        let rows = rows_in_view(&st, px(0.0), px(0.0), px(400.0));
+        assert_eq!(rows, 0..20);
+
+        st.selections = Selections::single(Selection::new(0, st.buffer.len()));
+        assert_eq!(accessible_selection_rects(&st, rows.clone()).len(), 20);
+
+        // A collapsed caret is always one rect.
+        st.selections = Selections::single(Selection::caret(st.buffer.line_start(10)));
+        assert_eq!(accessible_selection_rects(&st, rows.clone()).len(), 1);
+
+        // A selection outside the rows in view has no rects.
+        let start = st.buffer.line_start(4_000);
+        let end = st.buffer.line_end(4_000);
+        st.selections = Selections::single(Selection::new(start, end));
+        assert!(accessible_selection_rects(&st, rows).is_empty());
+
+        // Before layout (no viewport height), clipping still bounds the work.
+        let rows = rows_in_view(&st, px(0.0), px(0.0), px(0.0));
+        assert_eq!(rows, 0..1);
+        st.selections = Selections::single(Selection::new(0, st.buffer.len()));
+        assert_eq!(accessible_selection_rects(&st, rows).len(), 1);
+    }
 }
