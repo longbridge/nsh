@@ -876,7 +876,11 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                         return;
                     }
                     report(Vec::new());
-                    field.focus();
+                    // As the trigger button's: on a touch screen focusing the
+                    // input would raise the software keyboard and open the list.
+                    if is_desktop() {
+                        field.focus();
+                    }
                 })
                 .map(|v| match terminal {
                     // The terminal's own `×`, in place of the app's button:

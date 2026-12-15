@@ -527,12 +527,55 @@ fn the_clear_button_empties_the_value() {
         cleanable: true,
         ..multiple()
     });
+    let input = app.screen().id("role:combobox").unwrap();
     app.see("Clear");
+    app.clear_commands();
     app.press("text:Clear").unwrap();
     app.log_ends("change:none");
     app.see("Value: none");
     app.gone("text:Clear");
+    app.settle();
+    assert!(focused(&app, input));
     assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+}
+
+#[test]
+fn the_clear_button_on_a_phone_leaves_the_list_closed_and_unfocused() {
+    let mut app = start_on(
+        Os::Ios,
+        Idiom::Phone,
+        HarnessProps {
+            value: vec!["rust".into(), "swift".into()],
+            controlled: true,
+            cleanable: true,
+            ..multiple()
+        },
+    );
+    let input = app.screen().id("role:combobox").unwrap();
+    app.see("Clear");
+    app.clear_commands();
+    app.press("text:Clear").unwrap();
+    app.log_ends("change:none");
+    app.see("Value: none");
+    app.gone("text:Clear");
+    app.settle();
+    assert!(
+        !focused(&app, input),
+        "clearing on a touch screen must not focus the input or raise the keyboard"
+    );
+    assert_eq!(
+        app.screen().count("role:listbox").unwrap(),
+        0,
+        "clearing must leave the list closed"
+    );
+    assert!(
+        !app.log().contains("openChange"),
+        "unexpected openChange in log: {}",
+        app.log()
+    );
+    // Tapping the input afterwards still opens the list normally.
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
 }
 
 #[test]
