@@ -2,7 +2,9 @@ package com.longbridge.nsh;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.drawable.ColorDrawable;
@@ -15,6 +17,8 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
 
 /**
  * `<modal>`: content presented in its own dialog window over the app. The
@@ -35,6 +39,10 @@ final class ModalHost {
     /** The content reaches under the status bar (else it starts below). */
     private boolean translucent;
     private boolean closing;
+    /** Predictive back: how far the running gesture has taken the content. */
+    private final ModalBackPreview backPreview = new ModalBackPreview();
+    /** A cancelled or completed gesture settling the content back to rest, while it runs. */
+    private ValueAnimator backSettle;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
      * waits for its layout to start), or the entrance waiting for the
@@ -220,10 +228,14 @@ final class ModalHost {
         dialog.setCancelable(false);
         backKeyDown = false;
         dialog.setOnKeyListener((d, keyCode, event) -> backKey(event));
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            dialog.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, new ModalBack());
+        } else if (Build.VERSION.SDK_INT >= 33) {
             dialog.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::backPressed);
         }
+        resetBackTransform();
         dialog.show();
         // The dialog's own root takes the fallback focus (its id is the modal's).
         if (!container.hasFocus()) container.requestFocus();
@@ -252,9 +264,12 @@ final class ModalHost {
         finishChange();
         // Ends its own animation where it is going: `onShow` goes out, or the dismissed dialog goes.
         container.animate().cancel();
+        cancelBackSettle();
         if (dialog == null || closing) return;
         container.setAlpha(1);
         container.setTranslationY(0);
+        container.setScaleX(1);
+        container.setScaleY(1);
         awayFocus = container.findFocus();
         keys.focusLost();
         if (mounter.handle() != 0) Native.keyReset(mounter.handle());
@@ -426,12 +441,117 @@ final class ModalHost {
         }
     }
 
+    /**
+     * Predictive back (Android 14+): the gesture that will ask this dialog
+     * to close follows the finger first: the content slides down and
+     * shrinks a little while it runs ({@link ModalBackPreview}), settles
+     * back when the gesture is cancelled, and on completion hands over to
+     * {@link #backPressed} — the close, or the content's own exit under it,
+     * carries on from where the gesture left it. With the animators off
+     * (less motion) nothing moves, and the press still runs on completion;
+     * below Android 14 the plain callback in {@link #present} runs the
+     * press at once, as before.
+     */
+    @TargetApi(34)
+    private final class ModalBack implements OnBackAnimationCallback {
+        @Override
+        public void onBackStarted(BackEvent event) {
+            cancelBackSettle();
+            applyBackPreview(event.getProgress());
+        }
+
+        @Override
+        public void onBackProgressed(BackEvent event) {
+            applyBackPreview(event.getProgress());
+        }
+
+        @Override
+        public void onBackCancelled() {
+            settleBackPreview();
+        }
+
+        @Override
+        public void onBackInvoked() {
+            backPressed();
+            settleBackPreview();
+        }
+    }
+
+    /** The running gesture at `progress`: the content follows it. */
+    private void applyBackPreview(float progress) {
+        if (dialog == null || closing || !ValueAnimator.areAnimatorsEnabled()) return;
+        backPreview.follow(progress);
+        applyBackTransform();
+    }
+
+    /** Puts the content where the preview's follow puts it, about its bottom edge. */
+    private void applyBackTransform() {
+        boolean fade = animation == 1;
+        if (container.getWidth() > 0) {
+            container.setPivotX(container.getWidth() / 2f);
+            container.setPivotY(container.getHeight());
+        }
+        container.setTranslationY(backPreview.translationY(
+                container.getResources().getDisplayMetrics().density, fade));
+        float scale = backPreview.scale(fade);
+        container.setScaleX(scale);
+        container.setScaleY(scale);
+        container.setAlpha(backPreview.alpha());
+    }
+
+    /** A cancelled or completed gesture: the content settles back to rest. */
+    private void settleBackPreview() {
+        if (dialog == null || closing) return;
+        if (backPreview.atRest() || !ValueAnimator.areAnimatorsEnabled()) {
+            resetBackTransform();
+            return;
+        }
+        cancelBackSettle();
+        backSettle = ValueAnimator.ofFloat(backPreview.eased(), 0f);
+        backSettle.setDuration(200);
+        backSettle.addUpdateListener(a -> {
+            backPreview.setEased((float) a.getAnimatedValue());
+            applyBackTransform();
+        });
+        backSettle.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator a) {
+                backSettle = null;
+                if (dialog != null && !closing) resetBackTransform();
+            }
+
+            @Override
+            public void onAnimationCancel(Animator a) {
+                backSettle = null;
+            }
+        });
+        backSettle.start();
+    }
+
+    private void cancelBackSettle() {
+        if (backSettle != null) {
+            backSettle.cancel();
+            backSettle = null;
+        }
+    }
+
+    /** The content at rest at once: no follow, no settle. */
+    private void resetBackTransform() {
+        cancelBackSettle();
+        backPreview.reset();
+        container.setTranslationY(0);
+        container.setScaleX(1);
+        container.setScaleY(1);
+        container.setAlpha(1);
+    }
+
     void dismiss() {
         if (dialog == null || closing) return;
         // A presentation through the shader still running ends first: the
         // dialog shows and `onShow` goes out before it goes.
         finishChange();
         closing = true;
+        cancelBackSettle();
         keys.focusLost();
         if (mounter.handle() != 0) Native.keyReset(mounter.handle());
         // Its keyboard hides with it, not once the dialog's window is gone.
