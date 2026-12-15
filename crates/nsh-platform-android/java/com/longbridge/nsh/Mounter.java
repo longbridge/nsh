@@ -2161,6 +2161,8 @@ final class Mounter {
             box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
+        if (v instanceof TextBox) ((TextBox) v).pointerEvents = pointerEvents;
+        if (v instanceof ImageBox) ((ImageBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
         A11y before = a11y.get(id);
         a11y.put(id, a);

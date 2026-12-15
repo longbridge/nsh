@@ -1705,6 +1705,109 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
+/// A view's frame in the window's points (`app.layoutTree`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct LayoutFrame {
+    /// Its left edge.
+    pub x: f64,
+    /// Its top edge.
+    pub y: f64,
+    /// Its width.
+    pub width: f64,
+    /// Its height.
+    pub height: f64,
+}
+
+/// A node of the layout tree (`app.layoutTree`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct LayoutTreeNode {
+    /// Its view type: `view`, `text`, `image`, `scroll`, `input`, `stack`,
+    /// `screen`, `modal`, `headerItem`, `inputAccessory`, `canvas`,
+    /// `webView`, `native` or `video`.
+    #[prop(rename = "type")]
+    pub kind: String,
+    /// Its `testID`, absent without one.
+    #[prop(rename = "testID", skip_none)]
+    pub test_id: Option<String>,
+    /// Its bounds, moved by the views and scroll offsets around it.
+    pub frame: LayoutFrame,
+    /// It or a view around it is hidden (`visibility: hidden`).
+    pub hidden: bool,
+    /// A view around it that clips (`overflow: hidden` or a scroll view)
+    /// cuts part or all of it off.
+    pub clipped: bool,
+    /// The views inside it, in tree order.
+    pub children: Vec<LayoutTreeNode>,
+}
+
+fn view_type(kind: nsh_core::ViewKind) -> String {
+    let name = format!("{kind:?}");
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|c| c.to_ascii_lowercase().to_string() + chars.as_str())
+        .unwrap_or_default()
+}
+
+/// Builds the tree of [`crate::Screen::layout_nodes`], which lists every
+/// view after the view it is in.
+fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
+    use std::collections::HashMap;
+    let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        match index.get(&node.parent) {
+            Some(&p) if p < i => children[p].push(i),
+            _ => roots.push(i),
+        }
+    }
+    // The area every clipping view around a node leaves it: (left, top,
+    // right, bottom), `None` when none clips.
+    type Clip = Option<(f32, f32, f32, f32)>;
+    fn build(
+        i: usize,
+        clip: Clip,
+        nodes: &[crate::screen::LayoutNode],
+        children: &[Vec<usize>],
+    ) -> LayoutTreeNode {
+        let node = &nodes[i];
+        let (x, y) = (node.bounds.origin.x.0, node.bounds.origin.y.0);
+        let (w, h) = (node.bounds.size.width.0, node.bounds.size.height.0);
+        let clipped = clip.is_some_and(|(l, t, r, b)| x < l || y < t || x + w > r || y + h > b);
+        let inner = if node.clips || node.scroll.is_some() {
+            let own = (x, y, x + w, y + h);
+            Some(clip.map_or(own, |(l, t, r, b)| {
+                (l.max(own.0), t.max(own.1), r.min(own.2), b.min(own.3))
+            }))
+        } else {
+            clip
+        };
+        LayoutTreeNode {
+            kind: view_type(node.kind),
+            test_id: node.test_id.as_deref().map(str::to_owned),
+            frame: LayoutFrame {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+            hidden: node.hidden,
+            clipped,
+            children: children[i]
+                .iter()
+                .map(|&c| build(c, inner, nodes, children))
+                .collect(),
+        }
+    }
+    roots
+        .into_iter()
+        .map(|i| build(i, None, nodes, &children))
+        .collect()
+}
+
 /// A node of the accessibility tree (`app.accessibility`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -2962,6 +3065,15 @@ impl App {
     /// when none is on screen.
     pub fn layout(&self, selector: String) -> Result<Option<ViewLayout>, JsError> {
         self.with(|app| app.layout(&selector).map(|l| l.map(ViewLayout::from)))
+    }
+
+    /// The views on screen as a tree, for layout checks: each node has its
+    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// points, `hidden`, `clipped` and the nodes inside it (`children`).
+    /// Styles are not here: read them with `viewStyle` and `spanStyle`.
+    /// Headless runs only.
+    pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
+        self.with(|app| app.layout_nodes().map(|nodes| layout_tree(&nodes)))
     }
 
     /// The accessibility tree as assistive technologies read it: the
