@@ -271,21 +271,25 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 /// down. Also rasterizes it into a bitmap at the window's scale, which is
 /// what [`Picture`] draws: replaying a command list's glyph runs is not
 /// always the live text (at 125%, 14pt glyphs came back thinner and up to
-/// 2 px shorter, #6138).
-fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
+/// 2 px shorter, #6138). `rasterize: false` keeps only the command list
+/// (for a shader, which reads it).
+fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
     let scale = surface.scale();
     let dark = crate::system::dark(surface);
     let params = crate::text::rendering_params(surface.hwnd(), scale);
     let dc = &gfx.dc;
     // Draws the subtree on `dc`'s current target, under `transform`.
-    let draw = |transform: &Matrix3x2| -> bool {
+    let draw = |transform: &Matrix3x2, clear: bool| -> bool {
         // SAFETY: COM calls on the live context, between `BeginDraw` and
         // `EndDraw` (below).
         unsafe {
             dc.SetDpi(96.0 * scale, 96.0 * scale);
             dc.SetTextRenderingParams(params.as_ref());
             dc.BeginDraw();
+            if clear {
+                dc.Clear(None);
+            }
             dc.SetTransform(transform);
         }
         let drawn = match DrawCx::new(&gfx, scale, dark, surface.now()) {
@@ -310,8 +314,8 @@ fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
         let list: ID2D1CommandList = dc.CreateCommandList().ok()?;
         let previous = dc.GetTarget().ok();
         dc.SetTarget(&list);
-        let drawn = draw(&Matrix3x2::identity());
-        let raster = if drawn {
+        let drawn = draw(&Matrix3x2::identity(), false);
+        let raster = if drawn && rasterize {
             list.Close()
                 .ok()
                 .and_then(|()| raster(&gfx, &list, scale, &draw))
@@ -343,7 +347,7 @@ unsafe fn raster(
     gfx: &crate::gfx::Gfx,
     list: &ID2D1CommandList,
     scale: f32,
-    draw: &dyn Fn(&Matrix3x2) -> bool,
+    draw: &dyn Fn(&Matrix3x2, bool) -> bool,
 ) -> Option<(ID2D1Bitmap1, Vector2)> {
     let dc = &gfx.dc;
     // SAFETY: as the caller's; a closed command list of this device.
@@ -389,7 +393,7 @@ unsafe fn raster(
             Y: y0 / scale,
         };
         let shift = Matrix3x2::translation(-origin.X, -origin.Y);
-        draw(&shift).then_some((bitmap, origin))
+        draw(&shift, true).then_some((bitmap, origin))
     }
 }
 
@@ -800,9 +804,9 @@ impl Motion {
         };
         let concealed = upper.state().concealed;
         set_concealed(surface, &upper, true);
-        let lower = record(surface, &host);
+        let lower = record(surface, &host, false);
         set_concealed(surface, &upper, concealed);
-        let (Some(lower), Some(top)) = (lower, record(surface, &host)) else {
+        let (Some(lower), Some(top)) = (lower, record(surface, &host, false)) else {
             return;
         };
         use windows::core::Interface;
@@ -1353,9 +1357,11 @@ impl Nav {
         // Recorded when the batch began tearing it down, or now (the user
         // closed it: it is whole).
         let image = match own.is_some() || shader.is_some() {
-            true if frame.size.width.0 > 0.0 => {
-                recorded.or_else(|| is_shown(&view).then(|| record(surface, &view)).flatten())
-            }
+            true if frame.size.width.0 > 0.0 => recorded.or_else(|| {
+                is_shown(&view)
+                    .then(|| record(surface, &view, true))
+                    .flatten()
+            }),
             _ => None,
         };
         drop_focus(surface, &view);
@@ -1593,7 +1599,7 @@ impl Nav {
         if !animated || self.images.iter().any(|(i, _)| *i == id) {
             return;
         }
-        if let Some(picture) = record(surface, view) {
+        if let Some(picture) = record(surface, view, true) {
             self.images.push((id, picture));
         }
     }
