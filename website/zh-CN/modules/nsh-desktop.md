@@ -607,6 +607,27 @@ Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应�
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
 
+#### 打开文件夹
+
+打开文件夹的应用（打开项目的编辑器、文件浏览器）为文件夹加一种类型：`contentTypes` 写 `public.folder`（macOS），`mimeTypes`
+写 `inode/directory`（Linux）；Windows 认其中任意一个。文件夹和文件一样以绝对路径送到 `openFiles`，由应用自己区分。没有这种类型时，
+Linux 和 Windows 会丢弃文件夹；macOS 把 Launch Services 交来的内容原样交给应用（`open -a`），文件夹路径可能以 `/` 结尾。
+
+```json
+{
+  "fileTypes": [
+    { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }
+  ]
+}
+```
+
+| 平台 | 应用如何打开文件夹 |
+| --- | --- |
+| macOS | `LSItemContentTypes` 中的 `public.folder`：把文件夹拖到程序坞里的应用图标上，或 `open -a <App> <文件夹>` |
+| Windows | 文件资源管理器中文件夹右键菜单的 `Open with <name>`（`HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\<app id>`，启动时写入，应用不再声明文件夹时删除；Windows 11 上在「显示更多选项」里），以及作为参数传入的文件夹。MSIX 包不声明 |
+| Linux | 桌面条目 `MimeType` 中的 `inode/directory`：文件管理器的「打开方式」，以及作为参数传入的文件夹 |
+| iOS、Android | 不支持：系统不会把文件夹交给应用 |
+
 ### 本地文件
 
 `openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站），`pickSavePath(options)` 显示系统的保存对话框，返回用户选择的绝对路径，取消时为 `null`。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path`、`move_to_trash` 和 `pick_save_path`。
