@@ -81,6 +81,42 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
         .unwrap();
 }
 
+/// The hit slop the platforms last got for the code block action
+/// Export, with the app on `os`.
+fn code_action_slop(os: nsh_core::platform::Os) -> nsh_core::EdgeInsets {
+    let seen: Arc<Mutex<Vec<nsh_core::MountItem>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AnnotatedCode>());
+    config.environment.os = os;
+    let mut app = Headless::start(config).unwrap();
+    let log = seen.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        log.lock().unwrap().extend(batch.items.iter().cloned());
+    });
+    app.wait_for("prefix 日本語 suffix").unwrap();
+    let id = app
+        .screen()
+        .press_target("label:Export >> nth=0")
+        .unwrap()
+        .expect("the action is pressable");
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            nsh_core::MountItem::ViewProps { id: of, props } if *of == id => Some(props.hit_slop),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_code_block_action_presses_past_its_24_point_frame() {
+    use nsh_core::{EdgeInsets, platform::Os};
+    // 24 x 24 drawn: 28 x 28 for a pointer, 44 x 44 on touch.
+    assert_eq!(code_action_slop(Os::MacOs), EdgeInsets::all(px(2.0)));
+    assert_eq!(code_action_slop(Os::Ios), EdgeInsets::all(px(10.0)));
+}
+
 #[test]
 fn code_content_that_does_not_spell_the_code_is_ignored() {
     let mut app = Headless::start(EngineConfig::new(
@@ -3378,7 +3414,9 @@ fn DynamicLinkMenu() -> impl IntoElement {
                 .on_press(move |_: &PressEvent| mode.set(2))
                 .child(text("restore menu")),
         )
-        .child(text(move || format!("Mode: {} Outer: {}", mode.get(), outer_hits.get())))
+        .child(text(move || {
+            format!("Mode: {} Outer: {}", mode.get(), outer_hits.get())
+        }))
         .child(text(move || format!("Heard: {}", heard.get().join(", "))))
 }
 
