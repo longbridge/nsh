@@ -1011,6 +1011,7 @@ The desktops report the windows' state and the displays. On iOS, Android and the
 ```ts
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
+  setDockMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
   perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
@@ -1020,6 +1021,7 @@ const Menu: {
 | Member | Description |
 |---|---|
 | `setApplicationMenu(items)` | Sets the application menu: one submenu per top-level item (`File`, `Edit`, ...). On macOS it is the menu bar, whose first menu is the app menu (AppKit titles it with the app's name). On Windows it is the menu bar of each normal window (not of dialogs, panels, popups or overlays), except while the window's title bar is hidden or it is in full screen, and window roles such as `close` act on the window whose menu, or whose shortcut, was used. Window model v2 does not yet show it on Linux: there the menu goes to the app host, so draw the app's own controls (a `⋯` button opening `Menu.popup`) and bind their shortcuts with `keymap`. `null` restores the platform's default menu. |
+| `setDockMenu(items)` | Sets the menu of the app's Dock icon on macOS, shown above the items the system adds (Options, Show All Windows, Hide, Quit): a "New Window" item for a multi-window app, say. Items are those of the application menu, and a chosen item's `onSelect` runs in the running app. `null` removes it. Other platforms have no such menu, so it does nothing there. Rust: `set_dock_menu(items)`. |
 | `setMenuBar(mode)` | On Windows and Linux in GPUI apps, where the window draws the application menu as a bar above the app: `"shown"` (the default) shows it always; `"autoHide"` shows it after Alt is pressed and released alone, until Alt alone hides it again, as in Windows and GNOME apps. F10 and Alt with a menu's initial open a menu either way, and the bar shows while it is open. macOS's menu bar is the system's. Rust: `set_menu_bar(mode)`. |
 | `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window, and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
 | `popup(items, at?)` | Shows a context menu with its top left corner at `at` (the window's coordinates, in points: an `onContextMenu`'s `e.pagePosition`), or at the pointer. The promise resolves once the menu closes, whether an item was chosen or not: a button that opened it can stay pressed until then. |

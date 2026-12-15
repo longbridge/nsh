@@ -701,6 +701,7 @@ impl Surface {
         crate::keymap::clear(self);
         crate::keyboard::reset(self);
         crate::tray::release(self.key);
+        crate::dock::release(self.key);
         crate::global_shortcut::release(self.key);
         // The menu bar's ids are the stopped engine's.
         self.chrome.remove_menu(self.mtm);
@@ -1794,6 +1795,7 @@ impl Drop for Surface {
             link.link.invalidate();
         }
         crate::tray::release(key);
+        crate::dock::release(key);
         crate::global_shortcut::release(key);
         // A surface dropped without stopping takes its alerts and panels
         // with it: a sheet left on an embedding app's window, or an alert

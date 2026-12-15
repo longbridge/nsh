@@ -5674,7 +5674,7 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         return;
     }
     match message {
-        Message::Event(_, _, payload) => payload.unscale(s),
+        Message::Event(_, _, payload, _) => payload.unscale(s),
         Message::Scroll(_, offset, _) => point(offset),
         Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
         Message::InputScroll(_, offset, content, viewport) => {

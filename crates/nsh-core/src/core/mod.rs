@@ -7291,7 +7291,9 @@ impl<M: TextEngine> Core<M> {
             Arc::<[MenuItem]>::from(items)
         };
         match desktop {
-            DesktopCommand::SetMenu(Some(items)) | DesktopCommand::PopupMenu { items, .. } => {
+            DesktopCommand::SetMenu(Some(items))
+            | DesktopCommand::SetDockMenu(Some(items))
+            | DesktopCommand::PopupMenu { items, .. } => {
                 *items = checked(items, &mut check);
             }
             DesktopCommand::SetTray(Some(tray)) => {
