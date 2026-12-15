@@ -2419,9 +2419,25 @@
 						const [at, removed, inserted] = splice;
 						const tail = at + removed, shift = inserted - removed;
 						reactive.untracked(() => {
-							for (const cell of state.cells.values()) {
+							let kept;
+							const keyOf = (item, i) => {
+								if (typeof props.keyExtractor !== "function") return item;
+								try {
+									return props.keyExtractor(item, i);
+								} catch {
+									return {};
+								}
+							};
+							for (const [slotId, cell] of state.cells) {
 								const i = cell.index();
 								if (i >= tail) cell.index.set(i + shift);
+								else if (i >= at && i >= nextLen && inserted > 0 && oldIsArray && nextIsArray) {
+									kept ??= new Set(next.slice(at, at + inserted).map((item, j) => keyOf(item, at + j)));
+									if (kept.has(keyOf(old[i], i))) {
+										state.cells.delete(slotId);
+										remove(node, cell);
+									}
+								}
 							}
 						});
 					}

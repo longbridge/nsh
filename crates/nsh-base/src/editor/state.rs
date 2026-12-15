@@ -2443,7 +2443,7 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{buffer::EditKind, commands::Outcome};
+    use crate::editor::{buffer::EditKind, commands::Outcome, display::units};
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -3399,6 +3399,173 @@ mod tests {
         assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
         let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
         assert_eq!(items, vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn label_ending_inside_grapheme_preserves_the_suffix() {
+        let mut st = state("e\u{301}");
+        decorate(&mut st, vec![labeled(0, 0, 1, "L")]);
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![("e".into(), Some(0)), ("\u{301}".into(), None)]
+        );
+    }
+
+    #[test]
+    fn label_ending_inside_grapheme_keeps_style_cuts_on_char_boundaries() {
+        let mut st = state("e\u{301}中");
+        let mut accent = decoration(0, 1, 2);
+        accent.token = Some(crate::editor::EditorToken::Keyword);
+        decorate(&mut st, vec![labeled(0, 0, 1, "L"), accent]);
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![
+                ("e".into(), Some(0)),
+                ("\u{301}".into(), None),
+                ("中".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn label_starting_inside_grapheme_wraps_as_one_unit() {
+        let mut st = state("e\u{301}x中");
+        decorate(&mut st, vec![labeled(0, 1, 3, "L")]);
+        st.display.set_wrap_width(Some(px(16.0)));
+        st.display.rebuild(&st.buffer);
+        assert_eq!(st.display.row(0).range, 0..4);
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![("e".into(), None), ("\u{301}x".into(), Some(0))]
+        );
+    }
+
+    #[test]
+    fn wrapped_labels_preserve_text_at_random_utf16_positions() {
+        let pool = [
+            "a",
+            " x",
+            "\tb",
+            "中文",
+            "🦀",
+            "e\u{301}",
+            "👩‍💻",
+            "\u{301}",
+            "🇺🇸",
+            "🇯🇵",
+            "👨‍👩‍👧‍👦",
+        ];
+        for seed in 1..=500_u64 {
+            let mut bits = seed;
+            let mut next = |limit: usize| {
+                bits ^= bits << 13;
+                bits ^= bits >> 7;
+                bits ^= bits << 17;
+                bits as usize % limit
+            };
+            let mut lines = Vec::new();
+            let mut items = Vec::new();
+            let mut diagnostics = Vec::new();
+            for line in 0..3 {
+                let text: String = (0..1 + next(20)).map(|_| pool[next(pool.len())]).collect();
+                // Pick scalar boundaries, including those inside graphemes.
+                let mut columns = vec![0];
+                for c in text.chars() {
+                    columns.push(columns.last().unwrap() + c.len_utf16() as u32);
+                }
+                let n = columns.len();
+                for _ in 0..3 {
+                    let i = next(n - 1);
+                    let j = i + 1 + next(n - i - 1);
+                    items.push(labeled(line, columns[i], columns[j], "L"));
+                    let at = columns[next(n)];
+                    items.push(labeled(line, at, at, "hint"));
+                }
+                let mut range = || {
+                    let a = columns[next(n)];
+                    let b = columns[next(n)];
+                    (a.min(b), a.max(b))
+                };
+                let (from, to) = range();
+                items.push(EditorDecoration {
+                    font_size: Some(px(26.0)),
+                    ..decoration(line, from, to)
+                });
+                let (from, to) = range();
+                diagnostics.push(tagged_diagnostic(
+                    (line, from),
+                    (line, to),
+                    EditorDiagnosticSeverity::Warning,
+                    vec![EditorDiagnosticTag::Deprecated],
+                ));
+                lines.push(text);
+            }
+            let text = lines.join("\n");
+            let mut st = state(&text);
+            decorate(&mut st, items);
+            diagnose(&mut st, diagnostics);
+            st.display.set_wrap_width(Some(px((1 + next(120)) as f32)));
+            st.display.rebuild(&st.buffer);
+
+            let mut labels = st.display.replaced().iter();
+            let mut rebuilt = String::new();
+            for row in 0..st.display.row_count() {
+                let info = st.display.row(row);
+                if info.first && row > 0 {
+                    rebuilt.push('\n');
+                }
+                assert_eq!(rebuilt.len(), info.range.start, "seed {seed}");
+                for span in st.row_content(row, None).spans {
+                    if let Some(label) = span.label {
+                        let mark = labels.next().unwrap();
+                        assert_eq!(label.item, mark.item.item, "seed {seed}");
+                        assert_eq!(rebuilt.len(), mark.range.start, "seed {seed}");
+                        assert_eq!(span.text, text[mark.range.clone()], "seed {seed}");
+                        rebuilt.push_str(&span.text);
+                    } else {
+                        // Every tab in the pool is isolated from other whitespace.
+                        let mut chars = span.text.chars().peekable();
+                        while let Some(c) = chars.next() {
+                            if c == ' ' && text.as_bytes()[rebuilt.len()] == b'\t' {
+                                while chars.next_if_eq(&' ').is_some() {}
+                                rebuilt.push('\t');
+                            } else {
+                                rebuilt.push(c);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(rebuilt.len(), info.range.end, "seed {seed}");
+            }
+            assert!(labels.next().is_none(), "seed {seed}");
+            assert_eq!(rebuilt, text, "seed {seed}");
+
+            // Every row boundary is a `Units` boundary, and the cached row
+            // widths (and `widest_row`) agree with the measured widths.
+            let replaced = st.display.replaced();
+            for line in 0..st.buffer.line_count() {
+                let start = st.buffer.line_start(line);
+                let end = st.buffer.line_end(line);
+                let bounds: Vec<usize> = units(&text[start..end], start, replaced, true)
+                    .map(|(at, _, _)| start + at)
+                    .chain([end])
+                    .collect();
+                let first = st.display.line_row(line);
+                let last = if line + 1 < st.buffer.line_count() {
+                    st.display.line_row(line + 1)
+                } else {
+                    st.display.row_count()
+                };
+                for row in first..last {
+                    let range = st.display.row(row).range.clone();
+                    assert!(
+                        bounds.contains(&range.start) && bounds.contains(&range.end),
+                        "seed {seed}: {range:?} splits a unit of {text:?}"
+                    );
+                }
+            }
+            st.display.assert_widths_measured(&st.buffer);
+        }
     }
 
     #[test]

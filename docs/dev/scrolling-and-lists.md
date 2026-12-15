@@ -181,8 +181,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
   as a panel showed and went), so it is not made again; spare cells follow their rows through splices. A row shows
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
-  that row came there with its own cell; then a component's list lets its content go before it reads there, and it is
-  the first cell a new row takes.
+  that row came there with its own cell; then the list (a component's or the runtime's) lets its content go before it
+  reads there, and it is the first cell a new row takes. A TSX list's spare past the new end keeps its last row, unless
+  that row is still in the list at another index (the browser's lists, which change by splice): then it goes too.
 - **Hidden lists**: a list under `display: none`, on it or on any view above it, is not updated (`Core::update_list`
   returns at `Core::displays_none`): it keeps its window, its bound cells and its rows' sizes until it shows again.
   `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks

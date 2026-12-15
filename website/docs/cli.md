@@ -78,11 +78,12 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]...
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
 nsh run my-app                     # a Rust app's root, or a TSX app's App.tsx, on this machine's backend
+nsh run my-app -- ./project --new  # desktop: Application.launch().args is ["./project", "--new"]
 nsh run my-app --target ios        # in the iOS simulator
 nsh run my-app/App.tsx --target web
 ```
@@ -568,8 +569,8 @@ Signs a revocation list: release keys and packages that must not load any more.
 | `--root <ROOT>` | The root's secret key. |
 | `--extend <EXTEND>` | Keep the entries of this list (the last one published). |
 | `--sequence <N>` | The list's number, higher than any published before. Default with `--extend`: that list's plus one. |
-| `--key <ID>` | A release key id to revoke. Repeatable. |
-| `--package <SHA256>` | A package SHA-256 to revoke. Repeatable. |
+| `--key <ID>` | A release key id to revoke: the 16 hex digits `nsh keygen`, `nsh certify` and `nsh verify` print. Repeatable. |
+| `--package <SHA256>` | A package SHA-256 to revoke: the 64 hex digits `nsh verify` prints. Repeatable. |
 | `-o, --out <OUT>` | The list to write. |
 
 ## Environment variables

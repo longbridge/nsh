@@ -506,7 +506,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: self.root_context(),
+            context: nsh_engine::desktop_context(self.surface.standalone.get()),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -528,18 +528,6 @@ impl AppView {
         self.surface.native.set_app(&config.app);
         crate::native::warm_web_later(&self.surface);
         self.surface.start(config);
-    }
-
-    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
-    /// as it does a Rust app, rather than in an implicit `main` window of its
-    /// own (#3514). The app's `<Window>`s still open windows.
-    fn root_context(&self) -> nsh_core::element::EngineContext {
-        let context = nsh_core::element::EngineContext::default();
-        #[cfg(feature = "js")]
-        if !self.surface.standalone.get() {
-            return nsh_engine::with_inline_root(context);
-        }
-        context
     }
 
     /// Where `asset:/` URIs resolve from now on.
