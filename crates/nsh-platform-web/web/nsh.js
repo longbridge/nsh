@@ -5165,10 +5165,17 @@ class Player {
    * `restacked` while some view comes after a sibling it precedes. */
   op_tord([, ids]) {
     let restacked = false;
+    // Views no longer in the tree keep no place in it.
+    for (const el of this.ordered ?? []) el._order = undefined;
+    const ordered = [];
     for (let i = 0; i < ids.length; i++) {
       const el = this.view(ids[i]);
-      if (el) el._order = i;
+      if (el) {
+        el._order = i;
+        ordered.push(el);
+      }
     }
+    this.ordered = ordered;
     for (let i = 0; i < ids.length && !restacked; i++) {
       const el = this.view(ids[i]);
       let prev = el?.previousElementSibling;

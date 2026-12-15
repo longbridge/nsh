@@ -109,7 +109,7 @@ impl Sink {
 
 impl MountSink for Sink {
     /// Tab follows the tree, not the paint order `zIndex` changes (#6276).
-    fn needs_tree_order(&self) -> bool {
+    fn needs_tree_order_on_restack(&self) -> bool {
         true
     }
 
