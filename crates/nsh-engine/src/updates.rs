@@ -1092,6 +1092,8 @@ mod tests {
                 assets: vec![("a.txt".into(), build_number.to_string().into_bytes())],
                 min_runtime: None,
                 extension: None,
+                requires: Default::default(),
+                features: Default::default(),
             };
             let cert = if id == ID {
                 self.cert.clone()
@@ -1382,6 +1384,8 @@ mod tests {
                     ext.host,
                     ApiVersion::new(ext.api.0, ext.api.1),
                 )),
+                requires: Default::default(),
+                features: Default::default(),
             };
             build(&contents, &self.release, &self.cert).unwrap()
         }

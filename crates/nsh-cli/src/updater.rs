@@ -768,6 +768,8 @@ mod tests {
             assets: Vec::new(),
             min_runtime: Some("0.1.0".into()),
             extension: None,
+            requires: Default::default(),
+            features: Default::default(),
         };
         let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
         let path = dir.join(format!("{id}-7.nshpkg"));
@@ -953,6 +955,8 @@ mod tests {
                 "com.example.app",
                 nsh_package::ApiVersion::new(1, 2),
             )),
+            requires: Default::default(),
+            features: Default::default(),
         };
         let path = dir.join("tools-2.nshpkg");
         fs::write(
@@ -1005,6 +1009,8 @@ mod tests {
                     host,
                     nsh_package::ApiVersion::new(api.0, api.1),
                 )),
+                requires: Default::default(),
+                features: Default::default(),
             };
             let path = dir.join(SHIPPED_EXTENSIONS).join(name);
             fs::write(

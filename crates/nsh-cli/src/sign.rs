@@ -206,6 +206,8 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         assets,
         min_runtime: config.min_runtime.clone(),
         extension: None,
+        requires: Default::default(),
+        features: Default::default(),
     };
     write_package(&contents, &key, &cert, options.out, separate_map)
 }
@@ -484,6 +486,8 @@ mod tests {
             assets: Vec::new(),
             min_runtime: None,
             extension: None,
+            requires: Default::default(),
+            features: Default::default(),
         };
         let input = dir.join("in.nshpkg");
         write(&input, &build(&contents, &ci, &ci_cert).unwrap()).unwrap();

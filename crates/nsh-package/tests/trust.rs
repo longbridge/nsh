@@ -22,6 +22,8 @@ fn contents(id: &str, build: u64) -> Contents {
         assets: vec![("img/logo.png".into(), vec![9; 100])],
         min_runtime: None,
         extension: None,
+        requires: Default::default(),
+        features: Default::default(),
     }
 }
 

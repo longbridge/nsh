@@ -237,6 +237,8 @@ pub(crate) fn contents(
         assets,
         min_runtime: config.min_runtime.clone(),
         extension: Some(host),
+        requires: Default::default(),
+        features: Default::default(),
     };
     Ok((contents, summary))
 }

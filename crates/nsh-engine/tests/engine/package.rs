@@ -36,6 +36,8 @@ fn counter(build_number: u64, bytecode_version: &str) -> Contents {
         assets: vec![("img/dot.png".into(), vec![1, 2, 3])],
         min_runtime: None,
         extension: None,
+        requires: Default::default(),
+        features: Default::default(),
     }
 }
 
@@ -307,6 +309,8 @@ fn a_verified_package_reports_its_headers_app_info() {
             assets: Vec::new(),
             min_runtime: None,
             extension: None,
+            requires: Default::default(),
+            features: Default::default(),
         };
         let bytes = build(&contents, &release, &cert).unwrap();
         let loaded = nsh_engine::verify_package(&trust, &bytes, &dir.join("packages")).unwrap();

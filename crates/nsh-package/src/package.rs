@@ -7,6 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     Error,
+    host::{Requirement, Requirements},
     keys::{PublicKey, SecretKey, hex},
     trust::Certificate,
 };
@@ -203,6 +204,13 @@ pub struct Header {
     /// Set for an extension package (see [`Extension`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<Extension>,
+    /// The Rust nshm it calls into, by crate name. Not critical: a runtime
+    /// that does not know it runs the package as before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requires: BTreeMap<String, Requirement>,
+    /// The optional runtime parts it does not load without. Not critical.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    features: BTreeSet<String>,
     /// Fields a runtime must understand to run the package: a runtime that
     /// does not know one of them refuses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -234,6 +242,12 @@ pub struct Contents {
     /// Set to build an extension package rather than an app's: `app` is
     /// then the extension.
     pub extension: Option<Extension>,
+    /// The Rust nshm it calls into, by crate name (see [`Requirement`]);
+    /// versions are `MAJOR.MINOR.PATCH`. Hosts that link none of a required
+    /// one, or an incompatible version, do not run the package.
+    pub requires: BTreeMap<String, Requirement>,
+    /// The optional runtime parts it does not load without (`plot`).
+    pub features: BTreeSet<String>,
 }
 
 fn check_path(path: &str) -> Result<(), Error> {
@@ -317,7 +331,41 @@ pub fn build(
     if let Some(min) = &contents.min_runtime {
         crate::check_min_runtime(min).map_err(Error::Format)?;
     }
+    check_requirements(contents)?;
     assemble(contents, key, certificate, created_at)
+}
+
+/// Checks what a package says it needs before signing: crate and part
+/// names as Cargo writes them, and versions as signers write them (a host
+/// would read anything else as unmet).
+fn check_requirements(contents: &Contents) -> Result<(), Error> {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    for (name, requirement) in &contents.requires {
+        if !is_name(name) {
+            return Err(Error::Format(format!(
+                "required nshm `{}` is not a crate name",
+                name.escape_debug()
+            )));
+        }
+        if !crate::is_full_version(&requirement.version) {
+            return Err(Error::Format(format!(
+                "required nshm `{name}` version `{}` is not a version (MAJOR.MINOR.PATCH, e.g. 0.3.0)",
+                requirement.version
+            )));
+        }
+    }
+    if let Some(feature) = contents.features.iter().find(|f| !is_name(f)) {
+        return Err(Error::Format(format!(
+            "required feature `{}` is not a feature name",
+            feature.escape_debug()
+        )));
+    }
+    Ok(())
 }
 
 /// Signs a package again with `key`, which `certificate` certifies (it must
@@ -420,6 +468,8 @@ fn assemble(
         certificate: certificate.clone(),
         files,
         extension: contents.extension.clone(),
+        requires: contents.requires.clone(),
+        features: contents.features.clone(),
         critical: contents
             .extension
             .iter()
@@ -470,6 +520,10 @@ pub struct VerifiedPackage {
     /// extension. Where an app's package is expected, one with this set
     /// must be refused (and the other way around).
     pub extension: Option<Extension>,
+    /// What it needs of its host: the minimum runtime (which this runtime
+    /// meets, or it would not have verified), the Rust nshm and the runtime
+    /// parts. [`crate::HostProfile::check`] says whether a host meets them.
+    pub requirements: Requirements,
     /// What this runtime left unused, as a newer signer wrote it: top-level
     /// header fields it does not know, files of kinds (or with fields) it
     /// does not know. Unknown `app` fields are ignored without a mention.
@@ -620,6 +674,25 @@ impl Header {
     pub fn extension(&self) -> Option<&Extension> {
         self.extension.as_ref()
     }
+
+    /// The Rust nshm it calls into, by crate name.
+    pub fn requires(&self) -> &BTreeMap<String, Requirement> {
+        &self.requires
+    }
+
+    /// The optional runtime parts it does not load without.
+    pub fn features(&self) -> &BTreeSet<String> {
+        &self.features
+    }
+
+    /// Everything it needs of its host, for [`crate::HostProfile::check`].
+    pub fn requirements(&self) -> Requirements {
+        Requirements {
+            min_runtime: self.min_runtime.clone(),
+            requires: self.requires.clone(),
+            features: self.features.clone(),
+        }
+    }
 }
 
 /// Verifies `bytes` against `roots`, refusing revoked release keys.
@@ -673,6 +746,7 @@ pub(crate) fn open(
         key_id,
         created_at: header.created_at,
         extension: header.extension.clone(),
+        requirements: header.requirements(),
         ignored: header
             .unknown
             .keys()
@@ -729,6 +803,8 @@ mod tests {
             assets: Vec::new(),
             min_runtime: None,
             extension: None,
+            requires: BTreeMap::new(),
+            features: BTreeSet::new(),
         }
     }
 
@@ -1219,6 +1295,164 @@ mod tests {
             header["critical"] = serde_json::json!(["minRuntime"]);
         });
         assert!(store.verify(&bytes, "v").is_ok());
+    }
+
+    fn with_requirements() -> Contents {
+        Contents {
+            requires: BTreeMap::from([
+                ("acme-ui".into(), Requirement::new("0.3.0")),
+                (
+                    "acme-chart".into(),
+                    Requirement::new("1.2.0-beta.1").optional(true),
+                ),
+            ]),
+            features: BTreeSet::from(["plot".into(), "rich-editor".into()]),
+            ..contents("com.example.demo")
+        }
+    }
+
+    /// What a package needs of its host is written as given and read back,
+    /// from the header and from the verified package, and is not critical.
+    #[test]
+    fn requirements_round_trip() {
+        let (key, cert, store) = signer();
+        let bytes = build(&with_requirements(), &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert_eq!(
+            json["requires"],
+            serde_json::json!({
+                "acme-chart": { "version": "1.2.0-beta.1", "optional": true },
+                "acme-ui": { "version": "0.3.0" },
+            })
+        );
+        assert_eq!(json["features"], serde_json::json!(["plot", "rich-editor"]));
+        // Runtimes that do not know them run the package as before.
+        assert!(json.get("critical").is_none());
+
+        let header = verify_signature(&bytes).unwrap();
+        assert_eq!(header.requires(), &with_requirements().requires);
+        assert_eq!(header.features(), &with_requirements().features);
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.requirements, header.requirements());
+        assert_eq!(verified.requirements.min_runtime, crate::RUNTIME_VERSION);
+        assert_eq!(verified.requirements.requires["acme-ui"].version, "0.3.0");
+        assert!(verified.requirements.requires["acme-chart"].optional);
+        assert!(verified.ignored.is_empty(), "{:?}", verified.ignored);
+    }
+
+    /// A package that needs nothing beyond its runtime has neither field,
+    /// and one from a signer that did not know them reads as needing none.
+    #[test]
+    fn requirements_are_left_out_when_empty() {
+        let (key, cert, store) = signer();
+        let bytes = build(&contents("com.example.demo"), &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert!(json.get("requires").is_none());
+        assert!(json.get("features").is_none());
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert!(verified.requirements.requires.is_empty());
+        assert!(verified.requirements.features.is_empty());
+        // Empty ones as a signer may still write them.
+        let bytes = newer(&contents("com.example.demo"), &key, &cert, |header, _| {
+            header["requires"] = serde_json::json!({});
+            header["features"] = serde_json::json!([]);
+        });
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert!(verified.requirements.requires.is_empty());
+        assert!(verified.ignored.is_empty());
+    }
+
+    /// Signing again keeps both as the first signer wrote them, entries
+    /// and fields this runtime does not know included.
+    #[test]
+    fn resigning_keeps_requirements() {
+        let (ci, ci_cert, _) = signer();
+        let (key, cert, store) = signer();
+        let original = newer(&with_requirements(), &ci, &ci_cert, |header, _| {
+            header["requires"]["acme-ui"]["future"] = 1.into();
+        });
+        let bytes = resign(&original, &key, &cert).unwrap();
+        let (before, after) = (header_json(&original), header_json(&bytes));
+        assert_eq!(after["requires"], before["requires"]);
+        assert_eq!(after["features"], before["features"]);
+        assert_eq!(after["requires"]["acme-ui"]["future"], 1);
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.requirements.requires, with_requirements().requires);
+    }
+
+    /// Fields a newer signer adds inside an entry are ignored: they could
+    /// only narrow which hosts run the package, never widen what it may do.
+    #[test]
+    fn unknown_fields_of_requirements_are_ignored() {
+        let (key, cert, store) = signer();
+        let bytes = newer(&with_requirements(), &key, &cert, |header, _| {
+            header["requires"]["acme-ui"]["below"] = "0.5.0".into();
+        });
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.requirements.requires, with_requirements().requires);
+    }
+
+    /// Fields of the wrong form are malformed, as for any known field.
+    #[test]
+    fn malformed_requirements_are_refused() {
+        let (key, cert, store) = signer();
+        for edit in [
+            serde_json::json!({ "requires": ["acme-ui"] }),
+            serde_json::json!({ "requires": { "acme-ui": "0.3.0" } }),
+            serde_json::json!({ "requires": { "acme-ui": { "optional": true } } }),
+            serde_json::json!({ "features": "plot" }),
+        ] {
+            let bytes = newer(&contents("com.example.demo"), &key, &cert, |header, _| {
+                for (field, value) in edit.as_object().unwrap() {
+                    header[field] = value.clone();
+                }
+            });
+            assert!(
+                matches!(store.verify(&bytes, "v"), Err(Error::Format(_))),
+                "{edit}"
+            );
+        }
+    }
+
+    /// The signer refuses names and versions a host could not read.
+    #[test]
+    fn signers_check_requirements() {
+        let (key, cert, _) = signer();
+        let require = |name: &str, version: &str| Contents {
+            requires: BTreeMap::from([(name.into(), Requirement::new(version))]),
+            ..contents("com.example.demo")
+        };
+        assert!(build(&require("acme_ui-2", "0.3.0+abc"), &key, &cert).is_ok());
+        // Unlike the minimum runtime, it may be newer than the signer.
+        assert!(build(&require("acme-ui", "999.0.0"), &key, &cert).is_ok());
+        for (name, version) in [
+            ("acme-ui", "0.3"),
+            ("acme-ui", "^0.3.0"),
+            ("acme-ui", "0.3.x"),
+            ("acme-ui", "0.3.0.1"),
+            ("acme-ui", "0.3.99999999999999999999"),
+            ("", "0.3.0"),
+            ("acme/ui", "0.3.0"),
+            ("acme ui", "0.3.0"),
+        ] {
+            assert!(
+                matches!(
+                    build(&require(name, version), &key, &cert),
+                    Err(Error::Format(_))
+                ),
+                "{name:?} {version:?}"
+            );
+        }
+        for feature in ["", "rich editor", "a/b"] {
+            let with = Contents {
+                features: BTreeSet::from([feature.into()]),
+                ..contents("com.example.demo")
+            };
+            assert!(
+                matches!(build(&with, &key, &cert), Err(Error::Format(_))),
+                "{feature:?}"
+            );
+        }
     }
 
     #[test]
