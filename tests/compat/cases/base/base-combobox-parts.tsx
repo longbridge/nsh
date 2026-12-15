@@ -15,6 +15,11 @@ const FOOD = [
   { value: "carrot", title: "Carrot", group: "Vegetables" },
 ];
 
+const SERVER = [
+  { value: "s1", title: "Server A" },
+  { value: "s2", title: "Server B" },
+];
+
 function App() {
   const open = signal(false);
   const opened = signal("Open: none");
@@ -88,7 +93,7 @@ function App() {
         clearButton={<Text>X</Text>}
       />
       <Combobox
-        items={FOOD}
+        items={SERVER}
         defaultQuery="zz"
         filterable={false}
         loading

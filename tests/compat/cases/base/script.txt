@@ -2473,12 +2473,12 @@ expect Own: 0
 # A search the app answers: its query filters nothing, and while it is
 # `loading` the list is busy and `empty` waits.
 tap id:server
-expect Apple
-expect Carrot
+expect Server A
+expect Server B
 absent NoServerFood
-prop scroll:label:Apple accessibilityState busy=true
-event label:Apple onCancel
-absent Apple
+prop scroll:label:"Server A" accessibilityState busy=true
+event label:"Server A" onCancel
+absent Server A
 covers [props] Combobox.open
 covers [props] Combobox.defaultOpen
 covers [props] Combobox.popupClass
