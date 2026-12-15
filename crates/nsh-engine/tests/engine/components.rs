@@ -13879,7 +13879,7 @@ fn base_popups_take_platform_view_props_from_tsx() {
                 MountItem::ViewStyle { id: v, style } if *v == id => Some(style.clone()),
                 _ => None,
             })
-            .last()
+            .next_back()
     };
     // The popup: the nearest view above the text whose style has a
     // backdrop (the rows sit in the base's own views inside it).
