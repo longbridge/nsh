@@ -4947,7 +4947,7 @@ test("a picture of an unchanged size draws into its canvas again without realloc
     set height(v) { sizes.push(["height", v]); this._h = v; },
     getContext: () => ({ setTransform: () => {}, clearRect: (...r) => drawn.push(r) }),
   };
-  const el = { _shader: { pictures: [canvas, null, null, null], fresh: [false, false, false, false] } };
+  const el = { _shader: { layer: {}, pictures: [canvas, null, null, null], fresh: [false, false, false, false] } };
   const saved = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 2;
   try {
@@ -4959,6 +4959,10 @@ test("a picture of an unchanged size draws into its canvas again without realloc
     assert.deepEqual(drawn, [[0, 0, 200, 100]], "cleared instead");
     player.pictureCanvas(el, 0, [120, 50, 0]);
     assert.deepEqual(sizes.slice(2), [["width", 240], ["height", 100]]);
+    // A fill's `renderScale` scales its pictures too (#6236).
+    el._shader.layer.renderScale = 0.5;
+    player.pictureCanvas(el, 0, [120, 50, 0]);
+    assert.deepEqual(sizes.slice(4), [["width", 120], ["height", 50]]);
   } finally {
     globalThis.devicePixelRatio = saved;
   }
@@ -5309,9 +5313,9 @@ test("one painting stops at several views and gives each what painting up to it 
 
 test("backdrops close together on whole pixels share one painting", () => {
   const { player } = fakePlayer();
-  const d = (x, y, pw = 80, ph = 60) => ({ x, y, pw, ph });
+  const d = (x, y, pw = 80, ph = 60, ratio = 2) => ({ x, y, pw, ph, ratio });
   const due = [d(0, 0), d(50, 0), d(0, 500), d(100.25, 0), d(0, 520)];
-  const sets = player.backdropSets(due, 2);
+  const sets = player.backdropSets(due);
   assert.deepEqual(
     sets.map((s) => s.at.map(([m, at]) => [due.indexOf(m), at])),
     [
@@ -5321,11 +5325,14 @@ test("backdrops close together on whole pixels share one painting", () => {
   );
   assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
   const rtl = [d(50, 20), d(0, 0)];
-  const rtlSets = player.backdropSets(rtl, 2);
+  const rtlSets = player.backdropSets(rtl);
   assert.deepEqual(
     rtlSets.map((s) => [s.x, s.y, s.w, s.h, s.at.map(([m, at]) => [rtl.indexOf(m), at])]),
     [[0, 0, 180, 100, [[0, [100, 40]], [1, [0, 0]]]]],
   );
+  // A view at another `renderScale` paints at its own scale: never shared.
+  const mixed = [d(0, 0), d(50, 0, 40, 30, 1)];
+  assert.deepEqual(player.backdropSets(mixed), []);
 });
 
 test("a backdrop that meets another shader drawing this frame paints its own", () => {

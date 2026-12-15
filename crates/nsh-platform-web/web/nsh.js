@@ -5762,10 +5762,19 @@ class Player {
     return [el._frame[2], el._frame[3], Math.max(0, s.layer.overflow || 0)];
   }
 
+  /**
+   * Device pixels per point of a view's pictures: a fill's `renderScale`
+   * scales them as it scales its output, as the shader samples them by
+   * position (painting and uploading them is most of a backdrop's cost).
+   */
+  pictureRatio(s) {
+    return (devicePixelRatio || 1) * (s.layer.renderScale ?? 1);
+  }
+
   /** The canvas of a view's picture `input`, covering its box and the overflow around it; its context in points from the view's top-left. */
   pictureCanvas(el, input, [w, h, m]) {
     const s = el._shader;
-    const ratio = devicePixelRatio || 1;
+    const ratio = this.pictureRatio(s);
     const c = (s.pictures[input] ??= document.createElement("canvas"));
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
@@ -5854,7 +5863,6 @@ class Player {
    * (`backdropSets`); the others paint their own in `paintInputs`.
    */
   shareBackdrops() {
-    const ratio = devicePixelRatio || 1;
     const due = [];
     const others = [];
     for (const el of this.shaderViews) {
@@ -5876,14 +5884,15 @@ class Player {
       d.y = r.top - m;
       d.right = r.right + m;
       d.bottom = r.bottom + m;
-      d.pw = Math.max(1, Math.round((w + 2 * m) * ratio));
-      d.ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+      d.ratio = this.pictureRatio(d.el._shader);
+      d.pw = Math.max(1, Math.round((w + 2 * m) * d.ratio));
+      d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
     const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
     if (apart.length < 2) return;
-    for (const set of this.backdropSets(apart, ratio)) {
-      const { x, y, w, h, at } = set;
+    for (const set of this.backdropSets(apart)) {
+      const { x, y, w, h, at, ratio } = set;
       const c = (this._sharedBackdrop ??= document.createElement("canvas"));
       const cx = c.getContext("2d");
       const limit = 4 * w * h;
@@ -5923,13 +5932,16 @@ class Player {
    * more, each with its union in points and pixels and where each picture
    * starts in it.
    */
-  backdropSets(due, ratio) {
+  backdropSets(due) {
     const whole = (v) => Math.abs(v - Math.round(v)) < 1e-3;
     const sets = [];
     for (const d of due) {
       const px = d.pw * d.ph;
+      const ratio = d.ratio;
       let joined = false;
       for (const set of sets) {
+        // One painting has one scale: only views at the same one share it.
+        if (set.ratio !== ratio) continue;
         const dx = (d.x - set.x) * ratio;
         const dy = (d.y - set.y) * ratio;
         if (!whole(dx) || !whole(dy)) continue;
@@ -5948,13 +5960,14 @@ class Player {
         joined = true;
         break;
       }
-      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px });
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio });
     }
     const out = [];
     for (const set of sets) {
       if (set.members.length < 2) continue;
+      const { ratio } = set;
       const at = set.members.map((d) => [d, [Math.round((d.x - set.x) * ratio), Math.round((d.y - set.y) * ratio)]]);
-      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at });
+      out.push({ x: set.x, y: set.y, w: set.w, h: set.h, at, ratio });
     }
     return out;
   }
