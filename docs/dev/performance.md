@@ -2229,6 +2229,38 @@ objects (2000 conversations of 100 messages) and setting a text every second 0.8
 the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
 costs grows with what the app holds.
 
+## Final text layouts shared by content (core)
+
+A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its
+final layout by content: a box that a text equal to it (colors aside, decorations included, as `SharedPrepared`
+matches texts) laid out before, in a box of the same size, shows the same layout, so the text is neither prepared nor
+laid out again (`MeasureCache::laid_out`, two generations of 512). A text new to the tree is still prepared in the
+parallel batch; only a text whose exact box already has a kept layout takes it at layout, without a new layout. A text
+that gives up its layout (its string moved to another row) puts it back. Texts with attachments, spacers or
+`text-pretty` are laid out per text. During a live resize nothing is looked up or kept for a new layout, but a text
+that changes its string still puts its outgoing layout back.
+
+`bench_ticking_labels` (core, ignored): 300 labels whose values tick over 16 values, 60 commits after the mount. It
+prints the time per commit and the prepares and layouts the ticks made. The mount shows all 16 values, so every value a
+tick shows has its layout kept already: 0 new layouts and 0 prepares after the mount (base: every label changes on
+every tick, 300 x 60 = 18 000 layouts).
+
+Measured on the main Mac, release, one run each, with the fake engine (typesetting costs nothing, so the time shows
+the core's own cost only): before = the same code with `shares_layout` returning `false`.
+
+| | prepares | layouts | per commit |
+| --- | ---: | ---: | ---: |
+| before | 960 | 18 000 | 128 us |
+| after | 0 | 0 | 136 us |
+
+`text_prepares` counts every text the core prepares (batch, measuring, final layout, font fitting trials, line-height
+samples, narrower lines, the empty text of a hidden block); `text_layout_shared` counts the layouts taken from the
+cache. The native typesetting time saved is not measured here.
+
+```sh
+cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
+```
+
 ## The engine's turn under a stream of messages
 
 The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
