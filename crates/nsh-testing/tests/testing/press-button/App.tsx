@@ -1,4 +1,5 @@
-import { BackHandler, mount, signal, Text, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
+import { BackHandler } from "nsh/mobile";
 
 // A tab strip: a middle click closes a tab, the mouse's side buttons move
 // through what was shown, and a plain press selects.

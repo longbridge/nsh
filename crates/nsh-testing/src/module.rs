@@ -2584,9 +2584,7 @@ impl App {
             .and_then(PressButton::mouse_button);
         match button {
             None => step(&this, move |app| app.press(&selector, at)).await,
-            Some(button) => {
-                step(&this, move |app| app.press_button(&selector, at, button)).await
-            }
+            Some(button) => step(&this, move |app| app.press_button(&selector, at, button)).await,
         }
     }
 

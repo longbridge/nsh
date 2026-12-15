@@ -114,7 +114,12 @@ impl Headless {
     ) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(match at {
-            Some(at) => format!("press({selector}, {}, {}, {})", at.x.0, at.y.0, button.name()),
+            Some(at) => format!(
+                "press({selector}, {}, {}, {})",
+                at.x.0,
+                at.y.0,
+                button.name()
+            ),
             None => format!("press({selector}, {})", button.name()),
         });
         self.input_with(nsh_core::platform::InputModality::Pointer);
