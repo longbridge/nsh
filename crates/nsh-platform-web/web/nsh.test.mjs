@@ -76,6 +76,156 @@ test("an image's placeholder stays while a source that replaced a fading one loa
   assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
 });
 
+test("an image stays hidden while empty, loading, replaced, cleared, or failed, and shows once loaded", () => {
+  const savedDocument = globalThis.document;
+  const savedLocation = globalThis.location;
+  const savedSheet = globalThis.CSSStyleSheet;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text) {
+      this.cssRules.push({ text, style: {} });
+      return this.cssRules.length - 1;
+    }
+    replaceSync(text) { this.text = text; }
+  }
+  const makeEl = (tag) => {
+    const names = new Set();
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      style: {},
+      children: [],
+      get className() { return [...names].join(" "); },
+      set className(v) {
+        names.clear();
+        for (const n of String(v).split(/\s+/).filter(Boolean)) names.add(n);
+      },
+      classList: {
+        add: (...xs) => xs.forEach((n) => names.add(n)),
+        remove: (...xs) => xs.forEach((n) => names.delete(n)),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => ((on ?? !names.has(n)) ? names.add(n) : names.delete(n)),
+      },
+      addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+      dispatch(type) { for (const fn of listeners.get(type) ?? []) fn(); },
+      append(...nodes) { this.children.push(...nodes); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") this.src = ""; },
+      src: "",
+      complete: false,
+      naturalWidth: 0,
+      naturalHeight: 0,
+    };
+  };
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = { createElement: makeEl, adoptedStyleSheets: [], head: { append() {} } };
+  globalThis.location = { href: "https://example.test/app/", origin: "https://example.test" };
+  try {
+    const { player, sent } = fakePlayer();
+    player.views = new Map();
+    player.op_c(["c", 1, "image"]);
+    const el = player.view(1);
+    const img = el._img;
+    el._events.add("onLoad");
+    el._events.add("onError");
+
+    // Created empty: hidden so no browser placeholder frame paints.
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden when created");
+
+    // Pending load stays hidden across same-source style/mode and tint updates.
+    player.op_img([, 1, "https://a.test/1.jpg", "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden while loading");
+    player.op_img([, 1, "https://a.test/1.jpg", "contain", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden on same-source prop update while loading");
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden on applyTint while loading");
+
+    // Load completes: revealed.
+    img.complete = true;
+    img.naturalWidth = 100;
+    img.naturalHeight = 50;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), false, "visible once loaded");
+    assert.equal(sent.at(-1)[0], "onLoad");
+
+    // Replacing with a new pending source hides it again, and fading in restores visibility and transition.
+    img.complete = false;
+    img.naturalWidth = 0;
+    player.op_img([, 1, "https://a.test/2.jpg", "cover", null, 0, 200, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden again when source changes");
+    assert.equal(img.style.opacity, "0");
+    img.complete = true;
+    img.naturalWidth = 80;
+    img.naturalHeight = 40;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), false, "visible once faded replacement loads");
+    assert.equal(img.style.transition, "opacity 200ms linear");
+    assert.equal(img.style.opacity, "");
+
+    // Load failure hides it again; subsequent applyTint does not unhide it.
+    img.complete = false;
+    img.naturalWidth = 0;
+    player.op_img([, 1, "https://a.test/fail.jpg", "cover", null, 0, 0, ""]);
+    img.dispatch("error");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden on error");
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden after error");
+
+    // Synchronously cached image (`complete && naturalWidth > 0`) reveals at once without fading.
+    const origSetSrc = player.setImageSource.bind(player);
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = true;
+      target.naturalWidth = 64;
+      target.naturalHeight = 64;
+    };
+    player.op_img([, 1, "https://a.test/cached.jpg", "cover", null, 0, 200, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), false, "cached image visible immediately");
+    assert.equal(img.style.opacity, "", "cached image skips fade");
+
+    // Complete with zero naturalWidth stays hidden until `load`.
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = true;
+      target.naturalWidth = 0;
+    };
+    player.op_img([, 1, "https://a.test/broken-sync.jpg", "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "complete image with zero naturalWidth stays hidden");
+
+    // Clearing source hides img and ignores late stale `load`/`error` events.
+    const beforeClear = sent.length;
+    player.op_img([, 1, null, "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden when source cleared");
+    img.dispatch("load");
+    img.dispatch("error");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stale events after clear keep img hidden");
+    assert.equal(sent.length, beforeClear, "stale events after clear emit no event");
+
+    // Tinted image stays hidden on load, then reveals only when tint is cleared while loaded.
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = false;
+      target.naturalWidth = 0;
+    };
+    el._tint = "rgb(255, 0, 0)";
+    player.op_img([, 1, "https://a.test/tinted.png", "contain", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true);
+    img.complete = true;
+    img.naturalWidth = 24;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "tinted image keeps underlying img hidden after load");
+    el._tint = null;
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), false, "clearing tint reveals an already-loaded image");
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.location = savedLocation;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];
