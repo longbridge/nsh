@@ -23,6 +23,8 @@ use nsh_engine::EngineControl;
 use objc2_ui_kit::UIView;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+type FileDrops = FxHashMap<Arc<str>, Arc<nsh_core::picker::FilePickRequest>>;
+
 /// A native component made by a registered factory.
 pub trait NativeComponent {
     /// Its view; it fills the container nsh lays out.
@@ -104,6 +106,7 @@ pub type ComponentFactory = Rc<dyn Fn(ComponentContext) -> Box<dyn NativeCompone
 #[derive(Clone)]
 pub struct Components {
     factories: Rc<RefCell<FxHashMap<Arc<str>, ComponentFactory>>>,
+    file_drops: Rc<RefCell<FileDrops>>,
     /// Names already reported as unknown.
     missing: Rc<RefCell<FxHashSet<Arc<str>>>>,
 }
@@ -120,6 +123,7 @@ impl Default for Components {
     fn default() -> Self {
         let components = Components {
             factories: Rc::default(),
+            file_drops: Rc::default(),
             missing: Rc::default(),
         };
         // NSH's own: what `nsh/base`'s exports render.
@@ -134,6 +138,41 @@ impl Default for Components {
 }
 
 impl Components {
+    /// Deliver external files to views with this `nativeID` in `onFileDrop.files`
+    /// instead of copying them to temporary URLs. Register on
+    /// [the surface](crate::SurfaceOptions::components) before mounting the
+    /// view. It must listen to `onFileDrop`. Other views keep their URL drops.
+    ///
+    /// Reject the whole drag if it comes from this app, mixes files and
+    /// non-files or exceeds `limit` items (at most [`nsh_core::picker::MAX_PICKED`];
+    /// zero rejects every file). A file over `max_size` (capped at
+    /// [`nsh_core::picker::MAX_PICKED_FILE_BYTES`]) delivers only metadata
+    /// ([`nsh_core::picker::PickedStatus::TooLarge`]).
+    ///
+    /// On entry, `mimeTypes` has one empty string per file, capped at the
+    /// effective limit plus one for a forbidden drop. Hover ends on release.
+    /// A failed read or a 60-second timeout delivers an empty `files` array,
+    /// never a partial batch. A later drop on the view supersedes a pending one.
+    pub fn register_file_drop_contents(
+        &self,
+        native_id: &str,
+        limit: u32,
+        max_size: nsh_core::ByteSize,
+    ) {
+        let mut request = nsh_core::picker::FilePickRequest::default().max_size(max_size.bytes());
+        request.limit = limit.min(nsh_core::picker::MAX_PICKED);
+        self.file_drops
+            .borrow_mut()
+            .insert(native_id.into(), Arc::new(request));
+    }
+
+    pub(crate) fn file_drop_limits(
+        &self,
+        native_id: &str,
+    ) -> Option<Arc<nsh_core::picker::FilePickRequest>> {
+        self.file_drops.borrow().get(native_id).cloned()
+    }
+
     /// Registers `factory` under `name` (replacing an earlier one). Names
     /// under `nsh/` are NSH's own: registering one logs a warning and
     /// changes nothing.

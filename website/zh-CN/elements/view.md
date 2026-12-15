@@ -163,7 +163,7 @@ view()
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | 在视图上请求了上下文菜单：辅助按钮、浏览器中的键盘，或 macOS 和 Windows 上的读屏软件（见[上下文菜单](./index.md#上下文菜单)）。 |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型和链接。 |
 | `onFileDragLeave` | `.on_file_drag_leave` | 无 | 本地文件或网页链接离开当前拖放目标。 |
-| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
+| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], files, links: string[], pagePosition? }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`；`onDragOver`：`{ value, x, y, width, height }`（`DragEvent`） | 放置目标接受的拖动进入其上方 / 在其上移动并给出指针位置 / 离开它。 |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }`（`DragEvent`） | 应用内的拖动在该视图上松开；监听它即使视图成为放置目标。 |
 | `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。 |
@@ -187,6 +187,16 @@ view()
 在 AppKit 上，以图片数据形式携带图片的拖动也会被接收。聊天应用等 App 就这样拖出图片：有时只有图片数据，有时图片旁还带着一个文件 URL，指向它们自己容器里、你的应用读不到的文件。这类拖动常常只提供通用（generic）拖放操作而不提供 Copy，NSH 同样接收。它的放下方式与承诺文件相同：`onFileDragEnter` 给出 `uris: []` 和图片的 `mimeTypes`；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，顺序与拖动项一致，并带 `pagePosition`。图片保持原有类型，只有 TIFF 和 BMP 转成 PNG；文件名取旁边那个文件的名字，没有时为 `image-<n>`。同一次拖动里可读的文件也读进 `files`，目录不包含在内。拖动项全是可读的文件（或旁边没有图片的文件）时，仍按上文给出 `uris`；承诺提供文件的拖动给出那些文件，而不是图片。
 
 在 iOS（和 iPadOS）上，带有 `onFileDrop` 的视图接收拖入的文件，例如从照片、文件 App、Safari 或应用自己的网页视图拖来的图片和文档。与桌面一致，由最近的监听视图接收。拖动项不带文件 URL，只带按类型提供、松手时才读取的数据，所以 `onFileDragEnter` 在 iOS 上给出 `uris: []`，`onFileDrop` 给出复制到应用临时目录里的文件的 `file:` URL（也带 `pagePosition`），顺序与拖动项一致。NSH 不删除这些副本，由系统适时清理临时目录：应用要保留的文件请自行移走或上传。只带文字或链接的项不是文件，不会提供给视图。视图里的文本输入框保留它能接收的内容：UIKit 的文本拖放接收文字和链接，所以带着自身链接的图片（来自网页）拖到输入框上会作为链接插入。
+
+在 iOS 上，松手时就会触发 `onFileDragLeave`，不必等文件读完。默认情况下，视图随后通过 `onFileDrop` 收到上面的临时 URL。要直接接收文件内容，Rust 宿主可以在挂载前，按视图的 `nativeID` 注册数量和单个文件的大小上限。例如，在 [`#[native_components(ios)]`](../docs/native-components.md) 函数里注册 `nativeID="documents"` 的视图：
+
+```rust
+components.register_file_drop_contents("documents", 4, nsh_core::ByteSize::mib(8));
+```
+
+这个视图只接收来自其他应用的文件。一次最多 4 个，超过数量或混入非文件项时整次拒收。`onFileDragEnter` 的 `mimeTypes` 每个文件对应一个空字符串，最多给出 5 项，方便提示超限。松手后，`onFileDrop` 按拖入顺序返回 `files` 和落点 `pagePosition`，`uris` 为空。Native Shell 直接读取提供方的文件，不再另存临时副本。超过 8 MiB 的文件只返回元数据，`status` 为 `"tooLarge"`，`file` 为 `null`。
+
+数量和大小上限与文件选择器一样，最高为 100 个、每个 512 MiB；数量设为 0 会拒收所有文件。任一文件读取失败或整批读取超过 60 秒，`files` 为空。在同一视图上再次放入文件，会取代还没读完的那一批。
 
 在 Android 上，带有 `onFileDrop` 的视图接收其他应用在分屏或自由窗口中拖入的文件，例如从相册拖来的照片、从文件管理器拖来的文档。按与触摸相同的命中规则，由最近的监听视图接收。与 iOS 一样，Android 只在松手时才开放拖动数据：`onFileDragEnter` 给出 `uris: []`，`onFileDrop` 给出复制到应用缓存目录里的文件的 `file:` URL（文件名取提供方应用给的名字，名字没有扩展名时按类型补上），顺序与拖动项一致，并带 `pagePosition`；之后视图收到 `onFileDragLeave`。NSH 不删除这些副本，由系统适时清理缓存目录：应用要保留的文件请自行移走或上传。只带文字或链接的拖动不是文件拖动，仍交给文本输入框；视图里的文本输入框上方拖动的文件交给该视图。
 

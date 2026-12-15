@@ -116,6 +116,11 @@
   `EngineConfig::runtime`, per view; `None` keeps the process-wide shared runtime. Both are read each time an engine
   starts, so a change applies from the next load and a running engine keeps its runtime. NSH only clones the handle;
   the app owns the runtime. The engine's `runtime` tests cover it (`nsh-engine/tests/engine/runtime.rs`).
+- **iOS file drops**: before mounting, a Rust host can register a `nativeID` on the surface's
+  `Components` with `register_file_drop_contents` ([View](../../website/elements/view.md)). The iOS
+  backend reads external files within the picker limits and sends `FileContents` without copying to
+  temporary URLs or granting paths. Other listeners keep URL delivery. Hover belongs to the UIKit
+  session and ends on release, independently of provider callbacks (`crates/nsh-platform-ios/src/file_drop.rs`).
 - **Native components** (`nsh`'s `nativeComponent`; `component.rs`, `ComponentBox.java`): the embedding app registers its own native
   views by name — Swift `NshAppView.register(component:) { context in … }` (`NshComponent`: `view`, `setProp`,
   `command`), Java `NshView.registerComponent(name, factory)` (`NshComponent`), Rust `AppView::register_component`

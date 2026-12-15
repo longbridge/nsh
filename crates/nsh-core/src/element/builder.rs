@@ -1979,9 +1979,8 @@ pub trait Interactive: Element {
         self
     }
 
-    /// A local file drag entered this desktop drop destination. The URLs
-    /// describe the offered files; their contents are not read. GTK waits
-    /// for its file-list preload before reporting entry.
+    /// A file drag entered this destination. No contents are read on entry.
+    /// GTK waits for its file-list preload; iOS reports no URLs.
     fn on_file_drag_enter<M>(self, listener: impl IntoListener<events::FileDragEvent, M>) -> Self {
         self.on(
             EventKind::FileDragEnter,
@@ -1989,7 +1988,8 @@ pub trait Interactive: Element {
         )
     }
 
-    /// A local file drag left this desktop drop destination.
+    /// A file drag left this destination. On iOS releasing the files ends
+    /// the drag before the asynchronous drop arrives.
     fn on_file_drag_leave<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.on(
             EventKind::FileDragLeave,
@@ -1997,7 +1997,9 @@ pub trait Interactive: Element {
         )
     }
 
-    /// Local files or directories were dropped on this desktop destination.
+    /// Files, directories or web links were dropped here. On iOS a host can
+    /// register this view's native ID to receive [`crate::element::FileDropEvent::files`]
+    /// instead of temporary URLs.
     fn on_file_drop<M>(self, listener: impl IntoListener<events::FileDropEvent, M>) -> Self {
         self.on(
             EventKind::FileDrop,
@@ -3919,8 +3921,7 @@ pub trait ComponentBuilder: Element {
         self.__listen(EventKind::ContextMenu, listener)
     }
 
-    /// A local file drag entered its root, a desktop drop destination
-    /// while this listens, as [`Interactive::on_file_drag_enter`].
+    /// A file drag entered its root, as [`Interactive::on_file_drag_enter`].
     fn on_file_drag_enter<M>(self, listener: impl IntoListener<events::FileDragEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::file_drag);
         self.__listen(EventKind::FileDragEnter, listener)

@@ -17,20 +17,18 @@ use crate::{
 pub struct FileDropEvent {
     /// Absolute `file:` URLs in platform order; encoded filenames are preserved.
     pub uris: Vec<String>,
-    /// The MIME type of each of `uris`, in their order, by the file's name
-    /// (TS: `mimeTypes`): `""` when the name says none (a directory, no
-    /// extension), as the DOM's `File.type`.
+    /// The MIME types of [`Self::uris`] by name, then the types offered for
+    /// contents (TS: `mimeTypes`). An unknown type is `""`.
     pub mime_types: Vec<String>,
     /// Where the files were let go, in the window's coordinates, as a
     /// mouse event's `page_position` (TS: `pagePosition`): on AppKit, GTK,
     /// Win32, iOS, Android and the Web; `None` on the GPUI backend.
     pub page_position: Option<Point<Points>>,
     /// The dropped regular files with their contents, on backends that hand
-    /// over contents instead of paths (the Web, and on macOS files a drag
-    /// only promises, such as an image out of a browser's page; `uris` is
-    /// empty then):
-    /// in the drop's order, directories left out, so not by index of
-    /// `uris`. Each keeps its bytes after the listener returns.
+    /// over contents instead of paths (including the Web, macOS file promises
+    /// and registered iOS destinations). Files are in drag order, not indexed
+    /// by [`Self::uris`]. Read files keep their bytes after the listener returns;
+    /// [`crate::picker::PickedStatus::TooLarge`] entries carry only metadata.
     pub files: Vec<crate::picker::PickedFile>,
     /// The `http:` and `https:` links dropped, such as a link or an image
     /// dragged out of a web page, in the drag's order; never in `uris`.
@@ -47,7 +45,8 @@ pub struct FileDropEvent {
 pub struct FileDragEvent {
     /// Absolute `file:` URLs in platform order; encoded filenames are preserved.
     pub uris: Vec<String>,
-    /// The MIME type of each of `uris`, as [`FileDropEvent::mime_types`].
+    /// Offered types, as [`FileDropEvent::mime_types`]. On iOS a destination
+    /// registered for contents reports empty strings before the files are read.
     pub mime_types: Vec<String>,
     /// The web links offered, as [`FileDropEvent::links`].
     pub links: Vec<String>,
@@ -1004,6 +1003,31 @@ mod tests {
         let drag = super::file_drag(&payload).unwrap();
         assert!(drag.uris.is_empty());
         assert_eq!(drag.mime_types, ["text/plain"]);
+    }
+
+    #[test]
+    fn file_drop_contents_keep_unknown_offers_and_oversized_metadata_without_paths() {
+        use crate::{EventPayload, FileContents, picker::PickedFile};
+
+        let offer = EventPayload::FileContents(Box::new(FileContents::new(
+            Vec::new(),
+            vec![String::new(), String::new()],
+            None,
+        )));
+        let drag = super::file_drag(&offer).unwrap();
+        assert!(drag.uris.is_empty());
+        assert_eq!(drag.mime_types, ["", ""]);
+
+        let oversized = PickedFile::too_large("notes.pdf", "application/pdf", 42);
+        let payload = EventPayload::FileContents(Box::new(FileContents::new(
+            vec![oversized.clone()],
+            vec![oversized.mime.clone()],
+            None,
+        )));
+        let drop = super::file_drop(&payload).unwrap();
+        assert!(drop.uris.is_empty());
+        assert_eq!(drop.mime_types, ["application/pdf"]);
+        assert_eq!(drop.files, [oversized]);
     }
 
     #[test]

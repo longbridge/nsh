@@ -181,7 +181,7 @@ view()
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | A context menu was asked for over the view: the secondary button, the keyboard in the browser or a screen reader on macOS and Windows ([context menus](./index.md#context-menus)). |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
 | `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
-| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
+| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], files, links: string[], pagePosition? }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`; `onDragOver`: `{ value, x, y, width, height }` (`DragEvent`) | A drag the destination takes came over it / moved over it, with the pointer in it / left it. |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }` (`DragEvent`) | A drag inside the app was let go over the view; listening makes it a drop destination. |
 | `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
@@ -237,6 +237,25 @@ in the app's temporary directory (`pagePosition` too), in the drag's order. NSH 
 system removes them in time: move or upload what the app keeps. An item that offers only text or a link
 is no file, and is not offered. A text input inside the view keeps what it accepts: UIKit's text drop takes text and
 links, so an image that also carries its link (from a web page) goes into the input as its link.
+
+On iOS, releasing the files fires `onFileDragLeave` before the files arrive. By default, `onFileDrop` then
+receives the temporary URLs above. To receive contents instead, a Rust host can register the view's `nativeID`
+before mounting it. For example, for a view with `nativeID="documents"`, call this in the
+[`#[native_components(ios)]` function](../docs/native-components.md):
+
+```rust
+components.register_file_drop_contents("documents", 4, nsh_core::ByteSize::mib(8));
+```
+
+This view takes up to four files from another app. A fifth file or a mix of files and other items rejects the
+whole drag. On entry, `mimeTypes` has one empty string per file, up to five so you can show when the drag is
+over the limit. On release, Native Shell reads the provider's files without making another temporary copy.
+`onFileDrop` gives `files` in drag order, `pagePosition` and an empty `uris` array. A file over 8 MiB has only
+metadata, with `status: "tooLarge"` and `file: null`.
+
+As with the file picker, the limits are capped at 100 files and 512 MiB per file. A count of zero rejects all
+files. If any read fails or the batch takes longer than 60 seconds, `files` is empty. Dropping more files on
+the same view supersedes a pending batch.
 
 On Android, a view with `onFileDrop` takes the files another app drags into it in split screen or a freeform window,
 such as photos from the gallery or documents from a file manager. The closest view that listens takes them, by the

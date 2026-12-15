@@ -1435,7 +1435,7 @@ pub enum EventPayload {
         page_position: Point<Points>,
     },
     /// Files a drag offers or drops where the platform hands over their
-    /// contents rather than local paths (the Web), or a drag that carries
+    /// contents rather than local paths, or a drag that carries
     /// web links (`links`, beside any local `uris`): `files` in the drag's
     /// order, unread on drag entry (types only), and where they were let
     /// go. Boxed, as [`Self::Paste`], to keep every payload small.

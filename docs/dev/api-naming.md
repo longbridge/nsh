@@ -99,6 +99,9 @@ go elsewhere under these rules rather than into them.
   `onHoverOut` of 2026-10-21), as a file drag over it is `onFileDragEnter` / `onFileDragLeave` (the DOM's
   `dragenter`). The `hover` state keeps CSS's name (`:hover`, `hoverStyle`, `hover:`): states are CSS's, events the
   DOM's.
+- **iOS file drops**: `Components::register_file_drop_contents(native_id, limit, max_size)` follows
+  `Components::register` and names the existing `FileContents` payload. The host chooses the limits for a
+  `nativeID`, as for a file pick; the view keeps `onFileDrop` and reads `files` instead of `uris`.
 - **Geometry**: shapes are GPUI's, the types Rust already has (`nsh_core::geometry`, `geometry.md`), exported by
   `nsh` with the same fields: `Point { x, y }`, `Size { width, height }`, `Bounds { origin: Point, size: Size }`,
   `Edges { top, right, bottom, left }` (decided by the user, 2026-10-21). A position and an extent together are a
