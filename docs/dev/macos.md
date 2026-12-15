@@ -49,6 +49,8 @@ NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev -
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
 NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Inputs draw their text and placeholders in the inherited fontSmoothing (tests/native/input_smoothing.rs):
+NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
@@ -498,6 +500,10 @@ mounts the page, it would hold that frame, so it is paid elsewhere:
 Single-line fields center the native font's line in the input's content box. Their attributed placeholders use
 the same natural line height as the field editor, including when `text-base` supplies a larger `lineHeight` for
 layout. Multiline text views use the configured paragraph line height.
+
+Inputs draw their text, the text being edited and their placeholders in the inherited `fontSmoothing`, as `Text`
+does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
+keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
 
 The shared single-line field editor starts left-aligned text at the idle cell's origin. On focus,
 `text_input.rs` restores its clip origin after applying a pending selection, preserving a visible caret.

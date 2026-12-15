@@ -7,7 +7,8 @@
 //! The view draws the decoration (background, border, corners) from the
 //! core's style like any other view, so the editors draw only text: they
 //! are borderless, without a background or focus ring, with the config's
-//! font, colors, letter spacing and alignment. A single-line field shows its own
+//! font, colors, letter spacing, alignment and font smoothing
+//! ([`draw_glyphs`]). A single-line field shows its own
 //! placeholder (an attributed one); a text view has none, so a label under
 //! it shows the placeholder while the text is empty, an input method's
 //! composition counting as text. Single-line text and placeholders share
@@ -64,8 +65,8 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Bounds, Color, EventKind, EventPayload, InputConfig, Matrix, PayloadValue, Points,
-    SubmitBehavior, TextAlign, ViewKind,
+    Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
+    Points, SubmitBehavior, TextAlign, ViewKind,
     geometry::{Point, Size, px},
     tailwind::state,
     text_edit::{char_len, clip_chars},
@@ -81,15 +82,17 @@ use objc2_app_kit::{
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
     NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGestureRecognizer, NSGestureRecognizerState,
-    NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyle,
-    NSParagraphStyleAttributeName, NSPasteboard, NSResponder, NSScrollElasticity, NSScrollView,
-    NSSecureTextField, NSSecureTextFieldCell, NSSpellChecker, NSText, NSTextAlignment,
-    NSTextDelegate, NSTextField, NSTextFieldCell, NSTextFieldDelegate, NSTextInputClient,
-    NSTextStorage, NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
+    NSGraphicsContext, NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
+    NSParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard, NSResponder, NSScrollElasticity,
+    NSScrollView, NSSecureTextField, NSSecureTextFieldCell, NSSpellChecker, NSText,
+    NSTextAlignment, NSTextDelegate, NSTextElement, NSTextElementProvider, NSTextField,
+    NSTextFieldCell, NSTextFieldDelegate, NSTextInputClient, NSTextLayoutFragment,
+    NSTextLayoutManager, NSTextLayoutManagerDelegate, NSTextLocation, NSTextStorage,
+    NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
     NSValidatedUserInterfaceItem, NSView, NSWritingDirection,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGPath;
+use objc2_core_graphics::{CGContext, CGPath};
 use objc2_foundation::{
     NSAlignmentOptions, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
     NSMutableDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject,
@@ -481,6 +484,14 @@ impl Ctx {
         let view: Retained<NSView> = self.view.load()?;
         let view = NshView::from_ns(&view)?;
         Some((self.surface.upgrade()?, view, self.input.upgrade()?))
+    }
+
+    /// The input's text draws without font smoothing
+    /// (`fontSmoothing: "antialiased"`, [`draw_glyphs`]).
+    fn antialiased(&self) -> bool {
+        self.input.upgrade().is_some_and(|input| {
+            input.config.borrow().style.font_smoothing == Some(FontSmoothing::Antialiased)
+        })
     }
 
     /// The input, if the user (not this module) changes its text.
@@ -2745,6 +2756,19 @@ define_text_view!(
     unsafe impl NSObjectProtocol for FieldEditor {}
 
     impl FieldEditor {
+        /// The text being edited ([`draw_glyphs`]). A text view that
+        /// overrides `drawRect:` uses TextKit 1, which a field editor uses
+        /// anyway: the field's cell asks it for its `layoutManager`
+        /// (`setUpFieldEditorAttributes:`) before it shows.
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, rect: NSRect) {
+            let antialiased = field_ctx(self).is_some_and(|cx| cx.antialiased());
+            draw_glyphs(antialiased, current_context().as_deref(), || {
+                // SAFETY: NSTextView's own drawing, in the current context.
+                unsafe { msg_send![super(self), drawRect: rect] }
+            });
+        }
+
         /// A single line has nothing to scroll by the wheel: the surface
         /// around the input does.
         #[unsafe(method(scrollWheel:))]
@@ -2950,6 +2974,19 @@ macro_rules! define_field_cell {
 
             impl $name {
                 $($extra)*
+
+                /// The field's text while it is not edited, and its
+                /// placeholder ([`draw_glyphs`]). A cell that draws its
+                /// interior itself is drawn in the field rather than in
+                /// AppKit's label subview, which draws the same.
+                #[unsafe(method(drawInteriorWithFrame:inView:))]
+                fn draw_interior(&self, frame: NSRect, view: &NSView) {
+                    let antialiased = cell_ctx(self).is_some_and(|cx| cx.antialiased());
+                    draw_glyphs(antialiased, current_context().as_deref(), || {
+                        // SAFETY: NSCell's own drawing, in the view it is given.
+                        unsafe { msg_send![super(self), drawInteriorWithFrame: frame, inView: view] }
+                    });
+                }
 
                 /// The idle cell's line is as tall as the font's ascent and
                 /// descent: the field is that tall. AppKit sets up the field
@@ -3559,6 +3596,19 @@ define_class!(
         }
     }
 
+    unsafe impl NSTextLayoutManagerDelegate for InputDelegate {
+        /// A multiline input's paragraphs are [`TextFragment`]s.
+        #[unsafe(method_id(textLayoutManager:textLayoutFragmentForLocation:inTextElement:))]
+        fn text_layout_fragment(
+            &self,
+            _manager: &NSTextLayoutManager,
+            _location: &ProtocolObject<dyn NSTextLocation>,
+            element: &NSTextElement,
+        ) -> Retained<NSTextLayoutFragment> {
+            TextFragment::of(element)
+        }
+    }
+
     unsafe impl NSTextViewDelegate for InputDelegate {
         #[unsafe(method(textView:shouldChangeTextInRange:replacementString:))]
         fn should_change(
@@ -3583,6 +3633,117 @@ define_class!(
     }
 );
 
+define_class!(
+    /// A paragraph of a multiline input's text, as TextKit 2 lays it out
+    /// ([`InputDelegate`] makes them). The text view draws each in a view
+    /// of its own rather than in its `drawRect:`, which a text view cannot
+    /// override without falling back to TextKit 1.
+    #[unsafe(super(NSTextLayoutFragment, NSObject))]
+    #[name = "NshInputTextFragment"]
+    struct TextFragment;
+
+    unsafe impl NSObjectProtocol for TextFragment {}
+
+    impl TextFragment {
+        /// The paragraph's text ([`draw_glyphs`]).
+        #[unsafe(method(drawAtPoint:inContext:))]
+        fn draw_at(&self, point: CGPoint, context: &CGContext) {
+            let antialiased = self.input().is_some_and(|cx| cx.antialiased());
+            draw_glyphs(antialiased, Some(context), || {
+                // SAFETY: the fragment's own drawing, in the context it is given.
+                unsafe { msg_send![super(self), drawAtPoint: point, inContext: context] }
+            });
+        }
+    }
+);
+
+impl TextFragment {
+    /// The fragment of all of `element`, as TextKit makes by default.
+    fn of(element: &NSTextElement) -> Retained<NSTextLayoutFragment> {
+        let this = Self::alloc().set_ivars(());
+        let range = element.elementRange();
+        // SAFETY: NSTextLayoutFragment's designated initializer.
+        let this: Retained<Self> = unsafe {
+            msg_send![super(this), initWithTextElement: element, range: range.as_deref()]
+        };
+        Retained::into_super(this)
+    }
+
+    /// The input whose text view lays the fragment out. Views draw on the
+    /// main thread; anywhere else the fragment draws as TextKit's own.
+    fn input(&self) -> Option<Ctx> {
+        let mtm = MainThreadMarker::new()?;
+        let view = self.textLayoutManager()?.textContainer()?.textView(mtm)?;
+        view.downcast_ref::<TextArea>()?.ivars().get().cloned()
+    }
+}
+
+define_class!(
+    /// The cell of a multiline input's placeholder ([`PlaceholderLabel`]).
+    #[unsafe(super(NSTextFieldCell, objc2_app_kit::NSActionCell, NSCell, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshInputPlaceholderCell"]
+    struct PlaceholderCell;
+
+    unsafe impl NSObjectProtocol for PlaceholderCell {}
+
+    impl PlaceholderCell {
+        /// The placeholder's text ([`draw_glyphs`]), as its input's: the
+        /// label is in the input's pad.
+        #[unsafe(method(drawInteriorWithFrame:inView:))]
+        fn draw_interior(&self, frame: NSRect, view: &NSView) {
+            let antialiased = crate::view::superview(view).is_some_and(|pad| {
+                pad.downcast_ref::<InputPad>()
+                    .is_some_and(|pad| pad.ivars().cx.antialiased())
+            });
+            draw_glyphs(antialiased, current_context().as_deref(), || {
+                // SAFETY: NSCell's own drawing, in the view it is given.
+                unsafe { msg_send![super(self), drawInteriorWithFrame: frame, inView: view] }
+            });
+        }
+    }
+);
+
+define_class!(
+    /// A multiline input's placeholder: a label drawn by a
+    /// [`PlaceholderCell`] (a plain label draws in a subview of AppKit's,
+    /// out of reach of a cell).
+    #[unsafe(super(NSTextField, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshInputPlaceholder"]
+    struct PlaceholderLabel;
+
+    unsafe impl NSObjectProtocol for PlaceholderLabel {}
+
+    impl PlaceholderLabel {
+        #[unsafe(method(cellClass))]
+        fn cell_class() -> &'static AnyClass {
+            PlaceholderCell::class()
+        }
+    }
+);
+
+/// Runs `draw`, which draws an input's glyphs into `context`, with the
+/// context's font smoothing off when `antialiased` (`fontSmoothing:
+/// "antialiased"`), as `Text` draws them (`crate::text`'s `draw_glyphs`).
+/// AppKit otherwise draws text with the smoothing that darkens its stems.
+fn draw_glyphs(antialiased: bool, context: Option<&CGContext>, draw: impl FnOnce()) {
+    let context = context.filter(|_| antialiased);
+    if context.is_some() {
+        CGContext::save_g_state(context);
+        CGContext::set_should_smooth_fonts(context, false);
+    }
+    draw();
+    if context.is_some() {
+        CGContext::restore_g_state(context);
+    }
+}
+
+/// The context AppKit draws a view or cell in.
+fn current_context() -> Option<Retained<CGContext>> {
+    NSGraphicsContext::currentContext().map(|context| context.CGContext())
+}
+
 impl InputState {
     fn clear_undo(&self, editor: &Editor) {
         let fallback = self.undo_manager.borrow().clone();
@@ -3598,6 +3759,30 @@ impl InputState {
         };
         if let Some(manager) = view.undoManager() {
             *self.undo_manager.borrow_mut() = Some(manager);
+        }
+    }
+
+    /// Draws the text and placeholder again, in the font smoothing just
+    /// configured ([`Ctx::antialiased`]): AppKit redraws text when what it
+    /// lays out changes, which the smoothing is not part of.
+    fn redraw_glyphs(&self) {
+        match &*self.editor.borrow() {
+            Editor::Line { field, .. } => {
+                NSView::setNeedsDisplay(field, true);
+                if let Some(editor) = field.currentEditor() {
+                    editor.setNeedsDisplay(true);
+                }
+            }
+            Editor::Area { view, .. } => {
+                // The fragments' views, which the text view's display
+                // leaves as they are.
+                if let Some(manager) = view.textLayoutManager()
+                    && let Some(content) = manager.textContentManager()
+                {
+                    manager.invalidateRenderingAttributesForTextRange(&content.documentRange());
+                }
+                NSView::setNeedsDisplay(&self.placeholder, true);
+            }
         }
     }
 
@@ -3832,7 +4017,9 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         let delegate = InputDelegate::alloc(mtm).set_ivars(cx.clone());
         // SAFETY: NSObject's initializer.
         let delegate: Retained<InputDelegate> = unsafe { msg_send![super(delegate), init] };
-        let placeholder = NSTextField::labelWithString(&NSString::new(), mtm);
+        // SAFETY: NSTextField's label constructor, on a subclass of it.
+        let placeholder: Retained<NSTextField> =
+            unsafe { msg_send![PlaceholderLabel::class(), labelWithString: &*NSString::new()] };
         placeholder.setHidden(true);
         placeholder.setSelectable(false);
         if let Some(cell) = placeholder.cell() {
@@ -4079,6 +4266,10 @@ fn new_editor(
             container.setContainerSize(CGSize::new(size.width, CGFloat::MAX));
         }
         view.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+        // Its paragraphs are drawn by [`TextFragment`]s.
+        if let Some(manager) = view.textLayoutManager() {
+            manager.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+        }
         scroller.setDocumentView(Some(&view));
         // Scrolling the text moves the caret (`onSelectionChange`).
         // SAFETY: a scroll view's clip view (an `NSView`), always present.
@@ -4221,6 +4412,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    let smoothing = input.config.borrow().style.font_smoothing != config.style.font_smoothing;
     let swap = match &*input.editor.borrow() {
         Editor::Line { secure, .. } => config.multiline || *secure != config.secure,
         Editor::Area { .. } => !config.multiline,
@@ -4374,6 +4566,9 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         }
     }
     *input.config.borrow_mut() = config.clone();
+    if smoothing {
+        input.redraw_glyphs();
+    }
     if editor.focused() {
         let _ = input.style_editor();
         // A new font or paragraph style lays the text out again from
