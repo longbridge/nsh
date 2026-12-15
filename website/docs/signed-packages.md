@@ -151,8 +151,34 @@ running anything:
   the package does not load. Parts whose absence only degrades it are not listed.
 
 Both are left out when a package needs none. A runtime that does not know them runs the package as before (the
-minimum runtime still applies). A host describes what it offers as a host profile: its runtime version, the nshm it
-links and the runtime parts it has. Rust hosts and distribution services compare a profile with a package's
+minimum runtime still applies).
+
+`nsh publish` fills both from what the bundle imports, in every chunk:
+
+- `requires` lists each Rust nshm of `nsh.lock` whose modules the bundle imports, at the version the lock pins: the
+  one the bundle was compiled against. An nshm the prebuilt runtime serves, such as `nsh-icon`, is listed at most at
+  the version that runtime links, so the app's builds from it run the package. An nshm the bundle loads only with
+  `import()` is marked optional: on a host without it, the `import()` rejects and the package
+  [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. Only the nshm of
+  `nsh.lock` are listed. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
+  version, which the minimum runtime already covers.
+- `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
+  `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
+  of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).
+
+Both come from the imports the bundle names: a module loaded by a computed name (`import(name)`), or `nsh/base` or
+`nsh-extra` taken whole (`import * as`), adds nothing, and `nsh publish` warns that the package's needs do not cover it. A host that
+lacks what such a module needs refuses the package with an error when it loads it.
+
+It prints them after the package:
+
+```text
+.nsh/out/com.example.notes-12.nshpkg: com.example.notes 1.4.0 (build 12), 3 assets, 412 KB, signed by …, for runtime 0.9.0 or newer
+  needs runtime >= 0.9.0, nshm acme-maps ^1.2.0 (optional), acme-ui ^0.3.4, parts editor, extra-camera
+```
+
+A host describes what it offers as a host profile: its runtime version, the nshm it links and the runtime parts it
+has. Rust hosts and distribution services compare a profile with a package's
 requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
 
 ### What a package holds

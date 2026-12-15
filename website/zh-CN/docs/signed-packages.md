@@ -136,8 +136,32 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 - **运行时部件**（`parts`）：缺了就无法加载包的可选运行时部件，例如 `plot`、`rich-editor`。缺了只会让包功能变弱的部件
   不列出。
 
-包不需要时，这两项都不写。不认识它们的运行时照旧运行该包（最低运行时版本依然有效）。宿主用宿主描述（host profile）说明自己
-提供什么：运行时版本、链接的 nshm、具备的运行时部件。Rust 宿主和分发服务用 `nsh_package::HostProfile::check` 把宿主描述
+包不需要时，这两项都不写。不认识它们的运行时照旧运行该包（最低运行时版本依然有效）。
+
+`nsh publish` 根据 bundle（包括所有 chunk）的导入填写这两项：
+
+- `requires` 列出 `nsh.lock` 中被 bundle 导入了模块的每个 Rust nshm，版本取锁定的版本，也就是 bundle 编译时用的版本。
+  预构建运行时自带的 nshm（例如 `nsh-icon`）最多取该运行时链接的版本，这样用它构建的应用也能运行这个包。bundle 只用
+  `import()` 加载的 nshm 标为可选：在没有它的宿主上，`import()` 会 reject，由包自己[处理](./nshm.md#使用-nshm)。静态导入
+  （`import … from`）的 nshm 是必需的。只列出 `nsh.lock` 中的 nshm。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
+  运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
+- `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
+  `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
+  `extra-camera`，`Speech` 对应 `extra-speech`）。
+
+两项都只根据 bundle 写明的导入得出：用计算出的名字加载的模块（`import(name)`），或整体导入的 `nsh/base`、`nsh-extra`
+（`import * as`），不会加进任何一项，`nsh publish` 会警告包的需求没有覆盖它们。宿主缺少这类模块需要的东西时，会在加载
+包时报错拒绝。
+
+它在包之后打印这些需求：
+
+```text
+.nsh/out/com.example.notes-12.nshpkg: com.example.notes 1.4.0 (build 12), 3 assets, 412 KB, signed by …, for runtime 0.9.0 or newer
+  needs runtime >= 0.9.0, nshm acme-maps ^1.2.0 (optional), acme-ui ^0.3.4, parts editor, extra-camera
+```
+
+宿主用宿主描述（host profile）说明自己提供什么：运行时版本、链接的 nshm、具备的运行时部件。Rust 宿主和分发服务用
+`nsh_package::HostProfile::check` 把宿主描述
 与包的需求相比较，它会列出宿主没有满足的每一项。
 
 ### 包里有什么

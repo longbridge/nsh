@@ -34,6 +34,20 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   linked nshm with their versions, runtime parts), serialisable so it can travel to a distribution service. `HostProfile::check` is the single comparison (minimum runtime included) shared by every
   consumer; it returns `Unsatisfied` with every unmet requirement. `build` checks crate names, part names and versions
   before signing; `resign` keeps both fields as written.
+- **Filling them** (`nsh-cli` `requires.rs`, called by `nsh publish` for apps and extensions): `requires` maps the
+  specifiers the bundle imports (`NativeUse`, all chunks) to the Rust nshm of `nsh.lock` that registers them (the
+  locked `module` or a path under it), at the locked version, or at most the prebuilt runner's for an nshm that
+  runner serves (`runtime_nshm::runner_links`, `nsh-icon`); an extension uses its host's lock (`--app`), and without
+  it `nsh publish` warns when the extension imports modules other than NSH's. Optional when the bundle reaches the
+  nshm only through a literal `import()` (`NativeUse::static_imports` does not have it): that rejects where the nshm
+  is not linked, while a static import, in any chunk, fails the load. Only the nshm of `nsh.lock` are covered so far: one linked through the app crate's
+  `Cargo.toml` alone is not listed. NSH's own nshm (`rust_app::OWN_NSHM`) are never in `requires`: their version is
+  the runtime's, which `minRuntime` and its lowering cover. `parts` is
+  `native_features::imported_parts`: the `HOST_PARTS` whose gates the bundle links by named imports (`nsh/base`'s parts
+  one by one) and `extra-<module>` for the `nsh-extra` exports it imports (`runtime_nshm::EXTRA_EXPORTS`), never a
+  global (a missing global fails the call, not the load). Only what the imports tell is listed, as listing more would
+  refuse hosts that run the package: a computed `import()`, or `nsh/base` or `nsh-extra` taken whole, adds nothing and
+  `nsh publish` warns (`Needs::uncovered`).
 - **A host's profile** (`nsh_engine::host_profile`, `crates/nsh-engine/src/host_profile.rs`): built from the UI sets a
   host serves, so every platform that runs signed packages (not web) and every embedder gets it the same way. Linked
   nshm come from the crate each `#[native_module]` set records (`Registry::defining_crate`: package name and version
