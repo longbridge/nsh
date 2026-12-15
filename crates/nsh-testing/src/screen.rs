@@ -380,6 +380,10 @@ struct View {
     /// A selectable view (a `View` with `selectable`): its texts share
     /// one selection.
     selectable_view: bool,
+    /// A text that continues the text before it (`continuesText`: a
+    /// soft-wrapped line's later parts): a copy joins them with nothing
+    /// between.
+    continues_text: bool,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -887,6 +891,7 @@ impl Screen {
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
+                view.continues_text = props.continues_text;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
@@ -2642,6 +2647,12 @@ impl Screen {
             at = view.parent;
         }
         false
+    }
+
+    /// Whether the text view `id` continues the text before it
+    /// (`continuesText`).
+    pub(crate) fn continues_text(&self, id: NodeId) -> bool {
+        self.nodes.get(&id).is_some_and(|v| v.continues_text)
     }
 
     /// The texts of selectable view `area` that take part in its selection,

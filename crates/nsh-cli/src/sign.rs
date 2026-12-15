@@ -152,15 +152,24 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     } else {
         nsh_js::Strip::Source
     };
-    if let Some(host) = &options.extension {
-        let host = crate::extension::host_of(host)?;
+    if let Some(args) = &options.extension {
+        let host = crate::extension::host_of(args)?;
+        // An extension's native modules are its host's: the host app's
+        // lock names the nshm they come from.
+        let host_dir = match &args.app {
+            Some(dir) => Some(nsh_bundler::app_dir::app_dir_of(&crate::entry::resolve(
+                dir,
+            )?)),
+            None => None,
+        };
         let app = App {
             id: id.clone(),
             name,
             version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
             build: build_number.into(),
         };
-        let (mut contents, summary) = crate::extension::contents(&entry, app, host, config, strip)?;
+        let (mut contents, summary) =
+            crate::extension::contents(&entry, app, host, host_dir.as_deref(), config, strip)?;
         crate::ui::done(format!("built {} {summary}", crate::ui::path(&entry)));
         let separate_map = match options.source_map {
             SourceMapOut::Package => None,
@@ -179,6 +188,9 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         crate::ui::path(&entry),
         built.summary("")
     ));
+    let linked = crate::nshm::locked_rust(&nsh_bundler::app_dir::app_dir_of(&entry))?;
+    let needs = crate::requires::needs(built.native_use.as_ref(), &linked);
+    needs.warn();
     let mut assets = Vec::with_capacity(built.assets.len());
     for asset in &built.assets {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
@@ -192,21 +204,32 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
             None
         }
     };
-    let contents = Contents {
-        app: App {
-            id: id.clone(),
-            name,
-            version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
-            build: build_number.into(),
-        },
-        capabilities: built.capabilities.as_ref().map(|c| c.to_json()),
-        source: built.code,
-        bytecode: Some((built.bytecode, nsh_js::BYTECODE_VERSION.to_owned())),
-        source_map: built.source_map,
-        assets,
-        min_runtime: config.min_runtime.clone(),
-        extension: None,
+    let app = App {
+        id: id.clone(),
+        name,
+        version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
+        build: build_number.into(),
     };
+    let mut contents =
+        Contents::new(app, built.code).bytecode(built.bytecode, nsh_js::BYTECODE_VERSION);
+    if let Some(capabilities) = &built.capabilities {
+        contents = contents.capabilities(capabilities.to_json());
+    }
+    if let Some(source_map) = built.source_map {
+        contents = contents.source_map(source_map);
+    }
+    for (path, bytes) in assets {
+        contents = contents.asset(path, bytes);
+    }
+    if let Some(min_runtime) = &config.min_runtime {
+        contents = contents.min_runtime(min_runtime);
+    }
+    for (name, requirement) in needs.requires {
+        contents = contents.require(name, requirement);
+    }
+    for part in needs.parts {
+        contents = contents.part(part);
+    }
     write_package(&contents, &key, &cert, options.out, separate_map)
 }
 
@@ -250,6 +273,17 @@ fn write_package(
             .min_runtime
             .as_deref()
             .unwrap_or(nsh_package::RUNTIME_VERSION)
+    );
+    println!(
+        "  needs {}",
+        crate::requires::text(
+            contents
+                .min_runtime
+                .as_deref()
+                .unwrap_or(nsh_package::RUNTIME_VERSION),
+            &contents.requires,
+            &contents.parts
+        )
     );
     Ok(())
 }
@@ -470,21 +504,13 @@ mod tests {
         let (platform_root, platform) = release_key(&dir, "platform");
         let ci_cert =
             Certificate::from_json(&fs::read_to_string(dir.join("ci.cert")).unwrap()).unwrap();
-        let contents = Contents {
-            app: App {
-                id: "com.example.demo".into(),
-                name: "Demo".into(),
-                version: "1.2.0".into(),
-                build: 7,
-            },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: None,
-            extension: None,
+        let app = App {
+            id: "com.example.demo".into(),
+            name: "Demo".into(),
+            version: "1.2.0".into(),
+            build: 7,
         };
+        let contents = Contents::new(app, "1");
         let input = dir.join("in.nshpkg");
         write(&input, &build(&contents, &ci, &ci_cert).unwrap()).unwrap();
         let out = dir.join("out/signed.nshpkg");

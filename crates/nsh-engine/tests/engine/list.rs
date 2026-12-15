@@ -846,6 +846,40 @@ mount(App);
     }
 }
 
+/// Keyed rows filtered down to one that was not first: the row keeps its
+/// cell, and the cell of the row that was at its new index lets its content
+/// go instead of reading the same row, so the row's content lives once.
+#[test]
+fn a_keyed_row_left_alone_by_a_filter_shows_in_one_cell() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 7 }, (_, i) => ({ label: `row ${i}` })));
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={() => rows.update((r) => r.filter((row) => row.label === "row 3"))} style={{ height: 0 }} />
+      <List each={rows()} keyExtractor={(row) => row.label} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => <View style={{ height: 50 }}><Text>{row().label}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    assert!(paced.shows(0, 6), "{:?}", paced.texts);
+    paced.engine.control().dispatch_event(
+        paced.pressable.expect("the pressable view"),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    paced.settle(|_, _| {});
+    let shown = paced.texts.values().filter(|t| *t == "row 3").count();
+    assert_eq!(shown, 1, "{:?}", paced.texts);
+    assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
 /// A row added at the start of an inverted list (a chat's new message)
 /// leaves the other cells on their rows: rows made again by key
 /// (`<Each of={[key]}>`) are not made again, only the new one is made.
@@ -1449,6 +1483,82 @@ mount(App);
         .unwrap();
     assert!(first > rendered + 6, "{next}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scroll_offsets_do_not_cross_observed_phase_boundaries() {
+    use nsh_core::{EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+const note = (value: string) => log.update(s => s + value + " ");
+const rows = Array.from({ length: 50 }, (_, i) => i);
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <List testID="reader" each={rows} estimatedItemSize={40} style={{ height: 180 }}
+          scrollEventThrottle={60000}
+          onScroll={e => note("at:" + e.offset.y)}
+          onScrollDragStart={() => note("start")} onScrollDragEnd={() => note("release")}
+          onMomentumStart={() => note("glide")} onMomentumEnd={() => note("stop")}
+          onScrollEnd={() => note("rest")}>
+      {() => <View style={{ height: 40 }} />}
+    </List>
+    <Scroll testID="peer" style={{ height: 100 }} onScroll={e => note("peer:" + e.offset.y)}>
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let id = |name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let reader = id("reader");
+    let peer = id("peer");
+    let control = app.engine.control();
+    let at = |y| point(px(0.0), px(y));
+    let phase = |event, y| control.dispatch_event(reader, event, EventPayload::Scroll(at(y)));
+    control.scroll(peer, at(5.0), u32::MAX);
+    control.scroll(reader, at(60.0), u32::MAX);
+    phase(EventKind::ScrollDragStart, 60.0);
+    control.scroll(reader, at(100.0), u32::MAX);
+    control.scroll(reader, at(108.0), u32::MAX);
+    phase(EventKind::ScrollDragEnd, 108.0);
+    phase(EventKind::MomentumStart, 108.0);
+    control.scroll(peer, at(12.0), u32::MAX);
+    control.scroll(reader, at(128.0), u32::MAX);
+    app.settle(|_, _| {});
+    let first = "at:60 start at:108 release glide peer:12";
+    assert!(
+        app.texts.values().any(|s| s.trim() == first),
+        "{:?}",
+        app.texts
+    );
+
+    phase(EventKind::MomentumEnd, 128.0);
+    phase(EventKind::ScrollEnd, 128.0);
+    control.scroll(reader, at(110.0), u32::MAX);
+    phase(EventKind::ScrollEnd, 110.0);
+    app.settle(|_, _| {});
+    let expected = format!("{first} at:128 stop rest at:110 rest");
+    assert!(
+        app.texts.values().any(|s| s.trim() == expected),
+        "{:?}",
+        app.texts
+    );
 }
 
 /// A `<List>` growing in small increments reports committed measured content

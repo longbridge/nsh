@@ -4,6 +4,36 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Indexed component event handlers, responders, regions, and `O(released)` `forget_released` (`nsh-core`
+`core/{components,views,slots}.rs`, 2026-12-15, Linux x86_64, release, against `06b6d3bef`):
+
+- Replaced flat `Vec` storage for `Instance::event_handlers`, `Instance::responders`, and `Instance::regions` with
+  `NodeId`-indexed `EventHandlers` / `Responders` (`FxHashMap`, matching `Handlers`) and `FxHashSet<u32>`. Mounting
+  nested components with event listeners, updating/retarging slot responders, `route_emit`, and `responder_el` no longer
+  scan the whole view linearly.
+- Replaced host-wide `forget_released` scans (which collected all live `event_handlers` and called `sync_listened` with
+  an `O(N²)` `iter().any` loop on every single released node, plus `O(N)` `retain` passes over `handlers`, `responders`,
+  `bound`, and `regions`) with exact per-host `ReleasedHost` node/region tracking (`O(released)` cleanup) while skipping
+  deferred cleanup entries for hosts already being torn down in `release_component`.
+
+`cargo test --release -p nsh-core --lib bench_component_event_handlers_and_forget_released -- --ignored --nocapture`
+(three alternating rounds of saved baseline and optimized binaries, min–max and median speedup; full `Core::commit()`
+timings include `each` diffing and Taffy layout of all `N` rows):
+
+| Workload (`N = 4,000` / `10,000` rows with event listeners & responders) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `pop_1_row` (full commit popping 1 row, 4k / 10k) | 4.52–4.60 / 24.31–24.59 ms | 0.98–1.01 / 3.28–3.80 ms | 4.56× / 7.32× |
+| `delete_1_sibling` (full commit deleting 1 leading sibling, 4k / 10k) | 5.26–5.86 / 26.33–26.39 ms | 1.75–1.85 / 5.67–7.08 ms | 3.14× / 4.19× |
+| `emit_200` (200 nested component emits on tail hosts, 4k / 10k) | 268.9–300.9 / 638.5–870.3 µs | 61.8–104.6 / 74.5–97.7 µs | 2.97× / 8.52× |
+| `responder_10k` (10,000 `responder_el` lookups, 4k / 10k) | 5.91–5.95 / 14.53–14.67 ms | 41.2–48.4 / 40.3–80.8 µs | 138× / 357× |
+| `mount` (full 10k-row mount + layout) | 180.69–185.32 ms | 173.97–176.03 ms | 1.05× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first
+commit 983 µs, first frame 5,860 µs). `single_node_removal_cleans_only_released_records_independent_of_live_count`,
+`nested_component_event_listeners_preserve_order_and_track_has_listeners`, and
+`slot_responders_follow_retarget_and_clear_on_unplace` pin `O(released)` cleanup work, listener ordering / `has_listeners`
+tracking, and slot responder retargeting/unplacing.
+
 RichEditor code blocks, TableMap, and `Cmd+A` selection hot paths (`nsh-base` `rich_editor/{model/mod,tables/map,view/{controller,render,table}}.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
 
 - **`RichEditor::inline_of` & span reuse (`render.rs`, `model/mod.rs`)**: replaced linear `tokens.iter().find` and
@@ -1653,6 +1683,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   ~4 a frame (`atrace` "Texture upload", the curves' masks, now only after a quote changes; the rings are ovals),
   hwuiTask0/1 4.7–5.3 → 1.0–1.3% each, RenderThread 36–40 → 26–34%, the process 81–90 → 62–78%. On the UI thread
   a replay takes ~13 µs more (timed: 89–92 → 103–107 µs, ~0.9% of a core at the watchlist's ~700 replays a second).
+- Android, a canvas's prefix recorded once (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; fresh
+  processes; `CanvasBox.drawSplit`). The Stocks watchlist idle (each sparkline's ring pulses; its curve, fill and
+  `destination-out` fade come before the first animated value; 10 s of `top -H`, three rounds each, alternated with
+  the build before it): render passes ~12 → ~2 a frame (`atrace` `OpsTask`: the sparklines' layers are kept), frame
+  p50 8 → 6 ms, RenderThread 31.6–32.5 → 26.3–28.4%, the UI thread 15.6–17.2 → 14.1–15.9%, the process 69.7–74.4 →
+  66.2–70.2%.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
@@ -2228,6 +2264,38 @@ with 25 s of steps minus the same with 1 s (`/usr/bin/time`, user + sys), two ru
 objects (2000 conversations of 100 messages) and setting a text every second 0.83 / 0.87% → 0.21 / 0.12% of a core;
 the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
 costs grows with what the app holds.
+
+## Final text layouts shared by content (core)
+
+A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its
+final layout by content: a box that a text equal to it (colors aside, decorations included, as `SharedPrepared`
+matches texts) laid out before, in a box of the same size, shows the same layout, so the text is neither prepared nor
+laid out again (`MeasureCache::laid_out`, two generations of 512). A text new to the tree is still prepared in the
+parallel batch; only a text whose exact box already has a kept layout takes it at layout, without a new layout. A text
+that gives up its layout (its string moved to another row) puts it back. Texts with attachments, spacers or
+`text-pretty` are laid out per text. During a live resize nothing is looked up or kept for a new layout, but a text
+that changes its string still puts its outgoing layout back.
+
+`bench_ticking_labels` (core, ignored): 300 labels whose values tick over 16 values, 60 commits after the mount. It
+prints the time per commit and the prepares and layouts the ticks made. The mount shows all 16 values, so every value a
+tick shows has its layout kept already: 0 new layouts and 0 prepares after the mount (base: every label changes on
+every tick, 300 x 60 = 18 000 layouts).
+
+Measured on the main Mac, release, one run each, with the fake engine (typesetting costs nothing, so the time shows
+the core's own cost only): before = the same code with `shares_layout` returning `false`.
+
+| | prepares | layouts | per commit |
+| --- | ---: | ---: | ---: |
+| before | 960 | 18 000 | 128 us |
+| after | 0 | 0 | 136 us |
+
+`text_prepares` counts every text the core prepares (batch, measuring, final layout, font fitting trials, line-height
+samples, narrower lines, the empty text of a hidden block); `text_layout_shared` counts the layouts taken from the
+cache. The native typesetting time saved is not measured here.
+
+```sh
+cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
+```
 
 ## The engine's turn under a stream of messages
 

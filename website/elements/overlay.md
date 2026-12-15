@@ -136,6 +136,16 @@ An overlay reports what usually closes a popup and leaves the decision to you:
 To block the screen behind a popup, put a second overlay under it with `class="inset-0"` and an `onPress` that closes
 both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./popover.md) work.
 
+To animate a popup out, keep the overlay mounted while its exit animation runs and set `closing` until you remove it.
+A closing overlay is still drawn, but it no longer hears `onPressOutside` or `onCancel`: presses outside, Escape and
+the back button go to what is under it, as if it were already gone.
+
+```tsx
+<Overlay anchor={anchor} closing={leaving} onPressOutside={close} onCancel={close}>
+  …
+</Overlay>
+```
+
 ## Props
 
 | Prop | Rust | Type | Default | Description |
@@ -145,6 +155,7 @@ both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the anchor along that side. |
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
 | `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on the desktops, of the screen's work area). |
+| `closing` | `.closing(..)` | `boolean` | `false` | It is on its way out: presses outside, Escape and back go to what is under it. |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 

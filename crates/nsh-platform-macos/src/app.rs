@@ -21,7 +21,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSScreen, NSView, NSWindow,
+    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSMenu, NSScreen, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -102,6 +102,17 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
                 nsh_base::parts::core as nsh_base::parts::Part
             ])]
         })
+}
+
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
 }
 
 /// What [`run_app`] runs.
@@ -997,6 +1008,13 @@ define_class!(
                 );
             }
             false
+        }
+
+        // The Dock icon's menu the app set (`Menu.setDockMenu`), asked
+        // each time it opens.
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
+            crate::dock::menu()
         }
 
         #[unsafe(method(applicationWillTerminate:))]

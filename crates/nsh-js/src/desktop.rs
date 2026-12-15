@@ -5,13 +5,15 @@
 //! into [`MenuItem`]s with an id per item, the functions kept by id, and
 //! the platform's [`EventKind::Menu`] calls the chosen item's. Replacing
 //! the application menu keeps its previous functions for one replacement
-//! so queued clicks can still resolve their original items.
+//! so queued clicks can still resolve their original items. UIKit may
+//! present a header menu across any number of replacements, so its
+//! actions and queued selections keep that specific binding alive.
 
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_int},
     ptr,
-    sync::Arc,
+    sync::{Arc, Weak, mpsc},
 };
 
 use nsh_core::{
@@ -21,6 +23,7 @@ use nsh_core::{
         DesktopCommand, MenuAction, MenuBarMode, MenuItem, MenuRole, Shortcut, Tray,
         TrayTitlePlacement, TrayTitleRun,
     },
+    element::header::MenuLifetime,
     geometry::{Points, point},
     keymap::When,
     platform::Os,
@@ -52,6 +55,41 @@ pub(crate) enum Handlers {
     SelectionMenu,
 }
 
+pub(crate) struct MenuReleases {
+    notify: Arc<dyn Fn(NodeId) + Send + Sync>,
+    pub(crate) screens: mpsc::Receiver<NodeId>,
+}
+
+fn menu_lifetime(cx: *mut JsContext, screen: NodeId) -> Arc<MenuLifetime> {
+    let shared = dom::shared(cx);
+    let queue = shared.menu_releases.get_or_init(|| {
+        let (tx, screens) = mpsc::channel();
+        let wake = shared.system_wake.borrow().as_ref().map(Arc::downgrade);
+        let notify = Arc::new(move |screen| {
+            if tx.send(screen).is_ok()
+                && let Some(wake) = wake.as_ref().and_then(Weak::upgrade)
+            {
+                wake();
+            }
+        });
+        MenuReleases { notify, screens }
+    });
+    Arc::new(MenuLifetime::new(screen, &queue.notify))
+}
+
+struct HeaderBinding {
+    lifetime: Option<Weak<MenuLifetime>>,
+    functions: Functions,
+}
+
+impl HeaderBinding {
+    fn live(&self) -> bool {
+        self.lifetime
+            .as_ref()
+            .is_none_or(|token| token.strong_count() != 0)
+    }
+}
+
 /// The menus' part of a context's state.
 pub(crate) struct Menus {
     /// The application menu's functions (id, owned function).
@@ -62,10 +100,14 @@ pub(crate) struct Menus {
     popup: RefCell<Vec<(u32, JsValue)>>,
     /// iOS header bar button functions, by screen node id and side, and a
     /// selection menu's, by its view's id.
-    header: RefCell<std::collections::HashMap<(u32, Handlers), Functions>>,
+    header: RefCell<std::collections::HashMap<(u32, Handlers), Vec<HeaderBinding>>>,
     /// Resolves the promise of the context menu shown (owned), once the
     /// platform reports it closed.
     closed: Cell<JsValue>,
+    /// The Dock menu's functions.
+    dock: RefCell<Vec<(u32, JsValue)>>,
+    /// The previous Dock menu's functions, for queued clicks.
+    dock_retired: RefCell<Vec<(u32, JsValue)>>,
     /// The tray's functions: its menu's and its click's.
     tray: RefCell<Vec<(u32, JsValue)>>,
     /// The previous tray's functions, for clicks queued against its menu
@@ -90,6 +132,8 @@ impl Default for Menus {
             retired: RefCell::default(),
             popup: RefCell::default(),
             header: RefCell::default(),
+            dock: RefCell::default(),
+            dock_retired: RefCell::default(),
             tray: RefCell::default(),
             tray_retired: RefCell::default(),
             tray_click: Cell::new(0),
@@ -168,13 +212,15 @@ impl Menus {
             .drain(..)
             .chain(self.retired.get_mut().drain(..))
             .chain(self.popup.get_mut().drain(..))
+            .chain(self.dock.get_mut().drain(..))
+            .chain(self.dock_retired.get_mut().drain(..))
             .chain(self.tray.get_mut().drain(..))
             .chain(self.tray_retired.get_mut().drain(..))
             .chain(
                 self.header
                     .get_mut()
                     .drain()
-                    .flat_map(|(_, handlers)| handlers),
+                    .flat_map(|(_, bindings)| bindings.into_iter().flat_map(|b| b.functions)),
             )
         {
             // SAFETY: owned values; no JS runs from here on.
@@ -550,6 +596,35 @@ unsafe extern "C" fn set_application_menu(
     result.err().unwrap_or(UNDEFINED)
 }
 
+/// `Menu.setDockMenu(items | null)`: macOS only, nothing elsewhere.
+unsafe extern "C" fn set_dock_menu(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    if os(cx) != Os::MacOs {
+        return UNDEFINED;
+    }
+    let list = arg(argc, argv, 0);
+    let result = if nullish(list) {
+        let m = menus(cx);
+        keep_retiring(cx, &m.dock, &m.dock_retired, Vec::new());
+        send(cx, DesktopCommand::SetDockMenu(None))
+    } else {
+        match decode(cx, list) {
+            Ok((items, functions)) => {
+                let m = menus(cx);
+                keep_retiring(cx, &m.dock, &m.dock_retired, functions);
+                let items = MenuItem::with_inline_expanded(&items).into();
+                listen(cx).and_then(|()| send(cx, DesktopCommand::SetDockMenu(Some(items))))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    result.err().unwrap_or(UNDEFINED)
+}
+
 /// `Menu.popup(items, at?)`: a promise, which a wrong item rejects.
 unsafe extern "C" fn popup(
     cx: *mut JsContext,
@@ -669,31 +744,48 @@ unsafe extern "C" fn on_menu(
         return UNDEFINED;
     }
     let m = menus(cx);
-    let f = [&m.app, &m.retired, &m.popup, &m.tray, &m.tray_retired]
-        .into_iter()
-        .find_map(|slot| {
-            slot.borrow()
-                .iter()
-                .find(|(i, _)| *i == id)
-                // SAFETY: a dup for the call.
-                .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
-        })
-        .or_else(|| {
-            m.header.borrow().values().find_map(|handlers| {
-                handlers.iter().find(|(i, _)| *i == id).map(|&(_, f)| {
-                    // SAFETY: a dup for the call.
-                    unsafe { qjs::JS_DupValue(cx, f) }
-                })
+    let f = [
+        &m.app,
+        &m.retired,
+        &m.popup,
+        &m.dock,
+        &m.dock_retired,
+        &m.tray,
+        &m.tray_retired,
+    ]
+    .into_iter()
+    .find_map(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|(i, _)| *i == id)
+            // SAFETY: a dup for the call.
+            .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
+    })
+    .or_else(|| {
+        m.header
+            .borrow()
+            .values()
+            .flatten()
+            .filter(|b| b.live())
+            .find_map(|binding| {
+                binding
+                    .functions
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|&(_, f)| {
+                        // SAFETY: a dup for the call.
+                        unsafe { qjs::JS_DupValue(cx, f) }
+                    })
             })
-        })
-        .or_else(|| {
-            m.globals
-                .borrow()
-                .iter()
-                .find(|g| g.id == id)
-                // SAFETY: a dup for the call.
-                .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
-        });
+    })
+    .or_else(|| {
+        m.globals
+            .borrow()
+            .iter()
+            .find(|g| g.id == id)
+            // SAFETY: a dup for the call.
+            .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
+    });
     let Some(f) = f else { return UNDEFINED };
     // The tray's click gets `{ bounds }`: the icon's frame, `null` where
     // the platform does not report one.
@@ -758,7 +850,7 @@ pub(crate) fn decode_header_items(
 ) -> Result<Vec<HeaderItem>, JsValue> {
     listen(cx)?;
     if nullish(list) {
-        clear_header(cx, screen, side);
+        keep_header(cx, screen, side, Vec::new());
         return Ok(Vec::new());
     }
     // SAFETY: an inline tag check.
@@ -769,31 +861,65 @@ pub(crate) fn decode_header_items(
     // SAFETY: the length of a live array.
     unsafe { qjs::JS_GetLength(cx, list, &mut len) };
     let mut items = Vec::with_capacity(len.max(0) as usize);
-    let mut functions = Vec::new();
+    let mut bindings: Vec<HeaderBinding> = Vec::new();
     for i in 0..len.max(0) {
         // SAFETY: an element of a live array (owned).
         let v = unsafe { qjs::JS_GetPropertyInt64(cx, list, i) };
+        let mut functions = Vec::new();
         let item = decode_header_item(cx, v, &mut functions);
         free(cx, v);
         match item {
-            Ok(Some(item)) => items.push(item),
+            Ok(Some(mut item)) => {
+                if !functions.is_empty() {
+                    item.menu_lifetime = item.menu.as_ref().map(|_| menu_lifetime(cx, screen));
+                    bindings.push(HeaderBinding {
+                        lifetime: item.menu_lifetime.as_ref().map(Arc::downgrade),
+                        functions,
+                    });
+                }
+                items.push(item);
+            }
             Ok(None) => {}
             Err(message) => {
-                for (_, f) in functions {
+                for (_, f) in functions
+                    .into_iter()
+                    .chain(bindings.into_iter().flat_map(|b| b.functions))
+                {
                     free(cx, f);
                 }
                 return Err(throw(cx, &format!("nsh: ios.{prop}: {message}")));
             }
         }
     }
-    keep_header(cx, screen, side, functions);
+    keep_header(cx, screen, side, bindings);
     Ok(items)
 }
 
-/// Drops the `side` handlers of node `id` (the prop was cleared).
-pub(crate) fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
-    if let Some(old) = menus(cx).header.borrow_mut().remove(&(id, side)) {
-        for (_, f) in old {
+pub(crate) fn release_menus(cx: *mut JsContext, id: NodeId) {
+    for side in [Handlers::HeaderLeft, Handlers::HeaderRight] {
+        let dead: Vec<_> = {
+            let mut header = menus(cx).header.borrow_mut();
+            let Some(bindings) = header.get_mut(&(id, side)) else {
+                continue;
+            };
+            bindings.extract_if(.., |b| !b.live()).collect()
+        };
+        // Freeing a function can re-enter the registry through a node finalizer.
+        for (_, f) in dead.into_iter().flat_map(|b| b.functions) {
+            free(cx, f);
+        }
+    }
+}
+
+pub(crate) fn clear_screen(cx: *mut JsContext, id: NodeId) {
+    clear_header(cx, id, Handlers::HeaderLeft);
+    clear_header(cx, id, Handlers::HeaderRight);
+}
+
+fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
+    let removed = menus(cx).header.borrow_mut().remove(&(id, side));
+    if let Some(old) = removed {
+        for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             free(cx, f);
         }
     }
@@ -815,22 +941,28 @@ pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, id: u32) {
         let Some(old) = menus.header.borrow_mut().remove(&(id, side)) else {
             continue;
         };
-        for (_, f) in old {
+        for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             // SAFETY: owned values; no JS runs from a finalizer.
             unsafe { qjs::JS_FreeValueRT(rt, f) };
         }
     }
 }
 
-fn keep_header(cx: *mut JsContext, id: u32, side: Handlers, functions: Vec<(u32, JsValue)>) {
-    let old = menus(cx)
-        .header
-        .borrow_mut()
-        .insert((id, side), functions)
-        .unwrap_or_default();
-    for (_, f) in old {
-        free(cx, f);
+fn keep_header(cx: *mut JsContext, id: u32, side: Handlers, mut bindings: Vec<HeaderBinding>) {
+    // UIKit can still present any earlier menu. Press targets, in contrast,
+    // are rebound in place. Release JS values only on the VM thread.
+    let header = &menus(cx).header;
+    let old = header.borrow_mut().remove(&(id, side)).unwrap_or_default();
+    for binding in old {
+        if binding.lifetime.is_some() && binding.live() {
+            bindings.push(binding);
+        } else {
+            for (_, f) in binding.functions {
+                free(cx, f);
+            }
+        }
     }
+    header.borrow_mut().insert((id, side), bindings);
 }
 
 fn decode_header_item(
@@ -1003,7 +1135,10 @@ pub(crate) fn set_selection_menu(
                     cx,
                     id,
                     Handlers::SelectionMenu,
-                    std::mem::take(&mut decoder.functions),
+                    vec![HeaderBinding {
+                        lifetime: None,
+                        functions: std::mem::take(&mut decoder.functions),
+                    }],
                 );
                 items
             }
@@ -1310,6 +1445,8 @@ fn menu(cx: *mut JsContext) -> JsValue {
         let o = qjs::JS_NewObject(cx);
         let set = reactive::new_function(cx, c"setApplicationMenu", set_application_menu, 1);
         qjs::JS_SetPropertyStr(cx, o, c"setApplicationMenu".as_ptr(), set);
+        let dock = reactive::new_function(cx, c"setDockMenu", set_dock_menu, 1);
+        qjs::JS_SetPropertyStr(cx, o, c"setDockMenu".as_ptr(), dock);
         let pop = reactive::new_function(cx, c"popup", popup, 2);
         qjs::JS_SetPropertyStr(cx, o, c"popup".as_ptr(), pop);
         let f = reactive::new_function(cx, c"perform", perform, 1);
@@ -1708,6 +1845,14 @@ export interface MenuModule {
    * again to change it (in an `effect`, it follows the signals it reads);
    * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
+  /** Sets the menu of the app's Dock icon on macOS, shown above the items
+   * the system adds (Options, Show All Windows, Hide, Quit): a "New Window"
+   * item for a multi-window app, say. Items are those of the application
+   * menu, and a chosen one's `onSelect` runs in the running app. Call it
+   * again to change it (in an `effect`, it follows the signals it reads);
+   * `null` removes it. Other platforms have no such menu: it does nothing
+   * there. */
+  setDockMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
   /** Performs `role` as the application menu's item of that role does:
    * `"copy"`, `"paste"` and the other edit roles act on the focused view,
    * window roles on the focused window, `"quit"` asks as the Quit item does.
@@ -1831,6 +1976,85 @@ mod tests {
         names.sort();
         roles.sort();
         assert_eq!(names, roles);
+    }
+
+    #[test]
+    fn cleared_header_menus_live_until_delivery_or_page_disposal() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use nsh_core::{
+            EventKind, EventPayload, Op, PayloadValue, Prop, ROOT_ID, ScreenProp, desktop::MenuItem,
+        };
+
+        let host = crate::Host::new().unwrap();
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = woken.clone();
+        host.set_system_wake(Arc::new(move || wake.store(true, Ordering::Relaxed)));
+        host.eval_source(
+            r#"import { mount } from "nsh";
+            import { element, prop } from "nsh:rt";
+            globalThis.calls = "";
+            globalThis.refs = [];
+            globalThis.dispose = mount(() => {
+                const page = globalThis.kept = element("screen");
+                const bind = (label, clear) => {
+                    const onSelect = () => { calls += label };
+                    refs.push(new WeakRef(onSelect));
+                    prop(page, "headerLeftItems", [{ symbol: "folder", menu: [{ label, onSelect }] }]);
+                    prop(page, "headerLeftItems", clear);
+                };
+                bind("A", null);
+                bind("B", undefined);
+                return page;
+            });"#,
+        ).unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut actions = ops.into_iter().filter_map(|op| {
+            let Op::SetProp {
+                prop: Prop::Screen(ScreenProp::HeaderLeftItems(items)),
+                ..
+            } = op
+            else {
+                return None;
+            };
+            let item = items.first()?;
+            let MenuItem::Action(action) = &item.menu.as_ref().unwrap()[0] else {
+                panic!("expected action")
+            };
+            Some((action.id, item.menu_lifetime.clone().unwrap()))
+        });
+        let (a, first) = actions.next().unwrap();
+        let (b, second) = actions.next().unwrap();
+        let tap = |id: u32| {
+            host.dispatch_event(
+                ROOT_ID,
+                EventKind::Menu,
+                &EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            )
+        };
+        tap(a);
+        tap(b);
+        woken.store(false, Ordering::Relaxed);
+        drop(first);
+        assert!(woken.load(Ordering::Relaxed), "last reference wakes the VM");
+        host.run_system();
+        host.collect_garbage();
+        host.eval_source(
+            r#"
+            if (calls !== "AB") throw Error("lost a queued selection");
+            if (refs[0].deref() || !refs[1].deref()) throw Error("wrong menu retained");
+            dispose();
+        "#,
+        )
+        .unwrap();
+        tap(b);
+        host.eval_source(r#"if (calls !== "AB") throw Error("disposed page ran");"#)
+            .unwrap();
+        drop(second);
     }
 
     #[test]

@@ -244,7 +244,11 @@ final class Mounter {
                 // requestFocus invokes focusChange synchronously. Mark the
                 // pointer modality first so focus-visible is not keyboard's.
                 if (handle() != 0) Native.pointerInput(handle());
-                view.requestFocus();
+                if (view instanceof ComponentBox) {
+                    ((ComponentBox) view).takeKeyFocus(NshComponent.FOCUS_PROGRAMMATIC, view::requestFocus);
+                } else {
+                    view.requestFocus();
+                }
             }
         }
         return false;
@@ -2157,6 +2161,8 @@ final class Mounter {
             box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
+        if (v instanceof TextBox) ((TextBox) v).pointerEvents = pointerEvents;
+        if (v instanceof ImageBox) ((ImageBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
         A11y before = a11y.get(id);
         a11y.put(id, a);
@@ -3337,6 +3343,9 @@ final class Mounter {
                     ((InputBox) v).blur();
                 } else if (v != null && managed(v) && v.isFocused()) {
                     releaseFocus(v);
+                } else if (v instanceof ComponentBox && v.hasFocus()) {
+                    // The box or the component's own view (`NshComponent.focus`).
+                    releaseFocus(v);
                 } else if (modals.get(id) != null) {
                     // Blur whatever the dialog window has focused and hide its keyboard.
                     View window = v != null ? v.getRootView() : null;
@@ -4039,13 +4048,15 @@ final class Mounter {
 
     /**
      * Whether `id` is a Tab stop: {@code focusable} (true, or unset and the
-     * view takes presses) and enabled. Inputs are stops of their own (their
+     * view takes presses; a native component's only when true) and enabled. Inputs are stops of their own (their
      * EditText is the native focus target) and the root is the host itself.
      */
     private boolean focusStop(int id) {
         if (id <= 1) return false;
         View v = views.get(id);
         if (v == null) return false;
+        // A native component joins the Tab order only with an explicit `focusable`.
+        if (v instanceof ComponentBox) return focusProps.get(id, -1) == 1 && keyEnabled(id);
         return Focusable.stop(focusProps.get(id, -1), wants(id, Native.PRESS), keyEnabled(id));
     }
 
@@ -4091,7 +4102,7 @@ final class Mounter {
      * never takes a touch-mode focus.
      */
     private void updateFocusable(int id, View v) {
-        if (v == null || id <= 1 || !managed(v)) return;
+        if (v == null || id <= 1 || !(managed(v) || v instanceof ComponentBox)) return;
         boolean stop = focusStop(id);
         // Our paired focus/touch listeners mark an installed stop. Unlike
         // the setters, this getter never creates View.ListenerInfo.
@@ -4194,8 +4205,15 @@ final class Mounter {
         android.view.Choreographer.getInstance().postFrameCallback(pendingFocusFrame);
     }
 
-    /** Focuses `v`; whether Android gave it the focus. */
+    /** Focuses `v` (a native component's, or its box: `NshComponent.focus`); whether Android gave it the focus. */
     private boolean takeFocus(View v) {
+        if (v instanceof ComponentBox) {
+            return ((ComponentBox) v).takeKeyFocus(NshComponent.FOCUS_PROGRAMMATIC, () -> holdFocus(v));
+        }
+        return holdFocus(v);
+    }
+
+    private static boolean holdFocus(View v) {
         if (!v.isFocusable()) v.setFocusable(true);
         if (!v.isFocusableInTouchMode()) v.setFocusableInTouchMode(true);
         return v.requestFocus();
@@ -4251,7 +4269,7 @@ final class Mounter {
         View f = window == null ? null : window.findFocus();
         for (View cur = f; cur != null; ) {
             if (cur == host || ModalHost.isRoot(cur)) return null;
-            if (cur instanceof WidgetBox || cur instanceof ComponentBox) return f;
+            if (cur instanceof WidgetBox || (cur instanceof ComponentBox && cur != f)) return f;
             if (cur instanceof Node) return null;
             ViewParent parent = cur.getParent();
             cur = parent instanceof View ? (View) parent : null;
@@ -4304,7 +4322,8 @@ final class Mounter {
         if (focus == null || focus == host) return fallback;
         View v = focus;
         while (v != null && v != host) {
-            if (v instanceof InputBox || v instanceof WidgetBox || v instanceof ComponentBox) return 0;
+            // A native component's box holding the focus itself (`focusable`, the component declined) is a node's.
+            if (v instanceof InputBox || v instanceof WidgetBox || (v instanceof ComponentBox && v != focus)) return 0;
             if (v instanceof Node) return ((Node) v).nodeId();
             ViewParent parent = v.getParent();
             v = parent instanceof View ? (View) parent : null;
@@ -4321,7 +4340,7 @@ final class Mounter {
     private boolean hostedFocus(View focus) {
         View v = focus;
         while (v != null && v != host) {
-            if (v instanceof WidgetBox || v instanceof ComponentBox) return true;
+            if (v instanceof WidgetBox || (v instanceof ComponentBox && v != focus)) return true;
             if (v instanceof Node) return false;
             ViewParent parent = v.getParent();
             v = parent instanceof View ? (View) parent : null;
@@ -4441,7 +4460,7 @@ final class Mounter {
         }
         index = TabOrder.next(index, stops.size(), forward);
         if (index < 0) return false;
-        return keyFocus(stops.get(index));
+        return keyFocus(stops.get(index), forward);
     }
 
     /**
@@ -4458,14 +4477,51 @@ final class Mounter {
         boolean shown = windowRoot.getGlobalVisibleRect(window);
         int index = ArrowEntry.stop(stops.size(), i -> shown
                 && stops.get(i).getGlobalVisibleRect(rect) && android.graphics.Rect.intersects(window, rect));
-        return index >= 0 && keyFocus(stops.get(index));
+        return index >= 0 && keyFocus(stops.get(index), true);
     }
 
-    /** Focuses the stop `moveFocus` or `enterFocus` picked, as a key does. */
-    private boolean keyFocus(View next) {
+    /**
+     * A native component's {@code focusNext} / {@code focusPrevious}: the
+     * stop after or before its box in its window's tree order takes the
+     * focus, as Tab or Shift+Tab from the box would, whether or not the box
+     * is a stop itself. Past the first or last stop the focus goes back to
+     * the window's root (nothing of the app holds it, as after a Tab that
+     * yielded), which the next Tab starts from.
+     */
+    void focusFrom(int id, boolean forward) {
+        View box = views.get(id);
+        if (!(box instanceof ComponentBox) || !box.isShown()) return;
+        View windowRoot = box;
+        while (windowRoot != null && windowRoot != root && !ModalHost.isRoot(windowRoot)) {
+            ViewParent parent = windowRoot.getParent();
+            windowRoot = parent instanceof View ? (View) parent : null;
+        }
+        if (windowRoot == null) return;
+        java.util.ArrayList<View> stops = new java.util.ArrayList<>();
+        collectFocusStops(windowRoot, stops, box);
+        int index = TabOrder.next(stops.indexOf(box), stops.size(), forward);
+        if (index >= 0 && stops.get(index) != box && keyFocus(stops.get(index), forward)) return;
+        if (box.hasFocus()) releaseFocus(box);
+    }
+
+    /** A native component took or lost the focus into its own view (`NshComponent.focus`): as a managed view's. */
+    void componentFocused(int id, boolean focused) {
+        if (handle() == 0 || moving) return;
+        reportState(id, STATE_FOCUSED, focused);
+        if (wants(id, focused ? Native.FOCUS : Native.BLUR)) {
+            event(id, focused ? Native.FOCUS : Native.BLUR);
+        }
+    }
+
+    /** Focuses the stop `moveFocus` or `enterFocus` picked, as a key does (`forward`: Tab, else Shift+Tab). */
+    private boolean keyFocus(View next, boolean forward) {
         if (next instanceof InputBox) {
             ((InputBox) next).focus();
             return true;
+        }
+        if (next instanceof ComponentBox) {
+            int direction = forward ? NshComponent.FOCUS_FORWARD : NshComponent.FOCUS_BACKWARD;
+            return ((ComponentBox) next).takeKeyFocus(direction, next::requestFocusFromTouch);
         }
         // A Tab (or an arrow into the app) is a keyboard transition: leave
         // touch mode as a hardware key does, so a default pressable (not
@@ -4477,13 +4533,24 @@ final class Mounter {
 
     /** Collects the Tab stops under `view` in tree order. */
     private void collectFocusStops(View view, java.util.ArrayList<View> stops) {
+        collectFocusStops(view, stops, null);
+    }
+
+    /** Collects the Tab stops under `view` in tree order, and component box `mark` where it is. */
+    private void collectFocusStops(View view, java.util.ArrayList<View> stops, View mark) {
         if (view == null || view == host || view.getVisibility() != View.VISIBLE || !view.isShown()) return;
         if (view instanceof InputBox) {
             if (keyEnabled(((InputBox) view).nodeId())) stops.add(view);
             return;
         }
-        // Hosted native content owns its internal focus.
-        if (view instanceof WidgetBox || view instanceof ComponentBox) return;
+        // Hosted native content owns its internal focus; a `focusable`
+        // component's box is a stop, whose component takes the focus in.
+        if (view instanceof ComponentBox) {
+            int id = ((ComponentBox) view).nodeId();
+            if (view == mark || (views.get(id) == view && focusStop(id))) stops.add(view);
+            return;
+        }
+        if (view instanceof WidgetBox) return;
         if (view instanceof Node) {
             int id = ((Node) view).nodeId();
             // A split's content wrapper shares its outer box's id; only the
@@ -4495,7 +4562,7 @@ final class Mounter {
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
-                collectFocusStops(group.getChildAt(i), stops);
+                collectFocusStops(group.getChildAt(i), stops, mark);
             }
         }
     }

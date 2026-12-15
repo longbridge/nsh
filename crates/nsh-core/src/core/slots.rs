@@ -482,7 +482,8 @@ impl<M: TextEngine> Core<M> {
         self.initialize_layout_listeners(host, node, el, old | js, inst);
         inst.handlers.remove(node);
         inst.handlers.remove(holder);
-        inst.responders.retain(|(n, _)| *n != node && *n != holder);
+        inst.responders.remove(node);
+        inst.responders.remove(holder);
         let mut mask = EventMask::default();
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
@@ -490,7 +491,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(responder) = &el.responder {
             mask.set(EventKind::Touch, true);
-            inst.responders.push((node, responder.clone()));
+            inst.responders.insert(node, responder.clone());
         }
         self.components
             .slot_targets
@@ -581,11 +582,9 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(inst) = handlers {
             inst.handlers.rename(old, new);
-            for (n, _) in &mut inst.responders {
-                if *n == old {
-                    *n = new;
-                }
-            }
+            inst.responders.rename(old, new);
+        } else {
+            self.components.record_released_node(host, old);
         }
     }
 
@@ -640,11 +639,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.leave_slot_target(holder);
-        if let Some(target) = self.components.slot_targets.remove(&holder)
-            && let Some(inst) = self.components.instances.get_mut(&target.host)
-        {
-            inst.handlers.remove(target.node);
-            inst.responders.retain(|(n, _)| *n != target.node);
+        if let Some(target) = self.components.slot_targets.remove(&holder) {
+            if let Some(inst) = self.components.instances.get_mut(&target.host) {
+                inst.handlers.remove(target.node);
+                inst.responders.remove(target.node);
+            } else {
+                self.components
+                    .record_released_node(target.host, target.node);
+            }
         }
     }
 
@@ -712,11 +714,9 @@ impl<M: TextEngine> Core<M> {
             self.listen_changes(holder, EventMask::default(), events, EventMask::default());
             if let Some(inst) = self.components.instances.get_mut(&host) {
                 inst.handlers.rename(id, holder);
-                for (n, _) in &mut inst.responders {
-                    if *n == id {
-                        *n = holder;
-                    }
-                }
+                inst.responders.rename(id, holder);
+            } else {
+                self.components.record_released_node(host, id);
             }
         }
     }

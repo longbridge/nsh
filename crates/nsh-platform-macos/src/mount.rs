@@ -666,6 +666,9 @@ impl Mounter {
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
                 crate::access::style_changed(view, old);
+                if old.background_color != style.background_color {
+                    crate::native::style_changed(surface, view);
+                }
             }
             MountItem::Text {
                 id,

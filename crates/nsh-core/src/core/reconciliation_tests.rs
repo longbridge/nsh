@@ -765,3 +765,386 @@ mod slot_moves {
         );
     }
 }
+
+#[test]
+fn single_node_removal_cleans_only_released_records_independent_of_live_count() {
+    let mut entries_per_size = Vec::new();
+    for count in [50_u32, 800_u32] {
+        let (mut c, host, _) = mount(count);
+        let before_resources = resources(&c);
+        let before_regions = c.components.instances[&host].regions.len();
+        let before_work = c.components.cleanup_work;
+
+        change(&mut c, |controls| {
+            controls.rows.update(|rows| {
+                rows.pop();
+            });
+        });
+        c.commit();
+
+        let after_work = c.components.cleanup_work;
+        let scans = after_work.scans - before_work.scans;
+        let entries = after_work.entries - before_work.entries;
+        assert_eq!(scans, 1, "removing one row cleans the host once");
+        entries_per_size.push(entries);
+
+        let after_resources = resources(&c);
+        assert!(
+            after_resources
+                .iter()
+                .zip(before_resources)
+                .all(|(after, before)| *after < before),
+            "every per-host collection shrinks on single-row removal: before={before_resources:?} after={after_resources:?}"
+        );
+        assert_eq!(
+            c.components.instances[&host].regions.len(),
+            before_regions - 1,
+            "removing one row removes its nested region from host.regions in O(1)"
+        );
+        assert_eq!(DROPPED.with(Cell::get), 1);
+
+        // Surviving rows keep working (bindings, handlers, event listeners).
+        let surviving = field(&c, 0);
+        c.input_changed(surviving, "still-live", 1);
+        assert!(c.component_event(
+            surviving,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "still-live".into(),
+                count: 1
+            }
+        ));
+        let batch = c.commit().unwrap();
+        assert!(
+            super::views::texts(&batch).contains(&"draft 0: still-live".to_owned()),
+            "surviving row bindings remain intact"
+        );
+    }
+    assert_eq!(
+        entries_per_size[0], entries_per_size[1],
+        "cleanup work for removing one row must be O(released), independent of live row count: {entries_per_size:?}"
+    );
+}
+
+#[test]
+fn nested_component_event_listeners_preserve_order_and_track_has_listeners() {
+    thread_local! {
+        static ORDER: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static LISTENED_SNAPSHOT: Cell<Option<bool>> = const { Cell::new(None) };
+        static ATTACH: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+        static SHOW_SECOND: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ProbeProps {
+        tag: crate::element::Prop<u32>,
+    }
+
+    #[component]
+    fn EventProbe(props: ProbeProps, cx: Scope<PulseEvent>) -> impl IntoElement {
+        let tag = props.tag.get_untracked();
+        view().test_id(&format!("probe-{tag}")).on_press(move || {
+            LISTENED_SNAPSHOT.with(|s| s.set(Some(cx.has_listeners())));
+            cx.emit(PulseEvent::Fired);
+        })
+    }
+
+    #[component]
+    fn EventOrderHost() -> impl IntoElement {
+        let attach = signal(true);
+        let show_second = signal(true);
+        ATTACH.with(|s| s.set(Some(attach)));
+        SHOW_SECOND.with(|s| s.set(Some(show_second)));
+        view()
+            .child(dynamic(move || {
+                let mut probe = event_probe().tag(1).0.key("p1");
+                if attach.get() {
+                    probe = probe
+                        .on_event(|_: &PulseEvent| ORDER.with(|o| o.borrow_mut().push(10)))
+                        .on_event(|_: &PulseEvent| ORDER.with(|o| o.borrow_mut().push(20)));
+                }
+                probe
+            }))
+            .child(when(show_second, || {
+                event_probe()
+                    .tag(2)
+                    .0
+                    .on_event(|_: &PulseEvent| ORDER.with(|o| o.borrow_mut().push(30)))
+            }))
+    }
+
+    ORDER.with(|o| o.borrow_mut().clear());
+    LISTENED_SNAPSHOT.with(|s| s.set(None));
+    let mut c = core();
+    c.mount_root(&Root::of::<EventOrderHost>());
+    c.commit().unwrap();
+
+    let p1 = named(&c, "probe-1");
+    let p2 = named(&c, "probe-2");
+    assert!(c.component_event(p1, EventKind::Press, &EventPayload::None));
+    c.commit();
+    assert_eq!(LISTENED_SNAPSHOT.with(Cell::get), Some(true));
+    assert_eq!(ORDER.with(|o| o.borrow().clone()), vec![10, 20]);
+
+    // Removing the sibling nested component keeps p1's listeners and order intact.
+    let show_second = SHOW_SECOND.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        show_second.set(false);
+    }
+    c.commit();
+    assert!(c.key(p2).is_err());
+
+    ORDER.with(|o| o.borrow_mut().clear());
+    assert!(c.component_event(p1, EventKind::Press, &EventPayload::None));
+    c.commit();
+    assert_eq!(LISTENED_SNAPSHOT.with(Cell::get), Some(true));
+    assert_eq!(ORDER.with(|o| o.borrow().clone()), vec![10, 20]);
+
+    // Remaking p1 without listeners clears `has_listeners` on the new instance
+    // and forgets the replaced instance's listeners.
+    let attach = ATTACH.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        attach.set(false);
+    }
+    c.commit();
+    assert!(c.key(p1).is_err());
+    let p1 = named(&c, "probe-1");
+    ORDER.with(|o| o.borrow_mut().clear());
+    assert!(c.component_event(p1, EventKind::Press, &EventPayload::None));
+    c.commit();
+    assert_eq!(LISTENED_SNAPSHOT.with(Cell::get), Some(false));
+    assert!(ORDER.with(|o| o.borrow().is_empty()));
+
+    // Remaking p1 with listeners restores `has_listeners` and order.
+    {
+        let _entered = c.components.runtime.enter();
+        attach.set(true);
+    }
+    c.commit();
+    let p1 = named(&c, "probe-1");
+    assert!(c.component_event(p1, EventKind::Press, &EventPayload::None));
+    c.commit();
+    assert_eq!(LISTENED_SNAPSHOT.with(Cell::get), Some(true));
+    assert_eq!(ORDER.with(|o| o.borrow().clone()), vec![10, 20]);
+}
+
+#[test]
+fn slot_responders_follow_retarget_and_clear_on_unplace() {
+    thread_local! {
+        static RESP_PLACED: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+        static RESP_MULTI: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ResponderSlotProps {
+        body: crate::element::Prop<Option<Slot>>,
+    }
+
+    #[component]
+    fn ResponderSlot(props: ResponderSlotProps) -> impl IntoElement {
+        let placed = signal(true);
+        RESP_PLACED.with(|s| s.set(Some(placed)));
+        view().child(when(placed, move || {
+            props
+                .body
+                .place(|slot| slot.on_responder_grant(|_: &ResponderEvent| {}))
+        }))
+    }
+
+    #[component]
+    fn ResponderSlotRoot() -> impl IntoElement {
+        let multi = signal(false);
+        RESP_MULTI.with(|s| s.set(Some(multi)));
+        view().child(responder_slot().0.fill(
+            "body",
+            dynamic(move || {
+                if multi.get() {
+                    vec![
+                        view().test_id("slot-a").into_element(),
+                        view().test_id("slot-b").into_element(),
+                    ]
+                } else {
+                    vec![view().test_id("slot-only").into_element()]
+                }
+            }),
+        ))
+    }
+
+    let mut c = core();
+    c.mount_root(&Root::of::<ResponderSlotRoot>());
+    c.commit().unwrap();
+
+    // Single child: slot responder adopts `slot-only`.
+    let only = named(&c, "slot-only");
+    let host = c.adopted_host(only).expect("single slot child is adopted");
+    assert!(c.responder_el(host, only).is_some());
+    assert_eq!(c.components.instances[&host].responders.len(), 1);
+
+    // Switch to two children: slot retargets from `slot-only` to the holder.
+    let multi = RESP_MULTI.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        multi.set(true);
+    }
+    c.commit();
+    let slot_a = named(&c, "slot-a");
+    let holder = c.nodes[c.nodes[c.key(slot_a).unwrap() as usize].parent as usize].id;
+    assert!(c.responder_el(host, only).is_none());
+    assert!(c.responder_el(host, holder).is_some());
+    assert_eq!(c.components.instances[&host].responders.len(), 1);
+
+    // Unplacing the slot removes the holder's responder even while `inst` was
+    // taken out during `reconcile_region`.
+    let placed = RESP_PLACED.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        placed.set(false);
+    }
+    c.commit();
+    assert!(c.responder_el(host, holder).is_none());
+    assert_eq!(c.components.instances[&host].responders.len(), 0);
+}
+
+#[test]
+#[ignore = "release microbenchmark for component event_handlers/responders/forget_released"]
+fn bench_component_event_handlers_and_forget_released() {
+    #[derive(Clone, Copy)]
+    struct BenchControls {
+        rows: Signal<Vec<u32>>,
+        ephemeral: Signal<bool>,
+    }
+
+    thread_local! {
+        static BENCH_COUNT: Cell<u32> = const { Cell::new(0) };
+        static BENCH_CTRL: Cell<Option<BenchControls>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn BenchHost() -> impl IntoElement {
+        let count = BENCH_COUNT.with(Cell::get);
+        let rows = signal((0..count).collect::<Vec<_>>());
+        let ephemeral = signal(true);
+        BENCH_CTRL.with(|saved| saved.set(Some(BenchControls { rows, ephemeral })));
+        view()
+            .child(when(ephemeral, || text("ephemeral")))
+            .child(each(
+                rows,
+                |row| *row,
+                move |row, _| {
+                    let key = row.get_untracked();
+                    view()
+                        .on_press(|| {
+                            HITS.with(|h| h.set(h.get() + 1));
+                        })
+                        .on_responder_grant(|_: &ResponderEvent| {})
+                        .child(text(move || format!("item {key}")))
+                        .child(pulse().0.test_id(&format!("pulse-{key}")).on_event(
+                            |_: &PulseEvent| {
+                                HITS.with(|h| h.set(h.get() + 1));
+                            },
+                        ))
+                },
+            ))
+    }
+
+    let median_us = |mut samples: Vec<f64>| -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    };
+
+    for count in [4_000_u32, 10_000_u32] {
+        BENCH_COUNT.with(|c| c.set(count));
+        HITS.with(|h| h.set(0));
+        let mut c = core();
+        let t0 = Instant::now();
+        c.mount_root(&Root::of::<BenchHost>());
+        let batch = c.commit().unwrap();
+        let mount_us = t0.elapsed().as_secs_f64() * 1e6;
+        let host = super::views::root_host(&batch);
+        let ctrl = BENCH_CTRL.with(Cell::get).unwrap();
+
+        // 1. Delete 1 sibling node (toggling `ephemeral` true -> false) while `count` live
+        //    children remain with event_handlers, responders, handlers, and bindings.
+        let iters = if count <= 4_000 { 15 } else { 5 };
+        let mut delete_sibling_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            {
+                let _entered = c.components.runtime.enter();
+                ctrl.ephemeral.set(true);
+            }
+            c.commit();
+            let t = Instant::now();
+            {
+                let _entered = c.components.runtime.enter();
+                ctrl.ephemeral.set(false);
+            }
+            c.commit();
+            delete_sibling_samples.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+
+        // 2. Pop 1 row from the `each` region (end-to-end row deletion).
+        let mut pop_row_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            {
+                let _entered = c.components.runtime.enter();
+                ctrl.rows.update(|r| {
+                    r.pop();
+                });
+            }
+            c.commit();
+            pop_row_samples.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+
+        // 3. Emit events & look up responders on tail nodes (worst-case for flat Vec).
+        let sample_hosts: Vec<NodeId> = (0..200)
+            .map(|i| {
+                let idx = (count as usize - iters - 200) + i;
+                named(&c, &format!("pulse-{idx}"))
+            })
+            .collect();
+        let responder_nodes: Vec<NodeId> = c
+            .components
+            .owners
+            .iter()
+            .filter_map(|(&id, &owner)| {
+                (owner == host && c.responder_el(host, id).is_some()).then_some(id)
+            })
+            .take(200)
+            .collect();
+
+        let hits_before = HITS.with(Cell::get);
+        let t_emit = Instant::now();
+        {
+            let _entered = c.components.runtime.enter();
+            for &target in &sample_hosts {
+                c.route_emit(target, Box::new(PulseEvent::Fired));
+            }
+        }
+        let emit_us = t_emit.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(
+            HITS.with(Cell::get),
+            hits_before + sample_hosts.len() as u32
+        );
+
+        let t_resp = Instant::now();
+        let mut found = 0usize;
+        for _ in 0..50 {
+            for &id in &responder_nodes {
+                if c.responder_el(host, id).is_some() {
+                    found += 1;
+                }
+            }
+        }
+        let resp_us = t_resp.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(found, 50 * responder_nodes.len());
+
+        eprintln!(
+            "BENCH n={count} mount_us={mount_us:.1} delete_1_sibling_us={:.1} pop_1_row_us={:.1} emit_200_us={emit_us:.1} responder_10k_us={resp_us:.1}",
+            median_us(delete_sibling_samples),
+            median_us(pop_row_samples),
+        );
+    }
+}

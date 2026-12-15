@@ -259,6 +259,11 @@ pub(crate) trait Driver: Send {
         Err(headless_only(&format!("`nativeEvent({selector:?})`")))
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
+    /// The views on screen with their frames, in tree order
+    /// (`app.layoutTree`).
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+        Err(headless_only("`layoutTree()`"))
+    }
     fn accessibility(
         &mut self,
         selector: Option<&str>,
@@ -566,6 +571,10 @@ impl Driver for Headless {
             .screen()
             .layout(selector)?
             .map(crate::screen::protocol_layout))
+    }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+        self.catch_up();
+        Ok(self.screen().layout_nodes())
     }
     fn accessibility(
         &mut self,

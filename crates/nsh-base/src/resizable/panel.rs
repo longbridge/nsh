@@ -11,7 +11,6 @@ use nsh_core::{
     platform::Os,
     prelude::*,
 };
-use rustc_hash::FxHashMap;
 
 use super::{
     resize_handle::{
@@ -553,6 +552,7 @@ struct DragState {
 
 /// Cached visible-set metrics refreshed after mutations to `Model`.
 struct LayoutSummary {
+    visible: usize,
     min_scale: Option<f32>,
     all_sized: bool,
     frames_ready: bool,
@@ -561,6 +561,7 @@ struct LayoutSummary {
 impl Default for LayoutSummary {
     fn default() -> Self {
         Self {
+            visible: 0,
             min_scale: None,
             all_sized: true,
             frames_ready: true,
@@ -571,21 +572,13 @@ impl Default for LayoutSummary {
 impl LayoutSummary {
     /// Walks visible panels in layout order once, preserving the exact float
     /// accumulation order of the uncached formulas.
-    fn compute<'a>(
-        entries: impl Iterator<Item = Option<&'a Entry>>,
-        axis: Axis,
-        container: Option<Bounds<Points>>,
-    ) -> Self {
+    fn compute(entries: &[Entry], axis: Axis, container: Option<Bounds<Points>>) -> Self {
         let mut total = Points::ZERO;
         let mut gaps = Points::ZERO;
         let mut prev_frame: Option<Bounds<Points>> = None;
-        let mut all_sized = true;
-        let mut frames_ready = true;
-        for entry in entries {
-            let Some(entry) = entry else {
-                frames_ready = false;
-                continue;
-            };
+        let mut summary = Self::default();
+        for entry in entries.iter().take_while(|e| e.props.visible) {
+            summary.visible += 1;
             total += entry.props.range().start;
             // The app's gaps between the panels are not theirs to share.
             if let (Some(a), Some(b)) = (prev_frame, entry.frame) {
@@ -593,20 +586,16 @@ impl LayoutSummary {
                 gaps += (b.origin.along(axis) - end).max(Points::ZERO);
             }
             prev_frame = entry.frame;
-            all_sized &= entry.wanted().is_some();
-            frames_ready &= entry
+            summary.all_sized &= entry.wanted().is_some();
+            summary.frames_ready &= entry
                 .frame
                 .is_some_and(|frame| frame.size.along(axis) > Points::ZERO);
         }
-        let min_scale = container.and_then(|container| {
+        summary.min_scale = container.and_then(|container| {
             let room = (container.size.along(axis) - gaps).max(Points::ZERO);
             (total.is_finite() && total > room && total > Points::ZERO).then(|| room / total)
         });
-        Self {
-            min_scale,
-            all_sized,
-            frames_ready,
-        }
+        summary
     }
 }
 
@@ -618,12 +607,8 @@ impl LayoutSummary {
 /// wants, and only the user's drags and steps (or the app's `size`) do.
 struct Model {
     axis: Axis,
-    /// Every panel, in the order they were made.
+    /// Visible panels in layout order, followed by the hidden panels.
     entries: Vec<Entry>,
-    /// Index from panel `id` to its slot in `entries`.
-    by_id: FxHashMap<u64, usize>,
-    /// The ids of the visible panels, as laid out.
-    ids: Vec<u64>,
     /// The sizes a drag or a step decided, until the panels are laid out
     /// at them (their frames come back a frame later).
     expected: Option<Vec<Points>>,
@@ -638,8 +623,6 @@ impl Default for Model {
         Self {
             axis: Axis::Horizontal,
             entries: Vec::new(),
-            by_id: FxHashMap::default(),
-            ids: Vec::new(),
             expected: None,
             container: None,
             drag: None,
@@ -650,16 +633,14 @@ impl Default for Model {
 
 impl Model {
     fn entry(&self, id: u64) -> Option<&Entry> {
-        self.by_id.get(&id).map(|&slot| &self.entries[slot])
+        self.entries.iter().find(|e| e.id == id)
     }
 
     fn entry_mut(&mut self, id: u64) -> Option<&mut Entry> {
-        self.by_id.get(&id).map(|&slot| &mut self.entries[slot])
+        self.entries.iter_mut().find(|e| e.id == id)
     }
 
     fn register(&mut self, id: u64, props: PanelProps, emit: Rc<dyn Fn(Points)>) {
-        debug_assert!(!self.by_id.contains_key(&id), "duplicate panel id {id}");
-        let slot = self.entries.len();
         self.entries.push(Entry {
             id,
             props,
@@ -667,17 +648,11 @@ impl Model {
             dragged: None,
             emit,
         });
-        self.by_id.insert(id, slot);
         self.sync();
     }
 
     fn unregister(&mut self, id: u64) {
-        if let Some(slot) = self.by_id.remove(&id) {
-            self.entries.remove(slot);
-            for (offset, entry) in self.entries[slot..].iter().enumerate() {
-                self.by_id.insert(entry.id, slot + offset);
-            }
-        }
+        self.entries.retain(|e| e.id != id);
         self.sync();
     }
 
@@ -713,13 +688,11 @@ impl Model {
     }
 
     fn refresh_layout_summary(&mut self) {
-        self.summary = LayoutSummary::compute(
-            self.ids
-                .iter()
-                .map(|id| self.by_id.get(id).map(|&slot| &self.entries[slot])),
-            self.axis,
-            self.container,
-        );
+        self.summary = LayoutSummary::compute(&self.entries, self.axis, self.container);
+    }
+
+    fn visible(&self) -> &[Entry] {
+        &self.entries[..self.summary.visible]
     }
 
     /// The smallest `entry` gets: its `minSize`, unless the group is too
@@ -751,82 +724,67 @@ impl Model {
         }
     }
 
-    /// Where a frame starts along the axis, when it has a length there.
-    fn start(&self, frame: Option<Bounds<Points>>) -> Option<Points> {
-        frame
-            .filter(|f| f.size.along(self.axis) > Points::ZERO)
-            .map(|f| f.origin.along(self.axis))
-    }
-
-    /// The visible panels in the order they are laid out (those not laid
-    /// out yet last, in the order they were made).
+    /// Keep the visible panels together in layout order. GroupContext assigns
+    /// increasing ids, so ties and unmeasured panels retain creation order.
     fn sync(&mut self) {
-        let mut visible: Vec<(Option<Points>, usize, u64)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.props.visible)
-            .map(|(made, e)| (self.start(e.frame), made, e.id))
-            .collect();
-        crate::sort::sort_by(&mut visible, |a, b| match (a.0, b.0) {
-            (Some(x), Some(y)) => x
-                .partial_cmp(&y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.cmp(&b.1)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.1.cmp(&b.1),
-        });
-        let changed = visible.len() != self.ids.len()
-            || visible.iter().zip(&self.ids).any(|(v, &id)| v.2 != id);
-        if changed {
-            // Another set of panels: what was decided for the old one goes.
-            self.ids.clear();
-            self.ids.extend(visible.iter().map(|v| v.2));
+        use std::cmp::Ordering;
+
+        let axis = self.axis;
+        let start = |e: &Entry| {
+            e.frame
+                .filter(|f| f.size.along(axis) > Points::ZERO)
+                .map(|f| f.origin.along(axis))
+        };
+        let compare = |a: &Entry, b: &Entry| match (a.props.visible, b.props.visible) {
+            (true, true) => match (start(a), start(b)) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            }
+            .then_with(|| a.id.cmp(&b.id)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => Ordering::Equal,
+        };
+        let reordered = !self.entries.is_sorted_by(|a, b| compare(a, b).is_le());
+        if reordered {
+            crate::sort::sort_by(&mut self.entries, compare);
+        }
+        let previous = self.summary.visible;
+        self.refresh_layout_summary();
+        // Each edit changes at most one panel's membership. A drag's
+        // snapshots are valid only while the same panels keep their order.
+        if reordered || self.summary.visible != previous {
             self.expected = None;
             self.drag = None;
         }
-        self.summary = LayoutSummary::compute(
-            visible
-                .iter()
-                .map(|&(_, slot, _)| Some(&self.entries[slot])),
-            self.axis,
-            self.container,
-        );
     }
 
     /// The visible panel at `ix`'s size now, matching
     /// `self.current_sizes()?.get(ix).copied()` without cloning the vector.
     fn current_size(&self, ix: usize) -> Option<Points> {
-        if let Some(expected) = &self.expected
-            && expected.len() == self.ids.len()
-        {
+        if let Some(expected) = &self.expected {
             return expected.get(ix).copied();
         }
         if !self.summary.frames_ready {
             return None;
         }
-        let frame = self.entry(*self.ids.get(ix)?)?.frame?;
-        Some(frame.size.along(self.axis)).filter(|&len| len > Points::ZERO)
+        Some(self.visible().get(ix)?.frame?.size.along(self.axis))
     }
 
     /// The visible panels' sizes now: what a drag or a step decided, else
     /// as laid out, once all of them are.
     fn current_sizes(&self) -> Option<Vec<Points>> {
-        if let Some(expected) = &self.expected
-            && expected.len() == self.ids.len()
-        {
+        if let Some(expected) = &self.expected {
             return Some(expected.clone());
         }
         if !self.summary.frames_ready {
             return None;
         }
-        self.ids
+        self.visible()
             .iter()
-            .map(|&id| {
-                let frame = self.entry(id)?.frame?;
-                Some(frame.size.along(self.axis)).filter(|&len| len > Points::ZERO)
-            })
+            .map(|e| Some(e.frame?.size.along(self.axis)))
             .collect()
     }
 
@@ -870,25 +828,20 @@ impl Model {
     /// the panels.
     fn handles(&self) -> Vec<HandleSpot> {
         let axis = self.axis;
-        if self.ids.len() < 2 {
+        let panels = self.visible();
+        let expected = self.expected.as_deref();
+        if panels.len() < 2 || (expected.is_none() && !self.summary.frames_ready) {
             return Vec::new();
         }
-        let expected = self
-            .expected
-            .as_deref()
-            .filter(|sizes| sizes.len() == self.ids.len());
-        if expected.is_none() && !self.summary.frames_ready {
-            return Vec::new();
-        }
-        let Some(mut prev) = self.entry(self.ids[0]).and_then(|e| e.frame) else {
+        let Some(mut prev) = panels[0].frame else {
             return Vec::new();
         };
         let start = |f: Bounds<Points>| f.origin.along(axis);
         let end = |f: Bounds<Points>| f.origin.along(axis) + f.size.along(axis);
         let mut at = start(prev);
-        let mut spots = Vec::with_capacity(self.ids.len() - 1);
-        for (index, &next_id) in self.ids[1..].iter().enumerate() {
-            let Some(next) = self.entry(next_id).and_then(|e| e.frame) else {
+        let mut spots = Vec::with_capacity(panels.len() - 1);
+        for (index, panel) in panels[1..].iter().enumerate() {
+            let Some(next) = panel.frame else {
                 return Vec::new();
             };
             let gap = start(next) - end(prev);
@@ -908,7 +861,7 @@ impl Model {
     /// Where the handle after panel `ix` is, for screen readers: that
     /// panel's size in its range.
     fn handle_value(&self, ix: usize) -> Option<AccessibilityValue> {
-        let entry = self.entry(*self.ids.get(ix)?)?;
+        let entry = self.visible().get(ix)?;
         let size = self.current_size(ix)?;
         Some(AccessibilityValue {
             min: Some(self.min_of(entry).0),
@@ -922,14 +875,12 @@ impl Model {
     /// Forget the two neighboring panels' overrides. Flex lays them out
     /// from their declared sizes, including the case where both share space.
     fn reset_at(&mut self, ix: usize) {
-        let Some(&[before, after]) = self.ids.get(ix..=ix + 1) else {
+        let Some([before, after]) = self.entries[..self.summary.visible].get_mut(ix..=ix + 1)
+        else {
             return;
         };
-        for id in [before, after] {
-            if let Some(entry) = self.entry_mut(id) {
-                entry.dragged = None;
-            }
-        }
+        before.dragged = None;
+        after.dragged = None;
         self.expected = None;
         self.refresh_layout_summary();
     }
@@ -944,7 +895,7 @@ impl Model {
 
     /// A drag of the handle after panel `ix` begins, from the sizes now.
     fn start_drag(&mut self, ix: usize, handle: Option<Signal<ResizeHandleState>>) {
-        if ix + 1 >= self.ids.len() {
+        if ix + 1 >= self.summary.visible {
             return;
         }
         let Some(sizes) = self.current_sizes() else {
@@ -955,19 +906,15 @@ impl Model {
         state.set_container_size(sizes.iter().fold(Points::ZERO, |sum, &s| sum + s));
         let mut flexible = None;
         let mut flexible_count = 0usize;
-        let mut held = Vec::with_capacity(self.ids.len());
-        for (i, (&id, &size)) in self.ids.iter().zip(&sizes).enumerate() {
-            if let Some(entry) = self.entry(id) {
-                let range = self.min_of(entry)..entry.props.range().end;
-                state.update_panel(i, Some(size), range, entry.fixed());
-                if entry.wanted().is_none() {
-                    flexible_count += 1;
-                    flexible = Some(id);
-                }
-                held.push(entry.dragged);
-            } else {
-                held.push(None);
+        let mut held = Vec::with_capacity(sizes.len());
+        for (i, (entry, &size)) in self.visible().iter().zip(&sizes).enumerate() {
+            let range = self.min_of(entry)..entry.props.range().end;
+            state.update_panel(i, Some(size), range, entry.fixed());
+            if entry.wanted().is_none() {
+                flexible_count += 1;
+                flexible = Some(entry.id);
             }
+            held.push(entry.dragged);
         }
         state.start_resizing(ix);
         self.drag = Some(DragState {
@@ -989,36 +936,22 @@ impl Model {
         };
         drag.state.resize_panel_at_handle(drag.ix, drag.from + by);
         let sizes = drag.state.sizes();
-        let flexible = drag.flexible;
-        let full_cover = sizes.len() == self.ids.len()
-            && drag.before.len() == self.ids.len()
-            && drag.held.len() == self.ids.len();
         let mut all_sized = true;
-        for (((&id, &now), &was), &held) in
-            self.ids.iter().zip(sizes).zip(&drag.before).zip(&drag.held)
+        for (((entry, &now), &was), &held) in self.entries[..self.summary.visible]
+            .iter_mut()
+            .zip(sizes)
+            .zip(&drag.before)
+            .zip(&drag.held)
         {
-            if let Some(&slot) = self.by_id.get(&id) {
-                if Some(id) != flexible {
-                    // Back at its size at the press: it wants what it wanted
-                    // then, not the size an earlier move of this drag gave it.
-                    self.entries[slot].dragged = if now == was { held } else { Some(now) };
-                }
-                if self.entries[slot].wanted().is_none() {
-                    all_sized = false;
-                }
+            if Some(entry.id) != drag.flexible {
+                // Back at its size at the press: it wants what it wanted
+                // then, not the size an earlier move of this drag gave it.
+                entry.dragged = if now == was { held } else { Some(now) };
             }
+            all_sized &= entry.wanted().is_some();
         }
-        if let Some(expected) = &mut self.expected {
-            expected.clear();
-            expected.extend_from_slice(sizes);
-        } else {
-            self.expected = Some(sizes.to_vec());
-        }
-        if full_cover {
-            self.summary.all_sized = all_sized;
-        } else {
-            self.refresh_layout_summary();
-        }
+        sizes.clone_into(self.expected.get_or_insert_default());
+        self.summary.all_sized = all_sized;
     }
 
     /// The drag ended: every visible panel's size, and the panels whose
@@ -1031,12 +964,12 @@ impl Model {
         let drag = self.drag.take()?;
         let sizes = self.expected.clone().unwrap_or_else(|| drag.before.clone());
         let changed = self
-            .ids
+            .visible()
             .iter()
             .zip(&sizes)
             .zip(&drag.before)
             .filter(|((_, now), before)| now != before)
-            .filter_map(|((&id, &now), _)| self.entry(id).map(|e| (e.emit.clone(), now)))
+            .map(|((entry, &now), _)| (entry.emit.clone(), now))
             .collect::<Vec<_>>();
         // A press that moved nothing reports nothing, though an active handle
         // still returns to Idle if the drag was interrupted externally.
@@ -1444,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_uses_id_index_after_middle_unregister_and_reorder() {
+    fn drag_follows_layout_after_middle_unregister_and_reorder() {
         let mut m = Model::default();
         m.set_container(rect(0.0, 0.0, 500.0, 100.0));
         add(&mut m, 0, Some(150.0), 50.0, None);
@@ -1460,7 +1393,7 @@ mod tests {
             &mut m,
             &[(3, 0.0, 150.0), (0, 150.0, 150.0), (2, 300.0, 200.0)],
         );
-        assert_eq!(m.ids, [3, 0, 2]);
+        assert!(m.visible().iter().map(|e| e.id).eq([3, 0, 2]));
         let (stepped, _) = m.step(0, px(20.0)).expect("step resized");
         assert_eq!(stepped, [px(170.0), px(130.0), px(200.0)]);
         set_frames(
@@ -1480,7 +1413,40 @@ mod tests {
     }
 
     #[test]
-    fn drag_clears_and_keeps_expected_like_baseline() {
+    fn tied_and_collapsed_panels_return_to_creation_order() {
+        let mut m = model();
+        m.set_frame(0, rect(300.0, 0.0, 200.0, 100.0));
+        assert_eq!(m.current_sizes().unwrap(), [px(400.0), px(200.0)]);
+        m.set_frame(0, rect(200.0, 0.0, 200.0, 100.0));
+        assert_eq!(m.current_sizes().unwrap(), [px(200.0), px(400.0)]);
+
+        m.set_frame(0, rect(0.0, 0.0, 0.0, 100.0));
+        assert!(m.visible().iter().map(|e| e.id).eq([1, 0]));
+        m.set_frame(1, rect(0.0, 0.0, 0.0, 100.0));
+        assert!(m.visible().iter().map(|e| e.id).eq([0, 1]));
+        assert!(m.handles().is_empty());
+    }
+
+    #[test]
+    fn only_visible_membership_changes_interrupt_a_drag() {
+        let mut m = model();
+        m.start_drag(0, None);
+        m.drag(px(40.0));
+        m.register(2, panel(None, 0.0, None, false), Rc::new(|_| {}));
+        m.set_frame(2, rect(0.0, 0.0, 100.0, 100.0));
+        m.unregister(2);
+        assert!(m.drag.is_some());
+        assert_eq!(m.current_sizes().unwrap(), [px(240.0), px(360.0)]);
+
+        // The last panel disappears without changing the order of the rest.
+        m.set_props(1, panel(None, 0.0, None, false));
+        assert!(m.drag.is_none() && m.expected.is_none());
+        assert!(m.handle_value(1).is_none());
+        assert!(m.handles().is_empty());
+    }
+
+    #[test]
+    fn drag_survives_frame_changes_until_panels_reorder() {
         let mut m = model();
         m.start_drag(0, None);
         m.drag(px(40.0));
@@ -1489,7 +1455,7 @@ mod tests {
         assert!(m.drag.is_some());
         assert_eq!(m.expected, Some(vec![px(240.0), px(360.0)]));
         m.set_frame(0, rect(250.0, 0.0, 210.0, 100.0));
-        assert_eq!(m.ids, [1, 0]);
+        assert!(m.visible().iter().map(|e| e.id).eq([1, 0]));
         assert!(m.drag.is_none() && m.expected.is_none());
         // Non-drag frame clears expected after a step.
         m.set_frame(0, rect(0.0, 0.0, 200.0, 100.0));

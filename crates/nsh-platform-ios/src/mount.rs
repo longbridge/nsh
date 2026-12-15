@@ -15,6 +15,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PayloadValue, Points, ResizeMode, StickyCell, SubmitBehavior,
     ViewKind, ViewProps, ViewStyle,
     animation::{AnimationProp, AnimationValue},
+    element::header::MenuLifetime,
     geometry::{DevicePixels, Size, point, size},
     id_table::IdTable,
     shader::ShaderRole,
@@ -181,6 +182,8 @@ impl Native {
             | Native::InputAccessory(v) => Some(v),
             Native::Text(v) => Some(v.as_super()),
             Native::Canvas(v) => Some(v.as_super()),
+            // A `focusable` component's view.
+            Native::Component(c) => Some(&c.container),
             _ => None,
         }
     }
@@ -907,6 +910,9 @@ pub(crate) struct Mounter {
     dirty_sticky: rustc_hash::FxHashSet<NodeId>,
     /// The native components the app registered.
     components: crate::component::Components,
+    /// The component whose own views have NSH's keyboard focus
+    /// ([`crate::component::NativeComponent::focus`]).
+    component_focus: Option<NodeId>,
     /// The scroll views the embedding app watches, by `nativeID`
     /// ([`crate::scroll_watch`]), and those of this surface it may watch.
     scroll_watchers: crate::ScrollWatchers,
@@ -1057,6 +1063,7 @@ impl Mounter {
             frames_applied: false,
             rtl: false,
             components,
+            component_focus: None,
             scroll_watchers: crate::ScrollWatchers::default(),
             scrolls,
             areas: Vec::new(),
@@ -2314,7 +2321,16 @@ impl Mounter {
                 self.splits.insert(id, split);
             }
             MountItem::Component { id, name } => {
-                let made = self.components.make(&name, id, &self.control);
+                let container = match self.slot(id) {
+                    Some(Slot {
+                        native: Native::Component(host),
+                        ..
+                    }) => Some(host.container.clone()),
+                    _ => None,
+                };
+                let made = container.and_then(|container| {
+                    self.components.make(&name, id, &self.control, &container)
+                });
                 if let (
                     Some(component),
                     Some(Slot {
@@ -2824,8 +2840,36 @@ impl Mounter {
 
     /// The keyboard focus entered or left custom view `id`: its `focus:`
     /// styles follow (`onFocus` / `onBlur` are dispatched by the target).
-    pub(crate) fn view_focused(&mut self, id: NodeId, focused: bool) {
+    pub(crate) fn view_focused(
+        &mut self,
+        id: NodeId,
+        focused: bool,
+        direction: nsh_core::FocusDirection,
+    ) {
+        // A component whose own views had the focus loses it to this view.
+        if focused
+            && let Some(held) = self.component_focus.take_if(|held| *held != id)
+            && let Some(Slot {
+                native: Native::Component(host),
+                ..
+            }) = self.slot_mut(held)
+            && host.handed
+        {
+            host.focus_changed(false, direction);
+            self.report_state(held, nsh_core::tailwind::state::FOCUSED, false);
+            self.control
+                .dispatch_event(held, EventKind::Blur, EventPayload::None);
+        }
         self.report_state(id, nsh_core::tailwind::state::FOCUSED, focused);
+        if let Some(Slot {
+            native: Native::Component(host),
+            ..
+        }) = self.slot_mut(id)
+        {
+            host.focus_changed(focused, direction);
+            let handed = host.handed;
+            self.component_focus = handed.then_some(id);
+        }
     }
 
     /// Whether `id` or a logical ancestor listens to raw key events or
@@ -6356,12 +6400,8 @@ impl Mounter {
     /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
     /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
-    pub(crate) fn menu_id_event(&self, id: u32) {
-        self.control.dispatch_event(
-            nsh_core::ROOT_ID,
-            EventKind::Menu,
-            EventPayload::Map(vec![("id", nsh_core::PayloadValue::Number(id as f64))]),
-        );
+    pub(crate) fn menu_id_event(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.control.dispatch_header_action(id, lifetime);
     }
 
     /// The finger lifted on a pressable view.
