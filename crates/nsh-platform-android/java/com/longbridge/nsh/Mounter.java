@@ -1743,7 +1743,18 @@ final class Mounter {
         a.setRepeatCount(fx.iterations < 0 ? ValueAnimator.INFINITE : Math.max(0, fx.iterations - 1));
         int kind = fx.keyframes;
         float[] easing = fx.animationEasing.clone();
+        float hz = fx.animationFrameRate;
+        long[] shown = {-1};
         a.addUpdateListener(animation -> {
+            // `animationFrameRate`: one frame a period of the animation clock, the others leave the view as it is
+            // (no draw), as `Native.tick` paces the animation graph's. Periods count from the clock's zero, so a
+            // rate that does not divide the screen's keeps its average cadence; the last frame always shows.
+            if (hz > 0) {
+                // In double: the clock's milliseconds times a float rate would round to whole seconds' worth.
+                long period = (long) Math.floor(android.view.animation.AnimationUtils.currentAnimationTimeMillis() * (double) hz / 1000);
+                if (period == shown[0] && animation.getAnimatedFraction() < 1) return;
+                shown[0] = period;
+            }
             Effects.keyframes(kind, (float) animation.getAnimatedValue(), v.getHeight(), easing, motion);
             Dynamic d = statics.get(id);
             if (d != null) applyDynamic(v, d);

@@ -1432,6 +1432,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
                 e.float(v);
             }
             e.int(a.iterations.map_or(-1, |n| n as i32));
+            // `animationFrameRate` (0: the screen's): `Effects.animationFrameRate`.
+            e.float(a.frame_rate.unwrap_or(0.0));
         }
         None => {
             e.int(0);
@@ -1439,6 +1441,7 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
                 e.float(0.0);
             }
             e.int(0);
+            e.float(0.0);
         }
     }
 }
