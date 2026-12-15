@@ -994,6 +994,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 }
 
 mod drag;
+mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
 

@@ -580,7 +580,11 @@ impl<M: TextEngine> Core<M> {
             for (host, event) in emits {
                 self.route_emit(host, event);
             }
-            for patch in patches {
+            let superseded = superseded_region_patches(&patches);
+            for (i, patch) in patches.into_iter().enumerate() {
+                if superseded.contains(&i) {
+                    continue;
+                }
                 self.apply_patch(patch);
             }
             // No event or next round of bindings can observe the released
@@ -1355,4 +1359,30 @@ mod size_tests {
         cleared.changes(&Attrs::default(), &mut props);
         assert!(props.is_empty());
     }
+}
+
+/// The region patches in a batch that a later run of the same region
+/// replaced before the core applied them: everything they made went with
+/// their run, so reconciling them would match the region's nodes against
+/// nothing and release them all, and the later run would make every node
+/// again (a scroll view in a `dynamic` read twice in one turn went back to
+/// its start, #6188). One that still holds something applicable (an
+/// `each` row made then and kept by the later run) is applied as before.
+fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> {
+    let mut later = rustc_hash::FxHashSet::default();
+    let mut skip = rustc_hash::FxHashSet::default();
+    for (i, patch) in patches.iter().enumerate().rev() {
+        let Patch::Region { region, elements } = patch else {
+            continue;
+        };
+        if !later.insert(*region)
+            && !elements.is_empty()
+            && elements
+                .iter()
+                .all(|element| matches!(element, RegionElement::Made { .. }) && !element.applies())
+        {
+            skip.insert(i);
+        }
+    }
+    skip
 }
