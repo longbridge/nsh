@@ -1273,14 +1273,12 @@ fn the_keyboard_asks_for_a_menu_at_the_bottom_start_corner_with_no_pointer() {
 fn shift_f10_opens_no_context_menu_on_macos() {
     // macOS has no such key. Windows opens the context menu on Shift+F10
     // like its host does (#6097).
-    for os in [Os::MacOs] {
-        let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), os);
-        app.app.press_key("tab").unwrap();
-        app.app.press_key("tab").unwrap();
-        app.app.press_key("shift+f10").unwrap();
-        assert!(app.app.shows("asked:none"), "{os:?}: no context menu");
-        assert!(!app.app.shows("Rename"), "{os:?}: no menu open");
-    }
+    let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), Os::MacOs);
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("shift+f10").unwrap();
+    assert!(app.app.shows("asked:none"), "no context menu");
+    assert!(!app.app.shows("Rename"), "no menu open");
 }
 
 /// A row that opens a context menu and also takes presses, long presses
