@@ -1507,23 +1507,27 @@ impl Prefix {
         };
         // The repair changes the last block alone: the text before its
         // first change is as written.
-        let unchanged = tail
-            .bytes()
-            .zip(repaired.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let unchanged = match &repaired {
+            Cow::Borrowed(_) => tail.len(),
+            Cow::Owned(repaired) => tail
+                .bytes()
+                .zip(repaired.bytes())
+                .take_while(|(a, b)| a == b)
+                .count(),
+        };
         // Nothing rewritten anywhere: what a strict-shape failure means
         // here cannot be undone by a later repair, so it may be latched.
         let repair_clean = matches!(repaired, Cow::Borrowed(_));
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
-        let mut written = Vec::new();
-        let source = if parser.options.math {
-            Cow::Owned(latex::rewrite_blanks(&repaired, &mut |at, to| {
-                written.push((at, to))
-            }))
+        let (source, written) = if parser.options.math {
+            let mut offsets = Vec::new();
+            match latex::rewrite_blanks(&repaired, &mut |at, to| offsets.push((at, to))) {
+                Some(source) => (Cow::Owned(source), Some(offsets)),
+                None => (repaired, None),
+            }
         } else {
-            repaired
+            (repaired, None)
         };
 
         // The repair can make one (`[docs][: /guide`, its open `[` removed).
@@ -1643,7 +1647,7 @@ impl Prefix {
         let boundary = if frontmatter {
             None
         } else {
-            boundary(parser, tail, unchanged, &blanks, &written, &tree)
+            boundary(parser, tail, unchanged, &blanks, written.as_deref(), &tree)
         };
         let (at, to, count) = boundary.unwrap_or((0, 0, 0));
         let lines = tree.source[..to].bytes().filter(|&b| b == b'\n').count();
@@ -2167,7 +2171,7 @@ fn boundary(
     tail: &str,
     unchanged: usize,
     blanks: &[usize],
-    written: &[(usize, usize)],
+    written: Option<&[(usize, usize)]>,
     tree: &Tree<'_>,
 ) -> Option<(usize, usize, usize)> {
     let nodes = tree.root.children()?;
@@ -2191,11 +2195,12 @@ fn boundary(
             return None;
         }
         // Where the line is in the text as parsed.
-        let to = if parser.options.math {
-            let i = written.binary_search_by_key(&at, |&(at, _)| at).ok()?;
-            written[i].1
-        } else {
-            at
+        let to = match written {
+            Some(written) => {
+                let i = written.binary_search_by_key(&at, |&(at, _)| at).ok()?;
+                written[i].1
+            }
+            None => at,
         };
         // A block starts on the line, the blocks before it ended.
         let count = nodes.partition_point(|n| n.position().is_some_and(|p| p.start.offset < to));
@@ -5672,5 +5677,24 @@ mod tests {
         println!(
             "50,000 non-def random docs: {reads} reads, boundary moved in {moved} docs, parser panicked on {panicked}"
         );
+    }
+
+    #[test]
+    fn math_streaming_without_tex_delimiters_matches_whole_parse() {
+        let prose = "Intro paragraph.\n\nSecond paragraph with **bold** and `code`.\n\n```rust\nlet x = 1;\n```\n\nFinal paragraph.\n";
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            let read = grow_whole(&p, prose, 5);
+            assert_eq!(read.boundary(), prose.rfind("Final paragraph.").unwrap());
+        }
+
+        // A fence inside `$$` is seen as open by `latex::rewrite_lines`, so
+        // even before `\(` arrives the boundary must not move past `$$`.
+        let fenced_math = "Intro.\n\n$$\n```\n$$\n\nAfter.\n\n\\(x\\)\n";
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            let read = grow_whole(&p, fenced_math, 3);
+            assert_eq!(read.boundary(), fenced_math.find("$$\n```\n$$").unwrap());
+        }
     }
 }
