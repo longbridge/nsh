@@ -6784,30 +6784,73 @@ impl BuiltOnce {
             hash.update(fs::read(workspace.join(name)).ok()?);
         }
         let mut member = None;
+        let mut members: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(&workspace).ok()?.flatten() {
             let manifest = entry.path().join("Cargo.toml");
             let Ok(text) = fs::read_to_string(&manifest) else {
                 continue;
             };
-            // Every path a manifest names is generated or installed.
-            if !toml_paths(&text)
-                .iter()
-                .all(|p| fixed_path(&entry.path(), p, &workspace, installed.as_deref()))
-            {
-                return None;
-            }
+            members.push(entry.path());
             let name = text.lines().find_map(|l| toml_string(l.trim(), "name"));
             if name.as_deref() == Some(package) {
                 member = Some(entry.path());
             }
         }
-        if !toml_paths(&fs::read_to_string(workspace.join("Cargo.toml")).ok()?)
-            .iter()
-            .all(|p| fixed_path(&workspace, p, &workspace, installed.as_deref()))
-        {
-            return None;
+        let member = member?;
+        // The dependency closure of `package`: the paths its manifest
+        // (and the workspace root's, for `[patch]`) names, walked
+        // transitively through workspace members and external crates
+        // alike. Paths in the workspace or the nshm installation are
+        // generated or released and stay unhashed (the exe hash above
+        // covers the latter); every other directory the closure reads
+        // is hashed below, so an external crate's change is a miss here
+        // instead of the bail-out this used to be — an app's own path
+        // crate, and a checkout CLI's crates, live out there.
+        let mut external: Vec<PathBuf> = Vec::new();
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut queue = vec![member.clone(), workspace.clone()];
+        while let Some(dir) = queue.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+                continue;
+            };
+            for path in toml_paths(&text) {
+                let full = resolve_path(&dir, &path);
+                if full.starts_with(&workspace) {
+                    if members.contains(&full) {
+                        queue.push(full);
+                    }
+                } else if installed.as_deref().is_some_and(|d| full.starts_with(d)) {
+                    // Released with nsh: covered by the exe hash above.
+                } else {
+                    if !external.contains(&full) {
+                        external.push(full.clone());
+                    }
+                    queue.push(full);
+                }
+            }
         }
-        hash_dir(&mut hash, &member?).ok()?;
+        external.sort();
+        // A crate inside another hashed crate is already covered.
+        external.dedup_by(|b, a| b.starts_with(a));
+        hash_dir(&mut hash, &member).ok()?;
+        let mut budget = EXTERNAL_HASH_CAP;
+        for dir in &external {
+            hash.update(b"\0external:");
+            hash.update(relative_to(&aliases, dir.as_os_str()).as_bytes());
+            if dir.is_dir() {
+                hash_dir_limited(&mut hash, dir, &mut budget).ok()?;
+            } else {
+                let bytes = fs::read(dir).ok()?;
+                if (bytes.len() as u64) > budget {
+                    return None;
+                }
+                budget -= bytes.len() as u64;
+                hash.update(&bytes);
+            }
+        }
         hash.update(cmd.get_program().as_encoded_bytes());
         for arg in cmd.get_args() {
             hash.update(b"\0");
@@ -6945,10 +6988,10 @@ fn absolute_in(roots: &[(PathBuf, &str)], text: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
-/// Whether `path`, as the manifest in `dir` names it, is in `workspace` or
-/// in the nshm installation `installed`: code that does not change. Read
-/// as written: a generated file may not be there yet.
-fn fixed_path(dir: &Path, path: &str, workspace: &Path, installed: Option<&Path>) -> bool {
+/// `path`, as the manifest in `dir` names it, made absolute without
+/// touching the filesystem (`.`/`..` folded as written: a generated
+/// file may not be there yet).
+fn resolve_path(dir: &Path, path: &str) -> PathBuf {
     let mut full = PathBuf::new();
     for part in dir.join(path).components() {
         match part {
@@ -6959,7 +7002,7 @@ fn fixed_path(dir: &Path, path: &str, workspace: &Path, installed: Option<&Path>
             other => full.push(other),
         }
     }
-    full.starts_with(workspace) || installed.is_some_and(|d| full.starts_with(d))
+    full
 }
 
 /// The `path = "…"` values of a manifest.
@@ -6984,22 +7027,47 @@ fn toml_paths(text: &str) -> Vec<String> {
     out
 }
 
+/// The most content [`BuiltOnce`] hashes from external path
+/// dependencies: past it the shortcut gives up (Cargo runs, as it
+/// always could) rather than spending the saving on the hash itself.
+const EXTERNAL_HASH_CAP: u64 = 512 << 20;
+
 /// Feeds the files of a generated directory to `hash`, in order.
 fn hash_dir(hash: &mut sha2::Sha256, dir: &Path) -> std::io::Result<()> {
+    let mut budget = u64::MAX;
+    hash_dir_limited(hash, dir, &mut budget)
+}
+
+/// [`hash_dir`] within `budget` bytes hashed: an error past it (the
+/// caller then gives up on the shortcut, never serving a stale binary).
+/// `target/`, `.git/` and `node_modules/` are never read — build
+/// output and VCS/dependency-internal state, not crate sources.
+fn hash_dir_limited(hash: &mut sha2::Sha256, dir: &Path, budget: &mut u64) -> std::io::Result<()> {
     use sha2::Digest as _;
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<_, _>>()?;
     entries.sort();
     for path in entries {
-        if path.file_name().is_some_and(|n| n == "target") {
+        if path
+            .file_name()
+            .is_some_and(|n| matches!(n.to_str(), Some("target" | ".git" | "node_modules")))
+        {
             continue;
         }
         hash.update(path.file_name().unwrap_or_default().as_encoded_bytes());
         if path.is_dir() {
-            hash_dir(hash, &path)?;
+            hash_dir_limited(hash, &path, budget)?;
         } else {
-            hash.update(fs::read(&path)?);
+            let bytes = fs::read(&path)?;
+            if (bytes.len() as u64) > *budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "directory too large to hash",
+                ));
+            }
+            *budget -= bytes.len() as u64;
+            hash.update(&bytes);
         }
     }
     Ok(())
@@ -7883,6 +7951,99 @@ mod tests {
         .unwrap();
         assert!(super::BuiltOnce::of(&dir, "rust-ios", &cmd).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An external path dependency is hashed into the fingerprint: the
+    /// shortcut hits unchanged, misses a changed external crate, and
+    /// ignores an external crate only an unrelated member names.
+    #[test]
+    fn an_external_path_dependency_is_hashed_into_the_fingerprint() {
+        let base = std::env::temp_dir().join(format!("nsh-built-external-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
+        let ws = base.join("ws");
+        let host = ws.join("host");
+        let other = ws.join("other");
+        let ext = base.join("ext-crate");
+        let unrelated = base.join("unrelated-crate");
+        for dir in [&host, &other, &ext.join("src"), &unrelated.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"host\", \"other\"]\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+        std::fs::write(
+            host.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"host\"\n\n[dependencies]\next = {{ path = \"{}\" }}\n",
+                ext.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            other.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"other\"\n\n[dependencies]\nunrelated = {{ path = \"{}\" }}\n",
+                unrelated.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(ext.join("Cargo.toml"), "[package]\nname = \"ext\"\n").unwrap();
+        std::fs::write(
+            unrelated.join("Cargo.toml"),
+            "[package]\nname = \"unrelated\"\n",
+        )
+        .unwrap();
+        let ext_src = ext.join("src").join("lib.rs");
+        let unrelated_src = unrelated.join("src").join("lib.rs");
+        std::fs::write(&ext_src, "pub fn ext() {}\n").unwrap();
+        std::fs::write(&unrelated_src, "pub fn unrelated() {}\n").unwrap();
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "host"]);
+        let binary = ws.join("target").join("debug").join("host");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"host binary").unwrap();
+        let canon = |p: &Path| dunce::canonicalize(p).unwrap();
+
+        let once = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        once.record(&binary);
+        // Unchanged: a hit, external crate and all.
+        let again = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_eq!(again.fingerprint, once.fingerprint);
+        assert_eq!(again.built(), Some(canon(&binary)));
+
+        // The external crate changes: a miss.
+        std::fs::write(&ext_src, "pub fn ext() {} // changed\n").unwrap();
+        let changed = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_ne!(changed.fingerprint, once.fingerprint);
+        assert_eq!(changed.built(), None);
+        std::fs::write(&ext_src, "pub fn ext() {}\n").unwrap();
+
+        // A crate only an unrelated member names does not reach the
+        // fingerprint: the closure is the target package's.
+        std::fs::write(&unrelated_src, "pub fn unrelated() {} // changed\n").unwrap();
+        let scoped = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_eq!(scoped.fingerprint, once.fingerprint);
+
+        // Build output inside the external crate is never hashed.
+        std::fs::create_dir_all(ext.join("target")).unwrap();
+        std::fs::write(ext.join("target").join("junk.rs"), "junk\n").unwrap();
+        let junked = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
+        assert_eq!(junked.fingerprint, once.fingerprint);
+
+        // Past the cap, hashing gives up instead of spending the saving.
+        use sha2::Digest as _;
+        let mut budget = 1u64;
+        assert!(super::hash_dir_limited(&mut sha2::Sha256::new(), &ext, &mut budget).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// A new shared build says which of its inputs changed since the
