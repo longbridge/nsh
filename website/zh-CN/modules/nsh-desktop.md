@@ -197,7 +197,7 @@ let Some(doc) = open_window(
 | 分组 | 属性 | 说明 |
 |---|---|---|
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 尺寸 | `minSize`、`maxSize` | 用户能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
@@ -800,6 +800,30 @@ fn TitleBar() -> impl IntoElement {
 </View>
 ```
 
+### 自定义窗口按钮
+
+隐藏标题栏后，系统窗口按钮仍显示在应用的标题栏上。应用用 `windowControl` 视图自己绘制按钮时，用 `controls: "app"` 关掉系统按钮：
+
+```tsx
+win.set({ titleBar: { style: "hidden", height: 40, controls: "app" } });
+```
+
+```rust
+let mut bar = TitleBarOptions::default();
+bar.style = TitleBarStyle::Hidden;
+bar.controls = TitleBarControls::App;
+```
+
+此时平台不绘制任何窗口按钮，`titleBar()` 报告的 `left` 和 `right` 为 0（`height` 仍是标题栏的高度）。`closable`、`minimizable`、`maximizable` 的含义不变：应用的 `windowControl` 视图像系统按钮一样遵循它们，关闭快捷键和窗口菜单照常可用。它是一个独立的开关，而不是根据标题栏里有没有 `windowControl` 视图来判断，这样系统按钮不会随应用状态出现又消失。它只作用于隐藏的标题栏：系统标题栏保留自己的按钮。
+
+| | `controls: "app"` 时 |
+|---|---|
+| macOS | 隐藏红绿灯（全屏时也是）；`controlsOffset` 不生效。 |
+| Windows | NSH 不绘制标题栏按钮，因此 Windows 11 的贴靠布局只在应用的 `windowControl: "maximize"` 视图上出现。 |
+| Linux | 不在应用上方添加 GTK 窗口按钮。窗口保留客户端装饰的阴影、圆角和调整大小的边缘。 |
+
+GPUI 后端暂不支持：它的窗口保留自己绘制的按钮。
+
 ### titleBar
 
 ```ts
@@ -819,6 +843,8 @@ interface TitleBarArea {
 | macOS | `height`，否则为标题栏的高度（28 或 32，视 macOS 版本而定） | 红绿灯的宽度 | 0 |
 | Windows | `height`，否则为 32 | 0 | 三个标题栏按钮（138） |
 | Linux | `height`，否则为标题栏（header bar）的高度 | 开头的窗口按钮（按桌面的按钮布局） | 末尾的窗口按钮 |
+
+使用 [`controls: "app"`](#自定义窗口按钮) 时，各平台的 `left` 和 `right` 都为 0。
 
 在 macOS 上，红绿灯在 `height` 中垂直居中，窗口保持普通标题栏窗口的圆角。在 Windows 上，标题栏按钮由 NSH 按 Windows 11 的样式绘制，跟随应用的外观；鼠标停在最大化按钮上会出现 Windows 11 的贴靠布局。在所有平台上窗口都保留调整大小的边框、阴影和圆角。嵌入应用已有的工具栏保留自身的高度，`titleBar()` 报告这个高度。
 
