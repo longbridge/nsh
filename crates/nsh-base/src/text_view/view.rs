@@ -2915,13 +2915,15 @@ impl Cx {
         };
         if let Some(render) = &self.render_image {
             let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
-            return match press {
-                Some(press) => view()
+            let wrapper = if is_link {
+                view()
                     .role(role)
                     .label(SharedString::from(image.alt.clone()))
-                    // Outside a link, grouping under the alt text hides
-                    // the renderer's controls from screen readers.
-                    .when(!is_link, |v| v.accessible(false))
+            } else {
+                view().__fallback_image_button(&image.alt)
+            };
+            return match press {
+                Some(press) => wrapper
                     .on_press(press)
                     .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                     // On its own, as wide as the text: the app's image
