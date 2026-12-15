@@ -5326,6 +5326,13 @@ impl<M: TextEngine> State<M> {
                 apply += apply_start.elapsed();
             }
             if let Some(batch) = self.core.commit() {
+                if !self.screen.insets.is_empty() {
+                    for item in &batch.items {
+                        if let nsh_core::MountItem::Delete { id } = item {
+                            self.screen.insets.retain(|r| r.0 != *id);
+                        }
+                    }
+                }
                 commits += 1;
                 match &mut merged {
                     Some(m) => extend_frame(&mut m.items, batch.items),
@@ -5618,7 +5625,7 @@ fn apply_environment<M: TextEngine>(
     }
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
-    set_ui_scale(state, env.ui_scale);
+    let scaled = set_ui_scale(state, env.ui_scale);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
@@ -5626,6 +5633,9 @@ fn apply_environment<M: TextEngine>(
     state.core.set_environment(ui_environment(&env, window));
     if let Some(script) = script {
         script.set_environment(&env);
+    }
+    if scaled {
+        reapply_insets(script, state, env.ui_scale);
     }
 }
 
@@ -5638,6 +5648,8 @@ struct ScreenLengths {
     viewport: Size<Points>,
     /// The sizes of the other roots ([`EngineControl::set_root_size`]).
     roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
+    /// The insets screens and modals last reported (`EventKind::Insets`).
+    insets: Vec<(NodeId, EdgeInsets)>,
     /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
     overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
     /// The other roots' overlay areas and rooms.
@@ -5651,12 +5663,49 @@ type RootOverlay = (
     Option<Size<Points>>,
 );
 
+/// Extracts the edge lengths of an `EventKind::Insets` map payload.
+fn parse_insets(payload: &EventPayload) -> Option<EdgeInsets> {
+    let EventPayload::Map(fields) = payload else {
+        return None;
+    };
+    let edge = |name| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == name)
+            .and_then(|(_, v)| match v {
+                nsh_core::PayloadValue::Number(n) => Some(Points(*n as f32)),
+                _ => None,
+            })
+            .unwrap_or(Points::ZERO)
+    };
+    Some(EdgeInsets {
+        top: edge("top"),
+        right: edge("right"),
+        bottom: edge("bottom"),
+        left: edge("left"),
+    })
+}
+
+/// Re-delivers each screen's and modal's last reported `EventKind::Insets`
+/// converted to the new UI scale `scale`.
+fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    for &(id, raw) in &state.screen.insets {
+        let payload = nsh_core::navigation::insets_payload(raw.map(|e| *e / scale));
+        let _ = state.core.component_event(id, EventKind::Insets, &payload);
+        if let Some(script) = script
+            && state.core.listens(id, EventKind::Insets)
+        {
+            script.dispatch_event(id, EventKind::Insets, &payload);
+        }
+    }
+}
+
 /// Draws the surface at UI scale `scale` ([`Core::set_ui_scale`]): the
 /// core lays out again in a viewport of the app's points, and gets what
-/// the platform reported in them.
-fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) {
+/// the platform reported in them. Returns `true` when the scale changed.
+fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) -> bool {
     if scale == state.core.ui_scale() {
-        return;
+        return false;
     }
     state.core.set_ui_scale(scale);
     let screen = &state.screen;
@@ -5677,6 +5726,7 @@ fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) {
             .core
             .set_root_overlay_room(id, room.map(|r| r / scale));
     }
+    true
 }
 
 /// Converts what the platform reported in its own points in `message` to
@@ -5691,6 +5741,14 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
             Some(root) => *root = (*id, *size, *insets),
             None => screen.roots.push((*id, *size, *insets)),
         },
+        Message::Event(id, EventKind::Insets, payload, _) => {
+            if let Some(insets) = parse_insets(payload) {
+                match screen.insets.iter_mut().find(|r| r.0 == *id) {
+                    Some(entry) => entry.1 = insets,
+                    None => screen.insets.push((*id, insets)),
+                }
+            }
+        }
         Message::OverlayArea(area) => screen.overlay_area = Some(*area),
         Message::RootOverlayArea(id, area) => {
             match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
@@ -5710,6 +5768,11 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         return;
     }
     match message {
+        Message::Event(_, EventKind::Insets, payload, _) => {
+            if let Some(insets) = parse_insets(payload) {
+                *payload = nsh_core::navigation::insets_payload(insets.map(|e| *e / s));
+            }
+        }
         Message::Event(_, _, payload, _) => payload.unscale(s),
         Message::Scroll(_, offset, _) => point(offset),
         Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,

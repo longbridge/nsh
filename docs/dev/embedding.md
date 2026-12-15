@@ -342,7 +342,8 @@
   backend gets it without code of its own. The app, its components and the core lay out in the app's points, in a
   viewport the scale times smaller; the engine converts what comes in (`Environment::at_ui_scale` for the window,
   safe area, keyboard and title bar, the pixel ratio times the scale; `to_app_points` for the messages: events'
-  positions, scroll offsets, sizes the platform reports, overlay areas), and `Core::scale_mount` converts each batch
+  positions, screens' and modals' `onInsets`, scroll offsets, sizes the platform reports, overlay areas, reapplying
+  those stored lengths and `onInsets` when the scale changes), and `Core::scale_mount` converts each batch
   as it leaves (frames with their edges on device pixels, borders and outlines on whole device pixels and never under
   one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, headers and
   sheet heights, inputs' text styles, scroll commands). Text is typeset by the platform's engine at the size it is
