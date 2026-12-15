@@ -328,6 +328,33 @@ mod tests {
         }
     }
 
+    /// `MacOsViewProps` and `WindowsViewProps` (`popupMacos`, `popupWindows`
+    /// of `nsh/base`'s popups) are typed as the views' `MacOSProps` and
+    /// `WindowsProps` and pass on the keys those take: `backdrop`, the one
+    /// each takes. A new macOS or Windows view prop is a field of theirs too,
+    /// decoded in `element/host.rs` and bound in `nsh-base`'s
+    /// `PopupPlatform`, or a popup would take it and drop it.
+    #[test]
+    fn platform_view_props_cover_the_platforms_host_props() {
+        let elements = super::host::declarations();
+        for (interface, only) in [
+            ("MacOSHostProps", "backdrop?: MacOsBackdrop;"),
+            ("WindowsHostProps", "backdrop?: WindowsBackdrop;"),
+        ] {
+            let start = elements
+                .find(&format!("export interface {interface} {{\n"))
+                .unwrap_or_else(|| panic!("{interface} is declared"));
+            let body = &elements[start..];
+            let body = &body[body.find('{').unwrap() + 1..body.find("\n}").unwrap()];
+            let keys: Vec<&str> = body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("/*") && !l.starts_with('*'))
+                .collect();
+            assert_eq!(keys, [only], "{interface}");
+        }
+    }
+
     #[test]
     fn every_event_is_typed_or_internal() {
         use super::host::{EVENTS, INTERNAL_EVENTS};

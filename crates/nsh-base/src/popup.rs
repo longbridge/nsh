@@ -276,6 +276,28 @@ pub(crate) struct StateLooks {
     pub(crate) starting_style: Prop<Style>,
     pub(crate) ending_class: Prop<Option<SharedString>>,
     pub(crate) ending_style: Prop<Style>,
+    /// The app's platform props of the part (`popupMacos`,
+    /// `popupWindows`), in every state; none for a part that takes none.
+    pub(crate) platform: Option<PopupPlatform>,
+}
+
+/// The macOS and Windows view props the app gives a popup part
+/// (`popupMacos`, `popupWindows`), which the view the part is gets as a
+/// view's `macos={{…}}` and `windows={{…}}`: its material. The part keeps
+/// them while it comes in and goes (there are no states' versions), as a
+/// material is not something a transition animates.
+#[derive(Clone, Copy)]
+pub(crate) struct PopupPlatform {
+    pub(crate) macos: Prop<MacOsViewProps>,
+    pub(crate) windows: Prop<WindowsViewProps>,
+}
+
+impl PopupPlatform {
+    /// Gives `part` the props.
+    pub(crate) fn apply(self, part: Overlay) -> Overlay {
+        part.macos_backdrop(move || self.macos.with(|p| p.backdrop))
+            .windows_backdrop(move || self.windows.with(|p| p.backdrop))
+    }
 }
 
 impl StateLooks {
@@ -496,6 +518,10 @@ impl PopupPresence {
     /// state's classes and style, and on its way out no presses, nor
     /// Escape or back, which go to what is under it.
     pub(crate) fn part(self, overlay: Overlay) -> Overlay {
+        let overlay = match self.looks.platform {
+            Some(platform) => platform.apply(overlay),
+            None => overlay,
+        };
         overlay
             .element_ref(&self.popup)
             .app_class(move || self.class())
@@ -821,6 +847,8 @@ pub(crate) struct DropdownFrame {
     pub(crate) popup_ending_style: Prop<Style>,
     pub(crate) backdrop_class: Prop<Option<SharedString>>,
     pub(crate) backdrop_style: Prop<Style>,
+    /// The popup's, or the sheet's panel's, platform props.
+    pub(crate) platform: PopupPlatform,
 }
 
 impl DropdownFrame {
@@ -833,6 +861,7 @@ impl DropdownFrame {
             starting_style: self.popup_starting_style,
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
+            platform: Some(self.platform),
         }
     }
 }
@@ -1062,7 +1091,9 @@ fn presented(
                 .app_class(frame.backdrop_class)
                 .inline_style(frame.backdrop_style)
                 .on_press(move || dismiss(OpenChangeReason::BackdropPress));
-            let panel = overlay()
+            let panel = frame
+                .platform
+                .apply(overlay())
                 .element_ref(&panel)
                 .left_0()
                 .right_0()
