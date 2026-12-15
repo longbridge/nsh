@@ -77,11 +77,12 @@ nsh init [DIR] [--name <NAME>] [--template <ts|rust|mixed>] [--nsh-source <DIR>]
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]...
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
 nsh run my-app                     # Rust 应用的根组件，或 TSX 应用的 App.tsx，在本机的后端上运行
+nsh run my-app -- ./project --new  # 桌面应用读到的 Application.launch().args 为 ["./project", "--new"]
 nsh run my-app --target ios        # 在 iOS 模拟器中
 nsh run my-app/App.tsx --target web
 ```
@@ -531,8 +532,8 @@ nsh revoke --root <ROOT.secret> [--extend <LIST>] [--sequence <N>] [--key <ID>].
 | `--root <ROOT>` | 根密钥的私钥。 |
 | `--extend <EXTEND>` | 保留这份列表（最近发布的那份）中的条目。 |
 | `--sequence <N>` | 列表编号，必须大于此前发布过的任何编号。配合 `--extend` 时默认为那份列表的编号加一。 |
-| `--key <ID>` | 要吊销的 release 密钥 id。可重复。 |
-| `--package <SHA256>` | 要吊销的包的 SHA-256。可重复。 |
+| `--key <ID>` | 要吊销的 release 密钥 id：`nsh keygen`、`nsh certify` 和 `nsh verify` 打印的 16 位十六进制。可重复。 |
+| `--package <SHA256>` | 要吊销的包的 SHA-256：`nsh verify` 打印的 64 位十六进制。可重复。 |
 | `-o, --out <OUT>` | 要写入的列表。 |
 
 ## 环境变量

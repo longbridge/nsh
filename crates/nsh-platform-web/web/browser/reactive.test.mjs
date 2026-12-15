@@ -828,6 +828,62 @@ test("virtualized lists make no new cell for a row past the end after data shrin
   assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
 });
 
+test("a keyed row a filter leaves at another index lives in one cell", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const removed = [], cells = [];
+  const invoke = (op, args) => { if (op === 306) removed.push(args[1]); };
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        if (kind === "cell") cells.push(node);
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 7 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), items = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) { items.push(item); return null; },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, all.map((_, i) => [i, i]));
+  assert.deepEqual(items.map(item => item().id), all.map(row => row.id));
+
+  data.set([all[3]]);
+  // The cell at index 0 shows the row; the one it left lets its content go.
+  assert.equal(items[0]().id, "r3");
+  assert.deepEqual(removed, [cells[3]]);
+  const live = items.filter((_, slot) => !removed.includes(cells[slot]));
+  assert.equal(live.filter(item => item().id === "r3").length, 1);
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close } = await fixture();

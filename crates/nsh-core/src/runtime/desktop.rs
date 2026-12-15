@@ -49,6 +49,12 @@ pub(crate) struct Application;
 
 #[module]
 impl Application {
+    /// The arguments (without the program) and working directory of the
+    /// first launch, as in `secondInstance`. Empty outside a desktop app.
+    pub(crate) fn launch() -> ApplicationSecondInstance {
+        crate::element::desktop::launch().into()
+    }
+
     /// Quits the app, as the application menu's `quit` role and the
     /// platform's quit key do: it ends the app, not its windows one by one
     /// (their `onOpenChange` may not run), and its run ends, also while
@@ -580,7 +586,7 @@ impl JsValue for Payload {
     }
 }
 
-/// A later launch of the app (the `secondInstance` event).
+/// A launch of the app (`launch()` or the `secondInstance` event).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub(crate) struct ApplicationSecondInstance {
     /// Its command line's arguments, the program's path not included.
