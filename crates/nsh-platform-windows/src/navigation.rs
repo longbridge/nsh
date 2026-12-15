@@ -56,10 +56,18 @@ use nsh_core::{
     },
 };
 use rustc_hash::FxHashMap;
-use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1CommandList,
+use windows::Win32::Graphics::{
+    Direct2D::{
+        Common::{
+            D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            D2D1_PIXEL_FORMAT,
+        },
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1, ID2D1CommandList,
+    },
+    Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     geom::{Mat4, rect},
@@ -260,23 +268,26 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 
 /// Draws `view`'s subtree, as it shows now at its origin, into a command
 /// list: the image a screen or modal leaves as once the app tore its views
-/// down.
+/// down. Also rasterizes it into a bitmap at the window's scale, which is
+/// what [`Picture`] draws: replaying a command list's glyph runs is not
+/// always the live text (at 125%, 14pt glyphs came back thinner and up to
+/// 2 px shorter, #6138).
 fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
     let scale = surface.scale();
     let dark = crate::system::dark(surface);
+    let params = crate::text::rendering_params(surface.hwnd(), scale);
     let dc = &gfx.dc;
-    // SAFETY: COM calls on the live context, outside any other drawing (a
-    // batch is applied between frames); `EndDraw` follows `BeginDraw` and
-    // the previous target is restored.
-    unsafe {
-        let list: ID2D1CommandList = dc.CreateCommandList().ok()?;
-        let previous = dc.GetTarget().ok();
-        dc.SetTarget(&list);
-        dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd(), scale).as_ref());
-        dc.BeginDraw();
-        dc.SetTransform(&Matrix3x2::identity());
+    // Draws the subtree on `dc`'s current target, under `transform`.
+    let draw = |transform: &Matrix3x2| -> bool {
+        // SAFETY: COM calls on the live context, between `BeginDraw` and
+        // `EndDraw` (below).
+        unsafe {
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTextRenderingParams(params.as_ref());
+            dc.BeginDraw();
+            dc.SetTransform(transform);
+        }
         let drawn = match DrawCx::new(&gfx, scale, dark, surface.now()) {
             Ok(mut cx) => {
                 cx.offscreen = true;
@@ -289,19 +300,105 @@ fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
             }
             Err(_) => false,
         };
-        let ended = dc.EndDraw(None, None);
+        // SAFETY: closes the `BeginDraw` above.
+        let ended = unsafe { dc.EndDraw(None, None) };
+        drawn && ended.is_ok()
+    };
+    // SAFETY: COM calls on the live context, outside any other drawing (a
+    // batch is applied between frames); the previous target is restored.
+    unsafe {
+        let list: ID2D1CommandList = dc.CreateCommandList().ok()?;
+        let previous = dc.GetTarget().ok();
+        dc.SetTarget(&list);
+        let drawn = draw(&Matrix3x2::identity());
+        let raster = if drawn {
+            list.Close()
+                .ok()
+                .and_then(|()| raster(&gfx, &list, scale, &draw))
+        } else {
+            None
+        };
         dc.SetTarget(previous.as_ref());
-        list.Close().ok()?;
-        (drawn && ended.is_ok()).then(|| Picture {
+        drawn.then(|| Picture {
             list,
+            raster,
             generation: crate::gfx::generation(),
         })
+    }
+}
+
+/// The largest raster of a recorded subtree, in bytes (larger ones draw
+/// the command list).
+const RASTER_BUDGET: u64 = 64 << 20;
+
+/// Draws the subtree `list` recorded straight into a bitmap covering its
+/// bounds in whole device pixels, and returns it with its origin (in
+/// points). `None` when it is empty or over [`RASTER_BUDGET`].
+///
+/// # Safety
+///
+/// Called outside any other drawing on the live context; leaves its target
+/// set to the bitmap.
+unsafe fn raster(
+    gfx: &crate::gfx::Gfx,
+    list: &ID2D1CommandList,
+    scale: f32,
+    draw: &dyn Fn(&Matrix3x2) -> bool,
+) -> Option<(ID2D1Bitmap1, Vector2)> {
+    let dc = &gfx.dc;
+    // SAFETY: as the caller's; a closed command list of this device.
+    unsafe {
+        dc.SetDpi(96.0 * scale, 96.0 * scale);
+        dc.SetTransform(&Matrix3x2::identity());
+        let bounds = dc.GetImageLocalBounds(list).ok()?;
+        let x0 = (bounds.left * scale).floor();
+        let y0 = (bounds.top * scale).floor();
+        let x1 = (bounds.right * scale).ceil();
+        let y1 = (bounds.bottom * scale).ceil();
+        if !(x1 > x0 && y1 > y0) || !(x0.is_finite() && y0.is_finite()) {
+            return None;
+        }
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        if u64::from(w) * u64::from(h) * 4 > RASTER_BUDGET {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let bitmap = dc
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &props,
+            )
+            .ok()?;
+        dc.SetTarget(&bitmap);
+        let origin = Vector2 {
+            X: x0 / scale,
+            Y: y0 / scale,
+        };
+        let shift = Matrix3x2::translation(-origin.X, -origin.Y);
+        draw(&shift).then_some((bitmap, origin))
     }
 }
 
 /// A recorded image of a view's subtree, drawn at the item's origin.
 struct Picture {
     list: ID2D1CommandList,
+    /// The subtree rasterized at the window's scale and its origin, drawn
+    /// in place of `list` when the context draws it on whole pixels.
+    raster: Option<(ID2D1Bitmap1, Vector2)>,
     /// The device generation it was recorded in (its resources die with
     /// the device).
     generation: u64,
@@ -312,16 +409,45 @@ impl Hosted for Picture {
         if self.generation != crate::gfx::generation() {
             return;
         }
-        // SAFETY: a COM call between BeginDraw and EndDraw, with a closed
-        // command list of the same device.
+        // SAFETY: COM calls between BeginDraw and EndDraw, with a closed
+        // command list and a bitmap of the same device; the transform is
+        // restored.
         unsafe {
-            cx.dc.DrawImage(
-                &self.list,
-                None,
-                None,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER,
-            );
+            let mut t = Matrix3x2::default();
+            cx.dc.GetTransform(&mut t);
+            // Only a translation keeps the raster's pixels on the target's
+            // (the translation snapped to whole pixels); anything else
+            // replays the drawing.
+            let plain = (t.M11 - 1.0).abs() < 1e-4
+                && (t.M22 - 1.0).abs() < 1e-4
+                && t.M12.abs() < 1e-4
+                && t.M21.abs() < 1e-4;
+            match &self.raster {
+                Some((bitmap, origin)) if plain => {
+                    let s = cx.scale;
+                    let snapped = Matrix3x2 {
+                        M31: ((t.M31 + origin.X) * s).round() / s,
+                        M32: ((t.M32 + origin.Y) * s).round() / s,
+                        ..t
+                    };
+                    cx.dc.SetTransform(&snapped);
+                    cx.dc.DrawImage(
+                        bitmap,
+                        None,
+                        None,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    );
+                    cx.dc.SetTransform(&t);
+                }
+                _ => cx.dc.DrawImage(
+                    &self.list,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                ),
+            }
         }
     }
 
