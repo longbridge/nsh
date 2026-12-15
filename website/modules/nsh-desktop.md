@@ -637,6 +637,28 @@ NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
 
+#### Opening folders
+
+An app that opens folders (an editor that opens a project, a file browser) adds a type for them: `contentTypes`
+`public.folder` (macOS) and `mimeTypes` `inode/directory` (Linux); Windows takes either. A folder comes to `openFiles`
+like a file, as its absolute path, and the app tells the two apart itself. Without such a type, Linux and Windows drop
+folders; macOS hands the app whatever Launch Services opens it with (`open -a`), and its folder paths may end in `/`.
+
+```json
+{
+  "fileTypes": [
+    { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }
+  ]
+}
+```
+
+| Platform | How the app opens folders |
+| --- | --- |
+| macOS | `public.folder` in `LSItemContentTypes`: a folder dropped on the app's icon in the Dock, or `open -a <App> <folder>` |
+| Windows | An `Open with <name>` entry on folders' context menu in File Explorer (`HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\<app id>`, written at startup and removed when the app stops declaring folders; on Windows 11 under "Show more options"), and a folder given as an argument. MSIX packages do not declare it |
+| Linux | `inode/directory` in the desktop entry's `MimeType`: the file manager's Open With, and a folder given as an argument |
+| iOS, Android | Not supported: the systems hand apps no folders |
+
 ### Shared text
 
 Text another app shares comes to `Application.on("openText")`: what the user selected in a browser, a message, a note.
