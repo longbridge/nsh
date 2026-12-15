@@ -5,10 +5,11 @@
 //! items, so clicks at their lower part reach them.
 
 use std::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
+use nsh_base::input;
 use nsh_core::{
     desktop::{TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop,
@@ -23,10 +24,13 @@ use platform::{
         sel,
     },
     objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSScreen, NSToolbar, NSView, NSWindow, NSWindowButton,
-        NSWindowStyleMask,
+        NSApplication, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+        NSScreen, NSToolbar, NSView, NSWindow, NSWindowButton, NSWindowStyleMask,
     },
-    objc2_foundation::{NSArray, NSDate, NSObject, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{
+        NSArray, NSDate, NSDefaultRunLoopMode, NSObject, NSPoint, NSProcessInfo, NSRect, NSSize,
+        NSString,
+    },
 };
 
 const TITLE: &str = "NSH title bar";
@@ -387,6 +391,7 @@ pub(super) fn run() {
     surface.stop();
     window.close();
     host.close();
+    hidden_strip_blocks_appkit_drag(mtm);
 }
 
 /// Whether the traffic lights are hidden.
@@ -569,4 +574,334 @@ fn toolbar_keeps_its_height(mtm: MainThreadMarker, window: &NSWindow) {
         let _: () = msg_send![&*toolbar, setDelegate: Option::<&AnyObject>::None];
     }
     set_bar(0, 0);
+}
+
+const STRIP_TITLE: &str = "NSH hidden strip drag";
+static INACTIVE_PRESS_DOWNS: AtomicUsize = AtomicUsize::new(0);
+static INACTIVE_PRESSES: AtomicUsize = AtomicUsize::new(0);
+static FIELD_FOCUSES: AtomicUsize = AtomicUsize::new(0);
+static FIELD_BLURS: AtomicUsize = AtomicUsize::new(0);
+static FOCUS_FIELD: AtomicU32 = AtomicU32::new(0);
+
+#[component]
+fn StripContent() -> impl IntoElement {
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(Points(48.0));
+    let mut attributes = WindowAttributes::default();
+    attributes.title_bar = Some(bar);
+    desktop::current_window().set(attributes);
+    let field = element_ref();
+    let applied = signal(0u32);
+    set_interval(Duration::from_millis(5), move || {
+        let want = FOCUS_FIELD.load(Ordering::SeqCst);
+        if want != applied.get_untracked() {
+            applied.set(want);
+            field.focus();
+        }
+    });
+    view()
+        .flex_1()
+        .bg(rgb(0xf5f5f7))
+        .child(
+            view()
+                .h(px(48.0))
+                .flex_row()
+                .items_center()
+                .pl(px(96.0))
+                .gap(px(12.0))
+                .bg(rgb(0xd9d9de))
+                .child(
+                    view()
+                        .test_id("active-tab")
+                        .focusable(true)
+                        .window_drag(false)
+                        .w(px(120.0))
+                        .h(px(34.0))
+                        .bg(rgb(0x2563eb))
+                        .child(text("Active")),
+                )
+                .child(
+                    view()
+                        .test_id("inactive-tab")
+                        .focusable(false)
+                        .window_drag(false)
+                        .w(px(120.0))
+                        .h(px(34.0))
+                        .bg(rgb(0xea580c))
+                        .on_press_down(|| {
+                            INACTIVE_PRESS_DOWNS.fetch_add(1, Ordering::SeqCst);
+                        })
+                        .on_press(|| {
+                            INACTIVE_PRESSES.fetch_add(1, Ordering::SeqCst);
+                        })
+                        .child(text("Inactive")),
+                ),
+        )
+        .child(
+            view().flex_1().p(px(24.0)).child(
+                input()
+                    .element_ref(&field)
+                    .test_id("strip-field")
+                    .w(px(200.0))
+                    .h(px(32.0))
+                    .on_focus(|| {
+                        FIELD_FOCUSES.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .on_blur(|| {
+                        FIELD_BLURS.fetch_add(1, Ordering::SeqCst);
+                    }),
+            ),
+        )
+}
+
+#[component]
+fn StripApp() -> impl IntoElement {
+    desktop::window()
+        .id("strip")
+        .title(STRIP_TITLE)
+        .default_size(size(px(480.0), px(300.0)))
+        .content(strip_content)
+}
+
+fn strip_mouse(window: &NSWindow, kind: NSEventType, at: NSPoint) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        at,
+        NSEventModifierFlags::empty(),
+        NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        if kind == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
+    )
+    .expect("a mouse event")
+}
+
+/// Posts `event` through `NSApplication`'s queue so `currentEvent` matches a
+/// real mouse press while AppKit dispatches it, then pumps for `ms`.
+fn dispatch_mouse(app: &NSApplication, event: &NSEvent, ms: u64) {
+    app.postEvent_atStart(event, false);
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    // SAFETY: AppKit's immutable default run-loop mode.
+    let mode = unsafe { NSDefaultRunLoopMode };
+    while Instant::now() < deadline {
+        if let Some(e) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&NSDate::dateWithTimeIntervalSinceNow(0.005)),
+            mode,
+            true,
+        ) {
+            app.sendEvent(&e);
+        }
+    }
+}
+
+/// A `<Window>` with a hidden title bar: its root `NshView` must accept first
+/// responder so AppKit's `_opaqueRectForWindowMoveWhenInTitlebar` consults
+/// `mouseDownCanMoveWindow` (`false`) for the whole window rather than leaving
+/// `focusable={false}` views in the top 28pt system strip exposed to
+/// WindowServer dragging or delayed/dropped non-key clicks; meanwhile,
+/// unclaimed empty space in the hidden title bar still takes NSH's own
+/// `window_drag` press path.
+#[allow(clippy::field_reassign_with_default)]
+fn hidden_strip_blocks_appkit_drag(mtm: MainThreadMarker) {
+    INACTIVE_PRESS_DOWNS.store(0, Ordering::SeqCst);
+    INACTIVE_PRESSES.store(0, Ordering::SeqCst);
+    FIELD_FOCUSES.store(0, Ordering::SeqCst);
+    FIELD_BLURS.store(0, Ordering::SeqCst);
+    FOCUS_FIELD.store(0, Ordering::SeqCst);
+
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: created on the process main thread.
+    let host = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(700.0, 300.0), NSSize::new(480.0, 300.0)),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: retained until closed below.
+    unsafe {
+        host.setReleasedWhenClosed(false);
+    }
+    let mut options = platform::AppOptions::default();
+    options.size = (480, 300);
+    let surface = platform::AppView::new(mtm, options);
+    host.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Rust(platform::Root::of::<StripApp>()));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let window: Retained<NSWindow> = loop {
+        if let Some(found) = app
+            .windows()
+            .iter()
+            .find(|w| w.title().to_string() == STRIP_TITLE && w.isVisible())
+        {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "strip app window never appeared");
+        pump(10);
+    };
+    // Wait for hidden title bar + layout + AppKit's `_resetDragMargins` display cycle.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !window
+        .styleMask()
+        .contains(NSWindowStyleMask::FullSizeContentView)
+    {
+        assert!(Instant::now() < deadline, "hidden title bar never applied");
+        pump(10);
+    }
+    pump(150);
+
+    let content = window.contentView().expect("window contentView");
+    let root = content
+        .subviews()
+        .firstObject()
+        .expect("window root NshView");
+    assert!(
+        root.acceptsFirstResponder(),
+        "app <Window> root NshView must accept first responder"
+    );
+
+    // On AppKit versions that implement `_opaqueRectForWindowMoveWhenInTitlebar`,
+    // the window root must block WindowServer titlebar dragging across its full
+    // bounds instead of returning NSZeroRect and leaving non-key-stop subviews
+    // exposed.
+    // SAFETY: guarded by `respondsToSelector:` on the main thread.
+    let has_opaque_titlebar_rect: bool = unsafe {
+        msg_send![&*root, respondsToSelector: sel!(_opaqueRectForWindowMoveWhenInTitlebar)]
+    };
+    if has_opaque_titlebar_rect {
+        // SAFETY: selector verified above; returns NSRect.
+        let rect: NSRect = unsafe { msg_send![&*root, _opaqueRectForWindowMoveWhenInTitlebar] };
+        let bounds = root.bounds();
+        assert!(
+            (rect.size.width - bounds.size.width).abs() <= 1.0
+                && (rect.size.height - bounds.size.height).abs() <= 1.0,
+            "window root must block AppKit titlebar drag over its full bounds {bounds:?}, got {rect:?}"
+        );
+    }
+
+    let height = content.frame().size.height;
+    // Inactive tab sits at x = 96 + 120 + 12 = 228..348, y = 7..41 (top-down).
+    // Click at x = 288, y = 16pt from top (above AppKit's 28pt system strip edge).
+    let inactive_upper = NSPoint::new(288.0, height - 16.0);
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseDown, inactive_upper),
+        100,
+    );
+    assert_eq!(
+        INACTIVE_PRESS_DOWNS.load(Ordering::SeqCst),
+        1,
+        "LeftMouseDown on focusable=false view in upper 28pt strip must arrive immediately (not delayed or swallowed by AppKit)"
+    );
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseUp, inactive_upper),
+        100,
+    );
+    assert_eq!(
+        INACTIVE_PRESSES.load(Ordering::SeqCst),
+        1,
+        "LeftMouseUp on focusable=false view in upper 28pt strip must complete press"
+    );
+
+    // Focus the field to observe whether `LeftMouseDown` runs `down()`
+    // immediately (blurring the field) or enters `window_press` (holding blur
+    // until release without drag).
+    let focus_field = |step: u32| {
+        let before = FIELD_FOCUSES.load(Ordering::SeqCst);
+        FOCUS_FIELD.store(step, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while FIELD_FOCUSES.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < deadline, "strip field never focused");
+            pump(10);
+        }
+        pump(30);
+    };
+
+    // Unclaimed empty space in the 48pt hidden title bar (y = 36pt from top,
+    // below AppKit's 28pt strip edge) is taken by NSH's `window_press`:
+    // `LeftMouseDown` holds the press without blurring the editing field, and
+    // `LeftMouseUp` without dragging delivers the click on release.
+    focus_field(1);
+    let blurs = FIELD_BLURS.load(Ordering::SeqCst);
+    let empty_bar = NSPoint::new(420.0, height - 36.0);
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseDown, empty_bar),
+        80,
+    );
+    assert_eq!(
+        FIELD_BLURS.load(Ordering::SeqCst),
+        blurs,
+        "LeftMouseDown on empty unclaimed hidden title bar space must enter window_press"
+    );
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseUp, empty_bar),
+        80,
+    );
+    assert_eq!(
+        FIELD_BLURS.load(Ordering::SeqCst),
+        blurs + 1,
+        "releasing empty hidden title bar press without dragging must deliver click"
+    );
+
+    // Below the 48pt hidden title bar (y = 160pt from top), a press is not a
+    // drag region and blurs the field immediately on `LeftMouseDown`.
+    focus_field(2);
+    let blurs = FIELD_BLURS.load(Ordering::SeqCst);
+    let below_bar = NSPoint::new(420.0, height - 160.0);
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseDown, below_bar),
+        80,
+    );
+    assert_eq!(
+        FIELD_BLURS.load(Ordering::SeqCst),
+        blurs + 1,
+        "LeftMouseDown below hidden title bar must not enter window_press"
+    );
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseUp, below_bar),
+        50,
+    );
+
+    // While a field is editing, clicking the `focusable={false}` tab in the
+    // upper 28pt strip must still reach the tab immediately.
+    focus_field(3);
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseDown, inactive_upper),
+        80,
+    );
+    assert_eq!(
+        INACTIVE_PRESS_DOWNS.load(Ordering::SeqCst),
+        2,
+        "LeftMouseDown on focusable=false view in upper 28pt strip while editing must arrive immediately"
+    );
+    dispatch_mouse(
+        &app,
+        &strip_mouse(&window, NSEventType::LeftMouseUp, inactive_upper),
+        80,
+    );
+    assert_eq!(
+        INACTIVE_PRESSES.load(Ordering::SeqCst),
+        2,
+        "LeftMouseUp on focusable=false view in upper 28pt strip while editing must complete press"
+    );
+
+    println!(
+        "title bar: <Window> hidden strip blocks AppKit drag over focusable=false views and keeps NSH window_drag"
+    );
+    surface.stop();
+    window.close();
+    host.close();
 }
