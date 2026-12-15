@@ -1276,6 +1276,158 @@ impl std::fmt::Display for TimeZone {
     }
 }
 
+/// A date pattern as ICU and CLDR write one (Unicode TR 35's date field
+/// symbols: `y-MM-dd`, `M/d/yy`, `dd.MM.yy`), quoted literal text
+/// included (`d 'de' MMMM`). Held inline so that the environment stays
+/// `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct DatePattern {
+    bytes: [u8; DatePattern::CAPACITY],
+    len: u8,
+}
+
+impl DatePattern {
+    /// Room for the systems' short patterns, which are a few fields and
+    /// separators (the longest CLDR's have about a dozen characters), and
+    /// for a user's own. 64 bytes with the length.
+    const CAPACITY: usize = 63;
+
+    /// `y-MM-dd`, CLDR's root short date (ISO 8601's order).
+    pub const ISO: DatePattern = DatePattern::from_static("y-MM-dd");
+
+    const fn from_static(pattern: &str) -> DatePattern {
+        let from = pattern.as_bytes();
+        let mut bytes = [0u8; DatePattern::CAPACITY];
+        let mut i = 0;
+        while i < from.len() {
+            bytes[i] = from[i];
+            i += 1;
+        }
+        DatePattern {
+            bytes,
+            len: from.len() as u8,
+        }
+    }
+
+    /// `pattern`, trimmed. `None` when it is empty, longer than 63 bytes,
+    /// or has a control character.
+    pub fn parse(pattern: &str) -> Option<DatePattern> {
+        let pattern = pattern.trim();
+        if pattern.is_empty()
+            || pattern.len() > Self::CAPACITY
+            || pattern.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let mut bytes = [0u8; DatePattern::CAPACITY];
+        bytes[..pattern.len()].copy_from_slice(pattern.as_bytes());
+        Some(DatePattern {
+            bytes,
+            len: pattern.len() as u8,
+        })
+    }
+
+    /// The ICU pattern of a Windows date picture (`LOCALE_SSHORTDATE`'s
+    /// `M/d/yyyy`, `dd.MM.yyyy`): `d`, `dd`, `M` to `MMMM` and `ddd` /
+    /// `dddd` (the weekday: `EEE` / `EEEE`) as they are, `yyyy` (or
+    /// `yyyyy`) the year (`y`), `yy` its last two digits, `y` (Windows'
+    /// last digit, which ICU has no field for) the year too, `g` / `gg`
+    /// the era (`G`), text in single quotes literal (`''` a quote), and
+    /// letters outside quotes quoted, as ICU reads them as fields. `None`
+    /// for what [`Self::parse`] refuses.
+    pub fn from_windows(picture: &str) -> Option<DatePattern> {
+        let mut out = String::with_capacity(picture.len() + 4);
+        // Literal letters waiting to be quoted together.
+        let mut literal = String::new();
+        let flush = |out: &mut String, literal: &mut String| {
+            if !literal.is_empty() {
+                out.push('\'');
+                out.push_str(&literal.replace('\'', "''"));
+                out.push('\'');
+                literal.clear();
+            }
+        };
+        let chars: Vec<char> = picture.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let run = chars[i..].iter().take_while(|&&d| d == c).count();
+            match c {
+                '\'' if chars.get(i + 1) == Some(&'\'') => {
+                    // `''` outside quotes: a quote.
+                    literal.push('\'');
+                    i += 2;
+                    continue;
+                }
+                '\'' => {
+                    // Quoted text, to the next lone quote; `''` a quote.
+                    let mut j = i + 1;
+                    while j < chars.len() {
+                        if chars[j] == '\'' {
+                            if chars.get(j + 1) == Some(&'\'') {
+                                literal.push('\'');
+                                j += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        literal.push(chars[j]);
+                        j += 1;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                'd' | 'M' | 'y' | 'g' => {
+                    flush(&mut out, &mut literal);
+                    let field = match (c, run) {
+                        ('d', 1 | 2) => "d".repeat(run),
+                        ('d', 3) => "EEE".to_owned(),
+                        ('d', _) => "EEEE".to_owned(),
+                        ('M', _) => "M".repeat(run.min(4)),
+                        ('y', 2) => "yy".to_owned(),
+                        ('y', _) => "y".to_owned(),
+                        _ => "G".to_owned(),
+                    };
+                    out.push_str(&field);
+                }
+                c if c.is_ascii_alphabetic() => literal.extend(std::iter::repeat_n(c, run)),
+                _ => {
+                    flush(&mut out, &mut literal);
+                    out.extend(std::iter::repeat_n(c, run));
+                }
+            }
+            i += run;
+        }
+        flush(&mut out, &mut literal);
+        Self::parse(&out)
+    }
+
+    /// The pattern (`y-MM-dd`).
+    pub fn as_str(&self) -> &str {
+        // Whole UTF-8 text, as parsed.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("y-MM-dd")
+    }
+}
+
+impl Default for DatePattern {
+    fn default() -> Self {
+        Self::ISO
+    }
+}
+
+impl std::fmt::Debug for DatePattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DatePattern({})", self.as_str())
+    }
+}
+
+impl std::fmt::Display for DatePattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What the performance monitor measured over the last second
 /// ([`crate::element::perf_stats`]; TS `perfStats()`), read once a second
 /// while it measures. More of what the monitor measures can join it.
@@ -1384,6 +1536,10 @@ pub struct LocaleSettings {
     pub time_zone: TimeZone,
     /// 12- or 24-hour time.
     pub hour_cycle: HourCycle,
+    /// How the user writes a short date: the system's short date format,
+    /// with the user's change to it, as an ICU pattern (`M/d/yy`,
+    /// `y-MM-dd`); the region's where the system tells none.
+    pub short_date_pattern: DatePattern,
     /// The day weeks start on: a calendar's first column.
     pub first_day_of_week: Weekday,
     /// The units of lengths, weights and volumes.
@@ -1393,12 +1549,14 @@ pub struct LocaleSettings {
 }
 
 impl LocaleSettings {
-    /// `en-US`'s (`en-US` alone, 12-hour time, weeks from Sunday, US units,
-    /// Fahrenheit) in UTC, the default when a platform reports none.
+    /// `en-US`'s (`en-US` alone, 12-hour time, `M/d/yy`, weeks from
+    /// Sunday, US units, Fahrenheit) in UTC, the default when a platform
+    /// reports none.
     pub(crate) const EN_US: LocaleSettings = LocaleSettings {
         languages: Languages::EN_US,
         time_zone: TimeZone::UTC,
         hour_cycle: HourCycle::H12,
+        short_date_pattern: DatePattern::from_static("M/d/yy"),
         first_day_of_week: Weekday::Sunday,
         measurement_system: MeasurementSystem::Us,
         temperature_unit: TemperatureUnit::Fahrenheit,
@@ -1407,7 +1565,8 @@ impl LocaleSettings {
     /// `locale`'s: it alone as the languages, UTC, and its region's
     /// preferences as CLDR (48) gives them. A locale without a region has
     /// the world's: 24-hour time, weeks from Monday, metric units and
-    /// Celsius.
+    /// Celsius. The short date pattern is CLDR's for the language and
+    /// region where [`SHORT_DATES`] lists them, else `y-MM-dd` (root's).
     #[doc(hidden)]
     pub fn of(locale: Locale) -> LocaleSettings {
         LocaleSettings {
@@ -1498,6 +1657,7 @@ impl LocaleSettings {
                 "BS" | "BZ" | "KY" | "PR" | "PW" | "US" => TemperatureUnit::Fahrenheit,
                 _ => TemperatureUnit::Celsius,
             },
+            short_date_pattern: short_date(language, region),
             ..Self::default()
         }
     }
@@ -1562,6 +1722,66 @@ impl Keywords {
             self.region = Some((region, len));
         }
     }
+}
+
+/// CLDR's (48) short date patterns (`dateFormats/short`, Gregorian) of the
+/// common languages: the language's (`""` region), and a region's where it
+/// differs. Sorted by language, then region.
+const SHORT_DATES: &[(&str, &str, &str)] = &[
+    ("cs", "", "dd.MM.yy"),
+    ("da", "", "dd.MM.y"),
+    ("de", "", "dd.MM.yy"),
+    ("el", "", "d/M/yy"),
+    ("en", "", "M/d/yy"),
+    ("en", "AU", "d/M/yy"),
+    ("en", "CA", "y-MM-dd"),
+    ("en", "GB", "dd/MM/y"),
+    ("en", "IE", "dd/MM/y"),
+    ("en", "IN", "dd/MM/yy"),
+    ("en", "NZ", "d/MM/yy"),
+    ("en", "SG", "d/M/yy"),
+    ("en", "ZA", "y/MM/dd"),
+    ("es", "", "d/M/yy"),
+    ("es", "MX", "dd/MM/yy"),
+    ("es", "US", "M/d/yy"),
+    ("fi", "", "d.M.y"),
+    ("fr", "", "dd/MM/y"),
+    ("fr", "CA", "y-MM-dd"),
+    ("fr", "CH", "dd.MM.yy"),
+    ("hi", "", "d/M/yy"),
+    ("hu", "", "y. MM. dd."),
+    ("id", "", "dd/MM/yy"),
+    ("it", "", "dd/MM/yy"),
+    ("ja", "", "y/MM/dd"),
+    ("ko", "", "yy. M. d."),
+    ("nb", "", "dd.MM.y"),
+    ("nl", "", "dd-MM-y"),
+    ("pl", "", "d.MM.y"),
+    ("pt", "", "dd/MM/y"),
+    ("pt", "PT", "dd/MM/yy"),
+    ("ro", "", "dd.MM.y"),
+    ("ru", "", "dd.MM.y"),
+    ("sv", "", "y-MM-dd"),
+    ("th", "", "d/M/yy"),
+    ("tr", "", "d.MM.y"),
+    ("uk", "", "dd.MM.yy"),
+    ("vi", "", "dd/MM/y"),
+    ("zh", "", "y/M/d"),
+    ("zh", "HK", "d/M/y"),
+];
+
+/// `language`'s short date pattern in `region` ([`SHORT_DATES`]), else
+/// `y-MM-dd`.
+fn short_date(language: &str, region: &str) -> DatePattern {
+    let find = |region: &str| {
+        SHORT_DATES
+            .binary_search_by(|&(l, r, _)| (l, r).cmp(&(language, region)))
+            .ok()
+    };
+    find(region)
+        .or_else(|| find(""))
+        .and_then(|i| DatePattern::parse(SHORT_DATES[i].2))
+        .unwrap_or(DatePattern::ISO)
 }
 
 /// The regions whose times are 12-hour (`timeData`'s preferred `h`).
@@ -2220,8 +2440,9 @@ mod tests {
     }
 
     use super::{
-        Environment, HostEnvironment, HourCycle, Idiom, Languages, Locale, LocaleSettings,
-        MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday, content_type, file_mime_type,
+        DatePattern, Environment, HostEnvironment, HourCycle, Idiom, Languages, Locale,
+        LocaleSettings, MeasurementSystem, Os, SHORT_DATES, TemperatureUnit, TimeZone, Weekday,
+        content_type, file_mime_type,
     };
 
     #[test]
@@ -2403,6 +2624,84 @@ mod tests {
         assert_eq!((zh.language(), zh.region()), ("zh", Some("CN")));
         assert_eq!(Locale::parse("zh-Hans").unwrap().region(), None);
         assert_eq!(Locale::parse("es-419").unwrap().region(), Some("419"));
+    }
+
+    #[test]
+    fn short_date_patterns_are_the_language_and_regions() {
+        let of = |tag: &str| LocaleSettings::of(Locale::parse(tag).unwrap()).short_date_pattern;
+        assert_eq!(
+            LocaleSettings::default().short_date_pattern.as_str(),
+            "M/d/yy"
+        );
+        assert_eq!(of("en-US").as_str(), "M/d/yy");
+        assert_eq!(of("en-GB").as_str(), "dd/MM/y");
+        assert_eq!(of("en-CA").as_str(), "y-MM-dd");
+        // A region the table leaves out: the language's.
+        assert_eq!(of("en-PH").as_str(), "M/d/yy");
+        assert_eq!(of("de-AT").as_str(), "dd.MM.yy");
+        assert_eq!(of("zh-Hans-CN").as_str(), "y/M/d");
+        assert_eq!(of("zh-Hant-HK").as_str(), "d/M/y");
+        // A language the table leaves out: root's.
+        assert_eq!(of("sw-KE"), DatePattern::ISO);
+        // The `rg` keyword's region.
+        let rg = LocaleSettings::parse("en_US@rg=gbzzzz").short_date_pattern;
+        assert_eq!(rg.as_str(), "dd/MM/y");
+        // The table is sorted for its binary search.
+        assert!(
+            SHORT_DATES
+                .windows(2)
+                .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
+        );
+        assert!(
+            SHORT_DATES
+                .iter()
+                .all(|e| DatePattern::parse(e.2).is_some())
+        );
+    }
+
+    #[test]
+    fn date_patterns_are_checked() {
+        assert_eq!(
+            DatePattern::parse("  y-MM-dd ").unwrap().as_str(),
+            "y-MM-dd"
+        );
+        assert_eq!(
+            DatePattern::parse("y年M月d日").unwrap().as_str(),
+            "y年M月d日"
+        );
+        assert_eq!(DatePattern::parse(""), None);
+        assert_eq!(DatePattern::parse("d\nM"), None);
+        assert_eq!(DatePattern::parse(&"d".repeat(64)), None);
+        assert!(DatePattern::parse(&"d".repeat(63)).is_some());
+    }
+
+    #[test]
+    fn windows_date_pictures_read_as_icu_patterns() {
+        let icu = |picture: &str| DatePattern::from_windows(picture).map(|p| p.to_string());
+        for (picture, pattern) in [
+            ("M/d/yyyy", "M/d/y"),
+            ("dd.MM.yyyy", "dd.MM.y"),
+            ("dd/MM/yy", "dd/MM/yy"),
+            ("yyyy-MM-dd", "y-MM-dd"),
+            ("yyyy/M/d", "y/M/d"),
+            ("d-MMM-yy", "d-MMM-yy"),
+            ("dddd, MMMM d, yyyy", "EEEE, MMMM d, y"),
+            ("ddd d MMMMM y", "EEE d MMMM y"),
+            ("yyyy. MM. dd.", "y. MM. dd."),
+            ("gg yyyy/MM/dd", "G y/MM/dd"),
+            // Quoted text stays literal; `''` is a quote.
+            ("d' de 'MMMM' de 'yyyy", "d' de 'MMMM' de 'y"),
+            ("yyyy'年'M'月'd'日'", "y'年'M'月'd'日'"),
+            ("dd 'o''clock' MM", "dd 'o''clock' MM"),
+            ("d''MM", "d''''MM"),
+            // Letters that are not Windows fields are quoted for ICU.
+            ("dd h MM", "dd 'h' MM"),
+            // Non-ASCII text needs no quotes in ICU.
+            ("yyyy年M月d日", "y年M月d日"),
+        ] {
+            assert_eq!(icu(picture).as_deref(), Some(pattern), "{picture}");
+        }
+        assert_eq!(icu(""), None);
     }
 
     #[test]
