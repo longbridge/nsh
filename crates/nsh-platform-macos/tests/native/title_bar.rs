@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop,
     prelude::*,
 };
@@ -67,6 +67,10 @@ define_class!(
 static WANT: AtomicU32 = AtomicU32::new(0);
 /// The environment's `title_bar().top`, as the app reads it.
 static TOP: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The environment's `title_bar().left`, as the app reads it.
+static LEFT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The bar whose window buttons the app draws (`controls: "app"`).
+const APP_CONTROLS: u32 = 44;
 
 #[component]
 fn Bar() -> impl IntoElement {
@@ -83,6 +87,9 @@ fn Bar() -> impl IntoElement {
                 if want == 52 || want == 53 {
                     bar.controls_offset = Some(point(px(18.0), px(19.0)));
                 }
+                if want == APP_CONTROLS {
+                    bar.controls = TitleBarControls::App;
+                }
                 if want != 53 {
                     bar.height = Some(Points(want as f32));
                 }
@@ -92,7 +99,11 @@ fn Bar() -> impl IntoElement {
             for_interval.set(attributes);
         }
     });
-    effect(move || TOP.store(window.title_bar().top.0 as u32, Ordering::SeqCst));
+    effect(move || {
+        let area = window.title_bar();
+        LEFT.store(area.left.0 as u32, Ordering::SeqCst);
+        TOP.store(area.top.0 as u32, Ordering::SeqCst);
+    });
     view().flex_1().bg(rgb(0xe0e5ed))
 }
 
@@ -370,11 +381,63 @@ pub(super) fn run() {
             );
         }
     }
+    app_draws_the_buttons(&window);
     toolbar_keeps_its_height(mtm, &window);
     println!("title bar: centered and offset buttons survive resize and key changes");
     surface.stop();
     window.close();
     host.close();
+}
+
+/// Whether the traffic lights are hidden.
+fn lights_hidden(window: &NSWindow) -> [bool; 3] {
+    [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ]
+    .map(|kind| {
+        window
+            .standardWindowButton(kind)
+            .expect("a traffic light")
+            .isHiddenOrHasHiddenAncestor()
+    })
+}
+
+/// `controls: "app"`: the traffic lights hide, also through resizes, and
+/// the bar reports its height without their width; the system's buttons
+/// come back with `"system"` and with the system's title bar.
+fn app_draws_the_buttons(window: &NSWindow) {
+    set_bar(APP_CONTROLS, APP_CONTROLS);
+    assert_eq!(lights_hidden(window), [true; 3], "app-drawn buttons");
+    assert_eq!(LEFT.load(Ordering::SeqCst), 0, "no traffic lights' width");
+    for step in 0..3 {
+        let mut frame = window.frame();
+        frame.size.width += 20.0;
+        window.setFrame_display(frame, true);
+        pump(50);
+        assert_eq!(
+            lights_hidden(window),
+            [true; 3],
+            "app-drawn buttons after resize {step}"
+        );
+    }
+    window.setTitle(&NSString::from_str("NSH title bar app controls"));
+    pump(50);
+    assert_eq!(lights_hidden(window), [true; 3], "after setTitle");
+    window.setTitle(&NSString::from_str(TITLE));
+
+    set_bar(46, 46);
+    assert_eq!(lights_hidden(window), [false; 3], "system buttons again");
+    assert!(LEFT.load(Ordering::SeqCst) > 0, "the traffic lights' width");
+    set_bar(APP_CONTROLS, APP_CONTROLS);
+    assert_eq!(lights_hidden(window), [true; 3], "app-drawn buttons again");
+    set_bar(0, 0);
+    assert_eq!(
+        lights_hidden(window),
+        [false; 3],
+        "the system's title bar keeps its buttons"
+    );
 }
 
 fn assert_offset(window: &NSWindow, system: &[(f64, f64)], when: &str) {

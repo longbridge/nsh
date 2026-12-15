@@ -197,7 +197,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Group | Attribute | Description |
 |---|---|---|
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
 | Size | `minSize`, `maxSize` | The least and largest content size the user may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
@@ -874,6 +874,30 @@ A window without a frame (`frame: "none"`) or with its title bar hidden can draw
 </View>
 ```
 
+### Window buttons of your own
+
+With the title bar hidden, the system's window buttons stay over the app's bar. An app that draws its own with `windowControl` views turns them off with `controls: "app"`:
+
+```tsx
+win.set({ titleBar: { style: "hidden", height: 40, controls: "app" } });
+```
+
+```rust
+let mut bar = TitleBarOptions::default();
+bar.style = TitleBarStyle::Hidden;
+bar.controls = TitleBarControls::App;
+```
+
+The platform then draws no window buttons, and `titleBar()` reports `left` and `right` as 0 (its `height` stays the bar's). `closable`, `minimizable` and `maximizable` keep their meaning: the app's `windowControl` views follow them as the system's buttons would, and the close key and the window menu still work. It is a switch of its own rather than following whether the bar holds `windowControl` views, so the system's buttons do not come and go with the app's state. It applies to a hidden title bar only: the system's title bar keeps its buttons.
+
+| | With `controls: "app"` |
+|---|---|
+| macOS | The traffic lights are hidden (also in full screen); `controlsOffset` has no effect. |
+| Windows | NSH draws no caption buttons, so Windows 11's snap layouts show only over an app's `windowControl: "maximize"` view. |
+| Linux | No GTK window buttons are added over the app. The window keeps its client-side frame: shadow, rounded corners and resize edges. |
+
+The GPUI backend does not support it yet: its windows keep the buttons it draws.
+
 ### titleBar
 
 ```ts
@@ -893,6 +917,8 @@ The hidden title bar's area of the current window, in points (reactive): its `he
 | macOS | `height`, else the title bar's (28 or 32, by macOS version) | The traffic lights' width | 0 |
 | Windows | `height`, else 32 | 0 | The three caption buttons (138) |
 | Linux | `height`, else the header bar's | The window buttons at the start (the desktop's button layout) | The window buttons at the end |
+
+With [`controls: "app"`](#window-buttons-of-your-own), `left` and `right` are 0 on every platform.
 
 On macOS the traffic lights are centered in `height` and the window keeps the corners of a window with a plain title bar. On Windows the caption buttons are drawn by NSH in Windows 11's style and follow the app's appearance; hovering the maximize button shows Windows 11's snap layouts. The window keeps its resize borders, shadow and rounded corners on every platform. An embedding app's existing toolbar keeps its own height, which `titleBar()` reports.
 
