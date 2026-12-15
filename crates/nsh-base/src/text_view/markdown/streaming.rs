@@ -4,9 +4,10 @@
 //! table's header as a table, instead of the markers as text until the
 //! rest arrives. Only the last block is touched: the blocks before it are
 //! complete. A last line whose meaning the next characters decide (a list
-//! marker or an item's task box alone, a `-` or `=` line that may underline
-//! a heading, a fence being opened or closed) is held back until its line
-//! ends; a finished document is parsed as written.
+//! marker or an item's task box alone, a heading's `#` markers alone, a `-`
+//! or `=` line that may underline a heading, a fence being opened or closed)
+//! is held back until what follows settles it or its line ends; a finished
+//! document is parsed as written.
 
 use std::borrow::Cow;
 
@@ -167,7 +168,8 @@ fn closer_typed(line: &str, ch: u8, len: usize) -> bool {
 /// Where the last line of `tail` starts when its end has not arrived and
 /// what it holds so far means nothing yet, or something else once more
 /// arrives: a list marker alone (`-`, `2.`, an empty item now; an item or
-/// text later), digits that may become one, an item's task box alone, or a
+/// text later), digits that may become one, an item's task box alone, a
+/// heading's `#` markers alone (an empty heading now; its text later), or a
 /// line of `-` or `=` (a heading's underline now; a rule, an item or text
 /// later).
 fn held_line(tail: &str) -> Option<usize> {
@@ -191,8 +193,10 @@ fn held_line(tail: &str) -> Option<usize> {
         && matches!(trimmed, "[" | "[x" | "[X" | "[ ]" | "[x]" | "[X]");
     let underline = trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
         || trimmed.bytes().all(|b| b == b'=');
+    let opener = content.trim_end_matches([' ', '\t']);
+    let heading = (1..=6).contains(&opener.len()) && opener.bytes().all(|b| b == b'#');
     // Whitespace alone is a blank line once it ends: nothing to hold.
-    (!line.trim().is_empty() && (marker || task_box || underline)).then_some(start)
+    (!line.trim().is_empty() && (marker || task_box || underline || heading)).then_some(start)
 }
 
 /// A table's header followed by its delimiter row being typed (`| a | b |`
@@ -963,8 +967,23 @@ mod tests {
         check("Title\n==", "Title");
         check("Title\n--\n", "Title\n--\n");
         check("a -- b", "a -- b");
+        // A heading's markers alone: no empty heading until its text
+        // arrives.
+        check("para\n\n#", "para\n\n");
+        check("para\n\n###", "para\n\n");
+        check("para\n\n### ", "para\n\n");
+        check("para\n\n###\t", "para\n\n");
+        check("para\n\n######", "para\n\n");
+        check("para\n#", "para");
+        check("> - ##", "");
+        check("### **", "");
+        check("```\ncode\n```\n###", "```\ncode\n```\n");
+        check("### T", "### T");
+        check("#######", "#######");
+        check("#tag", "#tag");
         // Ended, the line means what it says.
         check("- one\n-\n", "- one\n-\n");
+        check("#\n", "#\n");
         // A task box alone: no item showing `[x` or `[x]` until its
         // content arrives.
         check("- one\n- [", "- one");
