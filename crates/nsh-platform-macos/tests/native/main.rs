@@ -169,6 +169,8 @@ mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
 #[cfg(target_os = "macos")]
+mod transition_hover;
+#[cfg(target_os = "macos")]
 mod tray_access;
 #[cfg(target_os = "macos")]
 mod tray_menu_update;
@@ -401,6 +403,8 @@ fn main() {
                 selection_autoscroll::run();
             } else if std::env::var_os("NSH_SCROLL_HOVER_CHECK_ONLY").is_some() {
                 scroll_hover::run();
+            } else if std::env::var_os("NSH_TRANSITION_HOVER_CHECK_ONLY").is_some() {
+                transition_hover::run();
             } else if std::env::var_os("NSH_SCROLL_INDICATOR_CHECK_ONLY").is_some() {
                 scroll_indicator_layout::run();
             } else if std::env::var_os("NSH_SELECTION_KEYS_CHECK_ONLY").is_some() {
@@ -525,6 +529,7 @@ fn main() {
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
                 scroll_hover::run();
+                transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();

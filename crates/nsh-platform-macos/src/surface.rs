@@ -1112,7 +1112,7 @@ impl Surface {
     /// animations.
     pub(crate) fn write_animations(&self) {
         self.values_written.set(true);
-        let (finished, mut moved) = {
+        let (finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
@@ -1120,7 +1120,9 @@ impl Surface {
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
-            (std::mem::take(&mut anim.finished), moved)
+            let finished = std::mem::take(&mut anim.finished);
+            let repick = !finished.is_empty() && anim.take_moved();
+            (finished, moved, repick)
         };
         // Shaders whose animated uniforms moved render from the next frame.
         crate::shader::wake(self);
@@ -1129,6 +1131,9 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        if repick {
+            crate::input::content_moved(self, None);
+        }
         if !finished.is_empty() {
             self.control(|c| c.animations_finished(finished));
         }
