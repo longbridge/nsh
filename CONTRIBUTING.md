@@ -27,10 +27,13 @@ apps that never use it.
 - **Grow nshm, not NSH.** Complex extensions are written in Rust as nshm. When an extension is hard to build,
   the fix is to improve nshm and the extension points it uses, so apps can build it themselves, rather than to
   move the feature into NSH.
-- **Single-platform features face a higher bar.** A feature that works on only one platform (iOS only, macOS
-  only and so on) is reviewed with extra care. It must close a real gap that apps cannot fill with an nshm, and
-  the PR must explain how other platforms behave. NSH does not become a framework that accepts every feature;
-  platform-only capabilities normally belong in an nshm.
+- **System-standard GUI capabilities are welcome.** As a GUI framework, NSH supports what the operating system
+  defines as part of an app's standard interface, such as the tray icon and the macOS Dock menu, even when a
+  capability exists on only some platforms. What stays out is non-essential functionality an nshm can provide.
+- **Other single-platform features face a higher bar.** A feature that works on only one platform (iOS only,
+  macOS only and so on) and is not a system-standard GUI capability is reviewed with extra care. It must close a
+  real gap that apps cannot fill with an nshm, and the PR must explain how other platforms behave. NSH does not
+  become a framework that accepts every feature; such capabilities normally belong in an nshm.
 
 Apps extend NSH in Rust. An app's own crate can export Rust components, modules and classes to its TSX, register
 native components, and call any platform API directly ([Building with Rust](website/docs/rust.md),
@@ -133,15 +136,16 @@ These are not accepted in NSH. Most of them make a good nshm:
   code. NSH does not ship them and its maintainers do not build them as nshm either.
 - **App and business features.** Sign-in flows and OAuth 2, accounts, payments, analytics, clients for push or
   cloud services, text-to-speech, upload progress and similar.
-- **System integration outside the app's windows.** Launch at login, autostart, file associations, default-app
-  registration, system services and similar settings of the operating system. Build them in an nshm. A popular protocol or service is still an app
+- **Operating-system settings that are not part of the app's interface.** Launch at login, autostart, file
+  associations, default-app registration, system services and similar settings. Build them in an nshm.
+  System-standard GUI surfaces of an app, such as the tray icon and the Dock menu, are accepted. A popular protocol or service is still an app
   feature: OAuth 2 is everywhere, and it is still an nshm, not part of a UI framework.
 - **Linking a third-party framework or SDK into NSH**, above all one that exists on a single platform (a
   macOS-only framework, for example). NSH would carry its size, licence and release schedule for every app. Call it
   from the app's Rust crate or wrap it in an nshm. System frameworks such as UIKit and AppKit are not third-party.
 - **Wrappers of individual platform APIs for specific scenarios**: WebView cookies, downloads, page capture,
   developer tools and similar controls.
-- **Features only some platforms can support**, and options that serve one app.
+- **Features only some platforms can support** that are not system-standard GUI capabilities, and options that serve one app.
 - **Behavior that departs from the platforms.** Base behavior (keys, focus, selection, scrolling, text editing)
   follows what macOS, Windows and the browser commonly do. A change NSH would invent, or one that alters this
   behavior on a single platform, is not accepted, even as an option. For example, Up on the first line of a
