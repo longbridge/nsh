@@ -4293,6 +4293,20 @@ test("an effect hides its children under its canvas once its shader draws", () =
   assert.ok(el.classList.contains("nsh-fx"));
 });
 
+test("animated uniform values sent before the shader mounts are written once it does (#6235)", (t) => {
+  const { requestAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { requestAnimationFrame }));
+  globalThis.requestAnimationFrame = () => 0;
+  const { player, el } = shaderPlayer();
+  el.isConnected = true;
+  // The animator writes the uniform before the lazy shader feature loads.
+  assert.doesNotThrow(() => player.op_a(["a", 2, "canvas:0", "0.75"]));
+  const layer = { ...shaderLayer(0), words: [0, 0], slots: [[1, 0]], progressSlot: -1 };
+  withCanvases(() => player.op_sh(["sh", 2, layer]));
+  assert.equal(new Float32Array(el._shader.words.buffer)[1], 0.75);
+  assert.equal(el._slots, undefined);
+});
+
 test("an effect without WebGL 2 shows its children as they are", () => {
   const { player, el } = shaderPlayer({ gl: null });
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));
