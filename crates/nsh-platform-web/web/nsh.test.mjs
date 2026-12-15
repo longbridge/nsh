@@ -76,6 +76,46 @@ test("an image's placeholder stays while a source that replaced a fading one loa
   assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
 });
 
+test("an image draws nothing until it loads, nor once it failed (no grey frame, no broken icon)", () => {
+  const { player } = fakePlayer();
+  const classes = (...initial) => {
+    const names = new Set(initial);
+    return {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+    };
+  };
+  // As `createView` makes it: hidden before it has a source.
+  const img = { style: {}, src: "", complete: false, naturalWidth: 0, classList: classes("nsh-hidden"), removeAttribute() {}, getAttribute() {} };
+  const el = { _id: 1, _img: img, _events: new Set(), classList: classes() };
+  player.views = new Map([[1, el]]);
+  player.setImageSource = (img, uri, src) => { img.src = src; };
+  const hidden = () => img.classList.contains("nsh-hidden");
+  player.op_img([, 1, "https://a.test/1.jpg", "cover", null, 0, 0, ""]);
+  assert.equal(hidden(), true, "a pending image is hidden");
+  player.imageLoaded(el, img);
+  assert.equal(hidden(), false, "a loaded image shows");
+  // Its props again (a new fit) keep it shown.
+  player.op_img([, 1, "https://a.test/1.jpg", "contain", null, 0, 0, ""]);
+  assert.equal(hidden(), false);
+  player.op_img([, 1, "https://a.test/2.jpg", "cover", null, 0, 0, ""]);
+  assert.equal(hidden(), true, "a new source is hidden while it loads");
+  player.imageFailed(el);
+  assert.equal(hidden(), true, "a failed image stays hidden");
+  player.op_img([, 1, "https://a.test/2.jpg", "contain", null, 0, 0, ""]);
+  assert.equal(hidden(), true, "a failed image stays hidden through new props");
+  // One the browser has decoded already shows at once.
+  img.complete = true;
+  img.naturalWidth = 64;
+  player.op_img([, 1, "https://a.test/3.jpg", "cover", null, 0, 0, ""]);
+  assert.equal(hidden(), false, "a cached image shows before its load event");
+  img.naturalWidth = 0;
+  player.op_img([, 1, null, "cover", null, 0, 0, ""]);
+  assert.equal(hidden(), true, "no source draws nothing");
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];

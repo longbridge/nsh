@@ -1295,8 +1295,9 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
-  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden
-  (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
+  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, the `<img>` hidden until it has
+  loaded (a pending or failed `<img>` may draw the browser's grey frame or broken-image icon; the native hosts draw
+  nothing or the placeholder) (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches

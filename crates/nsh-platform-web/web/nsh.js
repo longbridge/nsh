@@ -3827,7 +3827,7 @@ class Player {
     if (kind === "image") {
       const img = document.createElement("img");
       img.draggable = false;
-      img.className = "nsh-fill nsh-fit-cover";
+      img.className = "nsh-fill nsh-fit-cover nsh-hidden";
       img.addEventListener("load", () => this.imageLoaded(el, img));
       img.addEventListener("error", () => this.imageFailed(el));
       el.append(img);
@@ -5246,7 +5246,10 @@ class Player {
       return;
     }
     el._src = src;
-    el._failed = false;
+    // Shown once it loaded: a pending `<img>` draws the browser's grey
+    // frame (and a failed one its broken-image icon), the native backends
+    // draw nothing (or the placeholder).
+    el._loaded = false;
     if (el._ph) {
       clearTimeout(el._phTimer);
       el._ph.classList.remove("nsh-hidden");
@@ -5262,8 +5265,12 @@ class Player {
     img.style.transition = "";
     img.style.opacity = fade > 0 ? "0" : "";
     this.setImageSource(img, uri, src);
-    // Only an image that had to load fades in (the native backends').
-    if (img.complete) img.style.opacity = "";
+    // Only an image that had to load fades in (the native backends'); one
+    // the browser had decoded shows at once, before its `load` event.
+    if (img.complete) {
+      img.style.opacity = "";
+      el._loaded = img.naturalWidth > 0;
+    }
     this.applyTint(el);
   }
 
@@ -5330,12 +5337,14 @@ class Player {
       const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
       swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
     } else {
-      el._img.classList.toggle("nsh-hidden", !!el._failed);
+      el._img.classList.toggle("nsh-hidden", !el._loaded);
       swapClass(el, "_tintClass", null);
     }
   }
 
   imageLoaded(el, img) {
+    el._loaded = true;
+    if (!el._tint) img.classList.remove("nsh-hidden");
     if (el._fade > 0) {
       img.style.transition = `opacity ${el._fade}ms linear`;
       img.style.opacity = "";
@@ -5350,8 +5359,9 @@ class Player {
   }
 
   imageFailed(el) {
-    // No broken-image icon: the placeholder, or nothing, shows.
-    el._failed = true;
+    // No broken-image icon: the placeholder, or nothing, shows (it stayed
+    // hidden while it loaded).
+    el._loaded = false;
     el._img.classList.add("nsh-hidden");
     if (el._events.has("onError")) this.event(el._id, "onError", { message: `failed to load ${el._src}` });
     if (el._events.has("onLoadEnd")) this.event(el._id, "onLoadEnd");
