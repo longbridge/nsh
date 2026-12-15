@@ -1385,6 +1385,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
             out.forget_view(*id);
+            crate::gpu::forget(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {
@@ -1726,9 +1727,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(ms)
                 .end();
         }
-        // GPU views draw nothing on this backend yet
-        // (`docs/dev/gpu-views.md`).
-        MountItem::GpuView { .. } => {}
+        // A GPU view's renderer goes to the runtime `nsh-gpu` installs; the
+        // page gives the view a canvas while one runs it (`crate::gpu`).
+        MountItem::GpuView { id, source } => {
+            let drawn = crate::gpu::set(*id, source.as_ref());
+            out.item("gpu").num(*id).bool(drawn).end();
+        }
         MountItem::Shader { id, layer } => {
             #[cfg(feature = "rust-parts")]
             crate::shader::note(item);
@@ -1846,6 +1850,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // `nsh.js` hands each to the component's `setProp`: `[name, value]`,
         // `[name]` for one removed.
         MountItem::ComponentProps { id, props } => {
+            crate::gpu::set_props(*id, props);
             let props: Vec<serde_json::Value> = props
                 .iter()
                 .map(|(name, value)| match value {
@@ -1861,8 +1866,9 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // Browsers hit-test what overflows a box themselves; the keymap
         // stays in Rust (`nsh_key`). Web components take no slots (they
         // draw their own content).
-        MountItem::ComponentPropSlots { .. }
-        | MountItem::Keymap(_)
+        // A GPU view's animated props, by slot (`crate::gpu::set_animated`).
+        MountItem::ComponentPropSlots { id, names } => crate::gpu::set_slots(*id, names),
+        MountItem::Keymap(_)
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Overflow { .. }
