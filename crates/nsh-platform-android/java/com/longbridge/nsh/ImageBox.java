@@ -219,6 +219,30 @@ final class ImageBox extends View implements Node {
         return new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     }
 
+    /**
+     * The animated image asks for its next frame: out of sight ({@link Mounter#inSight}) it pauses instead, held
+     * until it comes into sight ({@link #showHeld}). HWUI draws a window frame for any view invalidated, seen or not,
+     * and a GIF scrolled away below a page kept redrawing all of it.
+     */
+    @Override
+    public void invalidateDrawable(Drawable who) {
+        if (mounter != null && current != null && who == current.content && who instanceof Animatable
+                && !mounter.inSight(this)) {
+            ((Animatable) who).stop();
+            mounter.holdImage(this);
+            return;
+        }
+        super.invalidateDrawable(who);
+    }
+
+    /** Plays the animation paused out of sight ({@link #invalidateDrawable}) again, from the frame it stopped at. */
+    void showHeld() {
+        if (current != null && current.content instanceof Animatable && isAttachedToWindow()) {
+            ((Animatable) current.content).start();
+        }
+        invalidate();
+    }
+
     @Override
     protected boolean verifyDrawable(Drawable who) {
         return (current != null && who == current.content) || super.verifyDrawable(who);

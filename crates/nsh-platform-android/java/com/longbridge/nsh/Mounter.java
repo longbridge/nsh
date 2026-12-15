@@ -2261,7 +2261,7 @@ final class Mounter {
             }
             animated(v, id, prop, value);
         }
-        if (held.size() > 0 || heldCanvases.size() > 0) showHeld();
+        if (held.size() > 0 || heldCanvases.size() > 0 || heldImages.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
         else reportMoves();
     }
@@ -2327,6 +2327,11 @@ final class Mounter {
      * into sight: a chart's pulsing dot scrolled away would redraw the canvas and the window every frame.
      */
     private final SparseArray<CanvasBox> heldCanvases = new SparseArray<>();
+    /**
+     * The animated images (GIF, animated WebP) paused out of sight ({@link ImageBox#invalidateDrawable}), played
+     * again once they come into sight: each frame of one scrolled away redrew the window for nothing.
+     */
+    private final SparseArray<ImageBox> heldImages = new SparseArray<>();
     private final android.graphics.Rect sight = new android.graphics.Rect();
     /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
     private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
@@ -2343,10 +2348,16 @@ final class Mounter {
      * parent, not the view: a view moved out by its own transform would
      * otherwise never move back in.
      */
-    private boolean inSight(View v) {
+    boolean inSight(View v) {
         if (!(v.getParent() instanceof View)) return true;
         View parent = (View) v.getParent();
         return parent.isShown() && parent.getGlobalVisibleRect(sight);
+    }
+
+    /** Plays {@code image}'s animation again ({@link ImageBox#showHeld}) once it comes into sight. */
+    void holdImage(ImageBox image) {
+        heldImages.put(image.id, image);
+        listenForHeld(image);
     }
 
     /** Sets the held values before the next frame of the activity's window and of `v`'s. */
@@ -2397,13 +2408,23 @@ final class Mounter {
             heldCanvases.removeAt(i);
             canvas.showHeld();
         }
+        for (int i = heldImages.size() - 1; i >= 0; i--) {
+            ImageBox image = heldImages.valueAt(i);
+            if (views.get(heldImages.keyAt(i)) != image) {
+                heldImages.removeAt(i);
+                continue;
+            }
+            if (!inSight(image)) continue;
+            heldImages.removeAt(i);
+            image.showHeld();
+        }
         // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
         // the activity. Its observer went with it.
         for (int i = heldRoots.size() - 1; i >= 0; i--) {
             View root = heldRoots.get(i);
             if (root != host && root.getParent() == null) heldRoots.remove(i);
         }
-        if (held.size() == 0 && heldCanvases.size() == 0 && heldListener != null) {
+        if (held.size() == 0 && heldCanvases.size() == 0 && heldImages.size() == 0 && heldListener != null) {
             for (View root : heldRoots) {
                 android.view.ViewTreeObserver observer = root.getViewTreeObserver();
                 if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
