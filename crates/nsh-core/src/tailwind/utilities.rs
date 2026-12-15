@@ -2369,7 +2369,10 @@ static PREFIXES: &[(&str, Handler)] = &[
                 None => fraction(v)?,
             },
         };
-        one(setn(K::AspectRatio, r))
+        one(Decl::Set(
+            K::AspectRatio,
+            K::AspectRatio.number_value(r).ok()?,
+        ))
     }),
     // Flex and grid.
     ("flex", |t, v, _| {
