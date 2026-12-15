@@ -156,3 +156,66 @@ test('the drawn scroll bar\'s thumb has no fade transition under reduced motion'
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-bar-shrink-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        // Past the thumb's hold and fade (BAR_HOLD, BAR_FADE), on the page's virtual clock.
+        const faded=()=>new Promise(r=>setTimeout(r,1100));
+        // A long form scrolled on, its bar shown, then a short notice in a
+        // smaller view: once with the bar faded before the view shrinks, once
+        // while it still shows (it was drawn for the taller view).
+        for (const [horizontal,fadeFirst] of [[false,true],[true,true],[false,false],[true,false]]) {
+          const label=(horizontal?'horizontal':'vertical')+(fadeFirst?', faded first':', shown');
+          const root=document.createElement('div'), list=document.createElement('div'), spacer=document.createElement('div');
+          root.className='nsh-root nsh-desktop'; list.className='nsh-v nsh-scroll ' + (horizontal ? 'nsh-ox' : 'nsh-oy');
+          spacer.className='nsh-spacer'; list.append(spacer); list._spacer=spacer;
+          list._id=1; list._kind='scroll'; list._horizontal=horizontal; list._indicator=true;
+          root.append(list); document.body.append(root);
+          const player=Object.create(Player.prototype);
+          player.views=new Map([[1,list]]); player.idiom='desktop'; player.root=root;
+          const size=(view,content)=>{
+            player.op_f(['f',1,0,0,...(horizontal?[view,300]:[300,view])]);
+            player.op_scs(['scs',1,...(horizontal?[content,300]:[300,content])]);
+          };
+          size(600,800);
+          if (horizontal) list.scrollLeft=200; else list.scrollTop=200;
+          player.showBar(list);
+          const thumb=list._bar?.firstChild;
+          if (!thumb) throw Error(label+': no bar');
+          // The first thumb shows at once.
+          if (thumb.getAnimations().length) throw Error(label+': the first thumb fades in');
+          let fadedIn=true;
+          if (fadeFirst) {
+            await faded();
+            // Shown again, it comes back, fading in.
+            player.showBar(list);
+            if (getComputedStyle(thumb).display==='none') throw Error(label+': not shown again');
+            // Checked after the scroll range below, which is what fails first without the take-away.
+            fadedIn=thumb.getAnimations().length>0;
+            await faded();
+          }
+          size(200,200);
+          await faded();
+          const [total,offset]=horizontal?[list.scrollWidth,list.scrollLeft]:[list.scrollHeight,list.scrollTop];
+          if (total!==200 || offset!==0) throw Error(label+': scroll size '+total+', offset '+offset);
+          if (!fadedIn) throw Error(label+': shown again without fading in');
+          root.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=10000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

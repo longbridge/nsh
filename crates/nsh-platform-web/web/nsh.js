@@ -196,6 +196,8 @@ const BAR_THICK = 4;
 const BAR_MARGIN = 2;
 const BAR_GRAB = 12;
 const BAR_HOLD = 700;
+/** How long the thumb's fade takes (ms): `.nsh-bar > div`'s transition. */
+const BAR_FADE = 300;
 /** How long (ms) an animated scroll command of the core's takes here, the
  * length its own animation runs for on the other platforms (`nsh-core`'s
  * `scroll::ANIMATION`, eased out cubically): the browser's
@@ -423,6 +425,9 @@ const KEYFRAMES = `
 .nsh-desktop .nsh-scroll::-webkit-scrollbar { display: none; }
 .nsh-bar { position: sticky; left: 0; top: 0; width: 0; height: 0; z-index: 2147483000; pointer-events: none; }
 .nsh-bar > div { position: absolute; border-radius: 2px; background: rgba(0,0,0,.45); transition: opacity .3s; }
+/* A thumb taken away after its fade (fadeBar) fades in when shown again;
+   the first one shows at once. */
+@starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
 /* Underlines unbroken, as the native backends draw them (skipping
    descenders left a link's "gp" without one), and clear of the text: a
@@ -6965,7 +6970,8 @@ class Player {
   showBar(el) {
     const thumb = this.barShown(el) ? this.barThumb(el) : null;
     if (!thumb) {
-      if (el._bar) el._bar.firstChild.style.opacity = "0";
+      clearTimeout(el._barTimer);
+      this.fadeBar(el);
       return;
     }
     const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
@@ -6980,7 +6986,21 @@ class Player {
       ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
       : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
     clearTimeout(el._barTimer);
-    if (!el._barHeld) el._barTimer = setTimeout(() => el._bar && (el._bar.firstChild.style.opacity = "0"), BAR_HOLD);
+    if (!el._barHeld) el._barTimer = setTimeout(() => this.fadeBar(el), BAR_HOLD);
+  }
+
+  /** Fades `el`'s thumb out, then takes it away until `showBar` places it
+   * again. A thumb lies within the view it was placed for: once the view
+   * shrinks, the browser would still count it as scrollable overflow,
+   * faded or not, and keep the offset past the content's end. */
+  fadeBar(el) {
+    if (!el._bar) return;
+    el._bar.firstChild.style.opacity = "0";
+    el._barTimer = setTimeout(() => {
+      if (!el._bar) return;
+      el._bar.classList.add("nsh-faded");
+      el._bar.firstChild.style.display = "none";
+    }, BAR_FADE);
   }
 
   /** Whether the pointer reaches the draggable thumb, even while faded. */
