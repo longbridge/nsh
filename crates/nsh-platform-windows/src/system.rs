@@ -1083,14 +1083,21 @@ pub(crate) fn clear(surface: &Surface) {
     }
 }
 
+/// The root view for `window`: the app window's root, else the main
+/// window's (the app root).
+fn window_root(surface: &Surface, window: NodeId) -> Option<NshView> {
+    if window != ROOT_ID {
+        crate::app_window::root_view(surface, window)
+    } else {
+        Some(surface.root.clone())
+    }
+}
+
 /// The root view overlay `kind` is hosted in: the window that presented
 /// it, else the main window's (the app root).
 fn overlay_root(surface: &Surface, kind: &OverlayKind) -> Option<NshView> {
     match kind {
-        OverlayKind::Dialog(d) if d.window != ROOT_ID => {
-            crate::app_window::root_view(surface, d.window)
-        }
-        _ => Some(surface.root.clone()),
+        OverlayKind::Dialog(d) => window_root(surface, d.window),
     }
 }
 
@@ -1876,8 +1883,10 @@ impl DialogItem {
     }
 
     fn invalidate(&self) {
-        if let Some(surface) = Surface::by_key(self.key) {
-            surface.root.changed();
+        if let Some(surface) = Surface::by_key(self.key)
+            && let Some(root) = window_root(&surface, self.window)
+        {
+            root.changed();
         }
     }
 
@@ -3309,5 +3318,127 @@ mod tests {
         })
         .join()
         .expect("worker thread completed");
+    }
+
+    #[test]
+    fn dialog_in_app_window_invalidates_its_own_window_root() {
+        use nsh_core::{
+            AlertDialogRequest, DialogButton, DialogButtonStyle, ViewKind, desktop::DesktopCommand,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let window_root = NshView::new(90, ViewKind::Modal);
+        window_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            window_root.id(),
+            Some(&window_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let app_hwnd = crate::app_window::hwnd_of(&surface, window_root.id()).unwrap();
+
+        let req = AlertDialogRequest {
+            id: 1,
+            title: Some("Delete?".into()),
+            message: None,
+            buttons: vec![
+                DialogButton {
+                    text: "Cancel".into(),
+                    style: DialogButtonStyle::Cancel,
+                },
+                DialogButton {
+                    text: "Delete".into(),
+                    style: DialogButtonStyle::Destructive,
+                },
+            ],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        };
+        show_dialog(&surface, window_root.id(), &req);
+
+        let win_before = window_root.changes();
+        let host_before = surface.root.changes();
+        let tab = KeyEvent {
+            vk: VK_TAB,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers::default(),
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        {
+            let _guard = crate::app_window::enter(&surface, window_root.id());
+            assert!(key(&surface, &tab));
+        }
+        let win_after_key = window_root.changes();
+        assert!(
+            win_after_key > win_before,
+            "keyboard navigation must invalidate the dialog's own window root"
+        );
+        assert_eq!(
+            surface.root.changes(),
+            host_before,
+            "keyboard navigation must not invalidate the hidden host root"
+        );
+
+        // Pointer hover over a button also invalidates the dialog's own window root.
+        let dialog = OVERLAYS.with(|o| {
+            o.borrow()
+                .iter()
+                .rev()
+                .find_map(|o| match &o.kind {
+                    OverlayKind::Dialog(d)
+                        if o.key == surface.key() && d.window == window_root.id() =>
+                    {
+                        Some(d.clone())
+                    }
+                    _ => None,
+                })
+                .expect("app window dialog")
+        });
+        // Compute layout at a fixed surface size so `pointer()` can hit-test button 0
+        // without running a full paint pass.
+        let button0 = dialog.geometry((400.0, 300.0)).buttons[0];
+        let mut hit = ItemPointer {
+            kind: PointerKind::Move,
+            x: button0.origin.x.0 + button0.size.width.0 / 2.0,
+            y: button0.origin.y.0 + button0.size.height.0 / 2.0,
+            button: 0,
+            modifiers: crate::input::Modifiers::default(),
+            clicks: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        assert!(dialog.pointer(&hit));
+        let win_after_hover = window_root.changes();
+        assert!(
+            win_after_hover > win_after_key,
+            "pointer hover must invalidate the dialog's own window root"
+        );
+        hit.kind = PointerKind::Down;
+        assert!(dialog.pointer(&hit));
+        assert!(
+            window_root.changes() > win_after_hover,
+            "pointer press must invalidate the dialog's own window root"
+        );
+        assert_eq!(surface.root.changes(), host_before);
+
+        clear(&surface);
+        // SAFETY: destroys this test's own windows.
+        unsafe {
+            let _ = DestroyWindow(app_hwnd);
+            let _ = DestroyWindow(app.hwnd());
+        }
     }
 }
