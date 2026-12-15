@@ -29,6 +29,7 @@ mod terminal_layout;
 #[cfg(test)]
 mod tests;
 mod touch;
+mod ui_scale;
 mod views;
 mod watch;
 mod web_evaluation;
@@ -1917,7 +1918,9 @@ pub struct Core<M: TextEngine> {
     /// Text block or span -> the run it holds in [`Core::runs`].
     folded: rustc_hash::FxHashMap<Key, NodeId>,
     layout: LayoutTree<LeafContext<M::Prepared>>,
-    text_engine: Rc<M>,
+    /// The platform's text engine, typesetting at the UI scale
+    /// ([`Core::set_ui_scale`]).
+    text_engine: Rc<crate::text::UiScaled<M>>,
     /// The engine for [`crate::text::TextGeometry`] (`None` for an engine
     /// that is not `'static`).
     geometry_engine: Option<Rc<dyn crate::text::GeometryEngine>>,
@@ -2327,6 +2330,11 @@ pub struct Core<M: TextEngine> {
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
     font_scale: f32,
+    /// How much larger than the platform's points the surface is drawn
+    /// ([`Core::set_ui_scale`]; 1.0 is the default).
+    ui_scale: f32,
+    /// The animated lengths bound at the UI scale.
+    ui_scaled: ui_scale::UiScaleState,
     /// The font text is drawn with unless it sets its own: the tokens'
     /// `font-sans` (`None`: the system's), as a page's is Tailwind's
     /// `--font-sans`.
@@ -2487,7 +2495,7 @@ impl<M: TextEngine> Core<M> {
             admitted_id_extent: slots.extent(),
             slots,
             layout,
-            text_engine: Rc::new(text_engine),
+            text_engine: Rc::new(crate::text::UiScaled::new(text_engine)),
             geometry_engine: None,
             geometries: Default::default(),
             measure_cache: MeasureCache::default(),
@@ -2658,6 +2666,8 @@ impl<M: TextEngine> Core<M> {
             ch_readers: 0,
             color_changed: Vec::new(),
             font_scale: 1.0,
+            ui_scale: 1.0,
+            ui_scaled: Default::default(),
             default_font: None,
             base_inherited,
             shared_passes: None,
@@ -4974,6 +4984,7 @@ impl<M: TextEngine> Core<M> {
             None
         } else {
             self.batches += 1;
+            self.scale_mount();
             Some(MountBatch {
                 items: std::mem::take(&mut self.mount),
             })

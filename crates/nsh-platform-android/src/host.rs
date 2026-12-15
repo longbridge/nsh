@@ -1533,7 +1533,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 18];
+    let mut v = [0f32; 19];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1579,6 +1579,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     })
     .expensive(v[16] != 0.0)
     .constrained(v[17] != 0.0);
+    // `NshView.setUiScale` (the engine holds it to its range).
+    environment.ui_scale = v[18];
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }

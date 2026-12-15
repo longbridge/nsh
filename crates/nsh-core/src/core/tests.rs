@@ -70349,6 +70349,9 @@ mod canvas_draw;
 #[path = "drag_tests.rs"]
 mod drag;
 
+#[path = "ui_scale_tests.rs"]
+mod ui_scale;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;

@@ -1797,7 +1797,6 @@ impl ListState {
     }
 
     /// Whether a scroll command's target is still followed.
-    #[cfg(test)]
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
     }
