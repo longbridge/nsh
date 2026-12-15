@@ -5937,8 +5937,8 @@ opt-level = \"s\"
     }
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`
-    /// with the app's `libnsh.so` for each of `abis` (empty: each ABI of the
-    /// prebuilt runtime). `development`: built for a session that rebuilds it
+    /// with the app's `libnsh.so` for each of `abis` (empty: every ABI).
+    /// `development`: built for a session that rebuilds it
     /// on every change (`nsh run`), which is no release runner.
     pub(crate) fn android(
         &self,
@@ -5952,10 +5952,20 @@ opt-level = \"s\"
 
     /// The Android runtime `nsh test --target android` runs the app in: the
     /// development library, a Rust app's too (with its root, which it runs
-    /// when the test session says so), for each of `abis` (empty: each ABI
-    /// of the prebuilt runtime).
+    /// when the test session says so), for each of `abis` (empty: every
+    /// ABI).
     pub(crate) fn test_android(&self, prebuilt: &Path, abis: &[String]) -> anyhow::Result<PathBuf> {
         self.android_runtime(prebuilt, true, true, false, abis)
+    }
+
+    /// The ABIs an app library is built for: the request's, or every
+    /// ABI there is when it names none.
+    fn listed_abis(abis: &[String]) -> Vec<String> {
+        if abis.is_empty() {
+            crate::android::ABIS.iter().map(|a| a.to_string()).collect()
+        } else {
+            abis.to_vec()
+        }
     }
 
     /// [`Self::android`]; `rust`: a Rust app's runner library, with no
@@ -5974,12 +5984,11 @@ opt-level = \"s\"
             .join(android_runtime_dir(rust, dev, development));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
-        for entry in fs::read_dir(prebuilt.join("lib"))? {
-            let abi = entry?.file_name().to_string_lossy().into_owned();
-            // Only what the APK takes: each ABI is a build of its own.
-            if !abis.is_empty() && !abis.contains(&abi) {
-                continue;
-            }
+        // Only what the APK takes: each ABI is a build of its own,
+        // named by the request (every ABI when it names none) — never
+        // listed from a prebuilt lib/ directory, which a dex-only
+        // prebuilt does not have.
+        for abi in Self::listed_abis(abis) {
             let triple = match abi.as_str() {
                 "arm64-v8a" => "aarch64-linux-android",
                 "armeabi-v7a" => "armv7-linux-androideabi",
@@ -7149,6 +7158,24 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_android_library_builds_the_requested_abis_or_every_abi() {
+        // An explicit request wins outright: no prebuilt lib/ listing
+        // (missing, or holding other ABIs) is consulted.
+        assert_eq!(
+            super::RustApp::listed_abis(&["x86_64".to_string()]),
+            ["x86_64"]
+        );
+        // No request names every ABI there is.
+        assert_eq!(
+            super::RustApp::listed_abis(&[]),
+            crate::android::ABIS
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// Parallel `nsh test` runs describing one app (#5950): a peer's Cargo
     /// relinks the describing program (removes it, then links the new
     /// one) while this run stamps and runs it. Holding the describe lock
