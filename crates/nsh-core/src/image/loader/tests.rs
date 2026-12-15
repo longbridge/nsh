@@ -787,7 +787,11 @@ fn wanted_sizes_pick_buckets_by_natural_size() {
     };
     assert_eq!(want.longest(Natural::Pixels(4000, 3000), 1.0, None), 256);
     assert_eq!(want.longest(Natural::Pixels(120, 90), 1.0, None), 120);
-    // An SVG is drawn at its bucket, whatever its own size.
+    // An SVG in a box past the exact cap (100pt at 2x is 200 device
+    // px here) rasterizes at the bucket (256), whatever its own
+    // size; a large bitmap keeps the bucket above too. At or below
+    // the cap an SVG rasterizes at the box's exact device size (see
+    // decoded.rs tests).
     let icon = Natural::Vector(size(Points(24.0), Points(24.0)));
     assert_eq!(want.longest(icon, 1.0, None), 256);
     assert_eq!(Want::natural(2.0).longest(icon, 1.0, None), 64);
