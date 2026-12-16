@@ -3065,6 +3065,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.key_interest(id)
     }
 
+    /// Whether JS committed ops no pump has taken yet: what a host callback
+    /// queued while the platform applied the last batch, after the pump
+    /// that produced it returned. A host that applies batches outside the
+    /// pump (the web's deferred `flush`) checks this after applying, so the
+    /// queued ops go on in the next turn now instead of waiting for the
+    /// next scheduled wake.
+    pub fn has_pending_ops(&self) -> bool {
+        self.driver
+            .script
+            .as_ref()
+            .is_some_and(Script::has_pending_ops)
+    }
+
     /// Handles the input sent since the last call, runs what is due
     /// (timers, tasks) and commits. Returns when to call again at the
     /// latest (sooner if input arrives); `None`: only for input.

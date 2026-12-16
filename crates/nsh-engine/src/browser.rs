@@ -104,6 +104,11 @@ pub trait Host {
     fn run_posted(&self);
     /// Whether callbacks remain queued.
     fn has_posted(&self) -> bool;
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a callback queued while the platform applied a batch.
+    fn has_pending_ops(&self) -> bool {
+        false
+    }
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
     /// Update what the user last gave the surface input with
@@ -321,6 +326,9 @@ impl Script {
     }
     pub(crate) fn has_posted(&self) -> bool {
         self.0.has_posted()
+    }
+    pub(crate) fn has_pending_ops(&self) -> bool {
+        self.0.has_pending_ops()
     }
     // Browser timers and promise jobs run in the browser event loop, except
     // those of a realm on a manual clock, which the host keeps.

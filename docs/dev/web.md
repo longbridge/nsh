@@ -554,6 +554,10 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
   coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
+  On the web, `pump()` flushes the deferred DOM batch after the engine returns its deadline. Applying that batch can
+  re-enter the app and queue JS ops after the engine's turn, so `nsh-platform-web` pumps again (bounded like the
+  engine's rounds) while `LocalEngine::has_pending_ops()` reports ops nothing has taken instead of leaving them for the
+  next timer or idle-GC wake.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses
   `nsh_core::time::Instant` (std's elsewhere; `performance.now()` through the `nsh.now_ms` import there) and
   `nsh_core::time::unix_ms`. Rust components' `cx.timer()` returns `nsh_core::time::Sleep` there, whose wakers the
