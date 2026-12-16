@@ -292,7 +292,7 @@ pub use crate::{
         DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
         DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView, DiffViewApi,
         DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
-        DiffViewStyles, diff_view,
+        DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,

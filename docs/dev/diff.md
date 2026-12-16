@@ -10,7 +10,7 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffFile` (`JsObject`s) |
+| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`, `VisibleRangeChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffFile`, `DiffVisibleLines`, `DiffVisibleRange` (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
@@ -163,6 +163,17 @@ recompute it) and emits when the list differs from the one reported last: a chan
 their height (one changed line becoming another), which `onScroll`'s values cannot show. `setScrollOffset` sets
 `scroll_y` and scrolls the view without an animation, clamped to the rows, for a thumb that follows the pointer
 (`goToHunk` and `scrollToFile`, discrete jumps, animate).
+
+**Lines in view.** `visibleRange()` and `onVisibleRangeChange` give the lines of each side in the viewport, for an
+app that decorates only those (a decoration per token of a long file, both sides, is a list too long to cross to the
+view). `review::rows_in_view` finds the rows in the viewport with two `Geometry::row_at` searches (rows partly shown
+included, a row starting at the bottom edge not; no overscan, as the `Editor`'s `visibleRange`), and
+`State::visible_lines` walks only those rows, joining each side's lines into runs of consecutive lines, in a patch's
+file lines with its path (`Side::number`, `Files::file_of`): a separator, a hunk header or a file header between rows
+breaks the numbering and so the run, and a run never spans hidden lines. A third effect (`report_visible_range`)
+follows `scroll_y`, the viewport, the content inset, `rev` and `geo`; it lists the lines only when the rows in view or
+the rows themselves changed (the same rows under `rev` and `geo` are the same lines), and emits when they differ from
+those reported last, so a scroll within the same rows costs two searches and reports nothing.
 
 `onStatsChange` reports `{ stats }`, a `DiffStats` (`{ added, deleted, hunks }`), once when the view is made and again whenever the
 texts are diffed to counts other than those reported last (new props, a hunk kept or reverted), so an app's "+8 −8 ·

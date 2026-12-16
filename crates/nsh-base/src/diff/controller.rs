@@ -14,7 +14,8 @@ use rustc_hash::FxHashMap;
 
 use super::{
     DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffHunk, DiffInline,
-    DiffLayout, DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps,
+    DiffLayout, DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps, DiffVisibleLines,
+    DiffVisibleRange,
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Layout, Options, Row},
@@ -682,6 +683,41 @@ impl State {
         let &index = self.annotation_index.get(id)?;
         let (row, offset) = self.placed.get(index).copied().flatten()?;
         Some(self.geometry.top(row) + self.geometry.text_height(row) + offset)
+    }
+
+    /// The lines each side shows in rows `rows`, as runs of consecutive
+    /// lines (a patch's counted in their files).
+    pub(crate) fn visible_lines(&self, rows: Range<usize>) -> DiffVisibleRange {
+        let mut out = DiffVisibleRange::default();
+        let end = rows.end.min(self.rows.len());
+        for row in &self.rows[rows.start.min(end)..end] {
+            for (which, side, runs) in [
+                (DiffSide::Old, &self.old, &mut out.old),
+                (DiffSide::New, &self.new, &mut out.new),
+            ] {
+                let Some(at) = line_at(row, which) else {
+                    continue;
+                };
+                let (path, line) = match self.files.file_of(which, at) {
+                    Some(file) => (
+                        self.files.path(file),
+                        side.number(at).saturating_sub(1) as u32,
+                    ),
+                    None => (None, at as u32),
+                };
+                match runs.last_mut() {
+                    Some(run) if run.path.as_deref() == path && run.end + 1 == line => {
+                        run.end = line;
+                    }
+                    _ => runs.push(DiffVisibleLines {
+                        path: path.map(|p| SharedString::from(p.to_string())),
+                        start: line,
+                        end: line,
+                    }),
+                }
+            }
+        }
+        out
     }
 
     /// The row showing line `line` of `side`, `None` while none does (it
@@ -1362,6 +1398,7 @@ impl Dv {
         dv.follow_props();
         dv.report_scroll();
         dv.report_hunk_bounds();
+        dv.report_visible_range();
         dv
     }
 

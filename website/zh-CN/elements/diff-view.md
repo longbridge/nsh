@@ -203,6 +203,33 @@ fn review() -> impl IntoElement {
 - **补丁。** 显示 `patch` 时，装饰用 `path` 指明文件（`files()` 给出的 `path`），`range` 按该文件的行计算：第 `n` 行就是行号为 `n + 1` 的那一行。视图只显示文件中各 hunk 的行，其他行上的装饰不起作用。补丁中没有 `path` 的装饰不起作用；显示两段文本时不读取 `path`。
 - **行的尺寸不变。** `DiffView` 按同一字体的列宽测量各行，所以装饰不设字体、不显示标签，也没有行号栏标记和概览标尺标记：`Editor` 装饰中的这些字段不在 `DiffDecoration` 里。
 
+<a id="decorating-the-lines-in-view"></a>
+
+### 只装饰视野中的行
+
+给长文件整个加装饰（两侧的每个 token）会得到一个长到无法传递的列表，所以应用改为只装饰视野中的行。`onVisibleRangeChange({ visibleRange })` 在视图完成布局时报告这些行，之后在它们变化时再报告：滚动、改变大小、切换布局、换了文本、展开或折叠了行或文件、一条批注完成了布局。滚动后视野中仍是同样的行时不报告。`visibleRange()` 给出同样的值。`DiffVisibleRange` 是 `{ old, new }`，每侧的行是若干段 `DiffVisibleLines`：`{ path?, start, end }`，即第 `start` 到第 `end` 行（都包含在内，从 0 开始）。只显示了一部分的行也算在内，前后不额外多给行。一段只包含连续的行：行之间有折叠的行、hunk 标题或文件标题时，就开始下一段，所以一段不会包含视图隐藏的行。显示 `patch` 时，一段的 `path` 指明它所在的文件，行号按该文件计算，与装饰相同。视图完成布局之前，两个列表都是空的。
+
+```tsx
+let decorations = signal<DiffDecoration[]>([]);
+
+// `colors(side, start, end)` 代表应用的高亮器：这些行的装饰。
+function decorate({ visibleRange }: { visibleRange: DiffVisibleRange }) {
+  decorations.set([
+    ...visibleRange.old.flatMap((run) => colors("old", run.start, run.end)),
+    ...visibleRange.new.flatMap((run) => colors("new", run.start, run.end)),
+  ]);
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={decorations()}
+  onVisibleRangeChange={decorate}
+  class="flex-1"
+/>
+```
+
 <a id="collapsed-lines"></a>
 
 ## 折叠的行
@@ -312,6 +339,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 | `hunkBounds()` | `Promise<DiffHunkBounds[]>`：每处改动在行中的位置，按顺序（见[概览标尺](#an-overview-ruler)）。 |
 | `scrollOffset()` | `Promise<Point>`：行滚动了多远（`x` 为 0）。 |
 | `setScrollOffset(offset)` | 立即把行滚动到 `offset.y`（最多滚到行的末尾），就像拖动的滑块跟随指针那样。 |
+| `visibleRange()` | `Promise<DiffVisibleRange>`：每侧在视野中的行（见[只装饰视野中的行](#decorating-the-lines-in-view)）。 |
 
 视图停在上次跳转到的改动时，`nextHunk()` 和 `previousHunk()` 从那处改动继续，否则从视图顶部算起，所以靠近末尾、无法滚动到顶部的改动也会被数到。上一处和下一处改动的按钮，以及来自 `onStatsChange` 的统计数字：
 
@@ -607,6 +635,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |
 | `onScroll` | `.on_scroll(\|e: &DiffViewEvent\| ..)` | 行滚动了，或者行或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `DiffViewEvent::Scroll(offset, content_size, size)`）。视图完成布局时触发一次，之后其中任何一项变化时再触发。 |
 | `onHunkBoundsChange` | `.on_hunk_bounds_change(\|bounds: &Vec<DiffHunkBounds>\| ..)` | 改动在行中的位置变了：`{ hunkBounds }`，即 `hunkBounds()` 给出的列表。视图完成布局时触发一次，之后每当某处改动移动或改变大小时再触发，无论行的总高度是否变化，用于概览标尺的标记。 |
+| `onVisibleRangeChange` | `.on_visible_range_change(\|range: &DiffVisibleRange\| ..)` | 视野中的行变了：`{ visibleRange }`，即 `visibleRange()` 给出的值。视图完成布局时触发一次，之后每当滚动、改变大小或行的变化改变了这些行时再触发，同样的行不会报告两次。 |
 
 <a id="related"></a>
 

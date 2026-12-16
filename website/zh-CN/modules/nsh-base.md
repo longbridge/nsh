@@ -144,6 +144,8 @@ import type {
   DiffStats,
   DiffViewProps,
   DiffViewRef,
+  DiffVisibleLines,
+  DiffVisibleRange,
   DockAreaLayout,
   DockNode,
   DockRegion,
