@@ -1067,10 +1067,11 @@ impl PangoTextEngine {
             // Below the font's descenders (`TextDecoration::underline_top`).
             underline: (
                 -nsh_core::TextDecoration::underline_top(
-                    -from_pango(metrics.underline_position()),
-                    from_pango(metrics.underline_thickness()),
-                    latin_descender(font, size),
-                ),
+                    Points(-from_pango(metrics.underline_position())),
+                    Points(from_pango(metrics.underline_thickness())),
+                    Points(latin_descender(font, size)),
+                )
+                .0,
                 from_pango(metrics.underline_thickness()),
             ),
             strikethrough: (
