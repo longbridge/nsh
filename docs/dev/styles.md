@@ -189,7 +189,7 @@
   the child's animated steps move by those five, `perspective_steps`). iOS, macOS, the web and the desktops draw it
   exactly; Android decomposes the matrix into its view properties, a camera distance about the child's own pivot. The
   `perspective()` function of a `transform` (and a `{ perspective }` step of its list) stays a step of the view's own
-  transform, as in CSS.
+  transform, as in CSS; transitions interpolate a perspective step in `1/d`, so it eases in from none.
 - **Boxes** (kept, documented in the guide): `overflow-x-hidden` / `overflow-y-hidden` clip both axes and never scroll
   (views are no scroll containers; CSS's other axis would be scrollable); `invisible` hides the subtree (`setHidden`,
   `View.INVISIBLE`; CSS's `visible` child would show); `mix-blend-*` blends with everything drawn behind (no stacking
