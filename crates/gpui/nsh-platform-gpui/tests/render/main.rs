@@ -203,6 +203,53 @@ fn turned_text(cx: &mut HeadlessAppContext, output: Option<&Path>) {
     }
 }
 
+/// Blue text after a red zero-width character, a line each.
+const ZERO_WIDTH_APP: &str = r##"
+import { mount, Text, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, padding: 10, gap: 10, backgroundColor: "#ffffff" }}>
+      {["\u200b", "\u2060"].map((mark) => (
+        <Text style={{ color: "#ff0000", fontSize: 32, fontWeight: "bold" }}>
+          {mark}
+          <Text style={{ color: "#0000ff" }}>HHH</Text>
+        </Text>
+      ))}
+    </View>
+  );
+}
+mount(App);
+"##;
+
+/// A character that draws nothing leaves the text after it its own color.
+fn zero_width_spans(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, ZERO_WIDTH_APP);
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let of = |color| {
+            shot.pixels()
+                .filter(|p| near([p.0[0], p.0[1], p.0[2]], color))
+                .count()
+        };
+        let (red, blue) = (of(RED), of(BLUE));
+        let drawn = blue + red > (400.0 * scale * scale) as usize;
+        if drawn && red == 0 {
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                shot.save(output.join("zero-width-spans.png")).unwrap();
+            }
+            panic!("{blue} blue pixels and {red} red ones, not only blue");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The pixel at window point `(x, y)` of a screenshot `scale` pixels a
 /// point.
 fn pixel(shot: &image::RgbaImage, scale: f32, (x, y): (f32, f32)) -> [u8; 3] {
@@ -363,6 +410,8 @@ fn main() {
     }
     turned_text(&mut cx, output.as_deref());
     println!("render: text turns with its view: ok");
+    zero_width_spans(&mut cx, output.as_deref());
+    println!("render: text after a zero-width character keeps its color: ok");
     shows(
         &mut cx,
         &zoom_app(false, false),
