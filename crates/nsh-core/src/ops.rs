@@ -294,6 +294,7 @@ events! {
     Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
     ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
+    MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -3477,6 +3478,10 @@ pub enum Command {
     /// Show a notification, ask for the permission, set the app's badge
     /// (on the root; `Notifications` of `nsh`, [`crate::notifications`]).
     Notification(crate::notifications::NotificationCommand),
+    /// Drive the system's media controls: Now Playing metadata, playback
+    /// state and enabled transport actions (on the root; `MediaSession` of
+    /// `nsh`, [`crate::media_session`]).
+    MediaSession(crate::media_session::MediaSessionCommand),
     /// Play a haptic (on the root; `Haptics` of `nsh/mobile`,
     /// [`crate::element::haptic`]). Platforms without haptics ignore it.
     Haptic(Haptic),

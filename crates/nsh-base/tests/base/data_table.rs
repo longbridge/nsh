@@ -1199,6 +1199,51 @@ fn enter_activates_the_focused_row() {
     app.wait_for("Activated 1").unwrap();
 }
 
+#[component]
+fn ResizedTable() -> impl IntoElement {
+    let total = signal(2_000_000_u32);
+    on_key("f5", move |_| total.set(3_000_000));
+    on_key("f6", move |_| total.set(500));
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(240.0))
+                .row_height(px(28.0))
+                .row_count(move || Some(total.get()))
+                .columns(vec![column("name")])
+                .data(DataTableRows::new(128).texts("name", (0..128).map(|i| i.to_string())))
+                .render_cell(|cell: &DataTableCell| {
+                    view().test_id(&format!("row-{}", cell.row)).size_full()
+                }),
+        )
+        .child(text(move || format!("Rows {}", total.get())))
+}
+
+#[test]
+fn desktop_keeps_a_partial_row_when_the_row_count_changes() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<ResizedTable>()),
+        Idiom::Desktop,
+    );
+    app.scroll("id:table", px(71.0)).unwrap();
+    let y = |app: &Headless| {
+        app.screen()
+            .layout("id:row-50")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let before = y(&app);
+    for (key, total) in [("f5", 3_000_000), ("f6", 500)] {
+        app.press_key(key).unwrap();
+        app.wait_for(&format!("Rows {total}")).unwrap();
+        assert_eq!(y(&app), before);
+    }
+}
+
 /// A huge table whose visible row is reported without loading row data.
 #[component]
 fn HugeWebTable() -> impl IntoElement {

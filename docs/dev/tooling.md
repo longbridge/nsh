@@ -1154,7 +1154,9 @@ program that describes them, builds the hosts and runners with them, and does ev
   locked revision must be this `nsh`’s revision: another revision stops the command, naming both, instead of
   rewriting the app’s manifests. When either revision is unknown, the checkout’s workspace version is compared
   instead. The generated workspaces patch both crates.io and the Git repository to that checkout, so the app and its
-  hosts share the same core and native module types.
+  hosts share the same core and native module types. The checkout keeps the spelling the app's crates give it,
+  symlinks unresolved: Cargo identifies a path dependency by its path, and builds two copies of nsh's crates for two
+  spellings of one directory.
   Requirements of another version, or crates taking nsh from two places, stop the command with what to change, rather
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
@@ -1258,7 +1260,8 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 `crates/nsh-cli/src/nshm/` resolves, installs and locks; `crates/nsh-bundler/src/nshm.rs` reads the lock for TSX.
 `crates/nsh-cli/src/compat.rs` is `nsh compat record`: a Rust nshm's API record (`nsh-api/`), from the describe
 program of a workspace with that crate alone (`rust_app::for_crate`), named as `nsh_js::surface` names breaks
-(docs/dev/compatibility.md, "Rust nshm").
+(docs/dev/compatibility.md, "Rust nshm"). `nsh compat check` runs four steps on it (fresh, packaged, the baseline
+fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests use a stand-in `Fetch`.
 
 - `dep.rs`: `"dependencies"` entries by package name (`"^1.2"`, `{ github|git, tag|rev, version, features, targets }`,
   `{ path }`) and `nsh add` arguments (`crate[@req]`, `github:owner/repo[@req]`, Git URLs, `--path`). The

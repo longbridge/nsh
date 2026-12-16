@@ -519,6 +519,10 @@ NSH draws (`src/layers.rs`).
   ones, other code's) never reach `press`; they go to the native handler of `set_foreign_handler`. On Android,
   `NshView.handleNotificationIntent` hands an intent without NSH's mark that may be another notification's press to
   `nsh::notifications::set_foreign_handler`'s handler in the same way.
+- **Media session.** System media controls (`nsh`'s `MediaSession`: Now Playing, SMTC, MPRIS, Android `MediaSession` +
+  `Notification.MediaStyle`, `navigator.mediaSession`) are process- or page-wide, so embedded views keep
+  `Environment::media_session` `false` while standalone hosts (`run_app`, `AppActivity`, `DevActivity`, top-level web
+  pages) turn it on: an embedded surface never claims its host app's media session.
 - **Caches.** An app's caches (today the images it downloads, `nsh_core::image::DiskCache`) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),

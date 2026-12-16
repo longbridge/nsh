@@ -788,6 +788,8 @@ pub(crate) struct Mounter {
     offscreen: crate::canvas::Offscreen,
     /// The engine's sounds and players ([`crate::audio`]).
     audio: crate::audio::Speaker,
+    /// Now Playing info and remote commands ([`crate::media_session`]).
+    media_session: crate::media_session::Session,
     /// What the app may reach (web view navigations check it).
     access: std::sync::Arc<nsh_engine::Access>,
     control: EngineControl,
@@ -1008,6 +1010,7 @@ impl Mounter {
             ),
             offscreen: Default::default(),
             audio: Default::default(),
+            media_session: Default::default(),
             control,
             access,
             shared,
@@ -2606,6 +2609,9 @@ impl Mounter {
             },
             (Command::Notification(command), _) if id == nsh_core::ROOT_ID => {
                 crate::notifications::command(&self.control, &command);
+            }
+            (Command::MediaSession(command), _) if id == nsh_core::ROOT_ID => {
+                crate::media_session::command(&self.media_session, &self.control, &command);
             }
             (
                 Command::PickFiles {

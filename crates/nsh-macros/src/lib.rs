@@ -2923,8 +2923,29 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
             continue;
         }
         let ident = &f.sig.ident;
-        let js = camel(&ident.to_string());
         let getter = f.attrs.iter().any(|a| a.path().is_ident("getter"));
+        let setter = f.attrs.iter().any(|a| a.path().is_ident("setter"));
+        if getter && setter {
+            return Err(syn::Error::new(
+                f.sig.span(),
+                "a module function cannot be both `#[getter]` and `#[setter]`",
+            ));
+        }
+        let raw_name = ident.to_string();
+        let prop_name = if setter {
+            match raw_name.strip_prefix("set_") {
+                Some(rest) if !rest.is_empty() => rest,
+                _ => {
+                    return Err(syn::Error::new(
+                        f.sig.span(),
+                        "a module's setter is `set_<name>(value: T)` (the property `<name>`), is not `async` and returns nothing",
+                    ));
+                }
+            }
+        } else {
+            &raw_name
+        };
+        let js = camel(prop_name);
         let what = if flat {
             js.clone()
         } else {
@@ -3011,15 +3032,30 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                 "a module's getter takes no JS parameters, is not `async` and returns its value",
             ));
         }
+        if setter {
+            let returns_nothing = match &f.sig.output {
+                ReturnType::Default => true,
+                ReturnType::Type(_, ty) => is_unit(ty) || result_ok(ty).is_some_and(is_unit),
+            };
+            if is_async || takes_cx || params.len() != 1 || !returns_nothing {
+                return Err(syn::Error::new(
+                    f.sig.span(),
+                    "a module's setter is `set_<name>(value: T)` (the property `<name>`), is not `async` and returns nothing",
+                ));
+            }
+        }
         let (sync_ret, _, starts) = sync_returns(&f.sig.output);
         let starts = starts && !is_async && !takes_cx;
-        // An `Option` parameter is optional when the ones after it are too.
+        // An `Option` parameter is optional when the ones after it are too
+        // (except a setter's value, which is always passed).
         let mut optional = vec![false; params.len()];
-        for i in (0..params.len()).rev() {
-            if !matches!(last_segment(params[i]), Some((id, _)) if id == "Option") {
-                break;
+        if !setter {
+            for i in (0..params.len()).rev() {
+                if !matches!(last_segment(params[i]), Some((id, _)) if id == "Option") {
+                    break;
+                }
+                optional[i] = true;
             }
-            optional[i] = true;
         }
         let param_specs = params_ts
             .iter()
@@ -3157,6 +3193,7 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                 },
                 call: #call,
                 getter: #getter,
+                setter: #setter,
                 overloads: if #ui::DECLARATIONS {
                     &[#(#overloads),*]
                 } else {
@@ -3165,12 +3202,15 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
             }
         });
     }
-    // `#[getter]`, `#[args]` and the overloads' attributes are the macro's.
+    // `#[getter]`, `#[setter]`, `#[args]` and the overloads' attributes are the macro's.
     for member in &mut item.items {
         if let ImplItem::Fn(f) = member {
             strip_args(&mut f.sig);
-            f.attrs
-                .retain(|a| !a.path().is_ident("getter") && !a.path().is_ident("overload"));
+            f.attrs.retain(|a| {
+                !a.path().is_ident("getter")
+                    && !a.path().is_ident("setter")
+                    && !a.path().is_ident("overload")
+            });
         }
     }
     Ok(quote! {

@@ -238,6 +238,9 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 (`platform.idiom` is `"desktop"`), `os_version()` (`platform.version`) is the kernel's major and minor version, and dark mode follows the desktop's setting
 (through the XDG settings portal) live. See [Device and environment](./device-and-environment.md).
 
+A zoomable scroll view zooms with a touchpad pinch, a two-finger touch pinch or Ctrl + wheel around the pointer, and
+scrolls both ways while zoomed.
+
 ### Keyboard
 
 | Keys | Do |
@@ -271,7 +274,6 @@ frames: an `iframe` of a host your app was not granted stays empty. Escape in a 
 Not supported:
 
 - **Video `rate`**: GTK plays at normal speed only. `onEnd` only comes for videos that do not loop.
-- **Zooming scroll views** (`zoomTo`, the zoom props).
 - **`mixBlendMode` and `backdropFilter`** (the background color still draws). Backdrop blur is not implemented;
   experiments using GTK 4.22's copy and paste nodes are not part of the renderer.
 - **Window `backdrop`**: no system material is drawn; the window keeps its own background.

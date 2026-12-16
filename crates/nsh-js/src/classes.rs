@@ -1301,6 +1301,7 @@ impl JsHost for CallHost<'_> {
         .with_filesystem(shared.system_filesystem.borrow().clone())
         .with_updater(shared.system_updater.borrow().clone())
         .with_app_url(shared.system_app_url.borrow().clone())
+        .with_media_session(shared.system_media_session.borrow().clone())
         // What `fetch`'s relative URLs resolve against, media's `//` too.
         .with_base_url(
             crate::web::web(self.cx)

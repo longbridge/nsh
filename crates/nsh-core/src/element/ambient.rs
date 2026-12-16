@@ -78,6 +78,8 @@ pub(crate) struct Ambient {
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
     /// The app's address (`set_app_url` resolves against its page base).
     app_url: Option<crate::url_scheme::AppUrlCell>,
+    /// The engine's media session snapshot ([`media_metadata`]).
+    media_session: Option<crate::media_session::MediaSessionCell>,
 }
 
 impl Ambient {
@@ -182,6 +184,12 @@ impl super::Runtime {
     pub(crate) fn set_app_url(&self, app_url: crate::url_scheme::AppUrlCell) {
         let _entered = self.enter();
         with_data(|d| d.ambient.app_url = Some(app_url));
+    }
+
+    /// The engine's shared media session snapshot.
+    pub(crate) fn set_media_session(&self, media_session: crate::media_session::MediaSessionCell) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.media_session = Some(media_session));
     }
 
     /// Where the app's storage is kept.
@@ -1165,6 +1173,126 @@ pub fn next_notification_press() -> Answer<String> {
         slot,
     )));
     answer
+}
+
+/// The track metadata currently set on the media session (TS:
+/// `MediaSession.metadata`), or `None` when cleared.
+pub fn media_metadata() -> Option<crate::media_session::MediaMetadata> {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .and_then(crate::media_session::MediaSessionCell::metadata)
+    })
+}
+
+/// Sets or clears (`None`) the media session's track metadata (TS:
+/// `MediaSession.metadata = ...`). Ignored when the app's capabilities do not
+/// grant `mediaSession`.
+pub fn set_media_metadata(metadata: impl Into<Option<crate::media_session::MediaMetadata>>) {
+    let metadata = metadata.into();
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_metadata(metadata.clone());
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetMetadata(metadata),
+    ));
+}
+
+/// The playback state currently set on the media session (TS:
+/// `MediaSession.playbackState`).
+pub fn media_playback_state() -> crate::media_session::MediaSessionPlaybackState {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .map_or_else(Default::default, |c| c.playback_state())
+    })
+}
+
+/// Sets the media session's playback state (TS:
+/// `MediaSession.playbackState = ...`). Ignored when the app's capabilities do
+/// not grant `mediaSession`.
+pub fn set_media_playback_state(state: crate::media_session::MediaSessionPlaybackState) {
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_playback_state(state);
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPlaybackState(state),
+    ));
+}
+
+/// Sets the handler for system transport `action` while the current owner
+/// lives, replacing any handler set for `action` before it (TS:
+/// `MediaSession.setActionHandler(action, handler)`). Ignored when the app's
+/// capabilities do not grant `mediaSession`.
+pub fn set_media_action_handler(
+    action: crate::media_session::MediaSessionAction,
+    handler: impl Fn() + 'static,
+) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owner = Owner::current();
+    let handler: Rc<dyn Fn()> = Rc::new(move || owner.run(&handler));
+    cleanup(move || {
+        act_if_running(Action::MediaSession(
+            super::MediaSessionRequest::ClearActionIf { action, id },
+        ));
+    });
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id,
+            handler: Some(handler),
+        },
+    ));
+}
+
+/// Clears the handler for system transport `action` (TS:
+/// `MediaSession.setActionHandler(action, null)`).
+pub fn clear_media_action_handler(action: crate::media_session::MediaSessionAction) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id: 0,
+            handler: None,
+        },
+    ));
+}
+
+pub(crate) fn set_media_metadata_from_js(metadata: Option<crate::media_session::MediaMetadata>) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetMetadata(metadata),
+    ));
+}
+
+pub(crate) fn set_media_playback_state_from_js(
+    state: crate::media_session::MediaSessionPlaybackState,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPlaybackState(state),
+    ));
+}
+
+pub(crate) fn set_media_action_from_js(
+    action: crate::media_session::MediaSessionAction,
+    handler: Option<Rc<dyn Fn()>>,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id: 0,
+            handler,
+        },
+    ));
 }
 
 /// The next files the system opens the app with (TS:

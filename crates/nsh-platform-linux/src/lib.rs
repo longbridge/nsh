@@ -41,6 +41,7 @@ mod keyboard;
 mod keymap;
 mod links;
 mod login_item;
+mod media_session;
 mod menu_style;
 mod mount;
 mod native;

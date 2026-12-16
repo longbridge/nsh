@@ -480,6 +480,8 @@ pub(crate) struct Surface {
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
     pub(crate) audio: crate::audio::Speaker,
+    /// System Media Transport Controls ([`crate::media_session`]).
+    pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
     /// The roots the app's `<Image>` files are read under
@@ -602,6 +604,7 @@ impl Surface {
             backdrop_places: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
+            media_session: Default::default(),
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
@@ -1018,6 +1021,7 @@ impl Surface {
         self.native.clear();
         crate::gpu_view::clear(self);
         crate::system::clear(self);
+        self.media_session.clear();
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::canvas::cancel_offscreen(self.key);
@@ -1741,11 +1745,12 @@ impl Surface {
             self.anim.borrow_mut().tick(now);
         }
         crate::access::prepare(batch);
-        // The toasts' and the badge's COM calls to the shell may pump the
-        // thread's messages (a tick, a deadline's timer, which write the
-        // animated values): they run once the batch is applied, the mounter
-        // free.
+        // The toasts', the badge's and SMTC's COM / WinRT calls to the shell
+        // may pump the thread's messages (a tick, a deadline's timer, which
+        // write the animated values): they run once the batch is applied, the
+        // mounter free.
         let mut notifications = Vec::new();
+        let mut media_sessions = Vec::new();
         self.mounter.borrow_mut().begin_batch();
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
@@ -1755,6 +1760,14 @@ impl Surface {
             } = item
             {
                 notifications.push(command);
+                continue;
+            }
+            if let MountItem::Command {
+                command: Command::MediaSession(command),
+                ..
+            } = item
+            {
+                media_sessions.push(command);
                 continue;
             }
             if !matches!(
@@ -1796,6 +1809,9 @@ impl Surface {
         crate::box_none::batch_applied(self);
         for command in notifications {
             crate::notifications::command(self, command);
+        }
+        for command in media_sessions {
+            crate::media_session::command(self, command);
         }
     }
 

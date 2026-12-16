@@ -207,7 +207,8 @@ pub(crate) enum Nsh {
     Nightly(&'static str),
     /// The checkout the app's crates depend on by path (`nsh init
     /// --template rust --nsh-source <dir>`): nsh's own examples, or an app
-    /// trying changes to nsh.
+    /// trying changes to nsh, spelled as the app's crate spells it
+    /// ([`checkout_of`]).
     Source(PathBuf),
     /// The Git checkout Cargo resolved for the app, its repository URL and
     /// the locked revision.
@@ -469,8 +470,13 @@ pub(super) fn declares(dir: &Path, name: &str) -> bool {
 /// The checkout of nsh the crate directory `path` is in: the nearest
 /// directory above it with `crates/nsh-core` (GPUI's crates are in
 /// `crates/gpui`, a level deeper).
+///
+/// The checkout keeps the spelling `path` has, symlinks unresolved: Cargo
+/// identifies a path dependency by the path its manifest spells, so a
+/// generated host naming the real path would build a second copy of nsh's
+/// crates beside the app's crate, which names the linked one.
 pub(super) fn checkout_of(path: &Path) -> Option<PathBuf> {
-    let path = dunce::canonicalize(path).ok()?;
+    let path = std::path::absolute(path).ok()?;
     path.ancestors()
         .find(|dir| dir.join("crates/nsh-core/Cargo.toml").is_file())
         .map(Path::to_path_buf)
@@ -657,6 +663,7 @@ pub(crate) fn for_crate(
     let watched = watched(&crates, nsh.source());
     let retargeted = retargeted(&crates, &nsh)?;
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust-describe"),
         nsh,
         crates,

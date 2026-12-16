@@ -1,16 +1,18 @@
 //! Scroll views: the GTK side of [`nsh_core::scroll`], which holds
 //! their offsets, wheel / touchpad / touch / keyboard scrolling with
-//! momentum, snapping, the core's scroll requests and scroll events.
+//! momentum, snapping, zooming, the core's scroll requests and scroll
+//! events.
 //!
-//! [`NshView`]'s `size_allocate` places the children by the offset. Every
-//! change of the offset reaches [`Host::moved`], which re-places the
-//! children, pins the sticky cells and feeds the native scroll value in
-//! the same frame. Reports are coalesced to one per frame by the view's
-//! frame callback on its surface ([`Surface::add_frame_callback`]), which
-//! also runs glides, animated scrolls, the indicator's fade and the
-//! refresh spinner, stops when none of them is left, and tells when the
-//! motion next ends ([`shared::deadline`]), so a scroll ends and reports
-//! it on time while the window draws no frames.
+//! [`NshView`]'s `size_allocate` places the children by the offset and,
+//! in a zoomable view, scales them by the zoom. Every change of the offset
+//! or zoom reaches [`Host::moved`], which re-places the children, pins the
+//! sticky cells and feeds the native scroll value in the same frame.
+//! Reports are coalesced to one per frame by the view's frame callback on
+//! its surface ([`Surface::add_frame_callback`]), which also runs glides,
+//! animated scrolls, the indicator's fade and the refresh spinner, stops
+//! when none of them is left, and tells when the motion next ends
+//! ([`shared::deadline`]), so a scroll ends and reports it on time while
+//! the window draws no frames.
 //!
 //! Here are what GTK does: drawing the indicator and the refresh spinner,
 //! the sticky cells' widgets, the keys the window gets, and finding the
@@ -76,6 +78,11 @@ impl ScrollHost for Host<'_> {
         self.surface.control(|c| c.scroll(id, offset, applied));
     }
 
+    fn report_zoom(&self, scale: f32) {
+        let id = self.view.id();
+        self.surface.control(|c| c.zoom(id, scale));
+    }
+
     fn key_scrolled(&self, key_move: KeyMove) {
         let id = self.view.id();
         self.surface.control(|c| c.key_scrolled(id, key_move));
@@ -111,6 +118,7 @@ impl ScrollHost for Host<'_> {
     fn relayout(&self) {
         self.view.invalidate_culled();
         self.view.queue_allocate();
+        self.view.queue_draw();
         pin_sticky(self.surface, self.view);
     }
 
@@ -377,12 +385,48 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
     shared::refreshing(&Host::new(surface, view), refreshing);
 }
 
-/// `scrollTo` and `scrollToEnd`.
+/// `scrollTo`, `scrollToEnd` and `zoomTo`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
     shared::command(&Host::new(surface, view), command);
 }
 
 // Input.
+
+/// Whether a pinch over `view` zooms it: a scroll view the app lets zoom.
+pub(crate) fn pinches(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.zooms() && s.behavior.pinch)
+}
+
+/// A pinch (two fingers, a touchpad's or Ctrl + wheel's) over `view`
+/// ([`pinches`]) began: what moves stops.
+pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
+    shared::pinch_begin(&Host::new(surface, view));
+}
+
+/// The pinch is at `scale` times the zoom it began at, around `(x, y)`
+/// (`view`'s coordinates); past the limits it rubber-bands.
+pub(crate) fn pinch(surface: &Rc<Surface>, view: &NshView, scale: f32, x: f32, y: f32) {
+    shared::pinch(
+        &Host::new(surface, view),
+        scale,
+        point(Points(x), Points(y)),
+    );
+}
+
+/// The pinch around `(x, y)` ended: past the limits it springs back.
+pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
+    shared::pinch_end(&Host::new(surface, view), point(Points(x), Points(y)));
+}
+
+/// The scroll view left the tree: cancels an active drag, thumb, wheel or
+/// pinch without firing release actions, clamping rubber-banded zoom and
+/// offset back to rest limits.
+pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
+    shared::cancel_input(&Host::new(surface, view));
+}
 
 /// A touchscreen drag on `view` began (the mouse never drags content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {

@@ -11441,3 +11441,98 @@ test("a sampled motion plays as a Web Animation from its frame and a new one rep
   assert.equal(played.length, 2);
   assert.equal(el._handoff, null);
 });
+
+test("mediaSession drives navigator.mediaSession, ignores unsupported actions, and cleans up on reset", () => {
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const savedMediaMetadata = globalThis.MediaMetadata;
+  try {
+    const handlers = new Map();
+    const session = {
+      metadata: null,
+      playbackState: "none",
+      setActionHandler(action, fn) {
+        if (action === "stop" && session.throwOnStop) {
+          throw new TypeError("unsupported action");
+        }
+        if (fn == null) handlers.delete(action);
+        else handlers.set(action, fn);
+      },
+    };
+    class FakeMediaMetadata {
+      constructor(init) {
+        this.title = init.title;
+        this.artist = init.artist ?? "";
+        this.album = init.album ?? "";
+      }
+    }
+    Object.defineProperty(globalThis, "navigator", {
+      value: { mediaSession: session },
+      configurable: true,
+      writable: true,
+    });
+    globalThis.MediaMetadata = FakeMediaMetadata;
+
+    const { player } = fakePlayer();
+    player.mediaSession = true;
+    player.app = 1;
+    resettable(player);
+    player.stop = () => player.mediaSessionDispose();
+    const events = [];
+    player.event = (id, name, payload) => events.push([id, name, payload]);
+
+    // Metadata (full, title-only, and clear).
+    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Blue Train", "John Coltrane", "Blue Train"]);
+    assert.ok(session.metadata instanceof FakeMediaMetadata);
+    assert.equal(session.metadata.title, "Blue Train");
+    assert.equal(session.metadata.artist, "John Coltrane");
+    assert.equal(session.metadata.album, "Blue Train");
+
+    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Naima", null, null]);
+    assert.equal(session.metadata.title, "Naima");
+    assert.equal(session.metadata.artist, "");
+    assert.equal(session.metadata.album, "");
+
+    player.op_cmd(["cmd", 1, "mediaSessionPlaybackState", "playing"]);
+    assert.equal(session.playbackState, "playing");
+
+    // Unsupported browser action ("stop" throwing TypeError) does not prevent play/pause registration.
+    session.throwOnStop = true;
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true]);
+    assert.equal(handlers.has("play"), true);
+    assert.equal(handlers.has("pause"), true);
+    assert.equal(handlers.has("stop"), false);
+
+    handlers.get("play")();
+    handlers.get("pause")();
+    assert.deepEqual(events, [
+      [1, "onMediaSession", { action: "play" }],
+      [1, "onMediaSession", { action: "pause" }],
+    ]);
+
+    // Reset clears metadata, playbackState, and installed action handlers, and fences stale callbacks.
+    const stalePlay = handlers.get("play");
+    session.throwOnStop = false;
+    player.reset();
+    assert.equal(session.metadata, null);
+    assert.equal(session.playbackState, "none");
+    assert.equal(handlers.size, 0);
+
+    stalePlay();
+    assert.equal(events.length, 2, "stale callback from a replaced app must not fire");
+
+    // Embedded / disabled player never touches the host page's navigator.mediaSession.
+    session.metadata = { title: "Host Audio" };
+    session.playbackState = "playing";
+    player.mediaSession = false;
+    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Embedded", null, null]);
+    player.op_cmd(["cmd", 1, "mediaSessionPlaybackState", "paused"]);
+    player.reset();
+    assert.deepEqual(session.metadata, { title: "Host Audio" });
+    assert.equal(session.playbackState, "playing");
+  } finally {
+    if (savedNavigator) Object.defineProperty(globalThis, "navigator", savedNavigator);
+    else delete globalThis.navigator;
+    if (savedMediaMetadata === undefined) delete globalThis.MediaMetadata;
+    else globalThis.MediaMetadata = savedMediaMetadata;
+  }
+});

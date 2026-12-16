@@ -98,7 +98,6 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
-
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::{CoverageSink, CoverageSnapshot};
@@ -3357,6 +3356,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         // Every VM reads the core's address where it is (`UrlScheme.url()`).
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let app_url = core.app_url_cell();
+        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        let media_session = core.media_session_cell();
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
@@ -3587,6 +3588,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         ),
                         extensions,
                         app_url: app_url.clone(),
+                        media_session: media_session.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]
@@ -5549,6 +5551,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         file_requests: env.file_requests,
         notifications: env.notifications,
         audio: env.audio,
+        media_session: env.media_session,
         tab_bar: env.tab_bar,
         cell: env.cell,
         web_input: env.web_input,

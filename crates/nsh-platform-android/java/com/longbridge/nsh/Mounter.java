@@ -1055,6 +1055,7 @@ final class Mounter {
             audio.release();
             audio = null;
         }
+        clearMediaSession();
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
             releaseImages(v);
@@ -1113,6 +1114,21 @@ final class Mounter {
     private Audio audio() {
         if (audio == null) audio = new Audio(this);
         return audio;
+    }
+
+    /** The app's OS media session and notification, made at its first media-session command. UI thread. */
+    private MediaSessions mediaSessions;
+
+    private MediaSessions mediaSessions() {
+        if (mediaSessions == null) mediaSessions = new MediaSessions(this);
+        return mediaSessions;
+    }
+
+    void clearMediaSession() {
+        if (mediaSessions != null) {
+            mediaSessions.release();
+            mediaSessions = null;
+        }
     }
 
     /**
@@ -3715,6 +3731,10 @@ final class Mounter {
             }
             case 47: {
                 audio().command(b, objects);
+                break;
+            }
+            case 71: {
+                mediaSessions().command(b, objects);
                 break;
             }
             case 26: {
