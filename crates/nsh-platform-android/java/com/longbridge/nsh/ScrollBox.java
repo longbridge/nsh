@@ -1917,9 +1917,12 @@ final class ScrollBox extends FrameLayout implements Node {
                                 break;
                             }
                         }
-                        boolean along = (Math.abs(dx) > slop && (maxX() > 0 || bounces))
-                                || (Math.abs(dy) > slop && (maxY() > 0 || bounces));
-                        if (along && (maxX() > 0 || maxY() > 0 || scale != 1)) {
+                        // Only a drag along an axis with room starts a pan: content as
+                        // wide as the view doesn't bounce sideways (UIScrollView's
+                        // `alwaysBounceHorizontal` off).
+                        boolean along = (Math.abs(dx) > slop && maxX() > 0)
+                                || (Math.abs(dy) > slop && maxY() > 0);
+                        if (along) {
                             startPan();
                             lastX = fx;
                             lastY = fy;
@@ -1977,7 +1980,9 @@ final class ScrollBox extends FrameLayout implements Node {
         private float resist(int at, float d, int max) {
             float next = at + d;
             if (next >= 0 && next <= max) return d;
-            if (!bounces) return Math.max(0, Math.min(max, next)) - at;
+            // An axis with no room stays put, as the other scroll views do
+            // (`OVER_SCROLL_IF_CONTENT_SCROLLS`).
+            if (!bounces || max <= 0) return Math.max(0, Math.min(max, next)) - at;
             return d / 2;
         }
 
@@ -2002,7 +2007,9 @@ final class ScrollBox extends FrameLayout implements Node {
                 postInvalidateOnAnimation();
             } else if (Math.hypot(vx, vy) > minFling) {
                 int over = bounces ? Math.round(48 * mounter.density) : 0;
-                glide.fling(x, y, Math.round(-vx), Math.round(-vy), 0, mx, 0, my, over, over);
+                // Overscroll only along an axis with room, as the drag.
+                glide.fling(x, y, Math.round(-vx), Math.round(-vy), 0, mx, 0, my,
+                        mx > 0 ? over : 0, my > 0 ? over : 0);
                 flung = true;
                 postInvalidateOnAnimation();
             }
