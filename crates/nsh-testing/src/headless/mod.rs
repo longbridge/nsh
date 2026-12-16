@@ -6225,9 +6225,8 @@ mod tests {
             }))
     }
 
-    /// One Escape in a dialog's focused field closes the dialog on macOS,
-    /// Linux and the web, as native dialogs do; on Windows it only leaves
-    /// the field, and the next one closes the dialog.
+    /// One Escape in a dialog's focused field closes the dialog on the
+    /// desktops and the web, as native dialogs do.
     #[test]
     fn escape_in_a_dialogs_field_closes_the_dialog() {
         for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
@@ -6245,12 +6244,6 @@ mod tests {
             };
             assert_eq!(app.screen().focused(), Some(field), "{os:?}");
             app.press_key("escape").unwrap();
-            if os == Os::Windows {
-                app.wait(Duration::from_millis(100)).unwrap();
-                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
-                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
-                app.press_key("escape").unwrap();
-            }
             app.wait_for_gone("id:field", Duration::from_secs(2))
                 .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }

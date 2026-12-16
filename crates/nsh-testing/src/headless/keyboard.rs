@@ -21,7 +21,7 @@
 //! its context menu (the web, Linux, Windows), the focused input takes the keys that
 //! edit it (on the desktops, the web and in a terminal Escape too: it is
 //! reported and leaves the field, as their fields do, so a dialog around it
-//! closes on the next Escape; on macOS, Linux and the web a field in the
+//! closes on the next Escape; on the desktops and the web a field in the
 //! newest dialog hands it to the dialog), and Escape goes back.
 
 use nsh_core::{
@@ -789,7 +789,7 @@ impl Headless {
     /// and in a terminal it is reported (`onKeyPress`) and leaves the field
     /// (`onBlur`), as their fields do: it never goes back from what is being
     /// typed, so a dialog around the field closes on the next Escape. On
-    /// macOS, Linux and the web a field in the newest dialog hands it to
+    /// the desktops and the web a field in the newest dialog hands it to
     /// the dialog instead, as native dialogs close on the first Escape: it
     /// goes back there and the field keeps the focus. A composition keeps
     /// it for the input method, and the phones' fields do nothing with it.
@@ -804,8 +804,10 @@ impl Headless {
             return false;
         }
         self.key_press(id, "Escape");
-        if matches!(self.environment.os, Os::MacOs | Os::Linux | Os::Web)
-            && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+        if matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) && self.environment.idiom != nsh_core::platform::Idiom::Terminal
             && self
                 .screen
                 .newest_modal()
