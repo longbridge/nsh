@@ -95,11 +95,19 @@ impl FileTypeRole {
 }
 
 impl FileType {
-    /// Whether `path` names a file of this kind, by its extension.
+    /// Whether `path` names a file of this kind, by its extension. An
+    /// extension may hold dots (`"tar.gz"`), so it is matched against the
+    /// end of the file name, after at least one character of the name.
     pub fn matches(&self, path: &std::path::Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| self.extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        let Some(name) = path.file_name().map(|n| n.as_encoded_bytes()) else {
+            return false;
+        };
+        self.extensions.iter().any(|x| {
+            let x = x.as_bytes();
+            name.len() > x.len() + 1
+                && name[name.len() - x.len() - 1] == b'.'
+                && name[name.len() - x.len()..].eq_ignore_ascii_case(x)
+        })
     }
 
     /// Whether this kind is folders: its `mimeTypes` list `inode/directory`
@@ -292,6 +300,24 @@ mod tests {
         assert!(!declares_file_types(
             &serde_json::json!({ "fileTypes": [] })
         ));
+    }
+
+    #[test]
+    fn extensions_with_dots_match_the_end_of_the_name() {
+        let (types, ignored) = parse_file_types(&serde_json::json!([
+            { "name": "Archive", "extensions": ["tar.gz", "zip"] },
+        ]));
+        assert!(ignored.is_empty(), "{ignored:?}");
+        let archive = &types[0];
+        assert!(archive.matches(std::path::Path::new("/a/backup.tar.gz")));
+        assert!(archive.matches(std::path::Path::new("/a/BACKUP.TAR.GZ")));
+        assert!(archive.matches(std::path::Path::new("/a/x.zip")));
+        assert!(!archive.matches(std::path::Path::new("/a/backup.gz")));
+        assert!(!archive.matches(std::path::Path::new("/a/backup.tar")));
+        assert!(!archive.matches(std::path::Path::new("/a/footar.gz")));
+        // A name that is only the extension has no stem.
+        assert!(!archive.matches(std::path::Path::new("/a/.zip")));
+        assert!(!archive.matches(std::path::Path::new("/a/zip")));
     }
 
     #[test]
