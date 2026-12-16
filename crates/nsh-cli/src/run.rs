@@ -295,9 +295,7 @@ pub(crate) fn run(
     }
     // A paired iPhone or iPad `--device` names, rather than a simulator.
     let ios_device = match (target, device) {
-        (Target::Ios, Some(wanted)) if !is_simulator(wanted)? => {
-            crate::ios_device::paired(wanted)?
-        }
+        (Target::Ios, Some(wanted)) if !is_simulator(wanted)? => crate::ios_device::paired(wanted)?,
         _ => None,
     };
     if crate::rust_app::is_root(entry) {
@@ -412,7 +410,7 @@ pub(crate) fn run(
                 .args(&args)
                 .args(["--name", name, "--app-id", &id])
                 .args(["-ApplePersistenceIgnoreState", "YES"])
-                .args(config.macos_host_args())
+                .args(config.macos_host_args(&work))
                 .args(window.args());
             command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the macOS host")
@@ -658,14 +656,17 @@ fn run_rust_app(
         config.macos.add_to_app_json(&mut info);
         // The runner runs in place, outside an app bundle: the Dock shows
         // the app's icon only when the runner is given it.
-        if target == Target::Macos
-            && let Some(icon) = config.icon(crate::package::PackageTarget::Macos)
-        {
-            info["icon"] = icon.to_string_lossy().as_ref().into();
+        let work = crate::package::config_dir(&entry).join(".nsh");
+        if target == Target::Macos {
+            match config.icon_file(crate::package::PackageTarget::Macos, &work) {
+                Ok(Some(icon)) => info["icon"] = icon.to_string_lossy().as_ref().into(),
+                Ok(None) => {}
+                Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+            }
         }
         // Windows reads it from the bundle, as a package's `nsh\icon.ico`.
         if target == Target::Windows {
-            crate::windows::write_run_icon(&config, dir);
+            crate::windows::write_run_icon(&config, dir, &work);
         }
         config.add_file_types_to_app_json(&mut info);
         // The main window's launch options, as a package's `app.json`.
@@ -1610,7 +1611,17 @@ fn as_the_app(
     dir: &Path,
 ) -> anyhow::Result<(String, bool)> {
     let name = dev_host_name(config);
-    let icon = config.icon(crate::package::PackageTarget::Ios);
+    // An SVG is drawn as a PNG in `dir` first, as a package does.
+    let icon = match config.icon_file(crate::package::PackageTarget::Ios, dir) {
+        Ok(icon) => icon,
+        Err(e) => {
+            ui::warn(format!(
+                "the app's icon (nsh.json icon): {e:#}; the development host keeps its own"
+            ));
+            None
+        }
+    };
+    let icon = icon.as_deref();
     if icon.is_none() {
         let removed = remove_ios_host_icon(app, dir)?;
         if id == BUNDLE_ID && name == APP_NAME && keys.is_empty() {

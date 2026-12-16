@@ -1257,6 +1257,49 @@ impl AppConfig {
         }
     }
 
+    /// The app's icon for `target` as a file every packager and development
+    /// host reads: a PNG as it is, an SVG rasterized into `dir` (`.nsh`).
+    /// Every reader of `nsh.json` `"icon"` goes through this (or
+    /// [`AppConfig::svg_icon_png`]), so an SVG works wherever a PNG does.
+    pub(crate) fn icon_file(
+        &self,
+        target: PackageTarget,
+        dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        Ok(match self.svg_icon_png(target, dir)? {
+            Some(png) => Some(png),
+            None => self.icon(target).map(Path::to_path_buf),
+        })
+    }
+
+    /// When `target`'s icon is an SVG: it drawn as a 1024-pixel PNG in
+    /// `dir`, under a name of its own for the platform (overwritten on each
+    /// call, so a stale file from an earlier run never gets in the way).
+    pub(crate) fn svg_icon_png(
+        &self,
+        target: PackageTarget,
+        dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(source) = self.icon(target).filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+        }) else {
+            return Ok(None);
+        };
+        let image = render_package_svg(
+            &fs::read(source).with_context(|| format!("read {}", source.display()))?,
+        )
+        .with_context(|| format!("rasterize app icon {}", source.display()))?;
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("icon-{}.png", format!("{target:?}").to_lowercase()));
+        let mut file =
+            fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        image
+            .write_to(&mut file, image::ImageFormat::Png)
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(Some(path))
+    }
+
     /// The app's Android launcher icon: a PNG, SVG or adaptive icon.
     pub(crate) fn android_icon(&self) -> Option<android::Icon<'_>> {
         self.icon.as_ref()?.of(PackageTarget::Android)
@@ -1267,10 +1310,14 @@ impl AppConfig {
     /// its icon. The host is an executable without an app bundle around it,
     /// so the Dock and the app switcher show the app's icon only when the
     /// host is given it.
-    pub(crate) fn macos_host_args(&self) -> Vec<OsString> {
+    /// An SVG icon is drawn as a PNG in `work` (`.nsh`); a broken one warns
+    /// and leaves the host's.
+    pub(crate) fn macos_host_args(&self, work: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = self.macos.host_args().into_iter().map(Into::into).collect();
-        if let Some(icon) = self.icon(PackageTarget::Macos) {
-            args.extend(["--icon".into(), icon.into()]);
+        match self.icon_file(PackageTarget::Macos, work) {
+            Ok(Some(icon)) => args.extend(["--icon".into(), icon.into()]),
+            Ok(None) => {}
+            Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
         args
     }
@@ -1986,25 +2033,11 @@ fn prepare_package_icon(
     target: PackageTarget,
     dir: &Path,
 ) -> anyhow::Result<Option<PackageIconPng>> {
-    let Some(source) = config.icon(target).filter(|path| {
-        path.extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-    }) else {
+    let Some(png) = config.svg_icon_png(target, dir)? else {
         return Ok(None);
     };
-    let image = render_package_svg(
-        &fs::read(source).with_context(|| format!("read {}", source.display()))?,
-    )
-    .with_context(|| format!("rasterize app icon {}", source.display()))?;
-
-    fs::create_dir_all(dir)?;
-    let path = dir.join(format!("package-icon-{}.png", std::process::id()));
-    let mut file =
-        fs::File::create_new(&path).with_context(|| format!("create {}", path.display()))?;
-    let cleanup = PackageIconPng(path);
-    image.write_to(&mut file, image::ImageFormat::Png)?;
-    config.icon = Some(AppIcon::All(cleanup.0.clone()));
-    Ok(Some(cleanup))
+    config.icon = Some(AppIcon::All(png.clone()));
+    Ok(Some(PackageIconPng(png)))
 }
 
 pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
@@ -6480,7 +6513,9 @@ mod tests {
         let entry = dir.join("app.tsx");
         let args = |json: &str| {
             fs::write(dir.join("nsh.json"), json).unwrap();
-            read_config(&entry).unwrap().macos_host_args()
+            read_config(&entry)
+                .unwrap()
+                .macos_host_args(&dir.join(".nsh"))
         };
         let icon = |name: &str| OsString::from(dir.join(name));
         assert!(args("{}").is_empty());

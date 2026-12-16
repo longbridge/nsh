@@ -629,11 +629,16 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsStrin
     let config = crate::package::read_config_or_default_on_parse_error(entry)?;
     let (name, _) = crate::package::name_and_id(entry, &config);
     let mut args = vec!["--name".into(), name.into()];
-    if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
-        let ico = work.join("windows").join("icon.ico");
-        match host_icon(icon, &ico) {
-            Ok(()) => args.extend(["--icon".into(), ico.into_os_string()]),
-            Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+    let icon = config.icon_file(crate::package::PackageTarget::Windows, work);
+    match icon {
+        Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+        Ok(None) => {}
+        Ok(Some(icon)) => {
+            let ico = work.join("windows").join("icon.ico");
+            match host_icon(&icon, &ico) {
+                Ok(()) => args.extend(["--icon".into(), ico.into_os_string()]),
+                Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+            }
         }
     }
     Ok(args)
@@ -642,10 +647,15 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsStrin
 /// Writes the app's icon (`nsh.json` `"icon"`) as `icon.ico` in a Rust
 /// app's run bundle `dir`, which the runner reads as a package's
 /// `nsh\icon.ico`. A broken icon warns and leaves the runner's.
-pub(crate) fn write_run_icon(config: &crate::package::AppConfig, dir: &Path) {
-    if let Some(icon) = config.icon(crate::package::PackageTarget::Windows)
-        && let Err(err) = host_icon(icon, &dir.join("icon.ico"))
-    {
+/// An SVG icon is drawn as a PNG in `work` (`.nsh`) first.
+pub(crate) fn write_run_icon(config: &crate::package::AppConfig, dir: &Path, work: &Path) {
+    let result = config
+        .icon_file(crate::package::PackageTarget::Windows, work)
+        .and_then(|icon| match icon {
+            Some(icon) => host_icon(&icon, &dir.join("icon.ico")),
+            None => Ok(()),
+        });
+    if let Err(err) = result {
         ui::warn(format!("the app's icon: {err:#}"));
     }
 }
@@ -1049,6 +1059,35 @@ fn update_platform() -> String {
 mod tests {
     use super::*;
 
+    /// `nsh run` / `nsh test --target windows` give the host an SVG icon
+    /// as an `.ico`, drawn from the PNG rasterized into `.nsh`.
+    #[test]
+    fn the_host_gets_an_svg_icon() {
+        let dir = std::env::temp_dir().join(format!("nsh-windows-svg-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(
+            dir.join("logo.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "icon": "logo.svg" }"#).unwrap();
+        let work = dir.join(".nsh");
+        let args = host_args(&entry, &work).unwrap();
+        let ico = work.join("windows").join("icon.ico");
+        assert_eq!(args[2..], [OsString::from("--icon"), ico.clone().into()]);
+        assert_eq!(&std::fs::read(&ico).unwrap()[..4], [0, 0, 1, 0]);
+        // A second run overwrites the rasterized PNG instead of failing on it.
+        assert!(
+            host_args(&entry, &work)
+                .unwrap()
+                .contains(&OsString::from("--icon"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn invalid_json_syntax_gives_the_host_default_arguments() {
         let dir = std::env::temp_dir().join(format!("nsh-windows-config-{}", std::process::id()));
@@ -1084,7 +1123,7 @@ mod tests {
             let _ = fs::remove_dir_all(&bundle);
             fs::create_dir_all(&bundle).unwrap();
             let config = crate::package::read_config(&entry).unwrap();
-            write_run_icon(&config, &bundle);
+            write_run_icon(&config, &bundle, &dir.join(".nsh"));
             let ico = fs::read(bundle.join("icon.ico")).unwrap();
             // An ICONDIR: reserved 0, type 1 (icon).
             assert_eq!(&ico[..4], &[0, 0, 1, 0], "{nsh_json}");
@@ -1093,7 +1132,11 @@ mod tests {
         fs::write(dir.join("nsh.json"), "{}").unwrap();
         fs::remove_dir_all(&bundle).unwrap();
         fs::create_dir_all(&bundle).unwrap();
-        write_run_icon(&crate::package::read_config(&entry).unwrap(), &bundle);
+        write_run_icon(
+            &crate::package::read_config(&entry).unwrap(),
+            &bundle,
+            &dir.join(".nsh"),
+        );
         assert!(!bundle.join("icon.ico").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
