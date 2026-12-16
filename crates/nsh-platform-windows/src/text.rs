@@ -4226,13 +4226,14 @@ pub(crate) fn window_pressed(surface: &crate::surface::Surface, x: f32, y: f32) 
     }) else {
         return;
     };
-    let inside = view
-        .to_root()
-        .and_then(|m| m.unproject(x, y))
-        .is_some_and(|(lx, ly)| {
-            let s = view.state();
-            lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
-        });
+    let inside = crate::navigation::in_input_scope(surface, &view)
+        && view
+            .to_root()
+            .and_then(|m| m.unproject(x, y))
+            .is_some_and(|(lx, ly)| {
+                let s = view.state();
+                lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
+            });
     if !inside {
         select(surface.key(), &view, None);
     }
@@ -4418,11 +4419,13 @@ fn selected_text(view: &NshView) -> Option<String> {
     Some(state.text.as_ref()?.text.copied_text(a..b)).filter(|t| !t.is_empty())
 }
 
-/// True when a text of `surface` has a selection, which [`key`] copies.
+/// True when a text of `surface`'s active window and modal scope has a
+/// selection, which [`key`] copies.
 pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     SELECTED.with_borrow(|s| {
-        s.as_ref()
-            .is_some_and(|(key, v)| *key == surface.key() && v.attached())
+        s.as_ref().is_some_and(|(key, v)| {
+            *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+        })
     })
 }
 
@@ -4441,7 +4444,9 @@ pub(crate) fn key(
     }
     let Some(view) = SELECTED.with_borrow(|s| {
         s.as_ref()
-            .filter(|(key, v)| *key == surface.key() && v.attached())
+            .filter(|(key, v)| {
+                *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+            })
             .map(|(_, v)| v.clone())
     }) else {
         return false;
@@ -6542,5 +6547,145 @@ mod tests {
         })
         .join()
         .expect("isolated text selection teardown thread panicked");
+    }
+
+    #[test]
+    fn selection_keys_and_presses_stay_scoped_to_window_and_modal() {
+        std::thread::spawn(|| {
+            use nsh_core::{ModalAnimation, ModalConfig, ViewKind};
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+            let engine = engine();
+            let text_a = NshView::new(70, ViewKind::Text);
+            text_a.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 40.0);
+            let mut content = text(&[("Hello selectable world", plain(15.0))]);
+            content.selectable = Some(true);
+            let content = Arc::new(content);
+            let (size, layout) = layout_of(&engine, &content, None);
+            set(
+                &text_a,
+                &content,
+                &layout,
+                Bounds::new(nsh_core::Point::default(), size),
+            );
+            text_a.insert_before(&win7, None);
+
+            let key_down = |vk: u16, ctrl: bool| crate::input::KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: crate::input::Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            };
+            let range = || view_selection(&text_a).unwrap().range.get();
+            let full_len = content.len_utf16();
+
+            select(surface.key(), &text_a, Some((0, 5)));
+            assert_eq!(range(), Some((0, 5)));
+
+            // 1. Keys in another app window must not see, copy, expand, or clear window 7's selection.
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(
+                    !has_selection(surface),
+                    "window 8 must not treat window 7's text selection as its own"
+                );
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, 5)));
+            }
+
+            // 2. Keys inside a modal over window 7 must not act on text behind the modal.
+            let modal = NshView::new(71, ViewKind::Modal);
+            modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 300.0);
+            crate::navigation::modal_config(
+                surface,
+                &modal,
+                &ModalConfig {
+                    window: 7,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            crate::navigation::present(surface, &modal);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(
+                    !has_selection(surface),
+                    "selection behind an open modal must not be active for keys"
+                );
+                assert!(!key(surface, &key_down(0x1B, false)));
+                assert!(!key(surface, &key_down(0x41, true)));
+                assert!(!key(surface, &key_down(0x43, true)));
+                assert_eq!(range(), Some((0, 5)));
+
+                // Pressing on the modal at coordinates overlapping the obscured text clears it.
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+
+                // A selectable text inside the modal itself still works normally.
+                let modal_text = NshView::new(72, ViewKind::Text);
+                modal_text.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 40.0);
+                set(
+                    &modal_text,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                modal_text.insert_before(&modal, None);
+                select(surface.key(), &modal_text, Some((0, 5)));
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(view_selection(&modal_text).unwrap().range.get(), Some((0, 5)));
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(view_selection(&modal_text).unwrap().range.get(), None);
+            }
+            crate::navigation::dismiss(surface, &modal);
+
+            // 3. Back in window 7 with no modal: inside press keeps it, overlapping press in window 8 clears it.
+            select(surface.key(), &text_a, Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), Some((0, 5)));
+            }
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(
+                    range(),
+                    None,
+                    "pressing in window 8 at overlapping root coordinates must clear window 7's selection"
+                );
+            }
+
+            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            select(surface.key(), &text_a, Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(key(surface, &key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+            }
+
+            drop(app);
+        })
+        .join()
+        .expect("isolated text selection scoping thread panicked");
     }
 }
