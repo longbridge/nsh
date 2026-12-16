@@ -748,6 +748,15 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, Samsung's S Pen side button**: with the button held, Samsung devices report the pen's
+  touches as actions 211 to 214 (down, up, move and cancel) instead of the standard actions. A
+  view group only routes a gesture that starts with `ACTION_DOWN`, so those touches stopped at
+  the window's root, no NSH view saw them and `TouchTracker`'s `barrel` stayed unset (holding
+  the side button did not erase). `SamsungPen` rewrites them in `AppActivity` and `DevActivity`'s
+  `dispatchTouchEvent` to the standard actions with `BUTTON_STYLUS_PRIMARY`, and ends the open
+  gesture with an up where the pen is when pressing or releasing the button while the pen is
+  down starts a new down. `tests/samsung-pen/run.py` checks the actions, button state, gesture
+  breaks and batched samples on a device or emulator.
 - **Android, `lifecycle()` and window focus**: the notification shade and system dialogs take the window's focus but
   leave the activity resumed, so `lifecycle()` also follows the focus (`WindowFocus`): inactive while no window of the
   app has it. NSH's own windows take it from the activity's too (a modal, an alert, a menu): each reports its focus
