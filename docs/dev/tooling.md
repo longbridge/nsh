@@ -1154,7 +1154,9 @@ program that describes them, builds the hosts and runners with them, and does ev
   locked revision must be this `nsh`’s revision: another revision stops the command, naming both, instead of
   rewriting the app’s manifests. When either revision is unknown, the checkout’s workspace version is compared
   instead. The generated workspaces patch both crates.io and the Git repository to that checkout, so the app and its
-  hosts share the same core and native module types.
+  hosts share the same core and native module types. The checkout keeps the spelling the app's crates give it,
+  symlinks unresolved: Cargo identifies a path dependency by its path, and builds two copies of nsh's crates for two
+  spellings of one directory.
   Requirements of another version, or crates taking nsh from two places, stop the command with what to change, rather
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or

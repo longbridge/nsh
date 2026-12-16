@@ -3308,6 +3308,48 @@ fn the_app_s_crates_say_where_nsh_comes_from() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A checkout reached through a symlink keeps the app crate's spelling in
+/// the generated hosts: Cargo takes the linked path and the real one for two
+/// packages, and would build a second copy of nsh's crates.
+#[cfg(unix)]
+#[test]
+fn generated_hosts_spell_a_symlinked_checkout_as_the_app_does() {
+    let dir =
+        std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dunce::canonicalize(&dir).unwrap();
+    let checkout =
+        dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let linked = dir.join("nsh-checkout");
+    std::os::unix::fs::symlink(&checkout, &linked).unwrap();
+    let native = dir.join("native");
+    write_crate(
+        &native,
+        "app-native",
+        "",
+        &format!(
+            "nsh-core = {{ path = {:?} }}\n",
+            linked.join("crates/nsh-core").to_string_lossy()
+        ),
+    );
+    let krate = AppCrate::new("app-native".into(), native.clone());
+    let nsh = Nsh::of(std::slice::from_ref(&krate)).unwrap();
+    assert_eq!(nsh, Nsh::Source(linked.clone()));
+    let mut app = app(&dir, &[("app-native", native)], None);
+    app.nsh = nsh;
+    app.write_workspace().unwrap();
+    let host = std::fs::read_to_string(app.workspace.join("macos-host/Cargo.toml")).unwrap();
+    assert!(
+        host.contains(&format!(
+            "nsh-core = {{ path = {:?} }}",
+            linked.join("crates/nsh-core").to_string_lossy()
+        )),
+        "{host}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_dev_dependency_on_nsh_does_not_choose_the_generated_workspace_s_nsh() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-dev-{}", std::process::id()));
