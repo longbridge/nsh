@@ -91,6 +91,8 @@ view()
 
 由于最小尺寸默认为 0，行内 `flex: 1` 的文字会收缩并换行，而不会把兄弟元素挤出去。`minWidth: "auto"` / `minHeight: "auto"`（`min-w-auto` / `min-h-auto`，Rust 中为 `.min_w(auto())`）是 CSS 的自动最小尺寸：收缩的元素停在内容的最小尺寸，文字即最长的单词，与 Web 一致。
 
+由于 `flexShrink` 默认为 0，横向行中的子元素会保持内容宽度并溢出，而不会自动收缩。需要按兄弟元素剩余空间收缩的子项，应设置 `flexShrink: 1`（`shrink`，Rust 中为 `.flex_shrink(1.0)`）或 `flex: 1`；嵌套在横向行内的 `flexWrap: "wrap"` 子行也是如此，否则它会保持未换行时的宽度而不会在外层行内折行（换行后独占一行时也可用 `maxWidth: "100%"` 限制宽度）。
+
 > [!NOTE]
 > 无论在样式、类（`flex`）还是 Rust（`.flex()`）中，`display: "flex"` 都表示横向，除非设置了方向：`{ display: "flex", flexDirection: "column" }`、`flex flex-col`、`.flex().flex_col()`。未设置 `display` 的视图无需任何设置就是纵向。
 
