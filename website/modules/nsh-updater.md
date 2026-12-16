@@ -94,7 +94,7 @@ native shell) is behind.
 | Field | Meaning |
 | --- | --- |
 | `version` | The new version, semver |
-| `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or its base language, `zh` for `zh-TW`) when it has them, downloading only that file |
+| `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or the nearest shorter tag, `zh-Hant` then `zh` for `zh-Hant-TW`) when it has them, downloading only that file |
 | `url` | Where the user can get it by hand: the archive, or the store page on iOS and Android. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
 | `canInstall` | Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work in this run: a packaged desktop app installed where the user can write. False on iOS and Android, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
@@ -112,9 +112,13 @@ use what the last check found, whichever source it read.
 pass the runtime URL at each check.
 
 `locale` is the language the app shows, a BCP 47 tag such as `zh-TW`, which may differ from the system's. When the
-manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in its base language (`zh`), `notes` is
-those: only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that
-file cannot be had, `notes` is the manifest's default notes. `checkForPackage` takes `locale` too.
+manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in a shorter tag of it, tried one subtag
+at a time as the app's translations are (`zh-Hant` then `zh` for `zh-Hant-TW`; `_` reads as `-`), `notes` is those:
+only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that file
+cannot be had, `notes` is the manifest's default notes. A tag only falls back to a shorter one, never to another
+region or script: `zh-TW` does not find `zh-Hant`, nor `zh-Hant-TW` `zh-TW`. To reach Traditional Chinese readers,
+ship notes under the tags apps report, `zh-Hant` and `zh-TW` say, or the reader falls back to `zh`.
+`checkForPackage` takes `locale` too.
 
 ### Channels
 
