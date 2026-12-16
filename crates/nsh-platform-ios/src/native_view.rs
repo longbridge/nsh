@@ -94,7 +94,7 @@ define_class!(
             // SAFETY: calling UIView's implementation.
             let hit: Option<Retained<UIView>> =
                 unsafe { msg_send![super(self), hitTest: point, withEvent: event] };
-            hit.filter(|v| !std::ptr::eq::<UIView>(&**v, self))
+            hit.filter(|v| !std::ptr::eq::<UIView>(&**v, &**self))
         }
     }
 );
