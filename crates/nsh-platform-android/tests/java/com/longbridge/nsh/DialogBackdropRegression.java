@@ -74,7 +74,7 @@ public final class DialogBackdropRegression extends Instrumentation {
             afterFrame(window);
             require(contrast(panel[0]) > 15, "the app's stripes must show through the panel's fill");
 
-            onMain(() -> panel[0].decor.setBackdrop(panel[0], 20 * host.density));
+            onMain(() -> panel[0].decor.setBlur(panel[0], 20 * host.density));
             awaitPixels(() -> contrast(panel[0]) < 8, window,
                     "the panel's backdrop must blur the app under the modal's window");
 
@@ -106,7 +106,7 @@ public final class DialogBackdropRegression extends Instrumentation {
         } finally {
             if (modal[0] != null) {
                 onMain(() -> {
-                    if (panel[0] != null) panel[0].decor.setBackdrop(panel[0], 0);
+                    if (panel[0] != null) panel[0].decor.setBlur(panel[0], 0);
                     modal[0].dismiss();
                 });
             }
