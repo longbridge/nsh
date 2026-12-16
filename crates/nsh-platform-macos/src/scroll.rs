@@ -69,7 +69,7 @@ use nsh_core::{
         thumb_scroll, wheel_glide::Glide,
     },
 };
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOrderingMode};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
