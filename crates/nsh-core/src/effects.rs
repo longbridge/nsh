@@ -1157,10 +1157,10 @@ impl GlassEffect {
 
     /// This glass, reacting to presses (`"regular interactive"`): the native
     /// material swells and highlights under the finger or pointer on iOS 26
-    /// and macOS 27 and later, as SwiftUI's `Glass.interactive()`.
-    /// Interactive glass clips its content to the glass shape regardless of
-    /// `overflow`. No effect on earlier systems and other platforms, nor on
-    /// [`GlassEffect::None`].
+    /// and macOS 27 and later, as SwiftUI's `Glass.interactive()`, and NSH's
+    /// material does on Android 13 and later. Interactive glass clips its
+    /// content to the glass shape regardless of `overflow`. No effect on
+    /// earlier systems and other platforms, nor on [`GlassEffect::None`].
     pub fn interactive(self) -> Glass {
         Glass {
             effect: self,

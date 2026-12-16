@@ -331,9 +331,10 @@ the window's content behind it. The classes `glass`, `glass-clear` and `glass-no
 the glass and hides it.
 
 Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
-presses on iOS 26 and macOS 27 and later: it swells and its highlight follows the finger or pointer. Interactive glass clips its content
-to the glass shape even with `overflow: "visible"`. Elsewhere, Android included, it is the plain material. In Rust, pass
-`GlassEffect::Regular.interactive()`.
+presses on iOS 26, macOS 27 and Android 13 and later: it swells and its highlight follows the finger or pointer. Interactive
+glass clips its content to the glass shape even with `overflow: "visible"`. On iOS and macOS it also takes the touches that
+land on it; on Android, glass without a press or pan handler leaves them to the views around it, so a list still scrolls
+from a glass header inside it. Elsewhere it is the plain material. In Rust, pass `GlassEffect::Regular.interactive()`.
 
 ```tsx tabs
 <View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
