@@ -463,6 +463,10 @@ mod imp {
             self.host.has_posted()
         }
 
+        pub(crate) fn has_pending_ops(&self) -> bool {
+            self.host.has_pending_ops()
+        }
+
         pub(crate) fn next_timer(&self) -> Option<Instant> {
             self.host.next_timer()
         }
@@ -653,6 +657,10 @@ mod stub {
         }
 
         pub(crate) fn has_posted(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn has_pending_ops(&self) -> bool {
             match *self {}
         }
 
