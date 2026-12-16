@@ -2274,6 +2274,32 @@ fn touch_or_pen(
     if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
         crate::input::set_pen_sample(id + 2, None);
     }
+    // Handled pointer messages never reach `DefWindowProc`, so a pen gets
+    // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
+    // stay (#6362). Set the cursor of the view under the pen, as
+    // `WM_SETCURSOR` does for the mouse, only over the client area (a
+    // custom title bar's caption keeps the system's cursor).
+    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
+        let screen = info.ptPixelLocation;
+        // SAFETY: the window's own hit test, with plain values.
+        let hit = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                None,
+                Some(LPARAM(
+                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                )),
+            )
+        };
+        if hit.0 as u32 == HTCLIENT {
+            set_cursor(crate::input::cursor(
+                surface,
+                p.x as f32 / scale,
+                p.y as f32 / scale,
+            ));
+        }
+    }
     Some(LRESULT(0))
 }
 
