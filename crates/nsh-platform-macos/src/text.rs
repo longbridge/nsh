@@ -4071,9 +4071,26 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     CGContext::set_text_matrix(c, matrix);
 }
 
+/// A run's stretch of one span, whose decoration lines [`draw_decorations`]
+/// draws once it has them all.
+struct DecorationPiece {
+    /// The span's style, by address: the stretches of a span drawn in
+    /// several runs (fonts) side by side make one line.
+    span: *const ResolvedTextStyle,
+    x: CGFloat,
+    width: CGFloat,
+    color: CFRetained<CGColor>,
+    style: i32,
+    thickness: CGFloat,
+    /// Where its strikethrough and its underline go (y-up), if drawn.
+    strike: Option<CGFloat>,
+    under: Option<CGFloat>,
+}
+
 /// Draws the decoration lines (y-up text space): strikethroughs and
 /// underlines, each stretch of one span in its decoration color.
 fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
+    let mut pieces = Vec::new();
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine;
     // glyph ranges within each run and buffers as long.
@@ -4134,26 +4151,35 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 let Some((left, width)) = run_visual_span(run, range, &mut positions) else {
                     return;
                 };
-                let x = line.origin.x + left;
-                let color = cg_color(span.decoration_color.unwrap_or(span.color));
+                let mut piece = DecorationPiece {
+                    span: std::ptr::from_ref(span),
+                    x: line.origin.x + left,
+                    width,
+                    color: cg_color(span.decoration_color.unwrap_or(span.color)),
+                    style,
+                    thickness,
+                    strike: None,
+                    under: None,
+                };
                 if strike {
-                    let y = line.origin.y + shift + font.x_height() / 2.0;
-                    stroke_decoration(cx, &color, style, x, y, width, thickness);
+                    piece.strike = Some(line.origin.y + shift + font.x_height() / 2.0);
                 }
                 if under {
-                    stroke_decoration(
-                        cx,
-                        &color,
-                        style,
-                        x,
-                        line.origin.y + shift - below,
-                        width,
-                        thickness,
-                    );
+                    piece.under = Some(line.origin.y + shift - below);
                 }
+                pieces.push(piece);
             });
         }
     }
+    let edges = |p: &DecorationPiece| (p.span, Points(p.x as f32), Points((p.x + p.width) as f32));
+    nsh_core::decoration_strokes(&pieces, edges, |run, left, right| {
+        let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
+        for p in run {
+            for y in [p.strike, p.under].into_iter().flatten() {
+                stroke_decoration(cx, &p.color, p.style, p.x, y, p.width, p.thickness, extent);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -5024,6 +5050,130 @@ mod tests {
             blue.iter().min().copied().unwrap_or(0),
         );
         assert!(green_right < blue_left, "{green_right} {blue_left}");
+    }
+
+    /// A dashed underline starts and ends with a whole dash, its gaps
+    /// evened out over its length, and the runs of a span in two fonts
+    /// (标普 in a CJK font, 500 in the system font) make one line, whose
+    /// dashes run on across them (`nsh_core::DecorationDashes`): its last
+    /// dash was cut short where each run ended.
+    #[test]
+    fn a_dashed_underline_starts_and_ends_with_whole_dashes() {
+        use objc2_core_foundation::{CGAffineTransform, CGFloat};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            color: nsh_core::Color(0x0000_00ff),
+            decoration: nsh_core::TextDecoration {
+                underline: true,
+                line_through: false,
+            },
+            decoration_style: nsh_core::DecorationStyle::Dashed,
+            decoration_color: Some(nsh_core::Color(0xff00_00ff)),
+            decoration_thickness: Some(Points(2.0)),
+            underline_offset: Some(Points(4.0)),
+            ..ResolvedTextStyle::default()
+        };
+        // Two device pixels a point, as on a Retina display.
+        let (scale, pad): (CGFloat, CGFloat) = (2.0, 4.0);
+        for word in ["标普 500", "欧洲央行"] {
+            let mut text = AttributedText::default();
+            text.push(word, style);
+            let engine = CoreTextEngine::default();
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout
+                .downcast::<super::CoreTextLayout>()
+                .expect("CoreText");
+            let (w, h) = (
+                ((CGFloat::from(size.width.0) + 2.0 * pad) * scale).ceil() as usize,
+                ((CGFloat::from(size.height.0) + 2.0 * pad) * scale).ceil() as usize,
+            );
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+            // pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            // The bitmap is y up, as CoreText draws.
+            CGContext::set_text_matrix(
+                Some(&cx),
+                CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: 0.0,
+                    ty: 0.0,
+                },
+            );
+            CGContext::scale_ctm(Some(&cx), scale, scale);
+            CGContext::translate_ctm(Some(&cx), pad, pad);
+            let mut stretches = super::Stretches::new(&text);
+            assert!(layout.strikethrough);
+            for line in &layout.lines {
+                super::draw_glyphs(&cx, line, &mut stretches);
+                super::draw_decorations(&cx, line, &mut stretches);
+            }
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            // Runs of columns with red (premultiplied: red over green, an
+            // alpha), as (start, length) in points from the text's left.
+            let mut dashes: Vec<(CGFloat, CGFloat)> = Vec::new();
+            let mut run: Option<(usize, CGFloat)> = None;
+            for x in 0..=w {
+                let red = (0..h)
+                    .filter(|_| x < w)
+                    .map(|y| {
+                        let p = &pixels[y * stride + x * 4..][..2];
+                        CGFloat::from(p[0].saturating_sub(p[1])) / 255.0
+                    })
+                    .fold(0.0, CGFloat::max);
+                if red > 0.04 {
+                    run = Some(run.map_or((x, red), |(start, sum)| (start, sum + red)));
+                } else if let Some((start, sum)) = run.take() {
+                    dashes.push((start as CGFloat / scale - pad, sum / scale));
+                }
+            }
+            let gaps: Vec<CGFloat> = dashes
+                .windows(2)
+                .map(|d| d[1].0 - d[0].0 - d[0].1)
+                .collect();
+            let spread = gaps.iter().copied().fold(CGFloat::MIN, CGFloat::max)
+                - gaps.iter().copied().fold(CGFloat::MAX, CGFloat::min);
+            assert!(
+                dashes.len() >= 2
+                    && dashes.iter().all(|d| (d.1 - 6.0).abs() < 0.25)
+                    && spread <= 1.0 / scale + 0.01,
+                "{word}: dashes (start, length) {dashes:?}"
+            );
+            let last = dashes[dashes.len() - 1];
+            assert!(
+                dashes[0].0.abs() < 0.5
+                    && (last.0 + last.1 - CGFloat::from(size.width.0)).abs() < 0.5,
+                "{word}: {dashes:?} under {} points",
+                size.width.0
+            );
+        }
     }
 
     /// Text in a leaning font draws leaning: each run draws in its own text

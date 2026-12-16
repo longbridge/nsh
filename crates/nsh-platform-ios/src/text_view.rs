@@ -15,8 +15,8 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{
-    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFString, CFType, CGAffineTransform,
-    CGFloat, CGPoint, CGRect, CGSize,
+    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString, CFType,
+    CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{CTFont, CTRun, kCTBaselineOffsetAttributeName, kCTFontAttributeName};
@@ -38,9 +38,27 @@ use crate::{
     text_selection::{self, Selection},
 };
 
+/// A run's decoration lines, which [`draw_decorations`] draws once it has
+/// the line's all.
+struct DecorationPiece {
+    /// The run's decoration attributes (style, thickness and offset), and
+    /// its strikethrough's and its underline's color: the runs of a span's
+    /// text in several fonts have the same, and side by side they make one
+    /// line.
+    decoration: Option<CFRetained<CFType>>,
+    /// Where its strikethrough and its underline go (y-up), if drawn.
+    strike: Option<(CFRetained<CGColor>, CGFloat)>,
+    under: Option<(CFRetained<CGColor>, CGFloat)>,
+    x: CGFloat,
+    width: CGFloat,
+    style: i32,
+    thickness: CGFloat,
+}
+
 /// Draws the decoration lines: strikethroughs and underlines (y-up text
 /// space).
 fn draw_decorations(cx: &CGContext, line: &LaidLine) {
+    let mut pieces = Vec::new();
     let mut positions = Vec::new();
     let whole = CFRange {
         location: 0,
@@ -73,8 +91,9 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 continue;
             };
             let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
-            if let Some(d) = attributes
-                .get(decoration_key())
+            let decoration = attributes.get(decoration_key());
+            if let Some(d) = decoration
+                .clone()
                 .and_then(|d| d.downcast::<CFArray>().ok())
             {
                 let n = |i: CFIndex| {
@@ -98,10 +117,17 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             let Some((left, width)) = run_visual_span(run, whole, &mut positions) else {
                 continue;
             };
-            let x = line.origin.x + left;
+            let mut piece = DecorationPiece {
+                decoration,
+                strike: None,
+                under: None,
+                x: line.origin.x + left,
+                width,
+                style,
+                thickness,
+            };
             if let Some(color) = strike {
-                let y = line.origin.y + shift + font.x_height() / 2.0;
-                stroke_decoration(cx, &color, style, x, y, width, thickness);
+                piece.strike = Some((color, line.origin.y + shift + font.x_height() / 2.0));
             }
             if let Some(color) = under {
                 // Below the baseline: under the font's descenders, or the
@@ -111,18 +137,34 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 } else {
                     offset + thickness / 2.0
                 };
-                stroke_decoration(
-                    cx,
-                    &color,
-                    style,
-                    x,
-                    line.origin.y + shift - below,
-                    width,
-                    thickness,
-                );
+                piece.under = Some((color, line.origin.y + shift - below));
             }
+            pieces.push(piece);
         }
     }
+    nsh_core::decoration_strokes(
+        &pieces,
+        |p| {
+            let colors = (
+                p.strike.as_ref().map(|s| &*s.0),
+                p.under.as_ref().map(|u| &*u.0),
+            );
+            let (left, right) = (p.x as f32, (p.x + p.width) as f32);
+            (
+                (p.decoration.as_deref(), colors),
+                Points(left),
+                Points(right),
+            )
+        },
+        |run, left, right| {
+            let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
+            for p in run {
+                for (color, y) in [&p.strike, &p.under].into_iter().flatten() {
+                    stroke_decoration(cx, color, p.style, p.x, *y, p.width, p.thickness, extent);
+                }
+            }
+        },
+    );
 }
 
 /// Clips `cx` to all but the hidden runs of `line` (y-up text space), if

@@ -2798,12 +2798,19 @@ fn stroke(
                 }
             }
             DecorationStyle::Dashed => {
-                let (dash, gap) = (3.0 * t, 2.0 * t);
-                let mut at = x;
-                while at < x + width {
-                    let w = dash.min(x + width - at);
-                    cx.fill_rect(crate::geom::rect(at, top, w, t), [0.0; 4], color);
-                    at += dash + gap;
+                // Whole dashes at both ends, their edges on whole device
+                // pixels.
+                let edge = |v: f32| (v / px1).round() * px1;
+                let dashes = nsh_core::DecorationDashes::new(Points(width), Points(t));
+                for (start, end) in dashes.within(Points::ZERO, Points(width)) {
+                    let (start, end) = (edge(x + start.0), edge(x + end.0));
+                    if end > start {
+                        cx.fill_rect(
+                            crate::geom::rect(start, top, end - start, t),
+                            [0.0; 4],
+                            color,
+                        );
+                    }
                 }
             }
             DecorationStyle::Dotted => {

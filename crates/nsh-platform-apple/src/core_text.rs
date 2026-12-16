@@ -364,7 +364,11 @@ fn latin_descender(font: &CTFont) -> CGFloat {
 }
 
 /// One decoration line centered on `y` (y-up), `style` as encoded by the
-/// text engine: solid, double, dotted, dashed, wavy.
+/// text engine: solid, double, dotted, dashed, wavy. It is the stretch from
+/// `x` of a line `whole` (left edge and width) the dashes are laid out over:
+/// the text of one span takes a run per font, and its line is one
+/// ([`nsh_core::decoration_strokes`]).
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_decoration(
     cx: &CGContext,
     color: &CGColor,
@@ -373,6 +377,7 @@ pub fn stroke_decoration(
     y: CGFloat,
     width: CGFloat,
     thickness: CGFloat,
+    whole: (CGFloat, CGFloat),
 ) {
     let c = Some(cx);
     CGContext::save_g_state(c);
@@ -396,9 +401,18 @@ pub fn stroke_decoration(
             line(y);
         }
         3 => {
-            let pattern = [thickness * 3.0, thickness * 2.0];
-            // SAFETY: a two-element pattern.
-            unsafe { CGContext::set_line_dash(c, 0.0, pattern.as_ptr(), 2) };
+            // Whole dashes at both ends of the whole line; this stretch
+            // starts `x - left` into it.
+            let (left, length) = whole;
+            let dashes = nsh_core::DecorationDashes::new(
+                nsh_core::Points(length as f32),
+                nsh_core::Points(thickness as f32),
+            );
+            if dashes.count > 1 {
+                let pattern = [CGFloat::from(dashes.dash.0), CGFloat::from(dashes.gap.0)];
+                // SAFETY: a two-element pattern.
+                unsafe { CGContext::set_line_dash(c, x - left, pattern.as_ptr(), 2) };
+            }
             line(y);
         }
         4 => {
