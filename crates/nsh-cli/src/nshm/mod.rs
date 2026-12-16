@@ -193,7 +193,8 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         .collect())
 }
 
-/// A Rust nshm the lock of an app pins ([`locked_rust`]).
+/// A Rust nshm the lock of an app pins ([`locked_rust`]), or one its
+/// crates link through Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LockedRust {
     /// Its package (crate) name.
@@ -201,7 +202,8 @@ pub(crate) struct LockedRust {
     /// The version the lock pins.
     pub version: String,
     /// Where it comes from as the lock says (`crates.io`, `git+<url>`);
-    /// `None` for a local directory.
+    /// `None` for a local directory, or for an nshm the app's crates link
+    /// through Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`]).
     pub source: Option<String>,
     /// Its `#[native_module]` specifier; its submodules are under it.
     pub module: String,

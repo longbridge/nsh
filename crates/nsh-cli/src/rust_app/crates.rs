@@ -622,6 +622,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     };
     let ios_simulator = IosSimulatorConfig::of(&entry, manifest.as_ref());
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
         nsh,
         crates: Vec::new(),
@@ -793,6 +794,7 @@ pub(crate) fn of(
         None
     };
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace,
         nsh,
         crates,

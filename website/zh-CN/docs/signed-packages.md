@@ -140,10 +140,11 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 
 `nsh publish` 根据 bundle（包括所有 chunk）的导入填写这两项：
 
-- `requires` 列出 `nsh.lock` 中被 bundle 导入了模块的每个 Rust nshm，版本取锁定的版本，也就是 bundle 编译时用的版本。
+- `requires` 列出应用链接的、被 bundle 导入了模块的每个 Rust nshm，版本取 bundle 编译时用的版本：`nsh.lock` 锁定的版本；
+  应用的 crate 只在自己的 `Cargo.toml` 里依赖的 nshm，则取 Cargo 解析出的版本。
   预构建运行时自带的 nshm（例如 `nsh-icon`）最多取该运行时链接的版本，这样用它构建的应用也能运行这个包。bundle 只用
   `import()` 加载的 nshm 标为可选：在没有它的宿主上，`import()` 会 reject，由包自己[处理](./nshm.md#使用-nshm)。静态导入
-  （`import … from`）的 nshm 是必需的。只列出 `nsh.lock` 中的 nshm。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
+  （`import … from`）的 nshm 是必需的。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
   运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
 - `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
   `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应

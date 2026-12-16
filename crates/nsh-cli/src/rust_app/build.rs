@@ -711,6 +711,35 @@ pub(super) fn read_description(
     Ok((description.sets, splits))
 }
 
+/// The nshm of `crates` linked through Cargo alone ([`Link::Cargo`]), by
+/// the crate each one's set records in `defined` (`sets` are those of
+/// `crates`, in their order). No prebuilt runner serves them: an app
+/// whose crates link them builds its hosts, so they carry no source.
+pub(super) fn linked_through_cargo(
+    crates: &[AppCrate],
+    sets: &[SetDescription],
+    defined: &[nsh_core::element::description::SetCrateDescription],
+) -> Vec<crate::nshm::LockedRust> {
+    // The describe program writes one top-level set per crate, in the
+    // crates' order, and `read_description` refuses any other count: set
+    // `i` is crate `i`'s.
+    debug_assert_eq!(crates.len(), sets.len());
+    crates
+        .iter()
+        .zip(sets)
+        .filter(|(krate, _)| matches!(krate.link, Link::Cargo(_)))
+        .filter_map(|(_, set)| {
+            let krate = defined.iter().find(|c| c.specifier == set.specifier)?;
+            Some(crate::nshm::LockedRust {
+                name: krate.name.clone(),
+                version: krate.version.clone(),
+                source: None,
+                module: set.specifier.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Checks the specifiers of `sets` (those of `crates`, in their order):
 /// each is imported by its specifier, so none may be one of nsh's modules
 /// or another crate's.
