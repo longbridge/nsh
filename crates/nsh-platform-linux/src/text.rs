@@ -2713,9 +2713,26 @@ fn build(
     }
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
-    for run in &layout.runs {
+    // One underline per line: a line set in several fonts (a CJK fallback
+    // beside Latin) draws it at its lowest top and thickest, as one
+    // continuous line rather than steps at each font change.
+    let mut underlines = vec![(0.0f32, 0.0f32); layout.runs.len()];
+    for line in &layout.lines {
+        let runs = &layout.runs[line.runs.clone()];
+        let top = runs
+            .iter()
+            .map(|r| r.font.underline.0)
+            .fold(f32::INFINITY, f32::min);
+        let thickness = runs.iter().map(|r| r.font.underline.1).fold(0.0, f32::max);
+        underlines[line.runs.clone()].fill((top, thickness));
+    }
+    for (index, run) in layout.runs.iter().enumerate() {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
+        };
+        let underline = match underlines[index] {
+            (top, _) if top.is_finite() => underlines[index],
+            _ => run.font.underline,
         };
         let baseline = content.origin.y.0 + run.baseline;
         let mut x = content.origin.x.0 + run.x;
@@ -2768,7 +2785,7 @@ fn build(
             ) {
                 snapshot.append_node(node);
             }
-            decorate(&snapshot, style, &run.font, x, width, baseline);
+            decorate(&snapshot, style, &run.font, underline, x, width, baseline);
             x += width;
             i = j;
         }
@@ -2810,6 +2827,7 @@ fn decorate(
     snapshot: &gtk::Snapshot,
     style: &ResolvedTextStyle,
     font: &FontInfo,
+    underline: (f32, f32),
     x: f32,
     width: f32,
     baseline: f32,
@@ -2875,9 +2893,9 @@ fn decorate(
     if d.underline {
         let top = match style.underline_offset {
             Some(offset) => baseline + offset.0,
-            None => baseline - font.underline.0,
+            None => baseline - underline.0,
         };
-        line(top, font.underline.1);
+        line(top, underline.1);
     }
     if d.line_through {
         line(baseline - font.strikethrough.0, font.strikethrough.1);
