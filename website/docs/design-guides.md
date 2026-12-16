@@ -546,6 +546,55 @@ tokens, the border, `radius` and one shadow) so `Popover`, `Menu`, `ContextMenu`
 When an application invents another anchored surface, reuse that treatment instead of approximating it with unrelated
 border and shadow literals.
 
+### Transparency and materials
+
+A see-through surface must be frosted. A translucent fill alone lets the content under it show through sharp, and its
+letters run into the text on top. Every translucent surface that content passes under (a composer over a timeline, a
+floating toolbar, a pill over a list, a control over a photo) takes a blur of what is behind it: `backdropFilter`
+(`"blur(20px)"`), with `glassEffect` where Liquid Glass is drawn and the blur as its fallback
+([Filters and blending](./styling.md#filters-and-blending)). Plain alpha is for washes inside a surface (hover,
+selection, a tint), never for a surface that content moves under. Where a platform draws no backdrop, the surface
+stays opaque rather than see-through.
+
+A window shows the desktop through a system material (`backdrop`: the AppKit material on macOS; Mica, Mica Alt or
+Acrylic on Windows 11). Set it in `nsh.json` `window` so the window has it from its first frame: Windows only makes a
+window see-through when it is created with a backdrop. Mica tints the window with the wallpaper and suits a long-lived
+main window; Acrylic (`popover`, `hud`) blurs whatever is behind the window and suits an app that wants the desktop to
+show. Linux draws no window material.
+
+- Nothing opaque may lie between the material and the content: no background on the root view, and
+  `contentBackground={false}` on the `NavPage`s that should show it (its default fill is the window's color).
+- Translucent layers multiply. Decide the window's transparency in one layer, the tint over the material, and let the
+  panes above it add only a thin layer of their own, so neighbouring regions read equally see-through. A pane with its
+  own heavy fill over a tinted base looks solid beside a sidebar that is not.
+- A surface that lies directly on the material needs no blur of its own: the material is already blurred.
+- Hover and selection washes on a see-through surface are lighter than on an opaque one; at full strength a selected
+  row reads as a grey slab over the material.
+- Check it with the window active (Windows draws Mica and Acrylic solid in an inactive window), over a busy wallpaper,
+  in both appearances. When a region looks flat, sample its pixels: a neutral grey where the wallpaper's tint should
+  show means an opaque layer is still in the way.
+
+### Scroll edges
+
+A scroll view's edge that no separator parts from what is beside it (a header with no border, a search field above a
+list, a footer row below one) fades its content out over that edge with `fadingEdgeLength`, rather than cutting the
+content off at a hard line. An edge with a hairline needs no fade: the line already marks it.
+
+- Use one fade length across the app, kept short (about 12pt). A long fade is a blurred band, and a screen should have
+  few of them.
+- Fade only the edges that need it: `fadingEdgeLength={{ start: 12 }}` under a borderless header, `{{ end: 12 }}`
+  above a footer, a number for both.
+- Let the element after the fade follow it with no gap: a footer row sits right under the list's fade.
+- Do not build the fade with `maskImage` on the scroll view: a mask covers the scroll indicator too and stays drawn
+  when there is nothing more to scroll. `fadingEdgeLength` fades the content only, and only on an edge with more content
+  beyond it, so the first and last rows read in full at rest without extra padding.
+
+```tsx
+<Scroll fadingEdgeLength={12} style={{ flex: 1 }}>
+  {rows}
+</Scroll>
+```
+
 ### Typography and icons
 
 Use the platform UI font for interface text and monospace only for code, identifiers, shortcuts, and aligned numeric

@@ -19,7 +19,7 @@
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
-  `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
+  `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; coalesced per turn, with
   pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
   `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
@@ -28,7 +28,10 @@
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
   insets, the other platforms and the built-in bars keep their track within it, and the keyboard's room is added at
   the bottom where the platform avoids the keyboard. On Android an all-zero inset keeps the earlier track (within
-  `contentInset`), since the bridge cannot tell it from an unset one. Snapping is decided
+  `contentInset`), since the bridge cannot tell it from an unset one. `fadingEdgeLength`
+  (`ScrollBehavior::fading_edge`) fades the content, never the indicator or the built-in bar, at the ends of the
+  scroll axis: every platform draws `nsh_core::scroll::fading_edges` (the strength grows with the content beyond an
+  edge, as Android's fading edges do, and a length is held to half the viewport). Snapping is decided
   by `ScrollBehavior::snap_target` (core) on iOS and its Java port on Android, from the release offset, the projected glide and
   the velocity. Lists report committed content-size changes through `onContentSizeChange` (`{ size }`, Rust
   `List::on_content_size_change(|size: &Size<Points>| ..)`), raised at most once per commit from

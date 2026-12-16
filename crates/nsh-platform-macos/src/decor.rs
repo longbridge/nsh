@@ -181,6 +181,12 @@ impl Decor {
         self.visual.as_ref()?.interactive_glass_content()
     }
 
+    /// A shader draws instead of the children: their container's mask
+    /// hides them ([`hide_children`]), and nothing else may take its place.
+    pub(crate) fn hides_children(&self) -> bool {
+        self.hidden
+    }
+
     #[cfg(test)]
     pub(crate) fn picture_layer(&self) -> &CALayer {
         self.image.as_ref().unwrap().picture.as_deref().unwrap()
@@ -612,7 +618,10 @@ impl Decor {
                 self.mask = None;
                 None
             };
-            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m);
+            // A scroll view's fading edges mask its container in place of
+            // a clip shape, which it never has (it takes one radius).
+            let fade = container.and_then(|_| crate::scroll::fade_mask(s));
+            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m).or(fade.as_deref());
             set_clip_mask(cl, mask, self.hidden && container.is_some());
         }
 

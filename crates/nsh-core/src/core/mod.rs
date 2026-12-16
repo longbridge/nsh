@@ -8307,6 +8307,7 @@ impl<M: TextEngine> Core<M> {
                                 self.needs_layout = true;
                             }
                         }
+                        ScrollProp::FadingEdge(f) => b.fading_edge = f,
                         ScrollProp::KeyboardTaps(t) => b.keyboard_taps = t,
                         ScrollProp::DisableIntervalMomentum(on) => b.one_step = on,
                         ScrollProp::MinZoom(v) => b.min_zoom = v.max(0.01),

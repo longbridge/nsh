@@ -5,7 +5,7 @@
 use super::host::{HostCx, HostInput, HostList, HostValue, field};
 use crate::{
     AccessibilityCurrent, AccessibilityProp, AccessibilityRole, AccessibilityState, AutoFill,
-    CellSlot, EdgeInsets, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
+    CellSlot, EdgeInsets, FadingEdge, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
     ImageSource, KeyboardTaps, ListContentStyle, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ModalProp, Prop, RevealOptions, ScreenProp,
     ScrollAlignment, ScrollProp, StatusBarSetting, StatusBarStyle, Viewability, WindowsBackdrop,
@@ -1067,6 +1067,19 @@ pub(crate) fn refresh_indicator<I: HostInput>(input: &I, _: &mut HostCx) -> Opti
     Some(ScrollProp::RefreshIndicator(
         points(input, "height").map(|h| h.max(Points::ZERO)),
     ))
+}
+
+/// `fadingEdgeLength`: a number for both ends, or `{ start, end }`;
+/// negative lengths count as none.
+pub(crate) fn fading_edge<I: HostInput>(input: &I, _: &mut HostCx) -> Option<ScrollProp> {
+    let clamp = |p: Option<Points>| p.unwrap_or_default().max(Points::ZERO);
+    Some(ScrollProp::FadingEdge(match input.as_number() {
+        Some(n) => FadingEdge::both(clamp(Some(Points(n as f32)))),
+        None => FadingEdge {
+            start: clamp(points(input, "start")),
+            end: clamp(points(input, "end")),
+        },
+    }))
 }
 
 /// `contentOffset`: `{ x, y }`.

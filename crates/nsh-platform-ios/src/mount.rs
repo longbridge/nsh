@@ -1602,12 +1602,30 @@ impl Mounter {
                 }
                 if let (Some(p), Some(c)) = (self.slot(parent), self.slot(child)) {
                     let zoom = p.zoom_view();
+                    // A fading scroll view's content is in a holder of its
+                    // own, its built-in bars above it (`set_fade`).
+                    let holder = crate::native_view::fade_holder(p.native.view()).filter(|_| {
+                        !(self.sticky.get(&parent))
+                            .is_some_and(|cells| cells.iter().any(|c| c.pinned && c.cell == child))
+                    });
+                    let fading = crate::native_view::fades(p.native.view());
                     let p = zoom
                         .as_deref()
+                        .or(holder.as_deref())
                         .unwrap_or(p.decor.container(p.native.view()));
                     let c = c.native.view();
-                    match before.and_then(|b| self.slot(b)) {
-                        Some(b) => p.insertSubview_belowSubview(c, b.native.view()),
+                    // The view it goes below may be on the other side of
+                    // the holder: on top of what goes in, then.
+                    let below = before
+                        .and_then(|b| self.slot(b))
+                        .map(|b| b.native.view())
+                        .filter(|b| {
+                            !fading
+                                || b.superview()
+                                    .is_some_and(|s| std::ptr::eq::<UIView>(&*s, p))
+                        });
+                    match below {
+                        Some(b) => p.insertSubview_belowSubview(c, b),
                         None => p.addSubview(c),
                     }
                 }
@@ -1920,11 +1938,14 @@ impl Mounter {
                     && s.mirrored != mirrored
                 {
                     s.mirrored = mirrored;
+                    // A fading view's content is in its holder.
+                    let holder = crate::native_view::fade_holder(s.native.view());
                     let cells: Vec<NodeId> = s
                         .native
                         .view()
                         .subviews()
                         .iter()
+                        .chain(holder.iter().flat_map(|h| h.subviews().to_vec()))
                         .map(|v| v.tag() as NodeId)
                         .collect();
                     if let Some(s) = self.views.get_mut(id as usize)
@@ -1955,6 +1976,8 @@ impl Mounter {
                     s.scroll_value = scroll_value;
                     s.pull_value = pull_value.filter(|_| !horizontal);
                 }
+                // The axis and the mirroring the edges fade along.
+                self.sync_fade(id);
             }
             MountItem::ScrollContent { id, size } => {
                 if let Some(
@@ -2008,6 +2031,9 @@ impl Mounter {
                     self.dirty_sticky.insert(id);
                     self.pin_sticky(id);
                 }
+                // A built-in bar that came or went leaves the faded content
+                // or joins it.
+                self.sync_fade(id);
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 let mtm = self.mtm;
@@ -2098,6 +2124,11 @@ impl Mounter {
                     scroll.setMinimumZoomScale(b.min_zoom as CGFloat);
                     scroll.setMaximumZoomScale(b.max_zoom.max(b.min_zoom) as CGFloat);
                     scroll.setBouncesZoom(b.bounces_zoom);
+                    if b.zooms() != crate::zoom::zoom_view(scroll).is_some() {
+                        // The content moves between the scroll view and its
+                        // zoom view: out of a fade's holder first.
+                        crate::native_view::pause_fade(scroll);
+                    }
                     let zoom = crate::zoom::set_zoomable(scroll, b.zooms(), mtm);
                     if let Some(pinch) = scroll.pinchGestureRecognizer() {
                         pinch.setEnabled(b.pinch);
@@ -2108,6 +2139,7 @@ impl Mounter {
                         crate::zoom::layout(scroll, &zoom, zoom.bounds().size, center);
                     }
                 }
+                self.sync_fade(id);
                 self.sync_refresh(id);
             }
             MountItem::Refreshing { id, refreshing } => self.set_refreshing(id, refreshing),
@@ -6951,13 +6983,47 @@ impl Mounter {
             return;
         };
         let container = l.native.view();
+        // A fading view's cells are in its holder, its bars beside it.
+        let holder = crate::native_view::fade_holder(container);
         for c in cells {
             if let Some(s) = self.slot(c.cell)
-                && s.native.view().superview().as_deref() == Some(container)
+                && let Some(parent) = s.native.view().superview()
+                && (&*parent == container || holder.as_deref() == Some(&*parent))
             {
-                container.bringSubviewToFront(s.native.view());
+                parent.bringSubviewToFront(s.native.view());
             }
         }
+    }
+
+    /// Gives scroll view `id` the fading edges of its behavior, along its
+    /// axis, its built-in bars left out of them (`crate::native_view::set_fade`).
+    fn sync_fade(&self, id: NodeId) {
+        let Some(s) = self.slot(id) else { return };
+        let Native::Scroll(_) = &s.native else { return };
+        let view = s.native.view();
+        let edge = s
+            .behavior
+            .as_ref()
+            .map(|b| b.fading_edge)
+            .unwrap_or_default();
+        if edge.is_none() && !crate::native_view::fades(view) {
+            return;
+        }
+        let pinned: Vec<Retained<UIView>> = (self.sticky.get(&id).into_iter().flatten())
+            .filter(|c| c.pinned)
+            .filter_map(|c| self.slot(c.cell))
+            .map(|c| c.native.view().retain())
+            .collect();
+        let zoom = s.zoom_view();
+        crate::native_view::set_fade(
+            view,
+            edge,
+            s.horizontal,
+            s.mirrored,
+            zoom.as_deref(),
+            s.decor.container(view),
+            &pinned,
+        );
     }
 
     /// Moves a list's sticky cells with its scroll offset: each one stays

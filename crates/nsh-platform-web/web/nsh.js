@@ -214,6 +214,23 @@ const SCROLL_MS = 300;
 const MOMENTUM_QUIET_MS = 250;
 const MOMENTUM_MOST_MS = 5000;
 
+/** The fades at the start (top / left) and end (bottom / right) of a scroll
+ * view's axis (`fadingEdgeLength`, `[start, end]`), `viewport` long, over
+ * content `total` long scrolled `offset` from its start: each `[length,
+ * strength]`, the content's opacity running from `1 - strength` at the edge
+ * to full `length` in. `nsh_core::scroll::fading_edges`, which every
+ * platform fades by, so the fade looks the same wherever it is drawn. */
+function fadingEdges([start, end], viewport, total, offset) {
+  const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+  const half = Math.max(viewport / 2, 0);
+  const max = Math.max(total - viewport, 0);
+  const edge = (length, beyond) => {
+    length = Math.min(Math.max(length, 0), half);
+    return [length, length > 0 ? clamp(beyond / length, 0, 1) : 0];
+  };
+  return [edge(start, clamp(offset, 0, max)), edge(end, clamp(max - offset, 0, max))];
+}
+
 /* Keyframe animations (animate-spin, -ping, -pulse, -bounce) run with
    animation-composition: add: their transforms follow the view's own (as the
    native backends apply them), and --nsh-ko is added to 1 to make the factor
@@ -4103,6 +4120,7 @@ class Player {
     if (resized && el._kind === "scroll") {
       this.scrollFits(el);
       this.snapMarkers(el);
+      this.fadeEdges(el);
     }
     // No size: nothing of its own shows (`.nsh-empty`).
     el.classList.toggle("nsh-empty", !(w > 0 && h > 0));
@@ -6664,6 +6682,7 @@ class Player {
     el._indicator = indicator;
     el._replaced = replaced;
     this.scrollOverflow(el);
+    this.fadeEdges(el);
     el.classList.toggle("nsh-noindicator", !indicator);
     if (el._bar && !this.barShown(el)) this.showBar(el);
   }
@@ -6673,6 +6692,7 @@ class Player {
     if (!el?._spacer) return;
     el._content = [w, h];
     this.scrollFits(el);
+    // Also refreshes the fading edges.
     this.placeLayer(el);
     this.snapMarkers(el);
     // The last sticky cell travels to the end of the content.
@@ -6744,8 +6764,11 @@ class Player {
       el._zoom = Math.min(Math.max(el._zoom, behavior.minZoom), behavior.maxZoom);
       this.placeLayer(el);
     }
+    // Fading edges fade the content layer, made once they are set.
+    if (this.fades(el)) this.ensureLayer(el, false);
     this.scrollOverflow(el);
     this.snapMarkers(el);
+    this.fadeEdges(el);
   }
 
   /** Scrolls only along the view's axis, and not at all while scrolling is
@@ -7164,6 +7187,9 @@ class Player {
       // Reading an offset after positioning the thumb forces a layout on every scroll.
       const { scrollLeft, scrollTop } = el;
       if (this.desktopUI) this.showBar(el);
+      // Kept for the fading edges, which then never read layout.
+      el._offset = [scrollLeft, scrollTop];
+      this.fadeEdges(el);
       return w.nsh_scroll(el._id, scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
     });
   }
@@ -7199,9 +7225,14 @@ class Player {
 
   // Content layers: the children of a zoomable or refreshable scroll view
   // go into a layer that scales them (zoom) and moves them down (pull to
-  // refresh); the core's frames stay the unzoomed ones.
+  // refresh); the core's frames stay the unzoomed ones. A view with fading
+  // edges fades its layer, which leaves the bars out (`fadeEdges`).
 
-  ensureLayer(el) {
+  /** `el`'s content layer, made now if it has none. `moves`: for a zoom or
+   * a pull, whose offsets are nsh's (the browser no longer wheels it,
+   * `wheelLock`); a layer that only fades leaves them the browser's. */
+  ensureLayer(el, moves = true) {
+    if (moves) el._layerMoves = true;
     if (el._layer) return el._layer;
     const layer = document.createElement("div");
     layer.className = "nsh-layer";
@@ -7240,6 +7271,108 @@ class Player {
     if (!el._layer) return;
     const [ox, oy] = this.layerOffset(el);
     el._layer.style.transform = `translate(${ox}px, ${oy + pull}px)${z !== 1 ? ` scale(${z})` : ""}`;
+    // The fade is in the layer's coordinates, which this moved.
+    this.fadeEdges(el);
+  }
+
+  /** Whether `el` has fading edges (`fadingEdgeLength`) and this browser
+   * masks (without, the content shows unfaded). */
+  fades(el) {
+    const fade = el._behavior?.fade;
+    return el._kind === "scroll" && !!fade && (fade[0] > 0 || fade[1] > 0) && !!this.maskProperty();
+  }
+
+  /** The mask properties this browser takes: `"mask"` (`style.mask*`),
+   * WebKit's `"webkitMask"`, or `""` for none. */
+  maskProperty() {
+    if (this.fadeMask === undefined) {
+      const supports = (p) => typeof CSS !== "undefined" && !!CSS.supports?.(`${p}-image`, "linear-gradient(#000, #000)");
+      this.fadeMask = supports("mask") ? "mask" : supports("-webkit-mask") ? "webkitMask" : "";
+    }
+    return this.fadeMask;
+  }
+
+  /** Fades `el`'s content at the ends of its axis as content passes them
+   * (`fadingEdges`), with a mask on its content layer: the mask of the
+   * scroll view itself would fade its scroll bar too (the browser's, and
+   * nsh's own and a built-in bar, which stay out of the layer). The layer
+   * scrolls, so the mask is placed at the offset of the last scroll event
+   * (no layout read), in the layer's coordinates (moved by a pull, scaled
+   * by a zoom). It reaches a content's length past the viewport both ways:
+   * the browser may scroll a frame before the mask follows, which then
+   * shows the fade a little off, never content cut away. No fade, no mask. */
+  fadeEdges(el) {
+    const layer = el._layer;
+    if (!layer) return;
+    const p = this.maskProperty();
+    const s = layer.style;
+    const unmask = () => {
+      if (!el._fadeImage) return;
+      el._fadeImage = el._fadeBox = el._fadePosition = null;
+      for (const k of ["Image", "Size", "Position", "Repeat", "Origin", "Clip"]) s[p + k] = "";
+      for (const k of ["left", "top", "width", "height", "borderLeft", "borderTop", "boxSizing", "transformOrigin"]) s[k] = "";
+    };
+    if (!this.fades(el) || !el._frame || !el._content) return unmask();
+    const h = !!el._horizontal;
+    const axis = h ? 0 : 1;
+    const z = el._zoom ?? 1;
+    const pull = el._pull ?? 0;
+    const view = el._frame[2 + axis];
+    const total = el._content[axis] * z;
+    const [x, y] = el._offset ?? [0, 0];
+    // Right to left, the content runs left from the view's right edge and
+    // the view scrolls from 0 (its right end) to negative offsets
+    // (`placeTrack`).
+    const rtl = el.dir === "rtl" || this.root?.dir === "rtl";
+    const offset = h ? (rtl ? x + Math.max(0, total - view) : x) : y - pull;
+    const [[l0, s0], [l1, s1]] = fadingEdges(el._behavior.fade, view, total, offset);
+    if (!(l0 > 0 && s0 > 0) && !(l1 > 0 && s1 > 0)) return unmask();
+    // A mask shows only within its element's box (Chromium draws none on
+    // an empty one, `mask-clip: no-clip` or not), so the layer's box,
+    // a point at its origin, takes in the content: a transparent border
+    // reaches back past the origin, where its views' frames start, without
+    // moving them. It ends at the content's end, adding nothing to the
+    // scrolled area (the spacer's); back from the origin it scrolls only
+    // right to left, where it stops at the content's start.
+    const [fw, fh] = [el._frame[2] / z, el._frame[3] / z];
+    const [cw, ch] = el._content;
+    const [x0, x1] = rtl && (h || this.zooms(el)) ? [Math.min(0, fw - cw), 2 * fw] : [-fw, cw];
+    const [y0, y1] = [-fh, ch];
+    const box = `${x0} ${x1} ${y0} ${y1}`;
+    if (el._fadeBox !== box) {
+      el._fadeBox = box;
+      s.boxSizing = "border-box";
+      s.left = `${x0}px`;
+      s.top = `${y0}px`;
+      s.borderLeft = `${-x0}px solid transparent`;
+      s.borderTop = `${-y0}px solid transparent`;
+      s.width = `${x1 - x0}px`;
+      s.height = `${y1 - y0}px`;
+      // Zoomed about the content's origin, as before.
+      s.transformOrigin = `${-x0}px ${-y0}px`;
+    }
+    // The viewport in the layer's coordinates.
+    const [ox, oy] = this.layerOffset(el);
+    const start = ((h ? x : y) - (h ? ox : oy + pull)) / z;
+    const len = view / z;
+    const pad = (total + view) / z;
+    const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
+    const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
+      + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
+    if (el._fadeImage !== image) {
+      el._fadeImage = image;
+      s[`${p}Image`] = image;
+      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
+      s[`${p}Repeat`] = "no-repeat";
+      // Placed from the content's origin, over the whole box.
+      s[`${p}Origin`] = "padding-box";
+      s[`${p}Clip`] = "border-box";
+    }
+    const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
+    if (el._fadePosition !== position) {
+      el._fadePosition = position;
+      s[`${p}Position`] = position;
+    }
   }
 
   /** The zoom the content of `el` is shown at (its zoomable scroll views', multiplied). */
@@ -13270,7 +13403,7 @@ class Player {
       // keeps the scroll on it at its edge, as `wheelLock` does), not
       // snapping (one snap point per scroll) and without a content layer
       // (zoom, pull to refresh), whose offsets are nsh's.
-      const native = !!el && !el._snapPoints && !el._layer
+      const native = !!el && !el._snapPoints && !el._layerMoves
         && el === chain.find((v) => !!v._horizontal === horizontal);
       // Nothing to scroll: the page around may, unless a dialog or an
       // alert covers it.
