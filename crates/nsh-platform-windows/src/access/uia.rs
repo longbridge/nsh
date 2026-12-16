@@ -971,12 +971,11 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         if let Some(prompt) = prompt_focus(self.key, self.window) {
             return Ok(prompt);
         }
-        // Each window keeps its own keyboard focus; a field's is shared. An
-        // open popup's views share their window's.
+        // Each window keeps its own keyboard and accessibility focus; an open
+        // popup's views share their host window's.
         let keys =
             crate::popup::exposed(&surface, self.window).map_or(self.window, |p| p.host_root);
-        let focused =
-            crate::keyboard::focused_in(&surface, keys).or_else(|| super::focused(&surface));
+        let focused = super::focused_in(&surface, keys);
         // A popup (a menu) has no native focus of its own: the keys stay
         // with the window it opened over, whose focus is in the popup.
         let mine = |v: &NshView| {
@@ -1189,8 +1188,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 control.focusable() || view.state().events.contains(nsh_core::EventKind::Press),
             ),
             UIA_HasKeyboardFocusPropertyId => {
-                let focused = crate::keyboard::focused_in(&t.surface, window_of(&t.surface, view))
-                    .or_else(|| crate::text_input::focused(&t.surface));
+                let window = window_of(&t.surface, view);
+                let focused = crate::keyboard::focused_in(&t.surface, window)
+                    .or_else(|| crate::text_input::focused_in(&t.surface, window));
                 Var::bool(focused.is_some_and(|f| f == *view))
             }
             UIA_IsOffscreenPropertyId => {
@@ -2312,5 +2312,164 @@ mod tests {
         .expect("rebuilt first child");
         assert_eq!(new_first.id(), 10);
         assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn get_focus_and_has_keyboard_focus_are_scoped_per_window() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, Bounds, MountItem, Point, Points, Size,
+            ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+
+        {
+            let mut m = surface.mounter.borrow_mut();
+            let add = |m: &mut crate::mount::Mounter,
+                       parent: NodeId,
+                       id: NodeId,
+                       kind: ViewKind,
+                       name: &str,
+                       role: Role,
+                       focusable: Option<bool>| {
+                let props = ViewProps {
+                    test_id: Some(name.into()),
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+            };
+            add(&mut m, 7, 70, ViewKind::Input, "field7", Role::None, None);
+            add(
+                &mut m,
+                8,
+                80,
+                ViewKind::View,
+                "heading8",
+                Role::Header,
+                None,
+            );
+            add(
+                &mut m,
+                8,
+                81,
+                ViewKind::View,
+                "button8",
+                Role::Button,
+                Some(true),
+            );
+        }
+
+        let field7 = surface.view(70).unwrap();
+        let heading8 = surface.view(80).unwrap();
+        let button8 = surface.view(81).unwrap();
+        for v in [&field7, &heading8, &button8] {
+            v.state_mut().frame = Bounds {
+                origin: Point::new(Points(0.0), Points(0.0)),
+                size: Size::new(Points(120.0), Points(32.0)),
+            };
+        }
+        crate::text_input::create(surface, &field7);
+        crate::text_input::config(surface, &field7, &nsh_core::InputConfig::default());
+
+        // Place explicit accessibility focus on heading8 in window 8 FIRST,
+        // then focus text input field7 in window 7. Window 7's focus change
+        // must neither erase window 8's explicit accessibility focus nor
+        // shadow it in root8.GetFocus().
+        crate::access::focus(surface, &heading8);
+        crate::text_input::focus(&field7);
+
+        let automation_id = |frag: IRawElementProviderFragment| -> String {
+            let simple: IRawElementProviderSimple = frag.cast().unwrap();
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            unsafe {
+                let p = Var(simple.GetPropertyValue(UIA_AutomationIdPropertyId).unwrap());
+                let inner = &*p.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_BSTR);
+                inner.Anonymous.bstrVal.to_string()
+            }
+        };
+        let has_focus = |view: &NshView| -> bool {
+            let provider = simple(surface.key(), Some(view));
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            unsafe {
+                let p = Var(provider
+                    .GetPropertyValue(UIA_HasKeyboardFocusPropertyId)
+                    .unwrap());
+                let inner = &*p.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_BOOL);
+                inner.Anonymous.boolVal.as_bool()
+            }
+        };
+
+        let root7: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: 7,
+        }
+        .into();
+        let root8: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: 8,
+        }
+        .into();
+
+        // SAFETY: GetFocus returns an owned COM interface on the test thread.
+        let focus7 = unsafe { root7.GetFocus() }.expect("window 7 should report field7");
+        assert_eq!(automation_id(focus7), "field7");
+        // SAFETY: GetFocus returns an owned COM interface on the test thread.
+        let focus8 = unsafe { root8.GetFocus() }.expect("window 8 should report heading8");
+        assert_eq!(automation_id(focus8), "heading8");
+
+        assert!(has_focus(&field7));
+        assert!(!has_focus(&heading8));
+        assert!(!has_focus(&button8));
+
+        // Focusing button8 in window 8 gives each window its own keyboard focus.
+        assert!(crate::keyboard::focus_control(surface, &button8));
+        // SAFETY: GetFocus returns an owned COM interface on the test thread.
+        let focus7 = unsafe { root7.GetFocus() }.expect("window 7 still reports field7");
+        assert_eq!(automation_id(focus7), "field7");
+        // SAFETY: GetFocus returns an owned COM interface on the test thread.
+        let focus8 = unsafe { root8.GetFocus() }.expect("window 8 reports button8");
+        assert_eq!(automation_id(focus8), "button8");
+        assert!(has_focus(&field7));
+        assert!(has_focus(&button8));
+
+        // Blurring button8 leaves window 8 with no focus (heading8's explicit
+        // accessibility focus was cleared when button8 took focus in window 8),
+        // while window 7 still reports field7.
+        crate::keyboard::blur(surface, &button8);
+        // SAFETY: GetFocus returns an owned COM interface (or empty HRESULT(0)) on the test thread.
+        assert!(unsafe { root8.GetFocus() }.is_err());
+        // SAFETY: GetFocus returns an owned COM interface on the test thread.
+        let focus7 = unsafe { root7.GetFocus() }.expect("window 7 still reports field7");
+        assert_eq!(automation_id(focus7), "field7");
+
+        crate::access::clear_focus(surface, 7);
+        crate::access::clear_focus(surface, 8);
+        crate::text_input::destroyed(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 }

@@ -1404,10 +1404,11 @@ impl Nav {
             && let Some(focus) = restore_focus
             && focus.attached()
             && crate::keyboard::is_stop(&focus)
-            && crate::text_input::focused(surface).is_none()
+            && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
+                .is_none()
             && is_ancestor(&scope, &focus)
         {
-            crate::keyboard::focus_control(surface, &focus);
+            crate::keyboard::restore_control(surface, &focus);
         }
         match image {
             Some(picture) => {
@@ -1653,7 +1654,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         return false;
     }
     if event.vk == VK_ESCAPE
-        && let Some(field) = crate::text_input::focused(surface)
+        && let Some(field) = crate::text_input::focused_in(surface, surface.input_root().id())
     {
         crate::text_input::blur(&field);
         return true;
@@ -1823,8 +1824,7 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     let window = m.config.window;
     // The field being typed in under the modal leaves it (until the modal
     // closes); one of the modal's own, or of another window, keeps it.
-    let field = crate::text_input::focused(surface)
-        .filter(|f| !is_ancestor(view, f) && crate::app_window::window_of(surface, f) == window);
+    let field = crate::text_input::focused_in(surface, window).filter(|f| !is_ancestor(view, f));
     if let Some(field) = &field {
         crate::text_input::blur(field);
     }
@@ -1945,9 +1945,10 @@ pub(crate) fn release(surface: &Rc<Surface>, view: &NshView) {
     if let Some(focus) = restore_focus
         && focus.attached()
         && crate::keyboard::is_stop(&focus)
-        && crate::text_input::focused(surface).is_none()
+        && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
+            .is_none()
     {
-        crate::keyboard::focus_control(surface, &focus);
+        crate::keyboard::restore_control(surface, &focus);
     }
 }
 
@@ -2619,6 +2620,183 @@ mod tests {
         );
 
         crate::text_input::stopped(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn escape_and_custom_focus_restore_ignore_another_windows_text_field() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).unwrap();
+        let win8 = crate::app_window::root_view(surface, 8).unwrap();
+
+        let make_button = |parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::View);
+            v.state_mut().frame = rect(0.0, 0.0, 80.0, 32.0);
+            v.state_mut().props.focusable = Some(true);
+            v
+        };
+        let make_field = |parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::Input);
+            v.state_mut().frame = rect(0.0, 0.0, 120.0, 32.0);
+            crate::text_input::create(surface, &v);
+            crate::text_input::config(surface, &v, &nsh_core::InputConfig::default());
+            v
+        };
+        let make_modal = |id: NodeId, window: NodeId, close_on_escape: bool| {
+            let v = NshView::new(id, ViewKind::Modal);
+            v.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            modal_config(
+                surface,
+                &v,
+                &ModalConfig {
+                    window,
+                    close_on_escape,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            v
+        };
+
+        // 1. Escape in window 8 closes window 8's modal without blurring
+        //    window 7's focused text field.
+        let field7 = make_field(&win7, 70);
+        crate::text_input::focus(&field7);
+        assert_eq!(
+            crate::text_input::focused_in(surface, 7),
+            Some(field7.clone())
+        );
+
+        let modal8 = make_modal(81, 8, true);
+        present(surface, &modal8);
+        let _ = surface.take_events();
+
+        let escape = KeyEvent {
+            vk: VK_ESCAPE,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            sys: false,
+            modifiers: Default::default(),
+            translated: false,
+            time: None,
+        };
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            assert!(key_pressed(surface, &escape));
+        }
+        assert_eq!(
+            crate::text_input::focused_in(surface, 7),
+            Some(field7.clone()),
+            "Escape in window 8 must not blur window 7's focused text field"
+        );
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 81 && *kind == EventKind::Dismiss),
+            "Escape in window 8 should dismiss window 8's modal, got {events:?}"
+        );
+
+        // Escape in window 7 itself still blurs window 7's text field.
+        {
+            let _guard = crate::app_window::enter(surface, 7).unwrap();
+            assert!(key_pressed(surface, &escape));
+        }
+        assert!(crate::text_input::focused_in(surface, 7).is_none());
+
+        // 2. Closing window 7's modal while window 8 is active with a focused
+        //    text field records window 7's custom control focus without
+        //    activating window 7 (or focusing its hosted child), and leaves
+        //    window 8's text field active.
+        #[derive(Default)]
+        struct FocusProbe(std::cell::Cell<usize>);
+        impl Hosted for FocusProbe {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+            fn focus(&self, _: nsh_core::FocusDirection) -> bool {
+                self.0.set(self.0.get() + 1);
+                true
+            }
+        }
+        let btn7 = make_button(&win7, 72);
+        let probe = Rc::new(FocusProbe::default());
+        let item: Rc<dyn Hosted> = probe.clone();
+        btn7.set_native(&item, rect(0.0, 0.0, 80.0, 32.0));
+        assert!(crate::keyboard::focus_control(surface, &btn7));
+        assert_eq!(probe.0.get(), 1);
+        probe.0.set(0);
+
+        let modal7 = make_modal(73, 7, false);
+        present(surface, &modal7);
+        assert!(crate::keyboard::focused_in(surface, 7).is_none());
+
+        let field8 = make_field(&win8, 82);
+        crate::text_input::focus(&field8);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        assert!(crate::text_input::window_active_in(surface, 8));
+        assert!(!crate::text_input::window_active_in(surface, 7));
+        assert_eq!(
+            crate::text_input::focused_in(surface, 8),
+            Some(field8.clone())
+        );
+
+        dismiss(surface, &modal7);
+        assert_eq!(
+            crate::keyboard::focused_in(surface, 7),
+            Some(btn7.clone()),
+            "window 7's custom control should restore focus despite window 8's text field"
+        );
+        assert_eq!(
+            crate::text_input::focused_in(surface, 8),
+            Some(field8.clone()),
+            "restoring window 7's custom control must leave window 8's text field focused"
+        );
+        assert!(
+            crate::text_input::window_active_in(surface, 8),
+            "restoring window 7's custom control must not steal active-window state from window 8"
+        );
+        assert_eq!(
+            probe.0.get(),
+            0,
+            "restoring focus in an inactive window must not invoke native/hosted focus"
+        );
+
+        // When window 7 itself is active, dismissing its modal restores native/hosted focus.
+        {
+            let _guard = crate::app_window::enter(surface, 7).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        let modal7a = make_modal(75, 7, false);
+        present(surface, &modal7a);
+        dismiss(surface, &modal7a);
+        assert_eq!(crate::keyboard::focused_in(surface, 7), Some(btn7));
+        assert_eq!(probe.0.get(), 1);
+
+        // 3. Closing window 7's modal must NOT steal surface-wide text input
+        //    focus from window 8's active text field to restore window 7's old field.
+        crate::text_input::blur(&field8);
+        crate::text_input::focus(&field7);
+        let modal7b = make_modal(74, 7, false);
+        present(surface, &modal7b);
+        crate::text_input::focus(&field8);
+        dismiss(surface, &modal7b);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(field8),
+            "restoring a background window's text field must not steal another window's active field"
+        );
+
+        crate::text_input::destroyed(surface);
         crate::app_window::close_all(surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
