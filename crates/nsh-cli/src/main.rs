@@ -557,7 +557,7 @@ enum Command {
     },
     /// Keep a Rust nshm's API compatible across its releases: `record`
     /// writes its API record (`nsh-api/`), which it commits and publishes
-    /// with the crate.
+    /// with the crate; `check` compares it with its last release's.
     Compat {
         #[command(subcommand)]
         action: CompatAction,
@@ -941,6 +941,28 @@ enum CompatAction {
         /// (default: all of its features, the API any app can link).
         #[arg(long, value_delimiter = ',')]
         features: Option<Vec<String>>,
+    },
+    /// Check the API record of the Rust nshm in `dir`: it is fresh (what
+    /// `record` writes now), the published crate ships it, and it keeps
+    /// the API of the last published version by NSH's compatibility rules
+    /// within a compatible version line. Exits 0 when it does (or there is
+    /// nothing to compare), 1 when it does not, 2 when no published version
+    /// could be read.
+    Check {
+        /// The nshm's crate (default: the current directory).
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// The Cargo features to describe it with, as for `record`.
+        #[arg(long, value_delimiter = ',')]
+        features: Option<Vec<String>>,
+        /// What to compare with: a published version (default: the
+        /// highest at or below the crate's), or the directory of a crate.
+        #[arg(long, value_name = "VERSION|PATH")]
+        baseline: Option<String>,
+        /// `json`: print the result as one JSON document on stdout, with
+        /// stable codes, for CI.
+        #[arg(long, value_enum, default_value_t)]
+        format: check::Format,
     },
 }
 
@@ -1746,6 +1768,12 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         },
         Command::Compat { action } => match action {
             CompatAction::Record { dir, features } => compat::record(&dir, features),
+            CompatAction::Check {
+                dir,
+                features,
+                baseline,
+                format,
+            } => return compat::check(&dir, features, baseline.as_deref(), format),
         },
         Command::UpdateManifest {
             archives,

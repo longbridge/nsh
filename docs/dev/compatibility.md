@@ -235,7 +235,9 @@ against, and the version that first offered each declaration and member, by the 
 breaks by). It is committed and published with the crate, so every released version carries the record of what it
 offered. The rules are the ones `nsh-compat` holds NSH to, in one place both use (`nsh_js::surface`), applied within
 a compatible version line: an nshm follows the caret its hosts enforce (`nsh_package::HostProfile`), so a breaking
-version may remove what an earlier line offered.
+version may remove what an earlier line offered. `nsh compat check` is the nshm's CI check: the committed record is
+fresh and packaged, and it keeps the record of the last published version (installed through `nshm::fetch`, as `nsh
+add` installs nshm), with each name's version kept and new names dated after that release.
 
 ## What the checks do not see
 
