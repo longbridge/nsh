@@ -27,6 +27,7 @@ mod msix;
 mod native_features;
 mod nsh_lock;
 mod nshm;
+mod nshm_api;
 mod package;
 mod platforms;
 mod play;
@@ -1558,7 +1559,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         }
         Command::Check {
             entry, tsc, args, ..
-        } => check::check(&entry, tsc.as_deref(), &args),
+        } => {
+            check::warn_nshm_api(&entry)?;
+            check::check(&entry, tsc.as_deref(), &args)
+        }
         Command::Test {
             path,
             entry,

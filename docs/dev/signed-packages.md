@@ -50,6 +50,15 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   global (a missing global fails the call, not the load). Only what the imports tell is listed, as listing more would
   refuse hosts that run the package: a computed `import()`, or `nsh/base` or `nsh-extra` taken whole, adds nothing and
   `nsh publish` warns (`Needs::uncovered`).
+- **Checking them against API records** (`nsh-cli` `nshm_api.rs`): an nshm that ships an API record
+  (`nsh compat record`, docs/dev/compatibility.md "Rust nshm") says which version first offered each name. The bundle's
+  `NativeUse` also tells the props passed to each component and the members read off each export; each use is spelled
+  by the declaration generator's names and looked up in the record of the copy the app builds against (the locked
+  install, a path nshm's directory, or the crate Cargo resolved). `nsh publish` fails when a requirement is below the
+  newest of those versions and notes when it could be lower; it never lowers `requires` itself. `nsh check` warns
+  (`nsh-nshm-requirement`) when `nsh.json` accepts a lower version. Both warn of a Git nshm locked at a commit other
+  than its version's tag (`nsh-nshm-untagged`). Whatever cannot be told counts as every name, and an nshm without a
+  record changes nothing but a note.
 - **A host's profile** (`nsh_engine::host_profile`, `crates/nsh-engine/src/host_profile.rs`): built from the UI sets a
   host serves, so every platform that runs signed packages (not web) and every embedder gets it the same way. Linked
   nshm come from the crate each `#[native_module]` set records (`Registry::defining_crate`: package name and version

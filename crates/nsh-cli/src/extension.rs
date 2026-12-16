@@ -245,6 +245,7 @@ pub(crate) fn contents(
     };
     let needs = crate::requires::needs(Some(&built.native_use), &linked);
     needs.warn();
+    crate::nshm_api::check_requires(Some(&built.native_use), &linked, &needs.requires)?;
     let mut assets = Vec::with_capacity(built.assets.len());
     for (path, source) in &built.assets {
         let bytes = fs::read(source).with_context(|| format!("read {path}"))?;
