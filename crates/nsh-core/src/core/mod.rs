@@ -1939,6 +1939,10 @@ struct ReorderBatch {
     positions: rustc_hash::FxHashMap<Key, usize>,
 }
 
+/// A modal that opened with no control in it yet: its key and id, the
+/// focus when it opened, and the commits left to wait for its content.
+type AwaitingModal = (Key, NodeId, Option<(Key, NodeId)>, u8);
+
 /// The shadow tree of one surface.
 ///
 /// Feed it [`Op`]s with [`Core::apply`], then call [`Core::commit`] once per
@@ -2337,7 +2341,7 @@ pub struct Core<M: TextEngine> {
     /// then and the commits left to wait: content a TSX app passes a
     /// component (its JSX children) comes in a later commit than the
     /// modal the component made, as a sheet's panel content does (#6398).
-    modals_awaiting_content: Vec<(Key, NodeId, Option<(Key, NodeId)>, u8)>,
+    modals_awaiting_content: Vec<AwaitingModal>,
     /// The control an opening dialog gave the focus to, until the focus
     /// is reported there or the user acts: that focus shows no hint, as
     /// a desktop dialog's first control shows no tooltip when it opens,
