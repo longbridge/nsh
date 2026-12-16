@@ -318,7 +318,7 @@ export function Posts() {
 - States: `"unresolved"`, `"pending"`, `"ready"`, `"refreshing"`, `"errored"`.
 - `refetch` and `mutate(value)` are bound, so `onRefresh={posts.refetch}` works. `mutate` is an optimistic write.
 - `resource(fetcher)` with no source loads once. `{ initialValue }` removes `undefined` from the type.
-- `computed(async ({ signal }) => ...)` is the same resource with the source taken from what it reads before the first `await`. Use it when the source is several signals; use `resource(source, fetcher)` when you want the source explicit. Must be an `async` function: a plain function returning a promise stays a memo.
+- `computed(async ({ signal }) => ...)` is the same resource with the source taken from what it reads before the first `await`. Use it when the source is several signals; use `resource(source, fetcher)` when you want the source explicit. Must be an `async` function: a plain function returning a promise stays a memo. With the value's type given, type the info too: `computed<User>(async (info: ResourceInfo) => ...)`.
 - `<Loading fallback={...}>` shows the fallback until every resource under it finished its first load, then keeps the content on refetch. Pair it with `<ErrorBoundary>` instead of hand-written `If` spinners for first loads.
 
 A hand-written async handler must guard itself: check a token after each `await`. One that throws with nobody awaiting logs `unhandled rejection`.

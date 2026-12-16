@@ -266,6 +266,7 @@ covers [nsh] List
 tap id:case-core-reactive
 expect Sum: 3
 expect Peek: 3
+expect Tabs: all, first: all
 expect Effect runs: 1
 expect Batched: yes
 expect Child shown
@@ -279,6 +280,7 @@ expect Effect runs: 2
 tap id:both
 expect Sum: 30
 expect Peek: 30
+expect Tabs: all,sent, first: all
 expect Effect runs: 3
 tap id:toggle
 expect Child hidden
@@ -409,6 +411,7 @@ expect Selected: c
 covers [nsh] linkedSignal
 # The first load shows the fallback, then the content.
 expect Loads: 1
+expect Infos: refetching false, typed, aborted false, loaded
 expect Waiting
 tap id:resolve
 expect User: ready user 1
