@@ -144,8 +144,13 @@ demo: guide-getting-started     # optional; a demo from demos/<name>.tsx
   ```
   ````
 
+  A tab that is not a language names itself with `tab="…"`, as the ways
+  to install on the Installation page (`sh tabs tab="Homebrew"`). Named
+  tabs take their label's width and are not remembered.
+
   The `.md` endpoints and `llms-full.txt` print the fences as plain
-  consecutive blocks (`src/lib/remark-code-tabs.js`).
+  consecutive blocks, a named one under its name in bold
+  (`src/lib/remark-code-tabs.js`).
 
 Each page is also served as Markdown at its URL plus `.md`; `/llms.txt`
 lists every page and `/llms-full.txt` holds all English pages.

@@ -7,13 +7,17 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.Bundle;
 import java.io.ByteArrayOutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Exercises the Java loader and real bitmap views against the Rust process budget on Android. */
+/** Exercises the Java loader and real bitmap views on Android: the Rust process budget, and decodes beside stalled downloads. */
 public final class ImageBudgetRegression extends Instrumentation {
     private static native void setLimit(int bytes);
     private static native long used();
@@ -106,8 +110,45 @@ public final class ImageBudgetRegression extends Instrumentation {
         checkPoster(loader, b, cost);
         setLimit(1 << 20);
         checkPixels(loader);
+        checkStalledDownloads(png);
         checkPixelFrames();
         return cost;
+    }
+
+    /**
+     * Downloads that wait on a server that never answers hold their threads (until their read timeout), but not the
+     * decodes: an image whose bytes are in memory ({@code data:}) still decodes while every download thread waits.
+     */
+    private void checkStalledDownloads(byte[] png) throws Exception {
+        Images loader = new Images(uri -> png);
+        loader.inline = (handle, uri) -> png;
+        List<Socket> held = new ArrayList<>();
+        AtomicReference<String> failed = new AtomicReference<>();
+        Images.Callback unused = (image, error) -> failed.compareAndSet(null, error);
+        List<String> stalled = new ArrayList<>();
+        try (ServerSocket server = new ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))) {
+            // More than either pool has threads: before the downloads had their own, they took every decode thread.
+            for (int i = 0; i < 8; i++) stalled.add("http://127.0.0.1:" + server.getLocalPort() + "/stalled-" + i + ".png");
+            onUi(() -> {
+                for (String uri : stalled) loader.request(uri, 16, 0, unused);
+            });
+            // As many as the decodes have threads (Images.POOL): with the downloads on them, none would be left.
+            server.setSoTimeout(10_000);
+            for (int i = 0; i < 4; i++) {
+                try {
+                    held.add(server.accept());
+                } catch (java.net.SocketTimeoutException e) {
+                    throw new AssertionError("download " + i + " never connected: " + failed.get());
+                }
+            }
+            Images.Image icon = load(loader, "data:image/png;base64,AAAA");
+            require(icon != null, "an in-memory image decodes while the downloads wait");
+        } finally {
+            onUi(() -> {
+                for (String uri : stalled) loader.cancel(uri, 16, 0, unused);
+            });
+            for (Socket socket : held) socket.close();
+        }
     }
 
     /** A pixel buffer is copied into a bitmap at its own size, not decoded, and kept for the views that show it next. */

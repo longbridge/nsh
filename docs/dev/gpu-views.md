@@ -10,8 +10,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 ## The pieces
 
 - **`nsh-gpu`** is what an app's crate depends on: the `GpuRenderer` trait (`prepare`, `set_prop`,
-  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuFrame` (device, queue, target view, format,
-  pixel size, scale, time, encoder, `emit`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
+  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, cloneable
+  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, encoder, `emit`,
+  `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
   set's `Registry` (from its `#[native_module]` function), `GpuViewExt::renderer(make)` on a Rust `gpu_view()`. It
   re-exports `wgpu` so the app's code and NSH's runtime use one version.
 - **The core** never names wgpu. A renderer's factory is a `GpuSource` (`Arc<dyn Any + Send + Sync>`, equal by
@@ -25,15 +26,56 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   props, children, the renderer's props (`spec.props`, plain or animated values) and its events (`spec.events` as
   `on<Name>`). Its declaration is generated with the module's.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
-  view starts a render thread that opens the device (high-performance adapter, the shaders' backend order, all of the
-  adapter's features except the experimental ones, its limits) and owns the renderers. The main thread sends it
+  view starts a render thread that opens the device (high-performance adapter, the shaders' backend order and Android
+  `VulkanGuard`, all of the
+  adapter's features except the experimental ones, its limits; no backend validation layer, in debug builds too: Direct3D
+  12's is process-wide and would take the shaders' device away) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due
   (`tick`): a view whose renderer animates, or that changed. An animated value's command names its prop with the
   string the view made the first time (`Names`, at most 64, gone with the view), not one made per frame. Each view
   renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
   and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
   next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
-  `take_events` and reach the view's `NativeEvent` listeners.
+  `take_events` and reach the view's `NativeEvent` listeners. Renderers that are driven by external threads (such as a
+  media clock or off-screen producer) clone [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule
+  a single frame on demand without setting `animating() == true`; multiple wakes before the next render coalesce into
+  one host wake-up (`GpuViews::on_ready`, gated by each backend's `ticking` flag so running clocks avoid extra
+  main-thread hops), and per-renderer generation counters invalidate stale wakers on replacement, removal or drop.
+  Callbacks registered via `GpuFrame::on_gpu_done` run via `wgpu::Queue::on_submitted_work_done`, and the render thread
+  polls with bounded exponential backoff while any are pending (until all complete or the device is lost) so they fire
+  even after the display clock pauses.
+
+## External wake and completion callbacks
+
+- **Wake path per platform**: `GpuWaker::wake()` sets `external_dirty` (`SeqCst` swap) and `due` (`SeqCst` store); only
+  the `false -> true` transition invokes `GpuViews::on_ready`, coalescing multiple wakes per frame into one host
+  notification. Every native GPU backend gates `on_ready` on an atomic `ticking` flag (`SeqCst`) so running display
+  clocks do not hop to the main thread per frame, and performs a Dekker trailing re-check (clear `ticking`, then drain
+  `take_events()` and re-check `wants_frame()` / `due_out_of_sight()`) before stopping:
+  - **macOS**: `DispatchQueue::main().exec_async` → `ready(&surface)` (delivers events, calls `start`); re-schedules on
+    `try_borrow_mut()` contention.
+  - **iOS**: `DispatchQueue::main().exec_async` → `Mounter::gpu_ready` (delivers events, calls `reveal`); re-schedules on
+    `try_borrow_mut()` contention.
+  - **Linux**: `glib::idle_add_once` (strictly asynchronous, avoiding `MainContext::invoke` main-thread reentrancy) →
+    `ready(&surface)`; `ticking_active` mirrors `ticking: Option<NshView>`.
+  - **Android**: `NshView.gpuReady` when `!ticking`; `tick()` clears `ticking` then re-checks both `take_events()` and
+    `wants_frame() || due_out_of_sight()`.
+  - **Windows**: existing `surface.gpu_waker()` → `WM_NSH_SHADER_READY` → `ready(&surface)` (delivers events and calls
+    `start`).
+- **Lifetime and invalidation**: `make_waker` holds `Weak<Shared>` and `Weak<Mutex<Option<Wake>>>` plus a per-renderer
+  generation (`waker_gen`), bumped on `Set`, `Remove`, and `Drop for GpuViews`. Detached wakers retain no GPU frame
+  pools and become no-ops; `render()` clears any stale `external_dirty` if a wake raced with `Set(id, None)`.
+- **`on_gpu_done` polling policy**: while `pending_gpu_done > 0` on a live device (`!device.lost`), the render thread
+  uses `recv_timeout` with bounded exponential backoff (`2 -> 4 -> 8 -> 16 -> 32 ms`, resetting to `2 ms` whenever a
+  command arrives or a callback completes). There is no arbitrary time cutoff: polling continues at 32 ms until every
+  pending callback fires or `wgpu::Device::set_device_lost_callback` fires, then returns to blocking `rx.recv()`.
+- **Rejected alternatives**:
+  - Keeping `animating() == true` for 24/30 fps media views wastes 60/120 Hz display-link renders and battery while idle.
+  - Calling `frame.queue().on_submitted_work_done(...)` directly inside `GpuRenderer::render` binds to the *previous*
+    submission because `nsh-engine` submits the current frame's encoder after `render()` returns.
+  - A fixed 2 s poll cutoff risks leaking externally imported `IOSurface` / `DMA-BUF` handles under heavy GPU load.
+  - Exposing `GpuWaker::new` / `Default` / `GpuContext::with_waker` publicly would let apps construct orphan wakers not
+    connected to the engine; they stay `#[doc(hidden)]` for runtime/test use only.
 
 ## Platforms
 
@@ -43,7 +85,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 | macOS, iOS (and Mac Catalyst) | each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill (rounded, continuous corners), no copy; a frame without a surface is read back as a CGImage. macOS ticks on the surface's display link draw callback (`crates/nsh-platform-macos/src/gpu_view.rs`), iOS on a `CADisplayLink` up to 120 Hz (`crates/nsh-platform-ios/src/gpu.rs`) | done |
 | Android | presented by the render thread straight into the window (`ANativeWindow`) of a `TextureView` under the children (`Box.setGpuView`), clipped to the box's shape, never read back; ticks on the `NshView`'s `Choreographer` frames, which park while its window does not show (`crates/nsh-platform-android/src/gpu.rs`) | done |
 | Windows | each frame rendered on a texture shared with the window's Direct3D 11 device (Direct3D 12 on the same adapter) and drawn as a Direct2D bitmap under the children, clipped to the rounded box as a shader's fill, no copy; the fence is signalled after `EndDraw`; a texture that cannot be opened (another adapter, no shared fences) sends the view back to frames read back into a bitmap. Ticks on the surface's frame ticker; the render thread wakes the window for events (`crates/nsh-platform-windows/src/gpu_view.rs`) | done |
-| Web, GPUI | readback / a canvas of its own | not yet: draws nothing |
+| Web | a WebGPU `<canvas>` first among the view's children (`nsh.js`, `op_gpu`), inheriting its corners, composited by the browser with no copy; the renderer runs on the page's main thread (no render thread on `wasm32`), the device requested once asynchronously, frames on `requestAnimationFrame`, sized by a `ResizeObserver` (`devicePixelContentBoxSize`) times zoom and paused out of sight by an `IntersectionObserver` (`crates/nsh-gpu/src/web.rs`, `crates/nsh-platform-web/src/gpu.rs`). Only apps whose crate makes GPU renderers link it (`nsh_core::gpu::web`); browsers without WebGPU show the view's own style and children and log once | in progress: no animated props yet |
+| GPUI | readback / a canvas of its own | not yet: draws nothing |
 
 A view out of sight (unmapped, or outside a clipping ancestor or the window) renders nothing until it comes into sight.
 

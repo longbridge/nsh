@@ -626,6 +626,7 @@ pub(crate) fn popup_actions(surface: &Surface, items: Vec<LocalItem>) {
                     icon: None,
                     symbol: None,
                     destructive: false,
+                    subtitle: None,
                 })
             }
         })
@@ -1442,6 +1443,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     }
 

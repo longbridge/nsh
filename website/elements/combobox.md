@@ -15,6 +15,10 @@ combobox does. It is [Select](./select.md)'s sibling and shares its list, presen
   to the room beside it.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
+`presentation` picks one of the two on any device, for a host whose conventions differ from the device's:
+`"popover"` anchors the list at the trigger on phones and tablets too (a mobile web page that follows the web's
+drop-down lists), `"sheet"` opens it as a sheet on the desktops too. `"auto"`, the default, is the way above.
+
 The combobox owns the behavior: the value (the app's, or its own), the open state, the keyboard, search, sections,
 the highlighted row and what screen readers hear. With `multiple`, a choice toggles the item in the value and the
 list stays open, so several are picked in one go. The look is the app's: it styles the field, the popup, the list,
@@ -160,7 +164,10 @@ app's `prefix` before it (the chosen items as chips, an icon) and, after it, the
 
 The query is the combobox's own, starting each opening from `defaultQuery` (else empty), or the app's with `query`:
 `onQueryChange({ query })` reports what is typed, and the app sets `query` to follow it, to filter its own way or to
-suggest a starting point.
+suggest a starting point. With `filterable={false}`, the combobox skips its built-in title filter and shows every item
+in `items` as given (a new query still highlights the first enabled item), so the app can answer the query from a
+server or custom matcher in `onQueryChange`; set `loading` while results are on their way so `empty` waits and the
+list is busy for screen readers.
 
 ## Footer
 
@@ -198,20 +205,25 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `placeholder` | `.placeholder(..)` | `string` | none | The input's placeholder, while it is empty. |
 | `query` | `.query(..)` | `string` | none | The query, owned by the app. |
 | `defaultQuery` | `.default_query(..)` | `string` | none | The query each opening starts with, without `query`. |
+| `filterable` | `.filterable(..)` | `boolean` | `true` | The query filters the items. Turned off, every item shows: for a search the app answers itself (a server's results set as `items`). A new query still highlights the first item. |
+| `loading` | `.loading(..)` | `boolean` | `false` | A search is under way: `empty` waits, and the list is busy for screen readers. |
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | A clear button while an item is selected; a press empties the value. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed and takes no presses or keyboard focus. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What the choice is about, for screen readers. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the field (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
-| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | Desktops: where the popup goes against the field. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the list presents itself: `"auto"` a popup on the desktops and a sheet on phones and tablets, `"popover"` always a popup at the trigger, `"sheet"` always a sheet at the bottom over a backdrop, as [Menu](./menu.md)'s. A change while it is open applies at its next opening. |
+| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | As a popup: where the popup goes against the field. |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens). |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look once closed, over its own: it stays while its transitions run. |
+| `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup (or the sheet), as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Give the popup a translucent background, or none, for it to show. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The backdrop behind the sheet. |
 | `listClass`, `listStyle` | `.list_class(..)`, `.list_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The list, the scroll view of the rows. |
 | `itemClass`, `itemStyle` | `.item_class(..)`, `.item_style(..)` | `string`, `StyleProp<TextStyle>` | none | Each item's row: `focus:` while highlighted, `selected:` while selected, `disabled:` while it cannot be. |
 | `groupClass`, `groupStyle` | `.group_class(..)`, `.group_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Each section's header. |
 | `inputClass`, `inputStyle` | `.input_class(..)`, `.input_style(..)` | `string`, `StyleProp<InputStyle>` | none | The input: `focus:` while it edits, `disabled:` with the combobox. |
 | `inputTestID` | `.input_test_id(..)` | `string` | none | The id UI tests find the input by (`id:` in `nsh/test`), as `testID` names the combobox's own view. |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | false | The input takes the keyboard focus once shown (`Input`'s), on the desktops: a form dialog's first field is often a combobox. On a phone, focusing the input opens the list as a tap does, over the software keyboard, so leave it unset there. |
 | `footerClass`, `footerStyle` | `.footer_class(..)`, `.footer_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The footer, below the rows. |
 | `clearButtonClass`, `clearButtonStyle` | `.clear_button_class(..)`, `.clear_button_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The clear button (`cleanable`). |
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | none | The content of the clear button. |
@@ -219,7 +231,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `triggerButton` | `.trigger_button(..)` | `JSX.Element` | none | A button after the input (a chevron): a press opens and closes the list. |
 | `prefix` | `.prefix(..)` | `JSX.Element` | none | Content before the input: chips, an icon. |
 | `suffix` | `.suffix(..)` | `JSX.Element` | none | Content after the trigger button. |
-| `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does. |
+| `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does (not while `loading`). |
 | `footer` | `.footer(..)` | `JSX.Element` | none | What shows below the rows. |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | none | An item's row, drawn by the app from what the item is, never its state: the content follows the row's `group-focus:`, `group-selected:` and `group-disabled:` (`group` in `itemClass`), so a move of the highlight or a toggle draws nothing again; the item's title otherwise. |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | none | A section's header, drawn by the app; its title otherwise. |
@@ -238,6 +250,13 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
 `onConfirm` as the list closes, then `onOpen` or `onClose` once the list is shown or gone.
+
+## Ref methods
+
+| Method | Rust | Description |
+|---|---|---|
+| `focus()` | `focus()` (`ComboboxApi`) | Takes the keyboard focus into the input and shows the software keyboard, as a press on an `Input` does. The list stays as it is, on touch screens too, where a tap that focuses the input opens it. A disabled combobox stays unfocused. |
+| `node` | `node()` (`ComponentRef`) | The combobox's host view, the `ViewRef` its `ref` gave before it had methods. |
 
 ## Parts
 
@@ -272,7 +291,7 @@ Page Up and Page Down move the highlight by a page.
 - The input is a combobox for screen readers: its label is `accessibilityLabel`, its value the selected items'
   titles, joined with commas, and it says whether the list is expanded. `disabled` dims it.
 - The list is a listbox and each row an option, named by its title; the selected options are selected and a disabled
-  one dimmed. Sections' headers are headers.
+  one dimmed. Sections' headers are headers. While `loading`, the list is busy.
 - The clear button is a button named by `clearButtonAccessibilityLabel`; it is no stop of Tab. The trigger button
   is hidden from screen readers, as the input says whether the list is open, and is no stop of Tab either.
 

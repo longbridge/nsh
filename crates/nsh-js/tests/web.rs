@@ -389,6 +389,177 @@ fn abort_signals_abort_once_and_propagate() {
 }
 
 #[test]
+fn event_redispatch_preserves_is_trusted() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        const ac = new AbortController();
+        const other = new EventTarget();
+        let saved;
+        ac.signal.addEventListener("abort", (e) => {
+            saved = e;
+            log.push(`before:${e.isTrusted}`);
+            try {
+                ac.signal.dispatchEvent(e);
+            } catch (err) {
+                log.push(`same:${err instanceof DOMException}:${err.name}:${e.isTrusted}`);
+            }
+            try {
+                other.dispatchEvent(e);
+            } catch (err) {
+                log.push(`other:${err instanceof DOMException}:${err.name}:${e.isTrusted}`);
+            }
+            try {
+                EventTarget.prototype.dispatchEvent.call({}, e);
+            } catch (err) {
+                log.push(`brand-during:${err instanceof TypeError}:${e.isTrusted}`);
+            }
+        });
+        ac.signal.addEventListener("abort", (e) => {
+            log.push(`next:${e.isTrusted}`);
+        });
+        ac.abort();
+        log.push(`after:${saved.isTrusted}`);
+        // Invalid receiver after dispatch must neither clear isTrusted nor
+        // leave the event stuck dispatching.
+        try {
+            EventTarget.prototype.dispatchEvent.call({}, saved);
+        } catch (err) {
+            log.push(`brand-after:${err instanceof TypeError}:${saved.isTrusted}`);
+        }
+        // Re-dispatching once the original dispatch completes clears isTrusted.
+        other.addEventListener("abort", (e) => log.push(`redispatched:${e.isTrusted}`));
+        other.dispatchEvent(saved);
+        log.push(`final:${saved.isTrusted}`);
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["before:true","same:true:InvalidStateError:true","other:true:InvalidStateError:true","#,
+            r#""brand-during:true:true","next:true","after:true","brand-after:true:true","#,
+            r#""redispatched:false","final:false"]"#
+        )
+    );
+}
+
+#[test]
+fn event_dispatch_honors_propagation_stop() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // Pre-dispatch stopPropagation() skips all listeners without consuming
+        // `{ once: true }` listeners, clears propagation flags during cleanup,
+        // and still sets `target` and returns `!defaultPrevented`.
+        {
+            const t = new EventTarget();
+            t.addEventListener("a", () => log.push("a:cap"), { capture: true, once: true });
+            t.addEventListener("a", () => log.push("a:bub"), { once: true });
+            const ev = new Event("a", { cancelable: true });
+            ev.stopPropagation();
+            const r1 = t.dispatchEvent(ev);
+            log.push(`a1:${r1}:${ev.target === t}:${ev.currentTarget === null}:${ev.eventPhase}:${ev.cancelBubble}`);
+            const r2 = t.dispatchEvent(ev);
+            log.push(`a2:${r2}`);
+            t.dispatchEvent(ev);
+        }
+
+        // Pre-dispatch stopImmediatePropagation() with preventDefault():
+        // skips listeners without consuming `{ once: true }`, returns false,
+        // clears flags so a subsequent dispatch runs normally.
+        {
+            const t = new EventTarget();
+            t.addEventListener("b", () => log.push("b:cap"), { capture: true, once: true });
+            t.addEventListener("b", () => log.push("b:bub"), { once: true });
+            const ev = new Event("b", { cancelable: true });
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            const r1 = t.dispatchEvent(ev);
+            log.push(`b1:${r1}:${ev.defaultPrevented}:${ev.cancelBubble}`);
+            const r2 = t.dispatchEvent(ev);
+            log.push(`b2:${r2}`);
+        }
+
+        // Pre-dispatch cancelBubble = true behaves like stopPropagation().
+        {
+            const t = new EventTarget();
+            t.addEventListener("c", () => log.push("c:bub"), { once: true });
+            const ev = new Event("c");
+            ev.cancelBubble = true;
+            t.dispatchEvent(ev);
+            log.push(`c1:${ev.cancelBubble}`);
+            t.dispatchEvent(ev);
+        }
+
+        // In-dispatch stopPropagation() inside a bubbling listener still allows
+        // subsequent bubbling listeners on the same target to run.
+        {
+            const t = new EventTarget();
+            t.addEventListener("d", (e) => {
+                log.push("d:1");
+                e.stopPropagation();
+            });
+            t.addEventListener("d", () => log.push("d:2"));
+            t.dispatchEvent(new Event("d"));
+        }
+
+        // In-dispatch stopPropagation() inside a capture listener still allows
+        // subsequent capture listeners on the same target, but skips the target's
+        // bubbling phase without consuming `{ once: true }` bubble listeners
+        // (WHATWG DOM `invoke` step 6).
+        {
+            const t = new EventTarget();
+            let stop = true;
+            t.addEventListener("e", (e) => {
+                log.push("e:cap1");
+                if (stop) e.stopPropagation();
+            }, { capture: true });
+            t.addEventListener("e", () => log.push("e:cap2"), { capture: true });
+            t.addEventListener("e", () => log.push("e:bub"), { once: true });
+            t.dispatchEvent(new Event("e"));
+            stop = false;
+            t.dispatchEvent(new Event("e"));
+        }
+
+        // In-dispatch stopImmediatePropagation() stops subsequent listeners on
+        // the same target without consuming their `{ once: true }` flags.
+        {
+            const t = new EventTarget();
+            let stop = true;
+            t.addEventListener("f", (e) => {
+                log.push("f:1");
+                if (stop) e.stopImmediatePropagation();
+            });
+            t.addEventListener("f", () => log.push("f:2"), { once: true });
+            t.dispatchEvent(new Event("f"));
+            stop = false;
+            t.dispatchEvent(new Event("f"));
+            t.dispatchEvent(new Event("f"));
+        }
+
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["a1:true:true:true:0:false","a:cap","a:bub","a2:true","#,
+            r#""b1:false:true:false","b:cap","b:bub","b2:false","#,
+            r#""c1:false","c:bub","#,
+            r#""d:1","d:2","#,
+            r#""e:cap1","e:cap2","e:cap1","e:cap2","e:bub","#,
+            r#""f:1","f:1","f:2","f:1"]"#
+        )
+    );
+}
+
+#[test]
 fn urls_and_their_params_stay_in_sync() {
     let host = Host::new().unwrap();
     let out = run(
@@ -785,6 +956,98 @@ fn blobs_files_and_form_data() {
 }
 
 #[test]
+fn blob_text_strips_leading_utf8_bom() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const bom = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])]);
+        const doubleBom = await new Blob(["\uFEFF\uFEFFhi"]).text();
+        const file = new File([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])], "bom.txt");
+        const sliced = new Blob(["xx\uFEFFhi"]).slice(2);
+        return [
+            await bom.text(),
+            doubleBom === "\uFEFFhi",
+            Array.from(doubleBom, (c) => c.codePointAt(0)),
+            await new Blob([new Uint8Array([0xEF, 0xBB, 0xBF])]).text(),
+            await new Blob(["a\uFEFFb"]).text() === "a\uFEFFb",
+            JSON.parse(await new Blob(['\uFEFF{"a":1}']).text()).a,
+            await file.text(),
+            await sliced.text(),
+            bom.size,
+            Array.from(await bom.bytes()),
+            (await bom.arrayBuffer()).byteLength,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["hi",true,[65279,104,105],"",true,1,"hi","hi",5,[239,187,191,104,105],5]"#
+    );
+}
+
+#[test]
+fn revoke_object_url_strips_fragment() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const status = async (url) => {
+            try {
+                return `ok:${await (await fetch(url)).text()}`;
+            } catch (e) {
+                return `err:${e instanceof TypeError}`;
+            }
+        };
+
+        const log = [];
+        const u1 = URL.createObjectURL(new Blob(["frag"], { type: "text/plain" }));
+        const u2 = URL.createObjectURL(new Blob(["empty-frag"], { type: "text/plain" }));
+        const keep = URL.createObjectURL(new Blob(["keep"], { type: "text/plain" }));
+
+        // Before revoke: fragment lookups match the blob, query lookups do not.
+        log.push(await status(`${u1}#frag`), await status(`${u1}#`), await status(`${u1}?other`));
+
+        // Query strings are not fragments and must not revoke the base blob URL.
+        URL.revokeObjectURL(`${u1}?other`);
+        URL.revokeObjectURL(`${u1}?other#frag`);
+        log.push(await status(u1));
+
+        // Revoking with a `#fragment` revokes the underlying blob URL.
+        URL.revokeObjectURL(`${u1}#frag`);
+        log.push(await status(u1), await status(`${u1}#frag`), await status(`${u1}#`));
+
+        // Revoking with an empty `#` fragment also revokes the underlying blob URL.
+        log.push(await status(`${u2}#`));
+        URL.revokeObjectURL(`${u2}#`);
+        log.push(await status(u2), await status(`${u2}#`), await status(`${u2}#other`));
+
+        // Re-revoking and revoking unknown/non-blob URLs are safe no-ops; unrelated blobs stay live.
+        URL.revokeObjectURL(`${u1}#frag`);
+        URL.revokeObjectURL(u1);
+        URL.revokeObjectURL("blob:nsh://app/unknown#frag");
+        URL.revokeObjectURL("not-a-url#frag");
+        log.push(await status(keep));
+        URL.revokeObjectURL(keep);
+        log.push(await status(keep));
+
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["ok:frag","ok:frag","err:true","#,
+            r#""ok:frag","#,
+            r#""err:true","err:true","err:true","#,
+            r#""ok:empty-frag","#,
+            r#""err:true","err:true","err:true","#,
+            r#""ok:keep","err:true"]"#
+        )
+    );
+}
+
+#[test]
 fn queuing_strategies_size_chunks() {
     let host = Host::new().unwrap();
     let out = run(
@@ -1100,6 +1363,233 @@ fn bodies_extract_and_consume_as_in_fetch() {
 }
 
 #[test]
+fn response_json_reads_init_headers_once() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        // Single-pass iterators must not be exhausted by a second probe.
+        const fromMap = Response.json(
+            { ok: 1 },
+            { headers: new Map([["content-type", "application/problem+json"]]).entries() },
+        );
+        log.push(fromMap.headers.get("content-type"));
+
+        const fromHeadersIter = Response.json(
+            { ok: 1 },
+            { headers: new Headers({ "Content-Type": "application/vnd.api+json" }).entries() },
+        );
+        log.push(fromHeadersIter.headers.get("content-type"));
+
+        let genCalls = 0;
+        function* headerGen() {
+            genCalls++;
+            yield ["CONTENT-TYPE", "application/ld+json"];
+            yield ["X-Gen", "yes"];
+        }
+        const fromGen = Response.json({ ok: 1 }, { headers: headerGen() });
+        log.push(genCalls, fromGen.headers.get("content-type"), fromGen.headers.get("x-gen"));
+
+        // An init.headers getter must be invoked exactly once.
+        let reads = 0;
+        const fromGetter = Response.json({ ok: 1 }, {
+            get headers() {
+                reads++;
+                return { "x-a": "1" };
+            },
+        });
+        log.push(reads, fromGetter.headers.get("content-type"), fromGetter.headers.get("x-a"));
+
+        // Regression guards: omitted/undefined/null init, explicit plain object, and non-object init.
+        log.push(Response.json({ ok: 1 }).headers.get("content-type"));
+        log.push(Response.json({ ok: 1 }, undefined).headers.get("content-type"));
+        log.push(Response.json({ ok: 1 }, null).headers.get("content-type"));
+        log.push(
+            Response.json({ ok: 1 }, { headers: { "Content-Type": "application/problem+json" } })
+                .headers.get("content-type"),
+        );
+        try {
+            Response.json({ ok: 1 }, 42);
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["application/problem+json","application/vnd.api+json","#,
+            r#"1,"application/ld+json","yes","#,
+            r#"1,"application/json","1","#,
+            r#""application/json","application/json","application/json","application/problem+json",true]"#,
+        )
+    );
+}
+
+#[test]
+fn request_and_fetch_reject_locked_inherited_body() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const dec = new TextDecoder();
+        const readAll = async (reader) => {
+            let text = "";
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                text += dec.decode(value, { stream: true });
+            }
+            return text + dec.decode();
+        };
+
+        // 1. Bytes-backed Request locked by a reader (unread).
+        const req = new Request("https://example.com/locked", { method: "POST", body: "hello" });
+        const origStream = req.body;
+        const reader = origStream.getReader();
+        log.push(req.bodyUsed, origStream.locked);
+
+        // Inheriting a locked body must throw/reject TypeError without disturbing or stealing it.
+        for (const call of [
+            () => new Request(req),
+            () => new Request(req, {}),
+            () => new Request(req, { body: undefined }),
+            () => new Request(req, { body: null }),
+        ]) {
+            try {
+                call();
+                log.push("no throw");
+            } catch (e) {
+                log.push(e instanceof TypeError);
+            }
+        }
+        for (const p of [fetch(req), fetch(req, { body: null })]) {
+            try {
+                await p;
+                log.push("no reject");
+            } catch (e) {
+                log.push(e instanceof TypeError);
+            }
+        }
+        log.push(req.bodyUsed, req.body === origStream, req.body.locked);
+
+        // Replacing the body in init must still succeed and leave the locked input untouched.
+        const replacedWithMethod = new Request(req, { method: "POST", body: "new" });
+        const replacedKeepMethod = new Request(req, { body: "replaced" });
+        const replacedEmpty = new Request(req, { body: "" });
+        log.push(
+            await replacedWithMethod.text(),
+            replacedKeepMethod.method,
+            await replacedKeepMethod.text(),
+            await replacedEmpty.text(),
+            req.bodyUsed,
+            req.body === origStream,
+        );
+
+        // The existing reader still reads the original body intact.
+        log.push(await readAll(reader), req.bodyUsed);
+
+        // 2. Local data: Request with a locked body must also reject in fetch(),
+        //    while replacing init.body still succeeds without touching the locked body.
+        const dataReq = new Request("data:text/plain,ok", { method: "POST", body: "secret" });
+        const dataReader = dataReq.body.getReader();
+        try {
+            await fetch(dataReq);
+            log.push("no reject");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        const dataReplaced = await fetch(dataReq, { body: "override" });
+        log.push(await dataReplaced.text(), dataReq.bodyUsed, await readAll(dataReader), dataReq.bodyUsed);
+
+        // 3. Stream-backed Request with a locked body.
+        const stream = new ReadableStream({
+            start(c) {
+                c.enqueue(new TextEncoder().encode("streamed"));
+                c.close();
+            },
+        });
+        const streamReq = new Request("https://example.com/stream", {
+            method: "POST",
+            body: stream,
+            duplex: "half",
+        });
+        const streamReader = streamReq.body.getReader();
+        log.push(streamReq.bodyUsed);
+        try {
+            new Request(streamReq);
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        try {
+            await fetch(streamReq);
+            log.push("no reject");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        log.push(streamReq.bodyUsed, streamReq.body === stream, await readAll(streamReader), streamReq.bodyUsed);
+
+        // 4. BYOB reader lock on a byte-stream Request body also blocks inheritance.
+        const byobReq = new Request("https://example.com/byob", { method: "POST", body: "byob" });
+        const byobReader = byobReq.body.getReader({ mode: "byob" });
+        try {
+            new Request(byobReq);
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        log.push(byobReq.bodyUsed, dec.decode((await byobReader.read(new Uint8Array(8))).value), byobReq.bodyUsed);
+
+        // 5. Releasing a lock without reading leaves the body usable again.
+        const unlockedReq = new Request("https://example.com/released", { method: "POST", body: "released" });
+        unlockedReq.body.getReader().releaseLock();
+        log.push(unlockedReq.bodyUsed, unlockedReq.body.locked);
+        const fromUnlocked = new Request(unlockedReq);
+        log.push(unlockedReq.bodyUsed, await fromUnlocked.text());
+
+        // 6. init.body: null does not clear inputBody (Fetch Standard §5.4).
+        const keepReq = new Request("https://example.com/keep", { method: "POST", body: "keep" });
+        try {
+            new Request(keepReq, { method: "GET", body: null });
+            log.push("no throw");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+        log.push(keepReq.bodyUsed);
+        const fromNullInit = new Request(keepReq, { body: null });
+        log.push(keepReq.bodyUsed, await fromNullInit.text());
+
+        return log;
+        "#,
+    );
+    assert!(
+        take(&host).is_empty(),
+        "rejected fetches must not reach the network"
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"[false,true,"#,
+            r#"true,true,true,true,"#,
+            r#"true,true,"#,
+            r#"false,true,true,"#,
+            r#""new","POST","replaced","",false,true,"#,
+            r#""hello",true,"#,
+            r#"true,"ok",false,"secret",true,"#,
+            r#"false,true,true,false,true,"streamed",true,"#,
+            r#"true,false,"byob",true,"#,
+            r#"false,false,true,"released","#,
+            r#"true,false,true,"keep"]"#,
+        )
+    );
+}
+
+#[test]
 fn abandoned_responses_cancel_their_requests() {
     let host = Host::new().unwrap();
     host.eval_source(r#"fetch("https://example.com/ignored").then((r) => r.status);"#)
@@ -1153,6 +1643,32 @@ fn date_time_format_offset_time_zones_handle_unicode_minus() {
 }
 
 #[test]
+fn date_time_format_truncates_a_fractional_time_value() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            dateStyle: "short",
+            timeStyle: "medium",
+        });
+        globalThis.out = [
+            fmt.format(-0.5),
+            fmt.format(-1.5),
+            fmt.format(1.9),
+            fmt.formatToParts(-0.5).map((p) => p.value).join(""),
+        ];
+        "#,
+    );
+    // TimeClip truncates toward zero: -0.5 is the epoch, -1.5 is -1 ms.
+    assert_eq!(
+        out,
+        r#"["1/1/70, 12:00:00 AM","12/31/69, 11:59:59 PM","1/1/70, 12:00:00 AM","1/1/70, 12:00:00 AM"]"#
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;
@@ -1169,3 +1685,20 @@ fn bench_first_web_global() {
 
 #[path = "standard/mod.rs"]
 mod standard;
+
+#[test]
+fn url_search_params_pairs_must_be_objects() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+        for (const init of [["ab"], [1], [["a", "b"], "cd"], [["a", "b", "c"]]]) {
+            try { new URLSearchParams(init); log.push("no throw"); } catch (e) { log.push(e instanceof TypeError); }
+        }
+        log.push(new URLSearchParams([["a", "b"], new Set(["c", "d"])]).toString());
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(out, r#"[true,true,true,true,"a=b&c=d"]"#);
+}

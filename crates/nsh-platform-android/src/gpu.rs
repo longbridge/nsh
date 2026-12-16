@@ -43,6 +43,8 @@ use nsh_core::{
     geometry::{Points, size},
     gpu::GpuSource,
 };
+#[cfg(feature = "shader")]
+use nsh_engine::shader::VulkanGuard;
 use nsh_engine::{gpu::GpuViews, shader::PixelFormat};
 use rustc_hash::FxHashMap;
 
@@ -69,12 +71,21 @@ pub(crate) struct Gpu {
     /// Whether the `NshView` ticks for the views: while it does, the
     /// renderers' events wait for the next tick; else they ask for one.
     ticking: Arc<AtomicBool>,
+    /// Shared Android Vulkan crash guard (`files/nsh/vulkan-guard.json`).
+    #[cfg(feature = "shader")]
+    vulkan_guard: Option<Arc<VulkanGuard>>,
 }
 
 impl Gpu {
     /// The `NshView` the views show in.
     pub(crate) fn set_view(&mut self, nsh_view: GlobalRef) {
         self.nsh_view = Some(nsh_view);
+    }
+
+    /// Sets the process-wide Android Vulkan crash guard before any device opens.
+    #[cfg(feature = "shader")]
+    pub(crate) fn set_vulkan_guard(&mut self, guard: Option<Arc<VulkanGuard>>) {
+        self.vulkan_guard = guard;
     }
 
     /// Forgets every view (a new app runs): the render thread ends with
@@ -91,16 +102,22 @@ impl Gpu {
 
     fn views(&mut self) -> &mut GpuViews {
         let (nsh_view, ticking) = (&self.nsh_view, &self.ticking);
+        #[cfg(feature = "shader")]
+        let guard = self.vulkan_guard.clone();
         self.views.get_or_insert_with(|| {
             // RGBA as Android's bitmaps; frames go to windows, never read back.
+            #[cfg(feature = "shader")]
+            let views = GpuViews::new_with_vulkan_guard(PixelFormat::Rgba, guard);
+            #[cfg(not(feature = "shader"))]
             let views = GpuViews::new(PixelFormat::Rgba);
             if let Some(nsh_view) = nsh_view.clone() {
                 let ticking = ticking.clone();
                 views.on_ready(move || {
-                    // On the render thread: a frame or events are ready. A
-                    // tick to come collects them; with none to come, one is
-                    // asked for. `tick` clears `ticking` before it takes
-                    // the events a last time, so none is left behind.
+                    // On the render thread or an external `GpuWaker` thread: a
+                    // frame or events are ready. A tick to come collects them;
+                    // with none to come, one is asked for. `tick` clears
+                    // `ticking` before re-checking events and `wants_frame`, so
+                    // none is left behind.
                     if !ticking.load(Ordering::SeqCst) {
                         gpu_ready(&nsh_view);
                     }
@@ -255,9 +272,13 @@ impl Gpu {
         events.extend(views.take_events());
         self.ticking.store(more, Ordering::SeqCst);
         if !more {
-            // Events the render thread gave while this tick still counted
-            // as ticking: its wake-up asked for no tick.
+            // Re-check after clearing `ticking` to close the Dekker window with
+            // `on_ready` (from the render thread or an external `GpuWaker`).
             events.extend(views.take_events());
+            if views.wants_frame() || views.due_out_of_sight() {
+                self.ticking.store(true, Ordering::SeqCst);
+                return true;
+            }
         }
         more
     }

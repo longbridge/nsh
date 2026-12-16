@@ -144,6 +144,65 @@ const files = signal<DiffFile[]>([]);
 <DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
+<a id="your-own-highlighting"></a>
+
+## 应用自己的高亮
+
+`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
+
+```tsx tabs
+import { DiffView, type DiffDecoration } from "nsh/base";
+
+// `highlight` 代表应用的高亮器：给出每个记号的行、列和颜色。
+function colored(side: "old" | "new", text: string): DiffDecoration[] {
+  return highlight(text).map((t) => ({
+    side,
+    range: { start: { line: t.line, column: t.start }, end: { line: t.line, column: t.end } },
+    style: { color: t.color },
+  }));
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={[...colored("old", OLD), ...colored("new", NEW)]}
+  class="flex-1"
+/>
+```
+
+```rust tabs
+use nsh_base::{
+    DiffDecoration, DiffSide, diff_view,
+    editor::{EditorPosition, EditorRange},
+};
+use nsh_core::{element::StyleRefinement, prelude::*};
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    // 新文本第一行的 `fn`，紫色。
+    let range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 2));
+    let keyword = DiffDecoration::new(DiffSide::New, range)
+        .style(StyleRefinement::default().text_color(rgb(0xc678dd)));
+    diff_view()
+        .old_value(OLD)
+        .new_value(NEW)
+        .highlighting(false)
+        .decorations(vec![keyword])
+        .flex_1()
+}
+```
+
+- **重叠。** 装饰重叠时，最内层的那个优先：开始得晚的优先，其次是更短的，再其次是列表中靠后的。它的 `token` 生效，它的 class 和 style 盖在其他装饰之上。
+- **改动的单词**在装饰的颜色下保留底色（`wordAdded`、`wordDeleted`）。装饰的 `bg-*` 会盖住这层底色。
+- **统一布局。** 删除的行显示旧侧的装饰，其余各行显示新侧的装饰，因为未改动的行显示的是新文本。
+- **按行列，不按文字。** 折叠和展开行不影响装饰。文本变化后，装饰仍作用在新文本的同一行同一列上，所以换文本时请一并给出新文本的装饰。
+- **超出范围。** 超过行尾的列止于行尾，超过最后一行的范围不起作用。结束在后面某行第 0 列的范围止于前一行，和 `Editor` 相同。
+- **补丁。** 显示 `patch` 时，装饰用 `path` 指明文件（`files()` 给出的 `path`），`range` 按该文件的行计算：第 `n` 行就是行号为 `n + 1` 的那一行。视图只显示文件中各 hunk 的行，其他行上的装饰不起作用。补丁中没有 `path` 的装饰不起作用；显示两段文本时不读取 `path`。
+- **行的尺寸不变。** `DiffView` 按同一字体的列宽测量各行，所以装饰不设字体、不显示标签，也没有行号栏标记和概览标尺标记：`Editor` 装饰中的这些字段不在 `DiffDecoration` 里。
+
 <a id="collapsed-lines"></a>
 
 ## 折叠的行
@@ -242,6 +301,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 | `previousHunk()` | `Promise<number \| null>`：把上一处改动滚动到顶部，并给出它的序号（第一处之前是最后一处）。 |
 | `currentHunk()` | `Promise<number \| null>`：视图仍停在上次跳转到的改动时就是它，否则是视图顶部的改动，或视野中的第一处。 |
 | `selectedLines()` | `Promise<DiffLineRange \| null>`：在行号上选中的行。 |
+| `lineInfo(side, line)` | `Promise<DiffLine \| null>`：一侧第 `line` 行（从 0 开始）的行号 `number`，补丁还有它所在文件 `file`；用在 `DiffLineRange` 的两端。超出最后一行时为 `null`。 |
 | `setSelectedLines(range)` | 选中一侧的若干行（`null`：不选），不触发 `onLineSelectionChange`。 |
 | `selectedText()` | `Promise<string>`：选中各行的文本。 |
 | `files()` | `Promise<DiffFile[]>`：补丁中的文件，按顺序，带有各自的统计数字（两段文本时为空）。 |
@@ -424,7 +484,7 @@ fn review(old: SharedString, new: SharedString) -> impl IntoElement {
 
 ## 评审评论
 
-行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number }`：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
+行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number, file }`，补丁中 `file` 是它所在文件在 `files()` 里的序号：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
 
 `annotations` 把应用的内容放在行的下方：每个 `{ id, side, line }` 由 `renderAnnotation` 绘制，横跨所在行的一侧（合并显示时横跨整个视图），高度就是它布局后的高度，所在的行显示时它也显示。`renderAddAnnotation` 是应用用来添加批注的控件，显示在指针所在行和最后一个选中行的行号栏右侧；所在行被选中时它拿到选中的各行，否则拿到这一行。
 
@@ -528,6 +588,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | 在所在行的下方绘制一条批注。 |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | 应用用来添加批注的控件，在指针所在行和最后一个选中行旁边。 |
 | `renderFileHeader` | `.render_file_header(..)` | `(file: DiffFile) => JSX.Element` | | 绘制补丁中每个文件的标题，高一行。 |
+| `decorations` | `.decorations(..)` | `DiffDecoration[]` | `[]` | 应用为任一侧文本设置样式的范围：`{ side, range, path?, class?, style?, token?, lineClass?, lineStyle? }`（[应用自己的高亮](#your-own-highlighting)）。 |
+| `highlighting` | `.highlighting(..)` | `boolean` | `true` | 内置的语法高亮；关闭后不解析文本（[应用自己的高亮](#your-own-highlighting)）。 |
 | `classes` | `.classes(..)` | `DiffViewClasses` | `{}` | 按部件的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `DiffViewStyles` | `{}` | 按部件的内联样式，优先于类。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 视图的盒子。 |
@@ -539,7 +601,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | 一处改动被保留或撤销：`{ change }`，现在的两段文本（`{ oldValue, newValue }`）。 |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number }`。 |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number, file }`。 |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | 选中的行变了：`{ range }`，一个 `{ side, start, end }` 或 `null`。 |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | 统计数字变了：`{ stats }`，一个 `{ added, deleted, hunks }`。视图创建时触发一次，之后每次比较文本得到不同的数字时再触发，用于显示“+8 −8 · 5 处改动”这样的一行。 |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |

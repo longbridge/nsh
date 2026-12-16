@@ -372,7 +372,7 @@ view()
 | `backdrop-blur`、`backdrop-blur-<size>`、`backdrop-blur-[<length>]` | 模糊视图背后的内容 |
 | `backdrop-brightness-<n>`、`backdrop-contrast-<n>`、`backdrop-grayscale`、`backdrop-hue-rotate-<deg>`、`backdrop-invert`、`backdrop-opacity-<n>`、`backdrop-saturate-<n>`、`backdrop-sepia` | 背景滤镜 |
 | `backdrop-filter-none` | 去掉背景滤镜 |
-| `glass`、`glass-clear`、`glass-none` | `glassEffect`：`"regular"`、`"clear"`、`"none"`（iOS 26 和 macOS 26 上的 Liquid Glass；配合 `backdrop-blur-*` 给其他系统回退） |
+| `glass`、`glass-clear`、`glass-none` | `glassEffect`：`"regular"`、`"clear"`、`"none"`（iOS 26 和 macOS 26 上的 Liquid Glass，Android 13 上外观一致的材质；配合 `backdrop-blur-*` 给其他系统回退） |
 
 > [!WARNING]
 > iOS 上视图只支持 `opacity`、不超过 1 的 `brightness` 和 `drop-shadow`；`<Image>` 支持所有颜色滤镜和 `blur`。Android 上 `blur`、`drop-shadow` 和背景模糊需要 API 31。见 [样式参考](./style-reference.md#滤镜与混合)。
@@ -616,7 +616,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 
 ### 占位符与选区
 
-`placeholder:` 作用于 `<Input>` 的占位文字，只接受文字颜色：`placeholder:text-zinc-400`（样式键 `placeholderColor`）。`selection:` 作用于 `<Input>` 或可选 `<Text>` 的选区，写在任意元素上时也作用于其中的输入框和文本（Tailwind 的 `& *::selection`；以最近的元素为准），接受选区的背景色，即高亮颜色：`selection:bg-violet-200`（样式键 `selectionColor`；在平台用同一种颜色绘制光标和选区时，也决定输入框光标的颜色）。
+`placeholder:` 作用于 `<Input>` 的占位文字，只接受文字颜色：`placeholder:text-zinc-400`（样式键 `placeholderColor`）。`selection:` 作用于 `<Input>` 或可选 `<Text>` 的选区，写在任意元素上时也作用于其中的输入框和文本（Tailwind 的 `& *::selection`；以最近的元素为准），接受选区的背景色，即高亮颜色：`selection:bg-violet-200`（样式键 `selectionColor`；在平台用同一种颜色绘制光标和选区时，也决定输入框光标的颜色）。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮：`selection:bg-primary/20` 在所有平台上都是主题主色的 20%。
 
 ### 重要标记
 
@@ -677,7 +677,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 | `ease` | `{ name: [x1, y1, x2, y2] }` | `ease-*` |
 
 > [!NOTE]
-> Tailwind 主题只影响应用自己的类。应用的设计令牌（shadcn/ui 的颜色、`radius`、字体和应用自己的令牌）是它的主题，即 `nsh.json` 的 `"theme"` 键，Rust 组件用它绘制，见[用 Rust 开发](../docs/rust.md#主题)。类名像 Tailwind 引用 `@theme` 变量那样引用这些令牌（`bg-primary`、`bg-up/30`、`rounded-(--radius)`）：见[主题 token](../docs/tailwind.md#主题-token)。
+> Tailwind 主题只影响应用自己的类。应用的设计令牌（shadcn/ui 的颜色、`radius`、字体和应用自己的令牌）是它的主题，即 `nsh.json` 的 `"theme"` 键，Rust 组件用它绘制，见[用 Rust 开发](../docs/rust.md#主题)。类名像 Tailwind 引用 `@theme` 变量那样引用这些令牌（`bg-primary`、`bg-up/30`、`rounded-(--radius)`），`rounded-*` 和 `text-*` 的档位取它的 `radius-<step>`、`text-<step>` 和 `text-<step>--line-height`：见[主题 token](../docs/tailwind.md#主题-token)。
 
 ## 相关
 

@@ -254,6 +254,13 @@ pub struct TestEnvironment {
         deserialize_with = "float::option_f64"
     )]
     pub font_scale: Option<f64>,
+    /// The embedding app's interface zoom (`Core::set_ui_scale`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub ui_scale: Option<f64>,
     /// The safe area insets in points: top, right, bottom, left.
     #[serde(
         default,
@@ -550,6 +557,27 @@ pub struct ViewStyle {
     /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
     #[serde(default)]
     pub border_colors: [u32; 4],
+    /// Its resolved shadow layers in CSS order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub box_shadow: Vec<ViewBoxShadow>,
+}
+
+/// A resolved layer of a view's `boxShadow`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct ViewBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f32,
+    /// Vertical offset in points.
+    pub y: f32,
+    /// Blur radius in points.
+    pub blur: f32,
+    /// Spread in points.
+    pub spread: f32,
+    /// Color as `0xRRGGBBAA`.
+    pub color: u32,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
 }
 
 impl Default for ViewStyle {
@@ -561,6 +589,7 @@ impl Default for ViewStyle {
             corner_radii: [0.0; 4],
             border_widths: [0.0; 4],
             border_colors: [0; 4],
+            box_shadow: Vec::new(),
         }
     }
 }

@@ -364,17 +364,22 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             }
             // Ordered in where nothing said so (an embedding app showing
             // its own window): a full screen held meanwhile begins.
-            let miniaturized = with_watch(&surface, target, |w| {
-                w.window().is_some_and(|window| {
+            let (miniaturized, is_key) = with_watch(&surface, target, |w| {
+                w.window().map(|window| {
                     begin_held_full_screen(w, &window);
-                    window.isMiniaturized()
+                    (window.isMiniaturized(), window.isKeyWindow())
                 })
-            });
-            if miniaturized == Some(true) {
-                let id = match target {
-                    Target::Main => nsh_core::ROOT_ID,
-                    Target::Own(id) => id,
-                };
+            })
+            .flatten()
+            .unwrap_or((false, true));
+            let id = match target {
+                Target::Main => nsh_core::ROOT_ID,
+                Target::Own(id) => id,
+            };
+            if !is_key {
+                crate::input::window_deactivated(&surface, id);
+            }
+            if miniaturized {
                 crate::input::window_hidden(&surface, id);
             }
             report(&surface, target);

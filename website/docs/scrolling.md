@@ -16,6 +16,8 @@ Use a scroll view for content of a known, moderate size: a settings page, a form
 
 A scroll view is the viewport; its children are the content. The viewport needs a size from its parent (usually `flex: 1`, `.flex_1()`), and the content is laid out at the viewport's width (vertical) or height (horizontal) and as long as it needs to be.
 
+On native desktops, Home and End jump directly to the top or bottom of a vertical document when the destination is more than three viewports away. Shorter moves animate when motion is enabled.
+
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
@@ -654,7 +656,7 @@ In Rust, `.scroll_edge_element(Some(list), ScrollEdge::Bottom)` on the floating 
 
 ## Nested scroll views
 
-A horizontal scroll view inside a vertical one works as expected: each takes the drags along its own axis. Two scroll views on the same axis nest too (the inner one scrolls first). Responders that need the finger, such as a drawing canvas inside a scroll view, keep it from the scroll views around them: `.keep_touches(true)` in Rust, `true` returned from `onResponderGrant` in TSX; see [Touch and gestures](./touch-and-gestures.md#the-responder-system).
+A horizontal scroll view inside a vertical one works as expected: each takes the drags along its own axis. Two scroll views on the same axis nest too: the inner one scrolls first, and on touch screens (iOS and Android) a drag that reaches its edge goes on to move the outer one, so a wide table in a page of a horizontal pager scrolls its columns and then turns the page in the same swipe. On the desktops and the web a scroll gesture stays on the view it started on, as their systems do. Responders that need the finger, such as a drawing canvas inside a scroll view, keep it from the scroll views around them: `.keep_touches(true)` in Rust, `true` returned from `onResponderGrant` in TSX; see [Touch and gestures](./touch-and-gestures.md#the-responder-system).
 
 ## Related
 

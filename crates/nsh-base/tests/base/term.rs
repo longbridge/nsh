@@ -101,6 +101,80 @@ fn a_drag_resizes_the_terminal_once_it_settles_not_at_every_column() {
     app.wait_for("text:Sizes 80x24, 90x24").unwrap();
 }
 
+/// A terminal in a box 80 of its 13px cells wide whose font grows to 16px
+/// at 50 ms and whose rows to 24 at 60 ms, each in its own turn (two
+/// controls, as an app's settings change them), and whose box then narrows
+/// to 60 of those cells at 400 ms. The sizes it reported are named: the
+/// first `start`, the grid of the new font `font`, then `narrow`.
+#[component]
+fn Restyled(_props: HarnessProps) -> impl IntoElement {
+    let sizes = signal(Vec::<String>::new());
+    let font_size = signal(Points(13.0));
+    let line_height = signal(Points(18.0));
+    let cell = measure_text("13px monospace", "0000000000") / 10.0;
+    let font_cell = measure_text("16px monospace", "0000000000") / 10.0;
+    let rows = (18.0f32 * 24.5 / 24.0).floor() as u32;
+    let grid = move |w: Points| ((w.0 / font_cell.0).floor() as u32, rows);
+    let (font, narrow) = (grid(cell * 80.5), grid(cell * 60.5));
+    let width = signal(cell * 80.5);
+    let _font = set_timeout(std::time::Duration::from_millis(50), move || {
+        font_size.set(Points(16.0))
+    });
+    let _rows = set_timeout(std::time::Duration::from_millis(60), move || {
+        line_height.set(Points(24.0))
+    });
+    let _narrow = set_timeout(std::time::Duration::from_millis(400), move || {
+        width.set(cell * 60.5)
+    });
+    view()
+        .child(
+            view()
+                .w(move || Length::from(width.get()))
+                .h(px(18.0 * 24.5))
+                .child(
+                    terminal()
+                        .font_family("monospace")
+                        .font_size(move || font_size.get())
+                        .line_height(move || line_height.get())
+                        .flex_1()
+                        .on_resize(move |e: &TerminalEvent| {
+                            if let TerminalEvent::Resize(cols, rows) = e {
+                                let name = match (*cols, *rows) {
+                                    (80, 24) => "start".to_owned(),
+                                    size if size == font => "font".to_owned(),
+                                    size if size == narrow => "narrow".to_owned(),
+                                    _ => format!("{cols}x{rows}"),
+                                };
+                                sizes.update(|s| s.push(name));
+                            }
+                        }),
+                ),
+        )
+        .child(text(move || format!("Sizes {}", sizes.get().join(", "))))
+}
+
+/// A font change sizes the grid again through the terminal's own effect;
+/// the wait for the size to settle is the terminal's, so the effect
+/// running again for the second change (the rows after the font) does not
+/// cancel it, which left the size pending for good: no resize for the
+/// font, nor for any later layout (issue #6210).
+#[test]
+fn a_font_change_in_two_steps_resizes_the_terminal_and_later_layouts_still_do() {
+    let config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Restyled>(|| {
+            HarnessProps { cols: 80 }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Sizes start").unwrap();
+    app.run_for(std::time::Duration::from_millis(300)).unwrap();
+    app.wait_for("text:Sizes start, font").unwrap();
+    app.run_for(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("text:Sizes start, font, narrow").unwrap();
+}
+
 /// A terminal whose ref takes raw byte slices split mid-character and
 /// mid-escape-sequence, displaying the emulator text and last title.
 #[component]
@@ -154,4 +228,272 @@ fn write_bytes_feeds_split_utf8_and_escape_chunks_without_corruption() {
     app.wait_for("id:write").unwrap();
     app.press("id:write").unwrap();
     app.wait_for("text:Out 你好 Title Build").unwrap();
+}
+
+/// How a terminal's tab is held while another shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Held {
+    /// `display: none`: no size, no layout.
+    Collapsed,
+    /// `visibility: hidden`: laid out at its size, not drawn.
+    Laid,
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct TabsProps {
+    tabs: usize,
+    /// Whether hidden tabs stay laid out (`visibility: hidden`).
+    laid: bool,
+}
+
+/// `tabs` terminals stacked in one box, the first shown, the others held as
+/// `laid` says. Presses: `show-<i>` shows terminal `i`, `fill` writes 500
+/// lines to each, `widen` and `narrow` change the box's width. The text
+/// lists the sizes each terminal reported.
+#[component]
+fn Tabs(props: TabsProps) -> impl IntoElement {
+    let shown = signal(0usize);
+    let wide = signal(false);
+    let sizes = signal(Vec::<String>::new());
+    let refs: Vec<_> = (0..props.tabs)
+        .map(|_| component_ref::<Terminal>())
+        .collect();
+    let mut stack = view()
+        .w(move || px(if wide.get() { 640.0 } else { 600.0 }))
+        .h(px(18.0 * 24.5));
+    for (i, term_ref) in refs.iter().enumerate() {
+        let laid = props.laid;
+        stack = stack.child(
+            view()
+                .absolute()
+                .inset_0()
+                .style_with(move |s| match (shown.get() == i, laid) {
+                    (true, _) => s,
+                    (false, false) => s.hidden(),
+                    (false, true) => s.invisible(),
+                })
+                .child(
+                    terminal()
+                        .font_family("monospace")
+                        .component_ref(term_ref)
+                        .flex_1()
+                        .on_resize(move |e: &TerminalEvent| {
+                            if let TerminalEvent::Resize(cols, rows) = e {
+                                sizes.update(|s| s.push(format!("{i}={cols}x{rows}")));
+                            }
+                        }),
+                ),
+        );
+    }
+    let mut shows = view().flex_row();
+    for i in 0..props.tabs {
+        shows = shows.child(
+            view()
+                .test_id(&format!("show-{i}"))
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || shown.set(i)),
+        );
+    }
+    view()
+        .child(stack)
+        .child(shows)
+        .child(
+            view()
+                .test_id("fill")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    for term_ref in &refs {
+                        if let Some(api) = term_ref.api::<TerminalApi>() {
+                            let lines: String = (0..500)
+                                .map(|n| format!("\x1b[32mline {n}\x1b[0m the quick brown fox\r\n"))
+                                .collect();
+                            api.write(lines);
+                        }
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("widen")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || wide.set(true)),
+        )
+        .child(
+            view()
+                .test_id("narrow")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || wide.set(false)),
+        )
+        .child(text(move || format!("Shown {}", shown.get())))
+        .child(text(move || format!("Wide {}", wide.get())))
+        .child(text(move || format!("Sizes {}", sizes.get().join(", "))))
+}
+
+fn start_tabs(tabs: usize, held: Held) -> Headless {
+    let config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Tabs>(move || TabsProps {
+            tabs,
+            laid: held == Held::Laid,
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("id:fill").unwrap();
+    app.press("id:fill").unwrap();
+    app.idle(std::time::Duration::from_millis(200)).unwrap();
+    app
+}
+
+/// Counts the mount items sent from now on.
+fn count_items(app: &mut Headless) -> Items {
+    let items = Items::default();
+    let into = items.clone();
+    app.observe(move |_, batch| {
+        let mut kinds = into.lock().unwrap();
+        for item in &batch.items {
+            let name = format!("{item:?}");
+            let name = name.split([' ', '(', '{']).next().unwrap_or_default();
+            *kinds.entry(name.to_owned()).or_default() += 1;
+        }
+    });
+    items
+}
+
+/// The mount items sent, by kind.
+type Items = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>;
+
+fn total(items: &Items) -> usize {
+    items.lock().unwrap().values().sum()
+}
+
+fn sizes_reported(app: &Headless) -> String {
+    app.screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Sizes"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The mount items and the time a terminal's tab takes to show again (its
+/// two tabs both shown once already), and the sizes reported meanwhile.
+fn reshow(held: Held) -> (usize, std::time::Duration, String, String) {
+    let mut app = start_tabs(2, held);
+    let items = count_items(&mut app);
+    let first = sizes_reported(&app);
+    for tab in ["id:show-1", "id:show-0"] {
+        app.press(tab).unwrap();
+        app.idle(std::time::Duration::from_millis(300)).unwrap();
+    }
+    items.lock().unwrap().clear();
+    app.press("id:show-1").unwrap();
+    app.idle(std::time::Duration::from_millis(300)).unwrap();
+    items.lock().unwrap().clear();
+    let start = std::time::Instant::now();
+    app.press("id:show-0").unwrap();
+    app.wait_for("text:Shown 0").unwrap();
+    let took = start.elapsed();
+    app.idle(std::time::Duration::from_millis(300)).unwrap();
+    println!("{held:?} re-show by kind: {:?}", items.lock().unwrap());
+    (total(&items), took, first, sizes_reported(&app))
+}
+
+#[test]
+fn a_terminal_hidden_and_shown_again_keeps_its_grid() {
+    for held in [Held::Collapsed, Held::Laid] {
+        let (items, took, first, last) = reshow(held);
+        println!("{held:?} re-show: {items} mount items, {took:?} to the frame, {last}");
+        // The second terminal's first size came when it first showed.
+        assert!(last.starts_with(first.as_str()), "{first} then {last}");
+        let reports = |s: &str| s.matches('=').count();
+        assert_eq!(reports(&last), 2, "each terminal reported once: {last}");
+    }
+}
+
+/// A terminal in a box that is open at a width of `0.4` cells (a tab or
+/// dock not laid out yet), widened to 80 columns when `open` is pressed.
+#[component]
+fn Collapsing(_props: HarnessProps) -> impl IntoElement {
+    let sizes = signal(Vec::<String>::new());
+    let open = signal(false);
+    let cell = measure_text("13px monospace", "0000000000") / 10.0;
+    view()
+        .child(
+            view()
+                .w(move || Length::from(if open.get() { cell * 80.5 } else { cell * 0.4 }))
+                .h(px(18.0 * 24.5))
+                .child(terminal().font_family("monospace").flex_1().on_resize(
+                    move |e: &TerminalEvent| {
+                        if let TerminalEvent::Resize(cols, rows) = e {
+                            sizes.update(|s| s.push(format!("{cols}x{rows}")));
+                        }
+                    },
+                )),
+        )
+        .child(
+            view()
+                .test_id("open")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || open.set(true)),
+        )
+        .child(text(move || format!("Sizes {}", sizes.get().join(", "))))
+}
+
+#[test]
+fn a_box_smaller_than_a_cell_is_no_size_for_the_terminal() {
+    let config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Collapsing>(|| {
+            HarnessProps { cols: 80 }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("id:open").unwrap();
+    app.idle(std::time::Duration::from_millis(300)).unwrap();
+    assert_eq!(
+        sizes_reported(&app),
+        "Sizes ",
+        "a collapsed box does not shrink the grid to one cell or resize the program"
+    );
+    app.press("id:open").unwrap();
+    app.wait_for("text:Sizes 80x24").unwrap();
+}
+
+/// What the core spent laying the box out again over eight `widen` and
+/// `narrow` presses, from the engine's own commit timing (not the wall time
+/// to a frame): the layout phase of the commits and the whole core's time in
+/// them, the longest of the commits (the press's own).
+fn layout_time(app: &mut Headless) -> (std::time::Duration, std::time::Duration) {
+    let monitor = std::sync::Arc::new(nsh_engine::perf::PerfMonitor::new());
+    app.engine()
+        .control()
+        .set_perf_monitor(Some(monitor.clone()));
+    app.idle(std::time::Duration::from_millis(200)).unwrap();
+    // The first commits after the monitor is set are not counted (warm-up).
+    for _ in 0..6 {
+        app.press("id:widen").unwrap();
+        app.wait_for("text:Wide true").unwrap();
+        app.press("id:narrow").unwrap();
+        app.wait_for("text:Wide false").unwrap();
+    }
+    app.idle(std::time::Duration::from_millis(200)).unwrap();
+    let snapshot = monitor.snapshot();
+    (snapshot.phases.layout.max, snapshot.layout.max)
+}
+
+#[test]
+#[ignore = "prints timings: cargo test -p nsh-base --test base term::bench_ -- --ignored --nocapture"]
+fn bench_layout_time_with_hidden_terminals() {
+    for held in [Held::Collapsed, Held::Laid] {
+        for tabs in [1usize, 10, 30] {
+            let mut app = start_tabs(tabs, held);
+            let (layout, core) = layout_time(&mut app);
+            println!("{held:?} {tabs} tabs: layout phase {layout:?}, core {core:?}");
+        }
+    }
 }

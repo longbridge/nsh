@@ -32,12 +32,14 @@ Start an emulator or connect a device first (`adb devices` lists them). NSH uses
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
 forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as
-you save, with logs in the terminal.
+you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
+`name` and Android `icon` in the launcher; a new name or icon rebuilds it
+([Development hosts](./dev-server-and-debugging.md#nsh-run)).
 
 These development builds carry `libnsh.so` without its debug info, which keeps their APKs small enough to update on an
 emulator; the complete library is in `symbols/<abi>/` next to it, for `ndk-stack` and debuggers. When the device has no
-room to update the development host, NSH uninstalls it and installs it again: it holds only what the apps it runs
-wrote. An app's own APK is never uninstalled for you: the error says how to make room.
+room to update the shared development host (an app without an `id`), NSH uninstalls it and installs it again: it holds
+only what the apps it runs wrote. An app's own APK is never uninstalled for you: the error says how to make room.
 
 ## Packaging
 
@@ -234,6 +236,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setGrantedCapabilities(String json)` | The most the apps loaded next may do, as JSON in the form of `nsh.json`'s `capabilities`; `null` grants what each app declares. Returns `false` (and is ignored) for an invalid grant. |
 | `setLocale(Locale locale)` | The app's language and region in place of the user's: `Intl`, `locale()` and the components follow it at once, and the apps loaded later start in it. `null` follows the system's. |
 | `setFontScale(float scale)` | The text size in place of the system's font size (1 is the default): texts and inputs are laid out again at it and `fontScale()` reads it, at once and for the apps loaded later; lengths keep their size. `0` follows the system's. |
+| `setUiScale(float scale)` | The interface zoom (1 is the default, 0.5 to 3): text, spacing, sizes, borders and images grow together and the app lays out in a view that many times smaller, at once and for the apps loaded later ([Interface zoom](./device-and-environment.md#interface-zoom)). |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | Pixels the host adds to the safe area for its own UI floating over the view (a tab bar drawn over the content), like UIKit's `additionalSafeAreaInsets`: `safeAreaInsets()` reads them on top of the system bars the view sits under, so content can scroll under that UI and still end clear of it, and pages already shown follow a change. All `0` removes them. Call it on the UI thread. |
 | `setThemeOverrides(String json)` | The host's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file in the format of `nsh.json`'s `"theme"`. Its tokens win over the app's of the same names, in light and dark mode, and the app's others stay. Applies at once and to the apps loaded later; `null` gives the app its own theme back. Throws `IllegalArgumentException` for a file that does not parse. |
 | `registerFont(byte[] data)` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `IllegalArgumentException` when `data` is not a font. Registering the same file again does nothing. |

@@ -101,6 +101,11 @@ const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long a step on a manual clock waits in real time for an engine still
+/// running what the step sent it (on a loaded host that can take more than
+/// [`SETTLE`]). Nothing on that clock moves meanwhile, so the wait does not
+/// end at [`SETTLE`]; an engine busy this long fails the step.
+const BUSY: Duration = Duration::from_secs(30);
 /// How long [`Headless::idle`] may take at most.
 const MAX_IDLE: Duration = Duration::from_secs(10);
 /// How far a scroll moves per display frame, in points.
@@ -332,7 +337,8 @@ enum Dialogs {
 /// What [`Headless::pump`] saw.
 enum Pumped {
     /// A batch, applied, or a stub route's function answered: something
-    /// came, so the caller looks again.
+    /// came, so the caller looks again. From
+    /// [`Headless::pump_unframed`], also a frame the app came to want.
     Batch,
     /// The app threw.
     Error,
@@ -343,9 +349,26 @@ enum Pumped {
     Exited,
 }
 
+/// How [`Headless::wait_for_route_answers`] ended.
+enum RouteWait {
+    /// No stub route function owed an answer.
+    NoneOwed,
+    /// Every owed answer came; what they set off has not run yet.
+    Answered,
+    /// An answer was still owed at the deadline.
+    TimedOut,
+    /// The engine's error channel closed: the engine stopped.
+    Stopped,
+}
+
 /// How soon a press follows the last on the same view to count as its next
 /// click: the platforms' default double-click time.
 const CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How far a press may land from the last, along each axis, to count as
+/// its next click: GTK's default double-click distance, and the iOS
+/// backend's `CLICK_DISTANCE`.
+const CLICK_DISTANCE: f32 = 5.0;
 
 /// An app on a headless engine ([`start`]) and what it shows ([`Screen`]),
 /// driven by steps: press views, type into inputs, scroll, go back, wait
@@ -446,6 +469,12 @@ pub struct Headless {
     /// took up did not finish, so it may still move the clock under a later
     /// step. Every step fails from then on (`check`).
     clock_lost: Option<String>,
+    /// The last flush got no answer by its deadline: the engine was still
+    /// running what it was sent ([`Headless::flush_until_due`]).
+    flush_timed_out: bool,
+    /// The last wait on a manual clock ended while the engine was still
+    /// running what the step sent it, [`BUSY`] on: the step fails.
+    busy_cut: bool,
     /// Why the step's clock move did not happen: the engine took it up
     /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
     /// withdrawn and the clock stayed. The step fails with it (`check`).
@@ -484,9 +513,10 @@ pub struct Headless {
     /// The embedding app's channel with the app (`EngineConfig::host`),
     /// which the test plays.
     host: nsh_engine::HostChannel,
-    /// The last press: its view and when, for counting a double press as
-    /// the platforms do ([`CLICK_INTERVAL`]).
-    last_press: Option<(NodeId, nsh_core::time::Instant, u32)>,
+    /// The last press: its view, when, where (in the root) and its click
+    /// count, for counting a double press as the platforms do
+    /// ([`CLICK_INTERVAL`], [`CLICK_DISTANCE`]).
+    last_press: Option<(NodeId, nsh_core::time::Instant, Point<Points>, u32)>,
     /// Where the app's `nsh/host` calls go (the web page's host).
     #[cfg(feature = "js")]
     host_calls: Option<HostCalls>,
@@ -726,6 +756,8 @@ impl Headless {
             reported: 0,
             exited: false,
             clock_lost: None,
+            flush_timed_out: false,
+            busy_cut: false,
             clock_stalled: None,
             stopped,
             stop_reported: false,
@@ -777,7 +809,12 @@ impl Headless {
     pub fn fast_forward(&mut self, time: Duration) -> Result<(), String> {
         self.manual_clock("fastForward")?;
         self.step(format!("clock.fastForward({})", time.as_millis()));
-        self.clock.advance_to(self.clock.now() + time);
+        let at = self
+            .clock
+            .now()
+            .checked_add(time)
+            .ok_or_else(crate::duration::clock_range)?;
+        self.clock.advance_to(at);
         if self.clock_paused {
             self.frame(Duration::ZERO);
         } else {
@@ -913,6 +950,7 @@ impl Headless {
     /// ([`EngineControl::flush_until_due`]), or not done by `deadline`.
     fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>, bool) {
         let (tx, rx) = crossbeam_channel::bounded(1);
+        self.flush_timed_out = false;
         self.engine
             .control()
             .flush_until_due(move |idle, due, reading| {
@@ -923,13 +961,46 @@ impl Headless {
             // Still running what it was sent: work of its own, which a
             // manual clock's wait doesn't take for quiet (its limit ends
             // the wait).
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None, true),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.flush_timed_out = true;
+                (false, None, true)
+            }
             // A gone engine sends nothing more.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.await_stop();
                 (true, None, false)
             }
         }
+    }
+
+    /// Whether the engine is reading a bundled file (or has not answered
+    /// its flush by `deadline`): work of its own that ends in real time.
+    fn reading(&mut self, deadline: Instant) -> bool {
+        let (_, _, reading) = self.flush_until_due(deadline);
+        self.drain();
+        reading
+    }
+
+    /// Applies a batch or keeps an error that comes by `deadline`, running
+    /// no frame meanwhile: the manual clock stays where it is. False if an
+    /// error came, which ends the step.
+    fn wait_unframed(&mut self, deadline: Instant) -> bool {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        crossbeam_channel::select_biased! {
+            recv(self.errors) -> error => {
+                if let Ok(error) = error {
+                    self.seen.push(error);
+                    return false;
+                }
+            }
+            recv(self.batches) -> batch => {
+                if let Ok(batch) = batch {
+                    self.apply(&batch);
+                }
+            }
+            default(timeout) => {}
+        }
+        true
     }
 
     /// The engine dropped a reply it owed: its thread is ending. Its
@@ -1010,16 +1081,17 @@ impl Headless {
             self.pass_real_time(time);
             return;
         }
-        let end = self.clock.now() + time;
+        let mut left = time;
         let mut patient = true;
-        while !self.exited && !self.clock_failed() && self.clock.now() < end {
+        while !self.exited && !self.clock_failed() && !left.is_zero() {
             // A route function's answer to a request made in the last frame
             // runs before the clock moves on, however long the function
             // takes in real time (`SETTLE` at most, once per move).
             patient = patient && self.await_route_answers(Instant::now() + SETTLE);
-            let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
+            let by = left.min(FRAME);
             self.frame(by);
             self.drain();
+            left = left.saturating_sub(by);
         }
     }
 
@@ -1032,26 +1104,50 @@ impl Headless {
     /// function that holds its answer): the caller then waits for no
     /// answer, that one or a later request's, for the rest of its move.
     fn await_route_answers(&mut self, deadline: Instant) -> bool {
-        if !self.stub.as_ref().is_some_and(|(a, _)| a.elsewhere()) {
-            return true;
+        match self.wait_for_route_answers(deadline) {
+            RouteWait::NoneOwed | RouteWait::Stopped => true,
+            RouteWait::TimedOut => false,
+            RouteWait::Answered => {
+                self.flush(Instant::now() + SETTLE);
+                self.drain();
+                true
+            }
         }
+    }
+
+    /// Whether a stub route's function has not answered a request yet.
+    fn route_answer_owed(&self) -> bool {
+        self.stub.as_ref().is_some_and(|(a, _)| a.elsewhere())
+    }
+
+    /// Waits, in real time, until every stub route function owed answers,
+    /// without running what the answers set off.
+    fn wait_for_route_answers(&mut self, deadline: Instant) -> RouteWait {
         let Some((awaited, wake)) = self.stub.clone() else {
-            return true;
+            return RouteWait::NoneOwed;
         };
+        if !awaited.elsewhere() {
+            return RouteWait::NoneOwed;
+        }
         while awaited.elsewhere() && !self.exited && !self.engine_stopped() {
+            // Checked on every pass: a select with messages ready takes
+            // them before its timeout, so a stream of other answers or
+            // errors would otherwise keep the wait going past `deadline`.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return RouteWait::TimedOut;
+            }
             crossbeam_channel::select_biased! {
                 recv(self.errors) -> error => match error {
                     // Kept for the step's check; the answer is still owed.
                     Ok(error) => self.seen.push(error),
-                    Err(_) => return true,
+                    Err(_) => return RouteWait::Stopped,
                 },
                 recv(wake) -> _ => {}
-                default(deadline.saturating_duration_since(Instant::now())) => return false,
+                default(left) => return RouteWait::TimedOut,
             }
         }
-        self.flush(Instant::now() + SETTLE);
-        self.drain();
-        true
+        RouteWait::Answered
     }
 
     /// The embedding app's channel with the app (`nsh/host`): its launch
@@ -1066,6 +1162,41 @@ impl Headless {
     pub fn send_host_event(&mut self, name: &str, data: nsh_core::JsonValue) -> Result<(), String> {
         self.step(format!("host.send({name})"));
         self.host.send(name, data)?;
+        self.done()
+    }
+
+    /// The step `nativeEvent(<selector>, <name>)`: the registered native
+    /// component the view `selector` names emits its event `name` with
+    /// `data`, as its platform view does (`onNativeEvent`); then waits
+    /// until the app is quiet. The screen does not see the component's
+    /// declared `events`, so `name` is sent as given; a name the component
+    /// did not declare finds no `on<Name>` handler and is ignored, as on a
+    /// real platform.
+    pub fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        self.step(format!("nativeEvent({selector}, {name})"));
+        let id = self.screen.native_view(selector)?.ok_or_else(|| {
+            format!(
+                "{}; {}",
+                failure::not_found("view", selector),
+                self.on_screen()
+            )
+        })?;
+        if !self.screen.hears(id, EventKind::NativeEvent) {
+            return Err(format!("no `onNativeEvent` of `{selector}` listens"));
+        }
+        self.send(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: name.into(),
+                data,
+            },
+        );
         self.done()
     }
 
@@ -1474,6 +1605,10 @@ impl Headless {
                     command: Command::SelectAll,
                 } => self.select_all_in(*id),
                 MountItem::Command {
+                    id,
+                    command: Command::SetSelection { start, end },
+                } => self.set_selection_in(*id, *start, *end),
+                MountItem::Command {
                     id: ROOT_ID,
                     command: Command::SetAppUrl(url),
                 } => self.set_page_url(url, false),
@@ -1755,6 +1890,18 @@ impl Headless {
     /// native animations run frame by frame; the app's errors are kept for
     /// the next check.
     fn pump(&mut self, deadline: Instant) -> Pumped {
+        self.pump_framing(deadline, true)
+    }
+
+    /// As [`Headless::pump`], but a frame the app comes to want is not
+    /// run: it returns [`Pumped::Batch`], so a settle on a manual clock
+    /// runs its own checks (an owed route answer, a bundled file being
+    /// read) before the frame.
+    fn pump_unframed(&mut self, deadline: Instant) -> Pumped {
+        self.pump_framing(deadline, false)
+    }
+
+    fn pump_framing(&mut self, deadline: Instant, may_frame: bool) -> Pumped {
         loop {
             self.tick_held_press();
             if self.exited {
@@ -1768,6 +1915,9 @@ impl Headless {
             // On a manual clock a wanted frame comes at once; with no
             // batch from it, the caller looks again (and bounds the frames).
             let framed = self.wants_frames();
+            if framed && !may_frame {
+                return Pumped::Batch;
+            }
             if framed && !self.frame(FRAME) {
                 return Pumped::Error;
             }
@@ -1819,9 +1969,7 @@ impl Headless {
         if self.exited {
             return None;
         }
-        let deadline = Instant::now() + timeout;
-        let wait = deadline.saturating_duration_since(Instant::now());
-        let batch = self.batches.recv_timeout(wait).ok()?;
+        let batch = self.batches.recv_timeout(timeout).ok()?;
         self.apply(&batch);
         Some(batch)
     }
@@ -1863,28 +2011,103 @@ impl Headless {
     /// and were applied, it wants no frame and no native animation that
     /// ends by itself runs. While the engine reads a bundled file, which
     /// ends by itself in real time, it waits for the read, `limit` at most.
+    /// Before a wanted frame it waits for a stub route function's answer
+    /// still owed and runs it, as a move does
+    /// ([`Headless::await_route_answers`]). These waits share `SETTLE` of
+    /// real time from the start, on top of `limit`; past it, the frames go
+    /// on without them.
     /// While a request is in flight (its answer comes from elsewhere) or
     /// work keeps coming, it waits for the batches to stop for [`QUIET`],
     /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
+        let start = Instant::now();
+        let mut end = start + limit;
+        // While the engine is still running what it was sent, the clock
+        // does not move and nothing else can end the wait: real time is
+        // not a deterministic limit then, so the wait goes on, `BUSY` at
+        // most (#5692).
+        let mut busy_end = start + BUSY.max(limit);
         let clock_end = self.clock.now() + limit;
+        let mut busy = false;
+        // Route function answers are waited for until `SETTLE` after the
+        // settle began, a limit all its waits share (a move's waits each
+        // get their own), and the answers that came are flushed before
+        // the next frame.
+        let route_end = start + SETTLE;
+        let mut patient = true;
+        let mut answered_first = false;
+        self.busy_cut = false;
         loop {
             if self.exited || !self.errors.is_empty() || self.clock_failed() {
                 return true;
             }
-            if self.clock.now() >= clock_end || Instant::now() >= end {
+            let now = Instant::now();
+            if self.clock.now() >= clock_end || now >= if busy { busy_end } else { end } {
+                self.busy_cut = busy;
                 return false;
             }
-            if self.wants_frames() {
+            if self.wants_frames() && !answered_first {
+                let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
+                // A bundled file being read ends in real time: the frames
+                // wait for it, so it lands at the clock moment the step
+                // began however fast the host runs them (#5727).
+                if self.reading(end) {
+                    if !self.wait_unframed((Instant::now() + FRAME).min(end)) {
+                        return true;
+                    }
+                    continue;
+                }
+                // Until the shared deadline, route function answers are
+                // run before the clock moves on; past it, frames go on as
+                // they did before.
+                patient = patient && Instant::now() < route_end;
+                // Read before the count: an answer is counted before it
+                // stops being owed (`Elsewhere`'s drop), so one that is no
+                // longer owed here is in the count read below.
+                let owed = patient && self.route_answer_owed();
+                // An answer that came while that flush ran may not have run
+                // yet (it waits on the engine's queue): the next pass's
+                // flush runs it, and what it sets off is looked at, before
+                // the clock moves.
+                if patient && self.stub.as_ref().map(|(a, _)| a.answered()) != routes_answered {
+                    continue;
+                }
+                // A route function's answer runs before the clock moves
+                // on, as in a move (`elapse`): it lands in the frame its
+                // request was made in however long the function takes in
+                // real time. Once the wait runs out (a function that holds
+                // its answer), this settle waits for no more. The clock
+                // stands still meanwhile, so the wait does not count against
+                // the settle's limits; the flush below runs the answers, and
+                // what they set off (a request, a file read, an error) is
+                // looked at before a frame runs.
+                if owed {
+                    let (from, seen) = (Instant::now(), self.seen.len());
+                    match self.wait_for_route_answers(route_end) {
+                        RouteWait::Stopped => return true,
+                        RouteWait::TimedOut => patient = false,
+                        RouteWait::NoneOwed | RouteWait::Answered => {}
+                    }
+                    let waited = from.elapsed();
+                    end += waited;
+                    busy_end += waited;
+                    // An error the app reported meanwhile ends the settle.
+                    if self.seen.len() != seen {
+                        return true;
+                    }
+                    answered_first = true;
+                    continue;
+                }
                 self.frame(FRAME);
                 self.drain();
                 continue;
             }
+            answered_first = false;
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
-            let (idle, _, own_work) = self.flush_until_due(end);
+            let (idle, _, own_work) = self.flush_until_due(busy_end);
+            busy = self.flush_timed_out;
             self.drain();
             // An animation that ended in the drain was reported after the
             // engine said it was idle: the next flush runs what its end
@@ -1908,7 +2131,7 @@ impl Headless {
             // by itself, and what it sets off may draw nothing: the engine
             // is asked again a frame on.
             if own_work {
-                match self.pump((Instant::now() + FRAME).min(end)) {
+                match self.pump_unframed((Instant::now() + FRAME).min(end)) {
                     Pumped::Batch | Pumped::Timeout => continue,
                     Pumped::Error | Pumped::Exited => return true,
                 }
@@ -1927,7 +2150,7 @@ impl Headless {
                 return true;
             }
             // What comes from elsewhere comes in real time.
-            match self.pump((Instant::now() + QUIET).min(end)) {
+            match self.pump_unframed((Instant::now() + QUIET).min(end)) {
                 Pumped::Batch => {}
                 Pumped::Error | Pumped::Exited => return true,
                 // Nothing came for `QUIET` (no frame was wanted).
@@ -1947,7 +2170,9 @@ impl Headless {
 
     /// Applies batches until the app is done with a step, or for 2 s at
     /// most (an app updating all the time never is): false if the limit
-    /// ended it. Either clock asks the engine whether it is idle
+    /// ended it. On a manual clock with a stub network watched (the
+    /// runner's `open` routes), waiting for a route function's answer
+    /// before a frame can add up to 2 s more. Either clock asks the engine whether it is idle
     /// ([`EngineControl::flush`]) instead of waiting for the batches to
     /// stop; on the system's clock a timer due within 100 ms, a pending
     /// frame or a native animation that ends by itself is waited for
@@ -2077,7 +2302,13 @@ impl Headless {
     /// Settles after a step, answers the dialogs it showed (unless the
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
-        self.settle();
+        if !self.settle() && self.busy_cut {
+            return Err(format!(
+                "the engine was still running what this step sent it after {} s of real \
+                 time: the step did not finish",
+                BUSY.as_secs()
+            ));
+        }
         if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
             // `settle()` stops as soon as an error arrives; do a single flush of
             // events already queued by this step (such as a drag's release) so
@@ -2297,9 +2528,11 @@ impl Headless {
 
     /// Applies batches as they come for `time` of real time.
     fn pass_real_time(&mut self, time: Duration) {
-        let end = Instant::now() + time;
-        while Instant::now() < end && !self.engine_stopped() {
-            if let Pumped::Exited = self.pump(end) {
+        let started = Instant::now();
+        while started.elapsed() < time && !self.engine_stopped() {
+            let left = time.saturating_sub(started.elapsed());
+            let deadline = Instant::now() + left.min(SETTLE);
+            if let Pumped::Exited = self.pump(deadline) {
                 return;
             }
         }
@@ -2333,10 +2566,20 @@ impl Headless {
         timeout: Duration,
         done: impl Fn(&Screen) -> bool,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(crate::duration::clock_range)?;
         // A paused clock does not move: the wait is in real time only.
-        let clock_end =
-            (self.clock.is_manual() && !self.clock_paused).then(|| self.clock.now() + timeout);
+        let clock_end = if self.clock.is_manual() && !self.clock_paused {
+            Some(
+                self.clock
+                    .now()
+                    .checked_add(timeout)
+                    .ok_or_else(crate::duration::clock_range)?,
+            )
+        } else {
+            None
+        };
         self.drain();
         self.check()?;
         while !done(&self.screen) {
@@ -2405,7 +2648,10 @@ impl Headless {
     /// Applies the next batch, or runs the native animations, for `timeout`
     /// at most: what a test polling a condition waits for between looks.
     pub fn next_change(&mut self, timeout: Duration) -> Result<(), String> {
-        if let Pumped::Error = self.pump(Instant::now() + timeout) {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(crate::duration::clock_range)?;
+        if let Pumped::Error = self.pump(deadline) {
             self.check()?;
         }
         self.check()
@@ -2692,8 +2938,9 @@ impl Headless {
 
     /// A press at `at` in `view` (else the view's center), in that view
     /// and in the root, with the modifier keys held (`keyboard.down`). Presses on one view within
-    /// [`CLICK_INTERVAL`] of each other count up (`clicks` 2 is a double
-    /// press), as the platforms count them. `None` when the view has no
+    /// [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`] of each other count up (`clicks` 2 is a double
+    /// press), as the platforms count them: a press elsewhere on the same view (another cell of a
+    /// canvas) is a first click. `None` when the view has no
     /// bounds.
     fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
         // In a terminal a press gives the stop it is on (or in) the
@@ -2717,14 +2964,6 @@ impl Headless {
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
-        let now = self.clock.now();
-        let clicks = match self.last_press {
-            Some((last, at, clicks)) if last == view && now.duration_since(at) < CLICK_INTERVAL => {
-                clicks + 1
-            }
-            _ => 1,
-        };
-        self.last_press = Some((view, now, clicks));
         let position = at.unwrap_or_else(|| {
             point(
                 Points(bounds.size.width.0 / 2.0),
@@ -2737,6 +2976,19 @@ impl Headless {
             .screen
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
+        let now = self.clock.now();
+        let clicks = match self.last_press {
+            Some((last, at, from, clicks))
+                if last == view
+                    && now.duration_since(at) < CLICK_INTERVAL
+                    && (page_position.x - from.x).abs().0 <= CLICK_DISTANCE
+                    && (page_position.y - from.y).abs().0 <= CLICK_DISTANCE =>
+            {
+                clicks + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some((view, now, page_position, clicks));
         EventPayload::Press(PressEvent {
             position,
             page_position,
@@ -2754,7 +3006,10 @@ impl Headless {
         self.input_with(InputModality::Pointer);
         let pick = self.screen.long_pressable(&parsed);
         let id = self.picked(pick, selector, "pressable view")?;
-        let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
+        let delay = self.screen.long_press_delay(id).map_or(
+            Ok(Duration::from_millis(500)),
+            crate::duration::long_press_delay,
+        )?;
         let named = match self.screen.resolve(&parsed)[..] {
             [named] => named,
             _ => id,
@@ -2775,7 +3030,7 @@ impl Headless {
         }
         let payload = self.press_payload(id, Some(at));
         self.send(id, EventKind::PressDown, payload.clone());
-        self.elapse(Duration::from_secs_f64(f64::from(delay) / 1000.0));
+        self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
@@ -2794,7 +3049,10 @@ impl Headless {
         self.input_with(InputModality::Pointer);
         let pick = self.screen.long_pressable(&parsed);
         let id = self.picked(pick, selector, "pressable view")?;
-        let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
+        let delay = self.screen.long_press_delay(id).map_or(
+            Ok(Duration::from_millis(500)),
+            crate::duration::long_press_delay,
+        )?;
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
@@ -2804,13 +3062,19 @@ impl Headless {
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
         self.send(id, EventKind::PressDown, payload.clone());
-        self.elapse(Duration::from_secs_f64(f64::from(delay) / 1000.0));
+        self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, None, down);
         }
         self.done()
+    }
+
+    /// Text edits from the on-screen keyboard leave the last input modality
+    /// alone. Explicit hardware presses still go through `send_key`.
+    fn software_keyboard_visible(&self) -> bool {
+        self.environment.keyboard_height > Points::ZERO
     }
 
     /// The step `clear(<selector>)`: empties the input `selector` names, as
@@ -2821,7 +3085,9 @@ impl Headless {
     /// its bindings of those keys, not just what its keyboard sink holds.
     pub fn clear(&mut self, selector: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("clear({selector})"))?;
-        self.input_with(InputModality::Keyboard);
+        if !self.software_keyboard_visible() {
+            self.input_with(InputModality::Keyboard);
+        }
         // Each key on the screen as the last left it: the focus' own
         // bindings (an `Editor`'s) are mounted once the focus settles.
         for key in ["mod+a", "backspace"] {
@@ -2829,7 +3095,11 @@ impl Headless {
             if self.screen.focused() != Some(id) {
                 break;
             }
-            self.send_key(key)?;
+            if self.software_keyboard_visible() {
+                self.software_edit(id, key)?;
+            } else {
+                self.send_key(key)?;
+            }
         }
         self.done()
     }
@@ -2846,7 +3116,9 @@ impl Headless {
     /// character past `maxLength` is dropped.
     pub fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("type({selector}, {text:?})"))?;
-        self.input_with(InputModality::Keyboard);
+        if !self.software_keyboard_visible() {
+            self.input_with(InputModality::Keyboard);
+        }
         for c in text.chars() {
             let multiline = self.screen.input(id).is_some_and(|i| i.config.multiline);
             if c == '\n' && !multiline {
@@ -2900,23 +3172,19 @@ impl Headless {
             return;
         }
         let mut text = nsh_core::text_edit::pasted(text, input.config.multiline);
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if let Some(max) = input.config.max_length {
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
         }
-        if text.is_empty() {
+        // Inserting nothing over a selection deletes it, as the platforms
+        // do (a terminal empties its hidden input this way).
+        if text.is_empty() && range.is_empty() {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push_str(&text);
+        input.replace(range, &text);
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -2938,7 +3206,8 @@ impl Headless {
             return;
         };
         if !input.valued_while_composing {
-            input.text.push_str(&composed);
+            let range = input.edit_range();
+            input.replace(range, &composed);
             input.count += 1;
             let payload = EventPayload::Text {
                 text: input.text.clone(),
@@ -2955,7 +3224,9 @@ impl Headless {
     /// break in a multiline input.
     pub fn submit(&mut self, selector: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("submit({selector})"))?;
-        self.input_with(InputModality::Keyboard);
+        if !self.software_keyboard_visible() {
+            self.input_with(InputModality::Keyboard);
+        }
         self.return_key(id);
         self.done()
     }
@@ -3104,12 +3375,9 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if input
             .config
             .max_length
@@ -3117,10 +3385,7 @@ impl Headless {
         {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push(c);
+        input.replace(range, c.encode_utf8(&mut [0; 4]));
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3147,13 +3412,34 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        input.selected_all = true;
-        let end = input.text.encode_utf16().count() as f64;
+        input.select_all();
+        self.report_selected(id);
+    }
+
+    /// `setSelection(start, end)` on input `id`: UTF-16 offsets of its text
+    /// are selected, so the next edit replaces them, reported as the
+    /// platforms report a selection.
+    fn set_selection_in(&mut self, id: NodeId, start: u32, end: u32) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        input.select_utf16(start, end);
+        self.report_selected(id);
+    }
+
+    /// `onSelectionChange` of input `id` with what is selected in it.
+    fn report_selected(&self, id: NodeId) {
+        let Some(input) = self.screen.input(id) else {
+            return;
+        };
+        let range = input.edit_range();
+        let start = input.text[..range.start].encode_utf16().count() as f64;
+        let end = input.text[..range.end].encode_utf16().count() as f64;
         self.send(
             id,
             EventKind::SelectionChange,
             EventPayload::Map(vec![
-                ("start", PayloadValue::Number(0.0)),
+                ("start", PayloadValue::Number(start)),
                 ("end", PayloadValue::Number(end)),
             ]),
         );
@@ -3188,7 +3474,7 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
-        let end = PayloadValue::Number(input.text.encode_utf16().count() as f64);
+        let end = PayloadValue::Number(input.caret_utf16() as f64);
         self.send(
             id,
             EventKind::SelectionChange,
@@ -3551,6 +3837,113 @@ mod tests {
         assert!(screen.span_style("text:after").unwrap().italic);
     }
 
+    #[component]
+    fn TextBeforeSpanId() -> impl IntoElement {
+        view()
+            .child(text("price"))
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+    }
+
+    #[component]
+    fn SpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+            .child(text("price"))
+    }
+
+    #[test]
+    fn span_style_prefers_test_id_across_text_views_over_text() {
+        for make_app in [
+            || Headless::start(EngineConfig::new(crate::windowed_root::<TextBeforeSpanId>())),
+            || Headless::start(EngineConfig::new(crate::windowed_root::<SpanIdBeforeText>())),
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.span_style("price").unwrap().italic);
+            assert!(screen.span_style("id:price").unwrap().italic);
+            assert!(!screen.span_style("text:price").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn TextBeforeEmptySpanId() -> impl IntoElement {
+        view()
+            .child(text("empty").italic())
+            .child(text("Other ").child(text("").test_id("empty")))
+    }
+
+    #[component]
+    fn EmptySpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Other ").child(text("").test_id("empty")))
+            .child(text("empty").italic())
+    }
+
+    #[test]
+    fn span_style_prefers_empty_test_id_span_across_text_views_over_text() {
+        for make_app in [
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    TextBeforeEmptySpanId,
+                >()))
+            },
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    EmptySpanIdBeforeText,
+                >()))
+            },
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            let err = screen.span_style("empty").unwrap_err();
+            assert!(
+                err.contains("has no characters"),
+                "expected empty-span error, got: {err}"
+            );
+            assert!(screen.span_style("text:empty").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn SpanStyleAmbiguityAndScope() -> impl IntoElement {
+        view()
+            .child(text("A ").child(text("$1").test_id("dup").italic()))
+            .child(text("B ").child(text("$2").test_id("dup")))
+            .child(text("plain"))
+            .child(text("plain"))
+            .child(view().test_id("card").child(text("dup").underline()))
+    }
+
+    #[test]
+    fn span_style_preserves_ambiguity_and_scope_fallback() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<
+            SpanStyleAmbiguityAndScope,
+        >()))
+        .unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let dup_err = screen.span_style("dup").unwrap_err();
+        assert!(
+            dup_err.contains("matches 2 spans"),
+            "expected 2 testID matches (excluding text view), got: {dup_err}"
+        );
+        let plain_err = screen.span_style("plain").unwrap_err();
+        assert!(
+            plain_err.contains("matches 2 spans"),
+            "expected 2 text matches, got: {plain_err}"
+        );
+        // Inside `id:card`, no span has `testID="dup"`, so fallback matches the text `"dup"`.
+        assert!(
+            screen
+                .span_style("id:card >> dup")
+                .unwrap()
+                .decoration
+                .underline
+        );
+    }
+
     /// A count and a button that adds one.
     #[component]
     fn Tally() -> impl IntoElement {
@@ -3718,6 +4111,40 @@ mod tests {
         app.wait_for("text:seen: at 10 12 in 10 22").unwrap();
         app.press("id:pad").unwrap();
         app.wait_for("text:seen: at 40 20 in 40 30").unwrap();
+    }
+
+    /// A pad that shows the click count of the last press on it.
+    #[component]
+    fn ClickCount() -> impl IntoElement {
+        let seen = signal(0_u32);
+        view()
+            .child(view().test_id("pad").w(px(200.0)).h(px(40.0)).on(
+                EventKind::Press,
+                move |p: &EventPayload| {
+                    if let EventPayload::Press(e) = p {
+                        seen.set(e.clicks);
+                    }
+                },
+            ))
+            .child(text(move || format!("clicks: {}", seen.get())))
+    }
+
+    /// Two quick presses on one view count as a double press only when the
+    /// second lands near the first, as the platforms count them (GTK's
+    /// double-click distance): a press on another part of the same view (a
+    /// canvas's other cell) is a first click.
+    #[test]
+    fn a_quick_press_far_from_the_last_is_a_first_click() {
+        let mut config = EngineConfig::new(Root::of::<ClickCount>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_at("id:pad", point(px(10.0), px(10.0))).unwrap();
+        app.wait_for("text:clicks: 1").unwrap();
+        app.press_at("id:pad", point(px(150.0), px(10.0))).unwrap();
+        assert!(app.shows("clicks: 1"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(152.0), px(13.0))).unwrap();
+        assert!(app.shows("clicks: 2"), "{:?}", app.screen().texts());
     }
 
     #[component]
@@ -4200,6 +4627,93 @@ mod tests {
         assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
     }
 
+    /// A press that wants frames for 500 ms, as an animation does, and
+    /// fetches `https://api.test/x` meanwhile: it shows whether the clock
+    /// stood where it was asked when the answer came, and "followed" 200 ms
+    /// after it.
+    #[component]
+    fn MovingFetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        // Whether the answer ran at the clock time its request was made.
+        let in_time = signal(None::<bool>);
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(text(move || match in_time.get() {
+                Some(same) => format!("Answered at the asking time: {same}"),
+                None => String::new(),
+            }))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            for _ in 0..30 {
+                                let _ = nsh_core::element::next_frame().await;
+                            }
+                        });
+                        spawn(async move {
+                            let asked = nsh_core::time::now();
+                            let _ = nsh_core::element::fetch("https://api.test/x").await;
+                            in_time.set(Some(nsh_core::time::now() == asked));
+                            status.set("answered".to_owned());
+                            timer(Duration::from_millis(200)).await;
+                            status.set("followed".to_owned());
+                        });
+                    })
+                    .child(text("Go")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_frames_wait_for_a_route_function_answer() {
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, in more real time than the step's
+            // wanted frames take to run.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                reply.send(StubResponse::default());
+            });
+        });
+        let mut app = on_stub::<MovingFetcher>(StubRoute::Handler(handler));
+        // The answer runs in the frame its request was made in, before any
+        // of the frames the press wants, so its follow-up is due inside
+        // them, not 200 ms after them.
+        app.press("Go").unwrap();
+        assert!(
+            app.shows("Answered at the asking time: true"),
+            "{:?}",
+            app.screen().texts()
+        );
+        assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_frames_go_on_after_a_route_function_holds_its_answer() {
+        let held: Arc<Mutex<Option<StubReply>>> = Arc::default();
+        let handler: StubHandler = {
+            let held = held.clone();
+            Arc::new(move |_request, reply: StubReply| {
+                *held.lock().unwrap() = Some(reply);
+            })
+        };
+        let mut app = on_stub::<MovingFetcher>(StubRoute::Handler(handler));
+        let before = app.clock.now();
+        let start = Instant::now();
+        // Waited for once (`SETTLE`), then the frames the press wants run
+        // to their end, as a move goes on after such a wait.
+        app.press("Go").unwrap();
+        let took = start.elapsed();
+        assert!(SETTLE <= took && took < SETTLE * 2, "{took:?}");
+        assert!(
+            app.clock.now() >= before + Duration::from_millis(500),
+            "{:?}",
+            app.clock.now() - before
+        );
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+        let reply = held.lock().unwrap().take().unwrap();
+        reply.send(StubResponse::default());
+        app.wait_for("Status: answered").unwrap();
+    }
+
     /// A response that sends its body and stays open.
     fn held_open() -> StubResponse {
         StubResponse {
@@ -4298,6 +4812,36 @@ mod tests {
         app.wait_for("text:logo failed: true").unwrap();
     }
 
+    /// A press whose handler keeps the engine busy for longer than a
+    /// step's 2 s real-time limit (as on a loaded host), then shows `Done`.
+    #[component]
+    fn Busy() -> impl IntoElement {
+        let done = signal(false);
+        view()
+            .child(text(move || format!("Done: {}", done.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(2500) {
+                            std::hint::spin_loop();
+                        }
+                        done.set(true);
+                    })
+                    .child(text("Work")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_waits_for_the_engine_busy_past_the_real_time_limit() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Busy>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Work").unwrap();
+        assert!(app.shows("Done: true"), "{:?}", app.screen().texts());
+    }
+
     /// A press that, 10 ms later, reads the bundled `asset:/data.txt` and
     /// shows it (the timer lets the press's step end before the read
     /// starts), and one that fetches `https://api.test/x`.
@@ -4316,6 +4860,22 @@ mod tests {
                         });
                     })
                     .child(text("Read")),
+            )
+            .child(
+                view()
+                    .on_press(move || {
+                        // Wants a frame for a while, as an animation does.
+                        spawn(async {
+                            for _ in 0..120 {
+                                let _ = nsh_core::element::next_frame().await;
+                            }
+                        });
+                        spawn(async move {
+                            let read = nsh_core::element::fetch("asset:/data.txt").await;
+                            file.set(read.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Read moving")),
             )
             .child(
                 view()
@@ -4397,6 +4957,21 @@ mod tests {
     fn on_a_manual_clock_a_step_waits_for_a_bundled_file_being_read() {
         let (mut app, release) = reader_with_held_file(true);
         wait_for_held_read(&mut app, &release);
+    }
+
+    #[test]
+    fn on_a_manual_clock_frames_wait_for_a_bundled_file_being_read() {
+        let (mut app, release) = reader_with_held_file(false);
+        let before = app.clock.now();
+        // The read ends in real time: the frames the app wants wait for it,
+        // so it lands at the clock moment of the step whatever the host's
+        // speed.
+        let _ = app.press("Read moving");
+        assert_eq!(app.clock.now(), before, "frames ran during the read");
+        assert!(app.shows("File: unread"), "{:?}", app.screen().texts());
+        release.send(()).unwrap();
+        assert!(app.idle_on_manual_clock(SETTLE * 2));
+        assert!(app.shows("File: loaded"), "{:?}", app.screen().texts());
     }
 
     #[test]
@@ -7863,6 +8438,21 @@ mod tests {
         app.wait_for("next true").unwrap();
     }
 
+    #[test]
+    fn shift_f10_opens_the_context_menu_on_windows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<KeyDefaults>());
+        config.environment.os = nsh_core::platform::Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_key("tab").unwrap();
+        app.wait_for("menu false").unwrap();
+        // As the Windows host does, Shift+F10 asks the view around the
+        // focus for its context menu.
+        app.press_key("shift+f10").unwrap();
+        app.wait_for("menu true").unwrap();
+    }
+
     /// A pad that disables itself on Delete while it has the keyboard
     /// focus, and a button that enables it again.
     #[component]
@@ -8348,6 +8938,43 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    /// A line wrapped into two texts, the second continuing the first
+    /// (`continues_text`, DiffView's soft wrap), in a selectable view.
+    #[component]
+    fn WrappedLine() -> impl IntoElement {
+        let copied = signal(String::new());
+        let area = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(text("Select all").on_press(move || area.select_all()))
+            .child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        copied.set(e.text.to_string());
+                    })
+                    .child(text("time zone "))
+                    .child(text("DEFAULT now()").continues_text(true)),
+            )
+            .child(text(move || format!("Copied [{}]", copied.get())))
+    }
+
+    /// The selected text joins a wrapped line's parts as the platforms'
+    /// copies do: with nothing between them, the space it wrapped at kept
+    /// (#6110).
+    #[test]
+    fn a_selection_joins_a_wrapped_lines_parts() {
+        let mut config = EngineConfig::new(crate::windowed_root::<WrappedLine>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Select all").unwrap();
+        app.wait_for("Copied [time zone DEFAULT now()]").unwrap();
     }
 
     /// A gate a stalled engine waits at until the test opens it (30 s at

@@ -17,6 +17,84 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
+#[component]
+fn DirectedAxes() -> impl IntoElement {
+    use nsh_base::plot::{AxisLabelPlacement::*, AxisPlacement::*, Scale, TickFormat, plot_axis};
+    let rtl = signal(false);
+    let axis = |edge, side, tick, label: &'static str| {
+        plot_axis()
+            .placement(edge)
+            .label_placement(side)
+            .tick_values(vec![tick])
+            .format(TickFormat::from_fn(move |_, _| label.into()))
+    };
+    view()
+        .items_center()
+        .child(view().on_press(move || rtl.set(true)).child(text("Flip")))
+        .child(
+            view()
+                .direction(move || {
+                    if rtl.get() {
+                        LayoutDirection::Rtl
+                    } else {
+                        LayoutDirection::Ltr
+                    }
+                })
+                .child(
+                    plot()
+                        .accessibility_label("Axes")
+                        .w(px(200.0))
+                        .h(px(100.0))
+                        .data(Rows::from_columns(2, [("value".into(), vec![0.0, 10.0])]))
+                        .y_scale(Scale::Linear {
+                            domain: Some([0.0, 10.0]),
+                            reverse: false,
+                        })
+                        .child(axis(Left, Outside, 5.0, "10 ק״מ"))
+                        .child(axis(Left, Inside, 5.0, "Left inside"))
+                        .child(axis(Right, Inside, 5.0, "Right inside"))
+                        .child(axis(Right, Outside, 5.0, "Right outside"))
+                        .child(axis(Bottom, Outside, 0.0, "First tick"))
+                        .child(axis(Bottom, Outside, 1.0, "Last tick")),
+                ),
+        )
+}
+
+#[test]
+fn physical_axis_edges_preserve_label_paragraph_direction() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<DirectedAxes>(),
+    ))
+    .unwrap();
+    let paragraph = Arc::new(Mutex::new(None));
+    let observed = paragraph.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item
+                && text.text == "10 ק״מ"
+            {
+                *observed.lock().unwrap() = Some(text.writing_direction.unwrap_or(text.rtl));
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("Last tick").unwrap();
+    for rtl in [false, true] {
+        if rtl {
+            app.press("text:Flip").unwrap();
+        }
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let plot = bounds("label:Axes");
+        assert_eq!(bounds("text:10 ק״מ").right(), plot.left());
+        assert_eq!(bounds("text:Left inside").left(), plot.left());
+        assert_eq!(bounds("text:Right inside").right(), plot.right());
+        assert_eq!(bounds("text:Right outside").left(), plot.right());
+        assert_eq!(bounds("text:First tick").left(), plot.left());
+        assert_eq!(bounds("text:Last tick").right(), plot.right());
+        assert_eq!(*paragraph.lock().unwrap(), Some(rtl));
+    }
+}
+
 /// A week of visitors and the day under the pointer.
 #[component]
 fn Week() -> impl IntoElement {

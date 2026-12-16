@@ -175,7 +175,9 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         return Ok(Vec::new());
     };
     let dir = nsh_bundler::app_dir::app_dir_of(&entry);
-    let Ok(text) = nsh_bundler::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+    else {
         return Ok(Vec::new());
     };
     let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
@@ -188,6 +190,44 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         .iter()
         .filter(|p| p.module.is_some() && !linked.contains(&p.name))
         .map(|p| p.name.clone())
+        .collect())
+}
+
+/// A Rust nshm the lock of an app pins ([`locked_rust`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockedRust {
+    /// Its package (crate) name.
+    pub name: String,
+    /// The version the lock pins.
+    pub version: String,
+    /// Where it comes from as the lock says (`crates.io`, `git+<url>`);
+    /// `None` for a local directory.
+    pub source: Option<String>,
+    /// Its `#[native_module]` specifier; its submodules are under it.
+    pub module: String,
+}
+
+/// The Rust nshm the lock of the app in `dir` pins, by name: what a
+/// package built from the app may call into. Nothing without an
+/// `nsh.json`.
+pub(crate) fn locked_rust(dir: &Path) -> anyhow::Result<Vec<LockedRust>> {
+    if nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    Ok(Lock::read(dir)?
+        .packages
+        .into_iter()
+        .filter_map(|p| {
+            Some(LockedRust {
+                module: p.module?,
+                name: p.name,
+                version: p.version,
+                source: p.source,
+            })
+        })
         .collect())
 }
 
@@ -271,7 +311,7 @@ pub(crate) fn patch_table(id: &str) -> Option<Option<&str>> {
 /// or one above it, with `nsh.json` (as `cargo add` finds `Cargo.toml`).
 pub(crate) fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     dir.ancestors()
-        .find(|d| d.join("nsh.json").is_file())
+        .find(|d| d.join("nsh.json").exists())
         .map(Path::to_path_buf)
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -1154,6 +1194,20 @@ mod tests {
         assert_eq!(left_out(&entry, Some(Os::Web)).unwrap(), ["nsh-extra"]);
         assert!(left_out(&entry, Some(Os::MacOs)).unwrap().is_empty());
         assert!(left_out(&entry, None).unwrap().is_empty());
+        fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn left_out_reports_an_unreadable_config() {
+        let app =
+            std::env::temp_dir().join(format!("nsh-left-out-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&app);
+        fs::create_dir_all(&app).unwrap();
+        let entry = app.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        fs::write(app.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = left_out(&entry, None).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         fs::remove_dir_all(&app).unwrap();
     }
 

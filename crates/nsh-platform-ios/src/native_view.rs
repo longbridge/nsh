@@ -1,4 +1,4 @@
-//! `NshView`: the UIView behind `<view>` and `<image>` (and, through
+//! Native view subclasses. `NshView` backs `<view>` and `<image>` (and, through
 //! [`crate::text_view::TextView`], `<text>`). It implements what plain
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
@@ -17,7 +17,8 @@ use objc2::{
     rc::{Retained, Weak},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSSet, NSString};
+use objc2_foundation::{NSArray, NSObject, NSSet, NSString, ns_string};
+use objc2_quartz_core::{CABasicAnimation, CALayer};
 use objc2_ui_kit::{
     NSLayoutConstraint, UIAccessibilityContainerType, UIAccessibilityCustomAction,
     UIAccessibilityTraitAdjustable, UIAccessibilityTraitButton, UIAccessibilityTraitHeader,
@@ -27,10 +28,111 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UITapGestureRecognizer, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
+
+#[derive(Default)]
+struct NshScrollViewIvars {
+    /// Outer scroll mask currently owned by [`crate::visual::Visual`].
+    mask: RefCell<Option<Weak<CALayer>>>,
+}
+
+define_class!(
+    #[unsafe(super(UIScrollView, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = NshScrollViewIvars]
+    struct NshScrollView;
+
+    impl NshScrollView {
+        #[unsafe(method_id(initWithFrame:))]
+        fn init_with_frame(this: objc2::rc::Allocated<Self>, frame: CGRect) -> Retained<Self> {
+            let this = this.set_ivars(NshScrollViewIvars::default());
+            // SAFETY: UIScrollView's designated initializer.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+
+        #[unsafe(method(setBounds:))]
+        fn set_bounds(&self, bounds: CGRect) {
+            // SAFETY: calling UIScrollView's implementation.
+            let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
+            self.sync_mask();
+        }
+    }
+);
+
+impl NshScrollView {
+    fn owns_mask(&self, layer: &CALayer) -> bool {
+        self.ivars()
+            .mask
+            .borrow()
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|ours| Retained::as_ptr(&ours) == std::ptr::from_ref(layer))
+    }
+
+    /// Keeps NSH's top-left-anchored outer scroll mask aligned with the scroll
+    /// view's viewport origin, mirroring any running `bounds.origin` animation
+    /// (such as UIKit keyboard avoidance) onto `mask.position`.
+    fn sync_mask(&self) {
+        let Some(mask) = self.layer().mask() else {
+            return;
+        };
+        if !self.owns_mask(&mask) {
+            return;
+        }
+        crate::decor::quiet(|| mask.setPosition(self.bounds().origin));
+        let pos_key = ns_string!("position");
+        // SAFETY: plain Core Animation getter.
+        let anim = unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) };
+        if let Some(anim) = anim.and_then(|a| a.downcast::<CABasicAnimation>().ok()) {
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let pos: Retained<CABasicAnimation> = unsafe { msg_send![&*anim, copy] };
+            pos.setKeyPath(Some(pos_key));
+            pos.setDelegate(None);
+            mask.addAnimation_forKey(&pos, Some(pos_key));
+        } else {
+            mask.removeAnimationForKey(pos_key);
+        }
+    }
+}
+
+pub(crate) fn scroll_view(mtm: MainThreadMarker) -> Retained<UIScrollView> {
+    // SAFETY: calls `NshScrollView::init_with_frame`.
+    let scroll: Retained<NshScrollView> =
+        unsafe { msg_send![NshScrollView::alloc(mtm), initWithFrame: CGRect::ZERO] };
+    Retained::into_super(scroll)
+}
+
+pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        let prev = scroll
+            .ivars()
+            .mask
+            .replace(mask.map(Weak::new))
+            .and_then(|w| w.load());
+        if let Some(prev) = prev
+            && mask.is_none_or(|m| Retained::as_ptr(&prev) != std::ptr::from_ref(m))
+        {
+            prev.removeAnimationForKey(ns_string!("position"));
+        }
+        if mask.is_some() {
+            scroll.sync_mask();
+        }
+    }
+}
+
+pub(crate) fn sync_scroll_mask(view: &UIView) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        scroll.sync_mask();
+    }
+}
+
+pub(crate) fn owns_scroll_mask(view: &UIView, layer: &CALayer) -> bool {
+    view.downcast_ref::<NshScrollView>()
+        .is_some_and(|scroll| scroll.owns_mask(layer))
+}
 
 #[derive(Default)]
 pub(crate) struct NshViewIvars {
@@ -254,7 +356,9 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if resigned {
+            // A component's view handing the focus to its component's own
+            // views keeps NSH's focus.
+            if resigned && !crate::component::handing_in(self.id()) {
                 self.focus_changed(false);
                 if let Some(target) = self.keyboard_target() {
                     // On the next turn the root takes the keys back only if

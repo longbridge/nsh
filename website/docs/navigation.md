@@ -298,6 +298,8 @@ On iOS, several trailing system bar buttons (with optional native menus) stand i
 />
 ```
 
+In TSX, if you update or clear `headerLeftItems` or `headerRightItems` while a menu is open, choosing an item still calls the `onSelect` from that menu. Once the page is disposed, NSH ignores any pending selections.
+
 In Rust, build the same list with `nsh_core::element::header::HeaderItem` and `nsh_core::element::desktop::MenuItem`:
 
 ```rust

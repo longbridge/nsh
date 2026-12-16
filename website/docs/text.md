@@ -315,6 +315,8 @@ text(move || total.get())
 
 The Tailwind classes `line-clamp-*`, `text-ellipsis` and `text-clip` set the same keys, and `truncate` (`.truncate()`) is one line cut with an ellipsis; as style keys they also take state styles and variants.
 
+A text whose width comes from its content (absolutely positioned, or aligned to a side of a column rather than stretched across it) is never narrower than its longest word, as on the web: given less room, its words stay whole and the text takes the width of the longest. A text given its width (a width, a maximum width, or the width of a column it stretches across) keeps that width, and a word longer than it breaks between characters.
+
 `whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line; with `overflow-hidden text-ellipsis` that line ends in an ellipsis, as with `truncate`. `text-pretty` (`.text_pretty()`) wraps without leaving a word or two alone on the last line: a last line shorter than a quarter of the box takes words from the lines above, without adding a line. With `line-clamp-*` it does the same while the text fits within the clamp, and leaves a text cut at the clamp as it is. `whitespace-normal` (`.whitespace_normal()`) wraps as usual. Set on a view, they reach the texts inside it, as CSS's `white-space` does:
 
 ```tsx tabs
@@ -334,7 +336,7 @@ Text follows the user's text size setting (Dynamic Type on iOS, font size on And
 | `allowFontScaling` | `.allow_font_scaling(false)` | `false` keeps the size fixed. Default `true` |
 | `maxFontSizeMultiplier` | `.max_font_size_multiplier(1.5)` | The largest scale applied, e.g. `1.5`. `0` is no limit |
 
-`font_scale()` in Rust and `fontScale()` from [`nsh`](../modules/nsh.md#device) in TSX are the current scale, and change when the user changes the setting. Inputs take `allowFontScaling` and `maxFontSizeMultiplier` too.
+`font_scale()` in Rust and `fontScale()` from [`nsh`](../modules/nsh.md#device) in TSX are the current scale, and change when the user changes the setting. An app sets a text size of its own with `set_font_scale` (`setFontScale`) ([Text size](./device-and-environment.md#text-size)). Inputs take `allowFontScaling` and `maxFontSizeMultiplier` too.
 
 ```tsx tabs
 <Text maxFontSizeMultiplier={1.3} style={{ fontSize: 13 }}>Tab label</Text>
@@ -348,7 +350,7 @@ Prefer limiting the scale over turning it off: large text is an accessibility se
 
 ## Selection
 
-The style key `userSelect: "text"` (`.select_text()`, the class `select-text`) lets the user select and copy the text, as in the system's own text views: a long press selects the word under the finger, the handles move the selection's ends, and the edit menu offers Copy and Select All (iOS adds Look Up, Translate and Share; Android Share). A selection stays inside one text block. The style key `selectionColor` (`.selection_color(..)`, `selection:text-*`) colors the highlight and the handles. `userSelect` set on a view reaches the texts inside it that set none.
+The style key `userSelect: "text"` (`.select_text()`, the class `select-text`) lets the user select and copy the text, as in the system's own text views: a long press selects the word under the finger, the handles move the selection's ends, and the edit menu offers Copy and Select All (iOS adds Look Up, Translate and Share; Android Share). A selection stays inside one text block. The style key `selectionColor` (`.selection_color(..)`, `selection:bg-*`) colors the highlight and the handles. An opaque color is a tint, which the highlight draws at the opacity of the system's own; a color with an alpha of its own is the highlight as written (`selection:bg-primary/20`). `userSelect` set on a view reaches the texts inside it that set none.
 
 In desktop browsers text is selectable by default, as on a web page, except inside interactive elements (views with press or touch handlers, such as buttons and pressable rows); `userSelect: "none"` (`.select_none()`, the class `select-none`) keeps a text unselectable there. Phone and tablet browsers follow the native rule.
 

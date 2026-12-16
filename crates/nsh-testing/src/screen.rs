@@ -8,7 +8,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -380,6 +380,10 @@ struct View {
     /// A selectable view (a `View` with `selectable`): its texts share
     /// one selection.
     selectable_view: bool,
+    /// A text that continues the text before it (`continuesText`: a
+    /// soft-wrapped line's later parts): a copy joins them with nothing
+    /// between.
+    continues_text: bool,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -412,6 +416,7 @@ struct View {
     border_widths: [Points; 4],
     /// Its border colors, `0xRRGGBBAA` (top, right, bottom, left).
     border_colors: [u32; 4],
+    effects: Option<Arc<nsh_core::Effects>>,
     /// A span of a text that takes presses (a nested `<Text onPress>`):
     /// not a view of its own, its parent is the text view showing it, or
     /// the span around it.
@@ -434,6 +439,18 @@ struct View {
     beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
+    /// The registered native component the view hosts (`native()`).
+    native: Option<NativeComponent>,
+}
+
+/// A registered native component a view hosts, as the app last set it
+/// ([`Screen::native_component`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: Arc<str>,
+    /// Its props, by name.
+    pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -656,9 +673,56 @@ pub(crate) struct Input {
     /// Whether it was configured: only its first configuration asks for
     /// the focus.
     configured: bool,
-    /// Its whole text is selected (`selectTextOnFocus` focused it): the
-    /// next edit replaces it. Otherwise the caret is at the end.
-    pub(crate) selected_all: bool,
+    /// What is selected in its text, as a byte range (empty: a caret),
+    /// from Select All, `selectTextOnFocus` or the app's `setSelection`:
+    /// the next edit replaces it. `None`: the caret is at the end.
+    pub(crate) selection: Option<std::ops::Range<usize>>,
+}
+
+impl Input {
+    /// Selects its whole text.
+    pub(crate) fn select_all(&mut self) {
+        self.selection = Some(0..self.text.len());
+    }
+
+    /// Selects UTF-16 offsets `start..end` of its text, as the platforms'
+    /// fields take `setSelection` (reversed ends are put in order, past the
+    /// end clamps to it).
+    pub(crate) fn select_utf16(&mut self, start: u32, end: u32) {
+        let (start, end) = (start.min(end), start.max(end));
+        let byte = |at: u32| {
+            let mut units = 0u32;
+            for (i, c) in self.text.char_indices() {
+                if units >= at {
+                    return i;
+                }
+                units += c.len_utf16() as u32;
+            }
+            self.text.len()
+        };
+        self.selection = Some(byte(start)..byte(end));
+    }
+
+    /// The range the next edit replaces: the selection, or the caret at
+    /// the end.
+    pub(crate) fn edit_range(&self) -> std::ops::Range<usize> {
+        self.selection
+            .clone()
+            .filter(|r| r.end <= self.text.len())
+            .unwrap_or(self.text.len()..self.text.len())
+    }
+
+    /// Replaces `range` of its text with `with`, leaving the caret after it.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        let caret = range.start + with.len();
+        self.selection = (caret < self.text.len()).then_some(caret..caret);
+    }
+
+    /// The caret (or the selection's end) in UTF-16 units.
+    pub(crate) fn caret_utf16(&self) -> usize {
+        self.text[..self.edit_range().end].encode_utf16().count()
+    }
 }
 
 /// Where a scroll view is, as its platform view keeps it.
@@ -839,6 +903,7 @@ impl Screen {
                 view.background = style.background_color.0;
                 view.border_widths = style.borders.widths.to_array();
                 view.border_colors = style.borders.colors.map(|c| c.0);
+                view.effects = style.effects.clone();
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -873,6 +938,7 @@ impl Screen {
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
+                view.continues_text = props.continues_text;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
@@ -886,6 +952,22 @@ impl Screen {
                 self.nodes.entry(*id).or_default().gestures = *values;
             }
             MountItem::Canvas { id, drawing } => self.canvas(*id, &drawing.nodes),
+            MountItem::Component { id, name } => {
+                self.nodes.entry(*id).or_default().native = Some(NativeComponent {
+                    name: name.clone(),
+                    props: BTreeMap::new(),
+                });
+            }
+            MountItem::ComponentProps { id, props } => {
+                if let Some(native) = self.nodes.entry(*id).or_default().native.as_mut() {
+                    for (name, value) in props {
+                        match value {
+                            Some(value) => native.props.insert(name.clone(), value.clone()),
+                            None => native.props.remove(name),
+                        };
+                    }
+                }
+            }
             MountItem::AccessibilityLabel { id, label } => {
                 self.nodes.entry(*id).or_default().label = label.clone();
             }
@@ -922,7 +1004,7 @@ impl Screen {
                 {
                     // A new value puts the caret at its end.
                     if input.text != *text {
-                        input.selected_all = false;
+                        input.selection = None;
                     }
                     input.text = text.clone();
                     input.valued_while_composing |= input.composition.is_some();
@@ -1184,55 +1266,63 @@ impl Screen {
         let selector = Selector::parse(selector)?;
         let scope = selector.scope().map(|s| self.resolve(&s));
         let last = selector.parts.last().expect("a selector has a part");
-        let mut hits = Vec::new();
-        for id in self.by_layer() {
-            if scope
-                .as_ref()
-                .is_some_and(|scope| !scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
-            {
-                continue;
-            }
-            let Some(text) = self.nodes.get(&id).and_then(|v| v.attributed.as_ref()) else {
-                continue;
-            };
-            let ranges = match &last.matcher {
-                Matcher::TestId(want) => text
-                    .test_ids
-                    .iter()
-                    .filter(|t| &*t.test_id == want)
-                    .map(|t| (t.start < t.end).then_some(t.start))
-                    .collect(),
-                // Hidden characters (`visibility: "hidden"`) are not seen.
-                Matcher::Text(want) => char_starts(&text.text, want)
-                    .into_iter()
-                    .filter(|&at| !text.hidden_at(at))
-                    .map(Some)
-                    .collect(),
-                Matcher::Any(want) => {
-                    let ids: Vec<Option<u32>> = text
-                        .test_ids
+        let texts: Vec<(NodeId, &nsh_core::AttributedText)> = self
+            .by_layer()
+            .into_iter()
+            .filter(|&id| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
+            })
+            .filter_map(|id| {
+                self.nodes
+                    .get(&id)
+                    .and_then(|v| v.attributed.as_deref())
+                    .map(|text| (id, text))
+            })
+            .collect();
+        let test_id_hits = |want: &str| -> Vec<(NodeId, Option<u32>)> {
+            texts
+                .iter()
+                .flat_map(|&(id, text)| {
+                    text.test_ids
                         .iter()
-                        .filter(|t| &*t.test_id == want)
-                        .map(|t| (t.start < t.end).then_some(t.start))
-                        .collect();
-                    if ids.is_empty() {
-                        char_starts(&text.text, &TextMatch::Exact(want.trim().to_owned()))
-                            .into_iter()
-                            .filter(|&at| !text.hidden_at(at))
-                            .map(Some)
-                            .collect()
-                    } else {
-                        ids
-                    }
+                        .filter(move |t| &*t.test_id == want)
+                        .map(move |t| (id, (t.start < t.end).then_some(t.start)))
+                })
+                .collect()
+        };
+        // Hidden characters (`visibility: "hidden"`) are not seen.
+        let text_hits = |want: &TextMatch| -> Vec<(NodeId, Option<u32>)> {
+            texts
+                .iter()
+                .flat_map(|&(id, text)| {
+                    char_starts(&text.text, want)
+                        .into_iter()
+                        .filter(move |&at| !text.hidden_at(at))
+                        .map(move |start| (id, Some(start)))
+                })
+                .collect()
+        };
+        let mut hits = match &last.matcher {
+            Matcher::TestId(want) => test_id_hits(want),
+            Matcher::Text(want) => text_hits(want),
+            // Match `testID` across every scoped text view before falling back to text,
+            // mirroring `Screen::resolve`.
+            Matcher::Any(want) => {
+                let ids = test_id_hits(want);
+                if ids.is_empty() {
+                    text_hits(&TextMatch::Exact(want.trim().to_owned()))
+                } else {
+                    ids
                 }
-                Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
-                    return Err(format!(
-                        "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
-                    ));
-                }
-            };
-            hits.extend(ranges.into_iter().map(|start| (id, start)));
-        }
+            }
+            Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
+                return Err(format!(
+                    "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
+                ));
+            }
+        };
         if let Some(n) = last.nth {
             hits = hits.get(n).copied().into_iter().collect();
         }
@@ -1262,6 +1352,17 @@ impl Screen {
     /// app set last, an animation's end value while it runs. `None` when no
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        Ok(self
+            .view_style_with_shadows(selector)?
+            .map(|(style, _)| style))
+    }
+
+    /// The same style as [`Screen::view_style`], together with its resolved
+    /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    pub(crate) fn view_style_with_shadows(
+        &self,
+        selector: &str,
+    ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
             [id] => id,
@@ -1277,14 +1378,45 @@ impl Screen {
             effective *= v.opacity.unwrap_or(1.0);
             parent = v.parent;
         }
-        Ok(Some(ViewStyle {
+        let style = ViewStyle {
             background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
             border_colors: view.map_or([0; 4], |v| v.border_colors),
-        }))
+        };
+        let shadows = view
+            .and_then(|v| v.effects.as_ref())
+            .map_or(&[][..], |effects| effects.box_shadows.as_slice());
+        Ok(Some((style, shadows)))
+    }
+
+    /// The registered native component the view `selector` names hosts:
+    /// its name and the props the app set last. `None` when no view
+    /// matches; an error when several do, or the view hosts none.
+    pub fn native_component(&self, selector: &str) -> Result<Option<NativeComponent>, String> {
+        let Some(id) = self.native_view(selector)? else {
+            return Ok(None);
+        };
+        Ok(self.nodes.get(&id).and_then(|v| v.native.clone()))
+    }
+
+    /// The view `selector` names, which hosts a native component.
+    pub(crate) fn native_view(&self, selector: &str) -> Result<Option<NodeId>, String> {
+        let parsed = Selector::parse(selector)?;
+        let id = match self.resolve(&parsed)[..] {
+            [id] => id,
+            [] => return Ok(None),
+            ref all => return Err(format!("`{selector}` matches {} views", all.len())),
+        };
+        if self.nodes.get(&id).is_some_and(|v| v.native.is_some()) {
+            Ok(Some(id))
+        } else {
+            Err(format!(
+                "`{selector}` is not a native component: name the view of a `native()` element"
+            ))
+        }
     }
 
     /// Where layout placed the view `selector` names: its bounds in the
@@ -2564,6 +2696,12 @@ impl Screen {
         false
     }
 
+    /// Whether the text view `id` continues the text before it
+    /// (`continuesText`).
+    pub(crate) fn continues_text(&self, id: NodeId) -> bool {
+        self.nodes.get(&id).is_some_and(|v| v.continues_text)
+    }
+
     /// The texts of selectable view `area` that take part in its selection,
     /// in document order, as the backends list them
     /// (`selection::list_texts`): each text view, its text, its content box
@@ -3663,6 +3801,29 @@ impl Screen {
         let mut targets = Vec::new();
         while let Some(view) = self.nodes.get(&id) {
             if view.events.contains(EventKind::MouseUp) {
+                targets.push(id);
+            }
+            let Some(parent) = view.parent else {
+                break;
+            };
+            id = parent;
+        }
+        targets
+    }
+
+    /// Whether a desktop or web host shows its own native context menu on `id`
+    /// (an input field or a selectable view) instead of emitting `onAuxClick`.
+    pub(crate) fn native_context_menu_consumes(&self, id: NodeId) -> bool {
+        self.up_to(id, |v| v.input.is_some() || v.selectable_view)
+            .is_some()
+    }
+
+    /// The views that hear a non-primary mouse click on `id`: it and every
+    /// enabled view around it listening to `onAuxClick`, inside out.
+    pub(crate) fn aux_click_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        while let Some(view) = self.nodes.get(&id) {
+            if view.events.contains(EventKind::AuxClick) {
                 targets.push(id);
             }
             let Some(parent) = view.parent else {

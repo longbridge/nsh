@@ -349,7 +349,10 @@ impl Field {
             }
             let text = if config.secure {
                 "•"
-            } else if grapheme == "\t" {
+            } else if grapheme.chars().any(char::is_control) {
+                // A control character has no shape, and the terminal would
+                // act on it or the buffer drop it: a tab or an escape is
+                // one blank Cell, which the caret and selection count.
                 " "
             } else {
                 grapheme
@@ -578,7 +581,7 @@ impl Field {
             config
                 .placeholder
                 .lines()
-                .map(|line| Line::styled(line, style))
+                .map(|line| Line::styled(crate::control::cell_string(line), style))
                 .collect()
         } else {
             self.rows

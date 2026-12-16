@@ -501,7 +501,36 @@ impl InlineImages {
     }
 }
 
-/// `logo@2x.png` -> 2: the pixel density a file name declares (1 without).
+/// Whether `density` is usable as a file name's pixel density: positive,
+/// finite, and not so small that the largest bitmap dimension overflows
+/// when divided by it.
+pub(crate) fn valid_density(density: f32) -> bool {
+    density.is_finite() && density > 0.0 && (u32::MAX as f32 / density).is_finite()
+}
+
+/// The density number in an `@<n>x` suffix: ASCII digits with at most one
+/// decimal point (digits on both sides of it), parsed as the `f32` the core
+/// lays out with. Signs, exponents, hexadecimal numbers, whitespace and the
+/// floating-point names (`inf`, `NaN`) are no density. `nsh-macros`,
+/// `nsh-bundler` and the web runtime repeat this rule; change them together.
+fn parse_density(text: &str) -> Option<f32> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let decimal = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !decimal {
+        return None;
+    }
+    text.parse::<f32>().ok().filter(|n| valid_density(*n))
+}
+
+/// `logo@2x.png` -> 2: the pixel density a file name declares. The number is
+/// ASCII digits with at most one decimal point (digits on both sides of it),
+/// positive and finite, and not so small that dividing the largest bitmap
+/// dimension by it overflows. Anything else, or no suffix, means 1.
 pub fn density(uri: &str) -> f32 {
     let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
         uri.split_once(['?', '#']).map_or(uri, |(path, _)| path)
@@ -512,8 +541,7 @@ pub fn density(uri: &str) -> f32 {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     stem.rsplit_once('@')
         .and_then(|(_, s)| s.strip_suffix('x'))
-        .and_then(|n| n.parse::<f32>().ok())
-        .filter(|n| *n > 0.0)
+        .and_then(parse_density)
         .unwrap_or(1.0)
 }
 
@@ -540,6 +568,45 @@ mod tests {
         assert!(decode_data_uri("data:nocomma").is_err());
         assert!(decode_data_uri("data:;base64,a*b").is_err());
         assert!(decode_data_uri("https://example.com/a.png").is_err());
+    }
+
+    #[test]
+    fn file_name_density_is_a_strict_positive_decimal() {
+        for (suffix, want) in [
+            ("0.5", 0.5),
+            ("1.5", 1.5),
+            ("2", 2.0),
+            ("2.5", 2.5),
+            ("3", 3.0),
+        ] {
+            assert_eq!(density(&format!("asset:/logo@{suffix}x.png")), want);
+        }
+        for suffix in [
+            "",
+            ".",
+            ".5",
+            "2.",
+            "0",
+            "-2",
+            "+2",
+            "nan",
+            "inf",
+            "infinity",
+            "1e40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "1..2",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            assert_eq!(
+                density(&format!("asset:/logo@{suffix}x.png")),
+                1.0,
+                "@{suffix}x"
+            );
+        }
     }
 
     #[test]

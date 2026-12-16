@@ -165,7 +165,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         text_register_font: env.get_static_method_id(
             text_class,
             "registerFont",
-            "(Ljava/lang/String;[BIZ)Ljava/lang/String;",
+            "(Ljava/lang/String;[BIIZ)Ljava/lang/String;",
         )?,
         net_fetch: env.get_static_method_id(
             net_class,

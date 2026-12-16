@@ -2062,6 +2062,100 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
+const FOLDER_PICKER: &str = r#"import { mount, signal, Text } from "nsh";
+import { Picker } from "nsh";
+
+const shown = signal("");
+setTimeout(async () => {
+  const refused = await Picker.pickFolder({ limit: 0 }).catch((e) => e.name);
+  const over = await Picker.pickFolder({ limit: 2 }).then(() => "answered", (e) => e.name);
+  const files = await Picker.pickFolder({ limit: 3 }).catch((e) => e.code);
+  shown.set(
+    `${refused} ${over} ` +
+      (typeof files === "string"
+        ? files
+        : files.map((f) => `${f.relativePath}:${f.name}:${f.file === null ? "none" : f.file.size}`).join(" ")),
+  );
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+const FOLDER_PICKED: &str = "RangeError RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5 skills/review/refs.md:refs.md:5";
+
+/// `Picker.pickFolder` on a desktop: one folder asked for, its files
+/// reaching JS with their paths in it; one more than `limit` is asked for,
+/// and a folder holding more than `limit` rejects instead of answering a
+/// part of it.
+#[test]
+fn picked_folders_reach_js_with_their_relative_paths() {
+    let (engine, rx) = start_in(
+        FOLDER_PICKER,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let control = engine.control();
+    let mut asked = Vec::new();
+    let batches = until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::PickFiles { id, request },
+            } = item
+            {
+                asked.push((request.folder, request.multiple(), request.limit));
+                let file = |path: &str| {
+                    let mut file = nsh_core::picker::PickedFile::default();
+                    file.name = path.rsplit('/').next().unwrap().into();
+                    file.relative_path = path.into();
+                    file.data = nsh_core::ImageData::new(b"skill".to_vec());
+                    file
+                };
+                let files = vec![
+                    file("skills/README.md"),
+                    file("skills/review/SKILL.md"),
+                    file("skills/review/refs.md"),
+                ];
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::Pick,
+                    EventPayload::Picked { id: *id, files },
+                );
+            }
+        }
+        shows(batch, FOLDER_PICKED)
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, FOLDER_PICKED)),
+        "{batches:?}"
+    );
+    assert_eq!(asked, [(true, false, 3), (true, false, 4)]);
+}
+
+/// iOS and Android pick no folder: `pickFolder` rejects at once, and no
+/// picker is shown.
+#[test]
+fn picked_folders_are_unavailable_on_mobile() {
+    let (_engine, rx) = start(FOLDER_PICKER);
+    let unavailable = "RangeError Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    let batches = until(&rx, |batch| {
+        assert!(
+            !batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::Command {
+                    command: Command::PickFiles { .. },
+                    ..
+                }
+            )),
+            "no picker shown"
+        );
+        shows(batch, unavailable)
+    });
+    assert!(batches.iter().any(|b| shows(b, unavailable)), "{batches:?}");
+}
+
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
@@ -2594,6 +2688,103 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
 }
 
+const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
+
+const refused = [0, -1, NaN, Infinity, 1e300, "large", null].map((scale) => {
+  try {
+    setFontScale(scale as number);
+    return "taken";
+  } catch (e) {
+    return (e as Error).name;
+  }
+});
+const steps = [1.3, "system"] as const;
+const step = signal(0);
+
+mount(() => (
+  <View
+    onPress={() => {
+      setFontScale(steps[step()]);
+      step.set(step() + 1);
+    }}
+  >
+    <Text>{`scale ${fontScale()} ${colorScheme()}`}</Text>
+    <Text>Sample</Text>
+    <Text>{`refused ${refused.join(" ")}`}</Text>
+  </View>
+));
+"#;
+
+/// The app's text size holds whatever the platform reports until it
+/// follows the system's again.
+#[test]
+fn the_apps_font_scale_overrides_the_systems() {
+    let (engine, rx) = start(FONT_SCALE);
+    // The size `Sample` was last laid out at.
+    let sample = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Text { text, .. } if text.text == "Sample" => {
+                    Some(text.spans[0].style.font_size.0)
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "scale 1 light"));
+    assert!(first.iter().any(|b| shows(b, "scale 1 light")), "{first:?}");
+    let refused = "refused TypeError TypeError TypeError TypeError TypeError TypeError TypeError";
+    assert!(first.iter().any(|b| shows(b, refused)), "{first:?}");
+    let size = sample(&first).expect("Sample laid out");
+    let press = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the press target");
+
+    // `setFontScale(1.3)`: `fontScale()` and the text follow at once.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let larger = until(&rx, |b| shows(b, "scale 1.3 light"));
+    assert!(
+        larger.iter().any(|b| shows(b, "scale 1.3 light")),
+        "{larger:?}"
+    );
+    let scaled = sample(&larger).expect("Sample laid out again");
+    assert!((scaled - size * 1.3).abs() < 0.01, "{size} -> {scaled}");
+
+    // The system's text size changes: the app's holds.
+    engine.control().set_environment(Environment {
+        font_scale: 2.0,
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        ..Environment::default()
+    });
+    let held = until(&rx, |b| shows(b, "scale 1.3 dark"));
+    assert!(held.iter().any(|b| shows(b, "scale 1.3 dark")), "{held:?}");
+    assert!(
+        sample(&held).is_none_or(|s| s == scaled),
+        "{scaled} -> {:?}",
+        sample(&held)
+    );
+
+    // `setFontScale("system")`: the system's again.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let system = until(&rx, |b| shows(b, "scale 2 dark"));
+    assert!(
+        system.iter().any(|b| shows(b, "scale 2 dark")),
+        "{system:?}"
+    );
+    assert_eq!(sample(&system), Some(size * 2.0));
+}
+
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
 mount(() => (
@@ -2868,6 +3059,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     let quit = MenuAction {
         id: 0,
@@ -2880,6 +3072,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     assert_eq!(
         &*menu,
@@ -2937,6 +3130,103 @@ fn menus_reach_the_platform_and_call_back() {
             command: Command::Desktop(_),
             ..
         }
+    )));
+}
+
+const DOCK_MENU: &str = r#"import { mount, signal, Text } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const chosen = signal("none");
+Menu.setDockMenu([
+  { label: "New Window", onSelect: () => chosen.set("new window") },
+  false,
+  { label: "Clear", onSelect: () => (Menu.setDockMenu(null), chosen.set("cleared")) },
+]);
+
+mount(() => <Window id="main"><Text>{chosen()}</Text></Window>);
+"#;
+
+/// `Menu.setDockMenu` reaches macOS as items with ids, whose choice calls
+/// their function; `null` removes it; the other platforms get nothing.
+#[test]
+fn dock_menu_reaches_macos_and_calls_back() {
+    use nsh_core::desktop::{DesktopCommand, MenuItem};
+
+    let (engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let mut menu = None;
+    until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(command),
+            } = item
+                && let DesktopCommand::SetDockMenu(Some(items)) = &**command
+            {
+                menu = Some(items.clone());
+            }
+        }
+        shows(batch, "none")
+    });
+    let menu = menu.expect("the Dock menu");
+    let ids: Vec<(String, u32)> = menu
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action(a) => Some((a.label.clone(), a.id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+        ["New Window", "Clear"],
+        "{menu:?}"
+    );
+    assert!(ids.iter().all(|(_, id)| *id != 0));
+    let control = engine.control();
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[0].1 as f64))]),
+    );
+    assert!(
+        until(&rx, |batch| shows(batch, "new window"))
+            .iter()
+            .any(|b| shows(b, "new window"))
+    );
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[1].1 as f64))]),
+    );
+    let batches = until(&rx, |batch| shows(batch, "cleared"));
+    assert!(batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(None))
+    )));
+
+    // Windows has no Dock menu: nothing is sent.
+    let (_engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| shows(batch, "none"));
+    assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(_))
     )));
 }
 
@@ -3482,11 +3772,46 @@ fn locale_and_font_scale_follow_the_environment() {
     nsh_engine::HostEnvironment {
         locale: nsh_engine::Locale::parse("de-DE"),
         font_scale: Some(1.5),
+        ui_scale: None,
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);
     let after = until(&rx, |b| shows(b, "de-DE 1.234,5 1.5"));
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
+}
+
+/// An app that shows itself in Urdu, whatever the user's language.
+const URDU: &str = r#"import { mount, Text, View } from "nsh";
+import { setLocale } from "nsh/i18n";
+
+setLocale("ur-IN");
+
+mount(() => (
+  <View style={{ flexDirection: "row" }}>
+    <Text>urdu</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn set_locale_lays_a_js_app_out_in_its_languages_direction() {
+    let (_engine, rx) = start(URDU);
+    // The user's English would lay it out left to right; Urdu's direction
+    // reaches the root.
+    let batches = until(&rx, |b| {
+        b.items
+            .iter()
+            .any(|item| matches!(item, MountItem::LayoutDirection { rtl: true }))
+    });
+    let last = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::LayoutDirection { rtl } => Some(*rtl),
+            _ => None,
+        })
+        .next_back();
+    assert_eq!(last, Some(true));
 }
 
 /// Persian's data, as the bundle of an app listing it carries it: numbers
@@ -3520,6 +3845,7 @@ fn persian_data_writes_its_own_digits() {
     nsh_engine::HostEnvironment {
         locale: nsh_engine::Locale::parse("fa-IR"),
         font_scale: None,
+        ui_scale: None,
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);
@@ -7795,7 +8121,53 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+        // Labels show unless the app hides them.
+        assert_eq!(
+            value("labelVisibility"),
+            Some(serde_json::json!("visible")),
+            "{os:?}"
+        );
     }
+}
+
+/// `labelVisibility="hidden"` reaches the system's bar as its name, which the
+/// platforms read to show the icons alone; the tabs keep their titles.
+#[test]
+fn a_tab_bar_can_hide_its_labels() {
+    let (_engine, rx) = start_in(
+        r##"import { mount } from "nsh";
+import { TabBar } from "nsh/mobile";
+
+mount(() => (
+  <TabBar items={[{ title: "Records", icon: "list.bullet" }]} labelVisibility="hidden" />
+));
+"##,
+        Environment {
+            os: nsh_core::platform::Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    let props = batches
+        .iter()
+        .find_map(|batch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ComponentProps { props, .. } => Some(props.clone()),
+                _ => None,
+            })
+        })
+        .expect("its props reach it");
+    let value = |key: &str| {
+        props
+            .iter()
+            .find(|(name, _)| &**name == key)
+            .and_then(|(_, value)| value.clone())
+    };
+    assert_eq!(value("labelVisibility"), Some(serde_json::json!("hidden")));
+    assert_eq!(
+        value("items"),
+        Some(serde_json::json!([{ "title": "Records", "icon": "list.bullet" }]))
+    );
 }
 
 /// Choosing a tab sends the bar only its new `selectedIndex`: the tabs,
@@ -13497,4 +13869,248 @@ fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
         }
     }
     assert_eq!(last, "log hold|button|after");
+}
+
+const BASE_BUTTON_FOCUS: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <Button testID="save" onFocusIn={() => note("in")} onFocusOut={() => note("out")}>
+        <Text>Save</Text>
+      </Button>
+      <View testID="c" focusable style={{ height: 20 }} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's host hears `onFocusIn` / `onFocusOut` as a view
+/// does: the app acts on the keyboard focus reaching the control itself.
+#[test]
+fn a_component_host_hears_the_focus_come_in_and_leave() {
+    let (engine, rx) = start(BASE_BUTTON_FOCUS);
+    let first = until(&rx, |b| shows(b, "log "));
+    let id = |wanted: &str| -> nsh_core::NodeId {
+        first
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (save, c) = (id("save"), id("c"));
+    let control = engine.control();
+    control.set_states(save, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(save, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in")).last().unwrap(),
+        "log in"
+    ));
+    control.set_states(save, 0);
+    control.dispatch_event(save, EventKind::Blur, EventPayload::None);
+    control.set_states(c, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(c, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in|out")).last().unwrap(),
+        "log in|out"
+    ));
+}
+
+const BUTTON_STATE: &str = r##"import { mount, signal, Text } from "nsh";
+import { Button } from "nsh/base";
+
+const on = signal(false);
+
+mount(() => (
+  <Button
+    testID="bold"
+    selected={on()}
+    accessibilityState={{ pressed: on() }}
+    onPress={() => on.set(!on())}
+  >
+    <Text>{on() ? "Bold on" : "Bold off"}</Text>
+  </Button>
+));
+"##;
+
+/// A `Button`'s own `accessibilityState` (a toggle's `pressed`) stays
+/// beside its `selected` prop when either changes: binding the props'
+/// state alone dropped the app's (#5896).
+#[test]
+fn a_buttons_own_state_is_kept_beside_its_props() {
+    use nsh_core::Checked;
+    let (engine, rx) = start(BUTTON_STATE);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let state = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .rev()
+            .flat_map(|b| b.items.iter().rev())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("bold") => {
+                    Some((*id, props.accessibility.state))
+                }
+                _ => None,
+            })
+            .expect("bold")
+    };
+    let (bold, s) = state(std::slice::from_ref(&first));
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(bold, EventKind::Press, EventPayload::None)
+    };
+    press();
+    let pressed = until(&rx, |b| shows(b, "Bold on"));
+    let (_, s) = state(&pressed);
+    assert_eq!((s.selected, s.pressed), (true, Some(Checked::True)));
+    press();
+    let released = until(&rx, |b| shows(b, "Bold off"));
+    let (_, s) = state(&released);
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+}
+
+const POPUP_PLATFORM: &str = r##"import { mount, Text, View } from "nsh";
+import { Menu, MenuItem, Popover, Select } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const macos = { backdrop: { material: "menu", blending: "behindWindow" } } as const;
+const windows = { backdrop: { material: "blur" } } as const;
+
+function App() {
+  return (
+    <View style={{ gap: 8 }}>
+      <Popover
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>PopoverTrigger</Text></View>}
+      >
+        <Text>PopoverBody</Text>
+      </Popover>
+      <Select
+        open
+        items={[{ value: "kiwi", title: "Kiwi" }]}
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View style={{ height: 30, width: 100 }}><Text>SelectTrigger</Text></View>}
+      />
+      <Menu
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>MenuTrigger</Text></View>}
+      >
+        <MenuItem><Text>MenuBody</Text></MenuItem>
+      </Menu>
+      <Popover open trigger={<View><Text>PlainTrigger</Text></View>}>
+        <Text>PlainBody</Text>
+      </Popover>
+    </View>
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"##;
+
+/// `popupMacos` and `popupWindows` from TSX reach the view a base popup
+/// builds, as a view's `macos={{ backdrop }}` and `windows={{ backdrop }}`
+/// do: a popover's popup, a select's list and a menu's popup; a popup
+/// without them has none.
+#[test]
+fn base_popups_take_platform_view_props_from_tsx() {
+    use nsh_core::{
+        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, NodeId, WindowsBackdrop,
+    };
+    let (_engine, rx) = start_in(
+        POPUP_PLATFORM,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let wanted = ["PopoverBody", "Kiwi", "MenuBody", "PlainBody"];
+    let mut seen: Vec<MountBatch> = Vec::new();
+    let all_shown = |seen: &[MountBatch]| wanted.iter().all(|w| seen.iter().any(|b| shows(b, w)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !all_shown(&seen) && std::time::Instant::now() < deadline {
+        if let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+            seen.push(batch);
+        }
+    }
+    // A little more for the styles mounted after the texts.
+    seen.extend(until(&rx, |_| false));
+    let parents = |child: NodeId| -> Vec<NodeId> {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Insert {
+                    parent, child: c, ..
+                } if *c == child => Some(*parent),
+                _ => None,
+            })
+            .collect()
+    };
+    let style_of = |id: NodeId| {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::ViewStyle { id: v, style } if *v == id => Some(style.clone()),
+                _ => None,
+            })
+            .next_back()
+    };
+    // The popup: the nearest view above the text whose style has a
+    // backdrop (the rows sit in the base's own views inside it).
+    let backdrops_above = |text: &str| {
+        let id = seen
+            .iter()
+            .find_map(|b| text_ids(b, text))
+            .unwrap_or_else(|| panic!("{text} is shown"));
+        let mut at = vec![id];
+        for _ in 0..12 {
+            let mut next = Vec::new();
+            for node in at {
+                for parent in parents(node) {
+                    if let Some(style) = style_of(parent)
+                        && (style.macos_backdrop.is_some() || style.windows_backdrop.is_some())
+                    {
+                        return (style.macos_backdrop, style.windows_backdrop);
+                    }
+                    next.push(parent);
+                }
+            }
+            at = next;
+        }
+        (None, None)
+    };
+    let mut macos = MacOsBackdrop::default();
+    macos.material = MacOsBackdropMaterial::Menu;
+    macos.blending = MacOsBackdropBlending::BehindWindow;
+    for text in ["PopoverBody", "Kiwi", "MenuBody"] {
+        assert_eq!(
+            backdrops_above(text),
+            (Some(macos), Some(WindowsBackdrop::default())),
+            "{text}'s popup takes both"
+        );
+    }
+    assert_eq!(
+        backdrops_above("PlainBody"),
+        (None, None),
+        "none given, none taken"
+    );
 }

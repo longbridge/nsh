@@ -174,6 +174,80 @@ lines and counts no change.
 <DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
+## Your own highlighting
+
+`decorations` color ranges of either side's text with the app's own highlighter: a TextMate or VS Code theme's colors,
+a language server's semantic tokens, a symbol the app marks. A decoration is the [`Editor`](./editor.md#decorations)'s
+with a `side`, `"old"` or `"new"`: the text its `range` counts in. Lines count from 0 and columns in UTF-16 code units,
+as JS strings and the `Editor` count them. A decoration's `class` and `style` style its range's text. Its `lineClass`
+and `lineStyle` style the rows of its lines on its side, over the change's tint and behind the text. Its `token` colors
+the text as the built-in highlighting colors that kind of token (`comment`, `keyword`, `string`, `number`, `title`,
+`attr`, `built`, `deletion`). `highlighting={false}` turns the built-in highlighter off: the texts are not parsed, and
+the decorations color them alone.
+
+```tsx tabs
+import { DiffView, type DiffDecoration } from "nsh/base";
+
+// `highlight` stands for the app's highlighter: each token's line, columns and color.
+function colored(side: "old" | "new", text: string): DiffDecoration[] {
+  return highlight(text).map((t) => ({
+    side,
+    range: { start: { line: t.line, column: t.start }, end: { line: t.line, column: t.end } },
+    style: { color: t.color },
+  }));
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={[...colored("old", OLD), ...colored("new", NEW)]}
+  class="flex-1"
+/>
+```
+
+```rust tabs
+use nsh_base::{
+    DiffDecoration, DiffSide, diff_view,
+    editor::{EditorPosition, EditorRange},
+};
+use nsh_core::{element::StyleRefinement, prelude::*};
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    // `fn` on the new side's first line, in purple.
+    let range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 2));
+    let keyword = DiffDecoration::new(DiffSide::New, range)
+        .style(StyleRefinement::default().text_color(rgb(0xc678dd)));
+    diff_view()
+        .old_value(OLD)
+        .new_value(NEW)
+        .highlighting(false)
+        .decorations(vec![keyword])
+        .flex_1()
+}
+```
+
+- **Overlaps.** Where decorations overlap, the innermost one wins: the later starting, then the shorter, then the later
+  in the list. Its `token` applies, and its classes and style go over the others'.
+- **Changed words** keep their tint (`wordAdded`, `wordDeleted`) under a decoration's colors. A decoration's `bg-*`
+  covers the tint.
+- **Unified layout.** A deleted line shows the old side's decorations. Every other line shows the new side's, since an
+  unchanged line shows the new text.
+- **Lines and columns, not text.** Collapsing and expanding lines keeps the decorations. When the texts change, they
+  style the same lines and columns of the new texts, so give decorations for the new texts with them.
+- **Out of range.** A column past its line's end stops there, and a range past the last line styles nothing. A range
+  that ends at column 0 of a later line ends with the line before, as in the `Editor`.
+- **Patches.** With a `patch`, a decoration names its file in `path` (a `path` that `files()` gives). Its `range` then
+  counts in that file's lines: line `n` is the line numbered `n + 1`. The view shows only the lines of the file's
+  hunks, so a decoration on another line styles nothing. A decoration without `path` styles nothing in a patch. With
+  two texts, `path` is not read.
+- **Rows keep their size.** `DiffView` measures its rows in columns of one font, so a decoration sets no font and no
+  label, and it has no gutter or overview ruler mark: these fields of the `Editor`'s decorations are not part of
+  `DiffDecoration`.
+
 ## Collapsed lines
 
 Around each change `contextLines` unchanged lines show (3 by default); the unchanged lines between changes, and those
@@ -283,6 +357,7 @@ size; the last one called wins, and `setScrollOffset` drops a waiting one.
 | `previousHunk()` | `Promise<number \| null>`: scrolls the previous change to the top and gives its index (before the first, the last). |
 | `currentHunk()` | `Promise<number \| null>`: the change gone to last while the view stays there, else the one at the top of the view or the first in view. |
 | `selectedLines()` | `Promise<DiffLineRange \| null>`: the lines selected on the line numbers. |
+| `lineInfo(side, line)` | `Promise<DiffLine \| null>`: line `line` (0-based) of a side with its gutter `number` and, for a patch, its `file`; use it on the ends of a `DiffLineRange`. `null` past the last line. |
 | `setSelectedLines(range)` | Selects lines of a side (`null`: none), without `onLineSelectionChange`. |
 | `selectedText()` | `Promise<string>`: the selected lines' text. |
 | `files()` | `Promise<DiffFile[]>`: the patch's files, in order, with their counts (none for two texts). |
@@ -482,7 +557,7 @@ works as below, beside it.
 The line numbers select lines of a side: a press selects one, a Shift-press extends the selection to it, and dragging
 the mouse over the numbers selects those it goes over. `onLineSelectionChange` reports the lines as `range` (`DiffLineRange`:
 `{ side, start, end }`, lines from 0, `null` for none), and a press of a number also reports
-`onLineNumberPress({ line })` (`{ side, line, number }`: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
+`onLineNumberPress({ line })` (`{ side, line, number, file }`, `file` the index of its file among `files()` for a patch: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
 
 `annotations` puts the app's content under lines: each `{ id, side, line }` is drawn by `renderAnnotation` across its
 line's side (the whole view when unified), as tall as it lays out, and shows while its line does. `renderAddAnnotation`
@@ -588,6 +663,8 @@ and the rows and sides grow with it.
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | Draws an annotation under its line. |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | The app's control to add an annotation, beside the hovered line and the last selected one. |
 | `renderFileHeader` | `.render_file_header(..)` | `(file: DiffFile) => JSX.Element` | | Draws the header of each file of a patch, one row tall. |
+| `decorations` | `.decorations(..)` | `DiffDecoration[]` | `[]` | Ranges of either side's text the app styles: `{ side, range, path?, class?, style?, token?, lineClass?, lineStyle? }` ([Your own highlighting](#your-own-highlighting)). |
+| `highlighting` | `.highlighting(..)` | `boolean` | `true` | The built-in syntax highlighting; off, the texts are not parsed ([Your own highlighting](#your-own-highlighting)). |
 | `classes` | `.classes(..)` | `DiffViewClasses` | `{}` | Tailwind classes by part. |
 | `styles` | `.styles(..)` | `DiffViewStyles` | `{}` | Inline styles by part, over the classes. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | | The view's box. |
@@ -597,7 +674,7 @@ and the rows and sides grow with it.
 | Event | Rust | Description |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | A change was kept or reverted: `{ change }`, the texts now (`{ oldValue, newValue }`). |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number }`. |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number, file }`. |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | The selected lines changed: `{ range }`, a `{ side, start, end }` or `null`. |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | The counts changed: `{ stats }`, a `{ added, deleted, hunks }`. It fires once when the view is made and again each time the texts are diffed to other counts, for a "+8 −8 · 5 changes" line. |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | A file of the patch was collapsed or expanded (its header, or the ref): `{ file }`, the `DiffFile` now. |

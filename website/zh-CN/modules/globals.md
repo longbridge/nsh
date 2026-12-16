@@ -77,10 +77,7 @@ function requestAnimationFrame(callback: (time: number) => void): number;
 function cancelAnimationFrame(id: number): void;
 ```
 
-Rust：`set_timeout(delay, f)` 和 `set_interval(period, f)` 返回一个 `Spawned` 句柄，调用其 `cancel()` 即清除；`timer(delay).await` 在任务中等待；`request_animation_frame(f)` / `next_frame().await` 给出下一帧的时间；它们都随创建它们的组件一起结束。定时器的行为与浏览器一致：缺省、负数或非有限的延迟视为 0，返回的 id 是正整数，清除不存在的 id 不会报错。`handler` 必须是函数（不会执行字符串形式的代码）。嵌套定时器不会被钳制到 4 ms。
-
-> [!WARNING]
-> `setTimeout` / `setInterval` 声明了额外的 `...args`，但目前并不会传给 handler。请改用闭包：`setTimeout(() => save(id), 100)`。
+Rust：`set_timeout(delay, f)` 和 `set_interval(period, f)` 返回一个 `Spawned` 句柄，调用其 `cancel()` 即清除；`timer(delay).await` 在任务中等待；`request_animation_frame(f)` / `next_frame().await` 给出下一帧的时间；它们都随创建它们的组件一起结束。定时器的行为与浏览器一致：延迟之后的额外参数 `...args` 会传给 `handler`（间隔定时器每次都传），缺省、负数或非有限的延迟视为 0，返回的 id 是正整数，清除不存在的 id 不会报错。`handler` 必须是函数（不会执行字符串形式的代码）。嵌套定时器不会被钳制到 4 ms。
 
 `requestAnimationFrame` 的回调在引擎产出下一帧时执行一次，同一帧的回调拿到相同的 `performance.now()` 时间。回调里再次请求的帧会在下一帧调用，所以常见的循环写法可以正常工作：
 
