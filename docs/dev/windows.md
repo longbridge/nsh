@@ -342,7 +342,9 @@ ancestors within the same window:
   testing and layout keep the mounted parent; the notification is still dispatched once to the focused view and the
   engine bubbles it to the logical ancestors.
 - A modal presented over a window saves the custom view with the focus, as it saves a text field, and gives it back
-  when it closes if that view is still attached, enabled and shown in a window no modal covers.
+  when it closes if that view is still attached, enabled and shown in a window no modal covers. When the window is in the
+  background, native `SetFocus`, UIA focus announcement, and hosted child focus are deferred until the window receives
+  `WM_SETFOCUS` (or an explicit `focus()`).
 - The raw path is only for a focused custom view: a text field (`Input`, the system's RichEdit and IME) and a hosted
   web view or native component own their keys and text, and a capture on their ancestors does not intercept them. A
   view that is removed, concealed or disabled loses the focus (a `Blur`) without a synthetic key release, and so does

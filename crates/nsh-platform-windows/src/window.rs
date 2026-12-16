@@ -819,6 +819,7 @@ pub(crate) fn set_foreground(hwnd: HWND) {
     if let Some(surface) = surface_of(hwnd) {
         let _root = app_window_root(hwnd).and_then(|id| crate::app_window::enter(&surface, id));
         crate::text_input::window_focus(&surface, true);
+        crate::keyboard::window_activated(&surface, false);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -1941,7 +1942,13 @@ fn handle(
         | WM_IME_REQUEST => {
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
-        WM_SETFOCUS => crate::text_input::window_focus(surface, true),
+        WM_SETFOCUS => {
+            crate::text_input::window_focus(surface, true);
+            let prev = HWND(wparam.0 as *mut _);
+            // SAFETY: plain query on windows of this thread.
+            let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
+            crate::keyboard::window_activated(surface, from_child);
+        }
         WM_KILLFOCUS => crate::text_input::window_focus(surface, false),
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).

@@ -2801,4 +2801,217 @@ mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
+
+    #[test]
+    fn background_restored_hosted_control_refocuses_once_on_wm_setfocus() {
+        use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle};
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WM_SETFOCUS,
+                    WS_CHILD,
+                },
+            },
+            core::w,
+        };
+
+        #[derive(Default)]
+        struct FocusProbe(std::cell::Cell<usize>);
+        impl Hosted for FocusProbe {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+            fn focus(&self, _: nsh_core::FocusDirection) -> bool {
+                self.0.set(self.0.get() + 1);
+                true
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+        let btn7 = child(&win7, 72, ViewKind::View);
+        btn7.state_mut().frame = rect(0.0, 0.0, 80.0, 32.0);
+        btn7.state_mut().props.focusable = Some(true);
+        let probe = Rc::new(FocusProbe::default());
+        let item: Rc<dyn Hosted> = probe.clone();
+        btn7.set_native(&item, rect(0.0, 0.0, 80.0, 32.0));
+
+        let make_modal = |id: NodeId| {
+            let v = NshView::new(id, ViewKind::Modal);
+            v.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            modal_config(
+                surface,
+                &v,
+                &ModalConfig {
+                    window: 7,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            v
+        };
+
+        // 1. Focus hosted control in window 7, open a modal, switch active
+        //    window to 8, and dismiss window 7's modal in the background.
+        assert!(crate::keyboard::focus_control(surface, &btn7));
+        probe.0.set(0);
+        let modal7 = make_modal(73);
+        present(surface, &modal7);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        dismiss(surface, &modal7);
+        assert_eq!(crate::keyboard::focused_in(surface, 7), Some(btn7.clone()));
+        assert_eq!(probe.0.get(), 0);
+
+        // Activating window 7 via WM_SETFOCUS refocuses the hosted control once.
+        // SAFETY: sending WM_SETFOCUS to the test's own window on this thread.
+        unsafe {
+            let _ = SendMessageW(hwnd7, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(
+            probe.0.get(),
+            1,
+            "WM_SETFOCUS on window 7 should refocus its background-restored hosted control"
+        );
+        // A second WM_SETFOCUS must not bounce focus back into the hosted child.
+        // SAFETY: sending WM_SETFOCUS to the test's own window on this thread.
+        unsafe {
+            let _ = SendMessageW(hwnd7, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(probe.0.get(), 1);
+
+        // 2. If the control is blurred before WM_SETFOCUS arrives, nothing refocuses.
+        let modal7b = make_modal(74);
+        present(surface, &modal7b);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        dismiss(surface, &modal7b);
+        assert_eq!(probe.0.get(), 1);
+        crate::keyboard::blur(surface, &btn7);
+        // SAFETY: sending WM_SETFOCUS to the test's own window on this thread.
+        unsafe {
+            let _ = SendMessageW(hwnd7, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(probe.0.get(), 1);
+
+        // 3. Explicit focus_control on a background-restored control focuses
+        //    the hosted child immediately and consumes the pending flag.
+        assert!(crate::keyboard::focus_control(surface, &btn7));
+        probe.0.set(0);
+        let modal7c = make_modal(75);
+        present(surface, &modal7c);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        dismiss(surface, &modal7c);
+        assert_eq!(probe.0.get(), 0);
+        assert!(crate::keyboard::focus_control(surface, &btn7));
+        assert_eq!(probe.0.get(), 1);
+        // SAFETY: sending WM_SETFOCUS to the test's own window on this thread.
+        unsafe {
+            let _ = SendMessageW(hwnd7, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(probe.0.get(), 1);
+
+        // 4. WM_SETFOCUS returning from one of window 7's own child windows
+        //    clears the pending flag without bouncing focus back into the child.
+        // SAFETY: creating a temporary child window owned by the test's hwnd7.
+        let child_hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                Some(hwnd7),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        probe.0.set(0);
+        let modal7d = make_modal(76);
+        present(surface, &modal7d);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        dismiss(surface, &modal7d);
+        assert_eq!(probe.0.get(), 0);
+        // SAFETY: sending WM_SETFOCUS with a child HWND of hwnd7.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd7,
+                WM_SETFOCUS,
+                Some(WPARAM(child_hwnd.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(probe.0.get(), 0);
+        // Even a subsequent external WM_SETFOCUS does not bounce focus back.
+        // SAFETY: sending WM_SETFOCUS to the test's own window on this thread.
+        unsafe {
+            let _ = SendMessageW(hwnd7, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(probe.0.get(), 0);
+
+        // 5. While an alert dialog covers window 7, WM_SETFOCUS leaves keyboard
+        //    focus on the window so the dialog handles Enter/Escape, and closing
+        //    the dialog completes the deferred refocus on the active window.
+        let modal7e = make_modal(77);
+        present(surface, &modal7e);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        dismiss(surface, &modal7e);
+        assert_eq!(probe.0.get(), 0);
+        crate::system::show_dialog(
+            surface,
+            7,
+            &AlertDialogRequest {
+                id: 1,
+                title: Some("Confirm".into()),
+                message: None,
+                buttons: vec![DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet: false,
+                input: None,
+            },
+        );
+        // SAFETY: sending WM_SETFOCUS while the dialog covers window 7.
+        unsafe {
+            let _ = SendMessageW(hwnd7, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(probe.0.get(), 0);
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(1));
+        assert_eq!(
+            probe.0.get(),
+            1,
+            "closing the covering dialog on an active window should complete the deferred refocus"
+        );
+        crate::system::clear(surface);
+
+        // SAFETY: test child window owned by hwnd7.
+        let _ = unsafe { DestroyWindow(child_hwnd) };
+        crate::text_input::destroyed(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
 }
