@@ -60,6 +60,9 @@ thread_local! {
     /// The appearance the app asked for last (`setColorScheme`), for what
     /// is not a subview of a surface: the standalone window, status bar, alerts and modals.
     static APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
+    /// The embedding app's appearance (`AppView::set_appearance`), which
+    /// stands in for the system's under [`APPEARANCE`]'s `Unspecified`.
+    static HOST_APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
     /// The orientations the page shown asked for (`supportedOrientations`;
     /// empty: the app's), one per process like the status bar.
     static ORIENTATIONS: Cell<UIInterfaceOrientationMask> = const { Cell::new(UIInterfaceOrientationMask(0)) };
@@ -226,25 +229,39 @@ pub(crate) fn alert_tint_color(
     (!filled || color.contrast_ratio(nsh_core::color::white()) >= 3.0).then_some(color)
 }
 
-/// The appearance the app asked for (`Unspecified`: the system's).
+/// The appearance the app asked for, else the embedding app's
+/// (`Unspecified`: the system's).
 pub(crate) fn appearance() -> UIUserInterfaceStyle {
-    APPEARANCE.get()
+    match APPEARANCE.get() {
+        UIUserInterfaceStyle::Unspecified => HOST_APPEARANCE.get(),
+        style => style,
+    }
 }
 
-/// Applies the app's appearance to the surface `root` and to what is
-/// shown outside of it (the standalone window, status bar, alerts and modals).
-pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
-    let style = match appearance {
+/// The style UIKit is given for `appearance`.
+fn style_of(appearance: Appearance) -> UIUserInterfaceStyle {
+    match appearance {
         Appearance::System => UIUserInterfaceStyle::Unspecified,
         Appearance::Light => UIUserInterfaceStyle::Light,
         Appearance::Dark => UIUserInterfaceStyle::Dark,
-    };
-    APPEARANCE.set(style);
-    root.setOverrideUserInterfaceStyle(style);
-    if let Some((standalone, window)) = crate::app::RootController::for_surface(root) {
-        standalone.apply_appearance(&window, style);
     }
-    if let Some(owner) = crate::navigation::controller_of(root) {
+}
+
+/// The embedding app's appearance (`AppView::set_appearance`): its
+/// `container` (whose style the surfaces in it inherit, unless the app set
+/// its own) and, when the app follows the system, the modals it shows.
+pub(crate) fn set_host_appearance(appearance: Appearance, container: &UIView) {
+    let style = style_of(appearance);
+    HOST_APPEARANCE.set(style);
+    container.setOverrideUserInterfaceStyle(style);
+    if APPEARANCE.get() == UIUserInterfaceStyle::Unspecified {
+        style_presented_by(container, style);
+    }
+}
+
+/// Gives the modals shown over `view`'s controller `style`.
+fn style_presented_by(view: &UIView, style: UIUserInterfaceStyle) {
+    if let Some(owner) = crate::navigation::controller_of(view) {
         owner.setNeedsStatusBarAppearanceUpdate();
         let mut presented = owner.presentedViewController();
         while let Some(c) = presented {
@@ -253,6 +270,19 @@ pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
             presented = c.presentedViewController();
         }
     }
+}
+
+/// Applies the app's appearance to the surface `root` and to what is
+/// shown outside of it (the standalone window, status bar, alerts and modals).
+pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
+    let style = style_of(appearance);
+    APPEARANCE.set(style);
+    // The root inherits the embedding app's style when the app has none.
+    root.setOverrideUserInterfaceStyle(style);
+    if let Some((standalone, window)) = crate::app::RootController::for_surface(root) {
+        standalone.apply_appearance(&window, style);
+    }
+    style_presented_by(root, self::appearance());
 }
 
 /// Gives a modal the app's appearance, and its presentation's container

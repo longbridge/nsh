@@ -545,6 +545,33 @@ impl AppView {
         self.surface.native.components().register(name, factory);
     }
 
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Ctrl+R or F5 loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded
@@ -1003,6 +1030,37 @@ mod tests {
                 GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
             )
+        }
+    }
+
+    /// The embedding app's appearance stands in for the system's, and the
+    /// app's own still wins over it.
+    #[test]
+    fn host_appearance_stands_in_for_the_system_under_the_apps_own() {
+        use nsh_core::platform::ColorScheme;
+        let view = AppView::new(None, AppOptions::default()).unwrap();
+        let surface = view.surface().clone();
+        let scheme = || surface.environment.get().color_scheme;
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        view.set_appearance(Appearance::Light);
+        assert_eq!(scheme(), ColorScheme::Light);
+        // The app's own appearance wins over the host's.
+        crate::system::set_appearance(&surface, Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        view.set_appearance(Appearance::Light);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        // Under "system" the host's again.
+        crate::system::set_appearance(&surface, Appearance::System);
+        assert_eq!(scheme(), ColorScheme::Light);
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(surface.host_dark.get(), Some(true));
+        view.set_appearance(Appearance::System);
+        assert_eq!(surface.host_dark.get(), None);
+        // SAFETY: the view's own window.
+        unsafe {
+            let _ = DestroyWindow(view.hwnd());
         }
     }
 

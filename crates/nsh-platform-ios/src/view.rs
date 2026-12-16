@@ -218,6 +218,20 @@ impl AppView {
         }
     }
 
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    ///
+    /// [`Appearance::Light`]: nsh_core::platform::Appearance::Light
+    /// [`Appearance::Dark`]: nsh_core::platform::Appearance::Dark
+    /// [`Appearance::System`]: nsh_core::platform::Appearance::System
+    pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        crate::system::set_host_appearance(appearance, &self.inner.container);
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded
