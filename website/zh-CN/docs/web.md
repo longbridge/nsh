@@ -253,7 +253,7 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-
 `nsh package` 会打印它需要的策略：
 
 ```text
-✓ packaged .nsh/out/Sports, 5.1 MB
+✓ Packaged .nsh/out/Sports, 5.1 MB
   under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:
 ```
 

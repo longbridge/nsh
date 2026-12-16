@@ -615,7 +615,7 @@ impl DevSession {
         }
     }
 
-    /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
+    /// `✓ Built App.tsx (...)`, then `✓ Rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
         self.build_failed.set(false);
         let entry = ui::path(&self.entry);

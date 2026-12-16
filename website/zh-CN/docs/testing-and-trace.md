@@ -78,7 +78,7 @@ cargo test adds_a_todo        # 名称包含 "adds_a_todo" 的测试
 从 Rust 测试它的 TSX 入口。
 
 `nsh test` 也会运行这些测试：传入带有 Rust crate 的应用（`nsh.json` `"rust"`）的目录时，它会在测试文件之前为其中每个 crate
-运行 `cargo test`，并把 Rust 测试与 TypeScript 测试一起显示和计数（`✓ src/lib.rs › tests::adds`），计入汇总和 `--junit`
+运行 `cargo test`，并把 Rust 测试与 TypeScript 测试一起显示和计数（`✓ Src/lib.rs › tests::adds`），计入汇总和 `--junit`
 报告。所以无论是 Rust 应用、带 crate 的 TSX 应用还是 TSX 应用，`nsh test` 都是同一个命令；`nsh check` 同样会先对 crate 运行
 `cargo check --all-targets`，再对 TypeScript 做类型检查。
 
@@ -761,7 +761,7 @@ echo 'await app.press("Add")' | nsh test App.tsx --trace --target ios   # 在 iO
 有删节：
 
 ```text
-✓ bundled App.tsx (3255 B in 6.2 ms)
+✓ Bundled App.tsx (3255 B in 6.2 ms)
 perf commit: 56 ops, 271µs (list js 5µs), 50 mount items, 15 nodes
 perf first frame: eval 187µs, total 820µs
 ── open(App.tsx): 49 items
@@ -813,7 +813,7 @@ perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 18 nodes
 
 | 行 | 含义 |
 |---|---|
-| `✓ bundled App.tsx (3255 B in 14.3 ms)` | 打包耗时和 bundle 大小（开发配置）。 |
+| `✓ Bundled App.tsx (3255 B in 14.3 ms)` | 打包耗时和 bundle 大小（开发配置）。 |
 | `commit: 56 ops, 395µs (list js 6µs), 49 mount items, 21 nodes` | 一次提交：JS 排队的操作数、核心花费的时间（渲染组件、布局、diff）、绑定列表行花费的 JS 时间、产生的 mount item 数，以及存活的节点数。 |
 | `turn: 2640µs (timers and tasks 1964µs)` | 一次带提交的轮次：总时间，以及提交前 JS 定时器和 Rust 组件任务花费的时间（Rust 组件在提交中渲染）。 |
 | `first frame: eval 271µs, total 1235µs` | 执行 bundle 的时间，以及从启动到第一个批次的时间。 |
