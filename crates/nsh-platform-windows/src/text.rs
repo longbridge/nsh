@@ -3728,7 +3728,7 @@ impl Painter<'_> {
 
 /// Top of the underline above the baseline (negative: below it): the
 /// font's own `position`, moved down below the `descender` depth (points
-/// below the baseline) when the descenders of `g`, `p` or `y` would reach
+/// below the baseline) when the descenders of `g j p q y` would reach
 /// into it, with a gap of its `thickness` (at least a point) between them.
 /// Fonts such as Segoe UI and Microsoft YaHei put it within their
 /// descenders, which then cross the line.
@@ -4720,9 +4720,10 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn an_underline_sits_below_the_descenders() {
-        use super::underline_top;
         // Segoe UI at 14 pt: the font's underline (1.6 pt below the
         // baseline) is above the bottom of `g` (3 pt): moved to a
         // thickness under it.
@@ -4734,8 +4735,6 @@ mod tests {
         assert_eq!(underline_top(-5.0, 1.0, 3.0), -5.0);
         assert_eq!(underline_top(-1.6, 1.0, 0.0), -1.6);
     }
-
-    use super::*;
 
     #[test]
     fn a_translucent_selection_color_is_drawn_as_written() {
