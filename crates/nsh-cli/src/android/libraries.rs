@@ -380,18 +380,45 @@ pub(super) fn dex(
     contents: &mut Contents,
     symbols: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let compiled_java = compile_java(sdk, apk, work, &contents.jars)?;
-    let r_classes = match symbols {
-        Some(symbols) if contents.needs_symbols() => Some(r_classes(
+    let r_classes = if contents.needs_symbols() || !apk.java.is_empty() {
+        let symbols = symbols.context(
+            "the package needs aapt2 link's symbols (`R.txt`) for its Android `R` classes",
+        )?;
+        let linked = read_linked(symbols)?;
+        let mut libraries = contents.r_classes.clone();
+        if !apk.java.is_empty() {
+            let wanted = library_resources::app_r_symbols(&linked);
+            if let Some((_, have, _)) = libraries
+                .iter_mut()
+                .find(|(package, ..)| package == apk.package)
+            {
+                have.extend(wanted);
+            } else {
+                libraries.push((
+                    apk.package.to_owned(),
+                    wanted,
+                    "the app's resources".to_owned(),
+                ));
+            }
+        }
+        Some(r_classes(
             sdk,
             apk,
             work,
-            &contents.r_classes,
+            &libraries,
             &contents.jars,
-            symbols,
-        )?),
-        _ => None,
+            &linked,
+        )?)
+    } else {
+        None
     };
+    let compiled_java = compile_java(
+        sdk,
+        apk,
+        work,
+        &contents.jars,
+        r_classes.as_ref().map(|r| r.path.as_path()),
+    )?;
     let jars: Vec<&Checked> = contents
         .jars
         .iter()
@@ -861,15 +888,24 @@ fn resources_sha256(files: &[(String, Vec<u8>)]) -> String {
 }
 
 /// Compiles the crates' Java sources (`android.java`) with the JDK's `javac`
-/// against the platform's `android.jar` and the listed Java libraries, into
-/// jars that go through `d8` with the libraries.
+/// against the platform's `android.jar`, the app package's generated `R`
+/// class and the listed Java libraries, into jars that go through `d8` with
+/// the libraries.
 fn compile_java(
     sdk: &Sdk,
     apk: &Apk<'_>,
     work: &Path,
     classpath: &[Checked],
+    r_classes: Option<&Path>,
 ) -> anyhow::Result<Vec<Checked>> {
-    compile_java_with(&super::java_tool("javac"), sdk, apk, work, classpath)
+    compile_java_with(
+        &super::java_tool("javac"),
+        sdk,
+        apk,
+        work,
+        classpath,
+        r_classes,
+    )
 }
 
 /// [`compile_java`], with the `javac` program `javac`.
@@ -879,6 +915,7 @@ fn compile_java_with(
     apk: &Apk<'_>,
     work: &Path,
     classpath: &[Checked],
+    r_classes: Option<&Path>,
 ) -> anyhow::Result<Vec<Checked>> {
     if apk.java.is_empty() {
         return Ok(Vec::new());
@@ -913,7 +950,12 @@ fn compile_java_with(
         let dir = work.join("java").join(jars.len().to_string());
         let classes = dir.join("classes");
         fs::create_dir_all(&classes)?;
+        let sources = dir.join("sources.txt");
+        write_javac_argfile(&sources, &files)?;
         let mut paths = vec![sdk.android_jar(apk.target_sdk)?];
+        if let Some(r_classes) = r_classes {
+            paths.push(r_classes.to_owned());
+        }
         paths.extend(classpath.iter().map(|library| library.path.clone()));
         let paths = std::env::join_paths(&paths).context("join the javac classpath")?;
         let output = Command::new(javac)
@@ -921,7 +963,7 @@ fn compile_java_with(
             .arg(&classes)
             .arg("-classpath")
             .arg(&paths)
-            .args(&files)
+            .arg(format!("@{}", sources.display()))
             .output()
             .with_context(|| format!("run javac for {listed} (is a JDK installed?)"))?;
         if !output.status.success() {
@@ -944,6 +986,28 @@ fn compile_java_with(
         });
     }
     Ok(jars)
+}
+
+/// Writes `files` as quoted arguments of `javac`'s `@argfile`, one per
+/// line, so a large crate source tree does not reach the command-line
+/// length limit (on Windows especially).
+fn write_javac_argfile(path: &Path, files: &[PathBuf]) -> anyhow::Result<()> {
+    let mut out = String::new();
+    for file in files {
+        let text = file.to_string_lossy();
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '\\' | '"' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                ch => out.push(ch),
+            }
+        }
+        out.push_str("\"\n");
+    }
+    fs::write(path, out).with_context(|| format!("write {}", path.display()))
 }
 
 /// The `.java` files under `source`'s directory, sorted.
@@ -1063,23 +1127,48 @@ fn compiled_res(
     Ok(cache.join("res.zip"))
 }
 
-/// The `R` classes of `libraries` (package, `R.txt`, the AAR), their
-/// fields the ids of `symbols`, compiled by the JDK's `javac` into a jar
-/// in `work`. An `R.txt` lists the resources of the libraries an AAR was
-/// built with as well: those no library listed defines are left out, with
-/// one note, unless the code of `jars` reads them, which is an error.
+/// Reads what `aapt2 link --output-text-symbols` wrote to `symbols`.
+fn read_linked(symbols: &Path) -> anyhow::Result<Symbols> {
+    let text = fs::read_to_string(symbols)
+        .with_context(|| format!("read what aapt2 wrote to {}", symbols.display()))?;
+    library_resources::parse_linked(&text)
+        .map_err(|e| anyhow::anyhow!("read what aapt2 wrote to {}: {e}", symbols.display()))
+}
+
+/// The `R` classes of `libraries` (package, `R.txt` symbols, source), their
+/// fields the ids `linked` gives them, compiled by the JDK's `javac` into a
+/// jar in `work`. An `R.txt` lists the resources of the libraries an AAR
+/// was built with as well: those no library listed defines are left out,
+/// with one note, unless the code of `jars` reads them, which is an error.
 fn r_classes(
     sdk: &Sdk,
     apk: &Apk<'_>,
     work: &Path,
     libraries: &[(String, Symbols, String)],
     jars: &[Checked],
-    symbols: &Path,
+    linked: &Symbols,
 ) -> anyhow::Result<Checked> {
-    let text = fs::read_to_string(symbols)
-        .with_context(|| format!("read what aapt2 wrote to {}", symbols.display()))?;
-    let linked = library_resources::parse_linked(&text)
-        .map_err(|e| anyhow::anyhow!("read what aapt2 wrote to {}: {e}", symbols.display()))?;
+    r_classes_with(
+        &super::java_tool("javac"),
+        sdk,
+        apk,
+        work,
+        libraries,
+        jars,
+        linked,
+    )
+}
+
+/// [`r_classes`], with the `javac` program `javac`.
+fn r_classes_with(
+    javac: &Path,
+    sdk: &Sdk,
+    apk: &Apk<'_>,
+    work: &Path,
+    libraries: &[(String, Symbols, String)],
+    jars: &[Checked],
+    linked: &Symbols,
+) -> anyhow::Result<Checked> {
     let packages = libraries.iter().map(|(p, _, _)| p.as_str()).collect();
     let mut reads = r_reads(jars, &packages)?;
     let dir = work.join("r");
@@ -1091,7 +1180,7 @@ fn r_classes(
     let (mut left_out, mut leaving_out) = (0, 0);
     for (package, wanted, from) in libraries {
         let read = reads.remove(package).unwrap_or_default();
-        let (java, left) = match library_resources::r_java(package, wanted, &read, &linked) {
+        let (java, left) = match library_resources::r_java(package, wanted, &read, linked) {
             Ok(r) => r,
             Err(found) => {
                 errors.extend(found.into_iter().map(|e| format!("{from}: {e}")));
@@ -1124,17 +1213,19 @@ fn r_classes(
             }
         ));
     }
-    let output = Command::new(super::java_tool("javac"))
+    let argfile = dir.join("sources.txt");
+    write_javac_argfile(&argfile, &files)?;
+    let output = Command::new(javac)
         .args(["--release", "11", "-encoding", "UTF-8", "-nowarn", "-d"])
         .arg(&classes)
         .arg("-classpath")
         .arg(sdk.android_jar(apk.target_sdk)?)
-        .args(&files)
+        .arg(format!("@{}", argfile.display()))
         .output()
-        .context("run javac to compile the AARs' `R` classes (is a JDK installed?)")?;
+        .context("run javac to compile the Android `R` classes (is a JDK installed?)")?;
     if !output.status.success() {
         bail!(
-            "javac could not compile the AARs' `R` classes:\n{}{}",
+            "javac could not compile the Android `R` classes:\n{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -1144,8 +1235,8 @@ fn r_classes(
     Ok(Checked {
         sha256: file_sha256(&jar)?,
         path: jar,
-        listed: "the AARs' R.txt".to_owned(),
-        shown: "the `R` classes of the AARs".to_owned(),
+        listed: "the generated Android `R` classes".to_owned(),
+        shown: "the generated Android `R` classes".to_owned(),
         owner: None,
         kind: Kind::Jar,
     })
@@ -2443,7 +2534,7 @@ esac
             java: std::slice::from_ref(&source),
             ..super::super::tests::apk(false, false)
         };
-        let jars = compile_java_with(&javac, &sdk, &apk, &work, &[]).unwrap();
+        let jars = compile_java_with(&javac, &sdk, &apk, &work, &[], None).unwrap();
         assert_eq!(jars.len(), 1);
         assert_eq!(jars[0].kind, Kind::Jar);
         assert_eq!(jars[0].listed, source.listed);
@@ -2457,6 +2548,8 @@ esac
         )
         .unwrap();
         assert_eq!(bytes, b"compiled");
+        let argfile = fs::read_to_string(work.join("java/0/sources.txt")).unwrap();
+        assert!(argfile.contains("Greeter.java"), "{argfile}");
         // A missing source directory names the crate and key; an empty one
         // has nothing to compile.
         let missing = SourceDir {
@@ -2467,7 +2560,7 @@ esac
             java: std::slice::from_ref(&missing),
             ..super::super::tests::apk(false, false)
         };
-        let error = compile_java_with(&javac, &sdk, &apk, &work, &[])
+        let error = compile_java_with(&javac, &sdk, &apk, &work, &[], None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -2485,10 +2578,143 @@ esac
             ..super::super::tests::apk(false, false)
         };
         assert!(
-            compile_java_with(&javac, &sdk, &apk, &work, &[])
+            compile_java_with(&javac, &sdk, &apk, &work, &[], None)
                 .unwrap()
                 .is_empty()
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crate_resources_give_crate_java_the_apps_r_class() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = dir("crate-r");
+        let res = root.join("android/res");
+        fs::create_dir_all(res.join("values")).unwrap();
+        fs::write(
+            res.join("values/strings.xml"),
+            b"<resources><string name=\"foo\">Foo</string></resources>",
+        )
+        .unwrap();
+        let src = root.join("android/src");
+        fs::create_dir_all(src.join("com/example/app")).unwrap();
+        fs::write(
+            src.join("com/example/app/UsesR.java"),
+            b"package com.example.app; class UsesR { int foo = R.string.foo; }",
+        )
+        .unwrap();
+        let java = SourceDir {
+            path: src,
+            listed: "assistant: [package.metadata.nsh] `android.java`".into(),
+            owner: Some("assistant".into()),
+        };
+        let resources = SourceDir {
+            path: res,
+            listed: "assistant: [package.metadata.nsh] `android.resources`".into(),
+            owner: Some("assistant".into()),
+        };
+        let sdk = Sdk {
+            root: root.clone(),
+            build_tools: root.join("build-tools/35.0.1"),
+        };
+        let platform = sdk.root.join("platforms/android-35");
+        fs::create_dir_all(&platform).unwrap();
+        fs::write(platform.join("android.jar"), b"").unwrap();
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let linked = library_resources::parse_linked(
+            "int string foo 0x7f050000\nint string nsh_app_name 0x7f050001\n",
+        )
+        .unwrap();
+        let apk = Apk {
+            java: std::slice::from_ref(&java),
+            resources: std::slice::from_ref(&resources),
+            ..super::super::tests::apk(false, false)
+        };
+        // The R class is generated for the app's package with the crate's
+        // resources (the package all resources merge under), compiled, and
+        // put on the javac classpath of the crate's Java.
+        let javac_r = root.join("fake-javac-r");
+        fs::write(
+            &javac_r,
+            r#"#!/bin/sh
+set -eu
+out=
+prev=
+argfile=
+for arg in "$@"; do
+  if [ "$prev" = "-d" ]; then out="$arg"; fi
+  case "$arg" in @*) argfile="${arg#@}" ;; esac
+  prev="$arg"
+done
+src=$(tr -d '"' < "$argfile")
+case "$src" in *'/com/example/app/R.java') ;; *) echo "no R.java: $src" >&2; exit 1 ;; esac
+grep -q 'public static final int foo = 0x7f050000;' "$src"
+mkdir -p "$out/com/example/app"
+printf 'compiled R' > "$out/com/example/app/R.class"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&javac_r, fs::Permissions::from_mode(0o755)).unwrap();
+        let r_jar = r_classes_with(
+            &javac_r,
+            &sdk,
+            &apk,
+            &work,
+            &[(
+                "com.example.app".into(),
+                library_resources::app_r_symbols(&linked),
+                "the app's resources".into(),
+            )],
+            &[],
+            &linked,
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(&r_jar.path).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("com/example/app/R.class").unwrap(),
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"compiled R");
+
+        let javac = root.join("fake-javac-java");
+        fs::write(
+            &javac,
+            r#"#!/bin/sh
+set -eu
+out=
+prev=
+argfile=
+cp=
+for arg in "$@"; do
+  if [ "$prev" = "-d" ]; then out="$arg"; fi
+  if [ "$prev" = "-classpath" ]; then cp="$arg"; fi
+  case "$arg" in @*) argfile="${arg#@}" ;; esac
+  prev="$arg"
+done
+case "$cp" in *R.jar*) ;; *) echo "R.jar not on classpath: $cp" >&2; exit 1 ;; esac
+grep -q 'UsesR.java' "$argfile"
+mkdir -p "$out/com/example/app"
+printf 'compiled UsesR' > "$out/com/example/app/UsesR.class"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&javac, fs::Permissions::from_mode(0o755)).unwrap();
+        let jars =
+            compile_java_with(&javac, &sdk, &apk, &work, &[], Some(r_jar.path.as_path())).unwrap();
+        assert_eq!(jars.len(), 1);
+        let mut archive = zip::ZipArchive::new(fs::File::open(&jars[0].path).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("com/example/app/UsesR.class").unwrap(),
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"compiled UsesR");
         fs::remove_dir_all(&root).unwrap();
     }
 }

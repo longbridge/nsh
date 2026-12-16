@@ -886,7 +886,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
-| `android.java` | Java source directories of the crate, relative to its `Cargo.toml`, compiled by the package's `javac` against the platform's `android.jar` and packaged with its `android.libraries` ([Java code](./packaging.md#java-code)) |
+| `android.java` | Java source directories of the crate, relative to its `Cargo.toml`, compiled by the package's `javac` against the platform's `android.jar`, the app package's generated `R` class and its `android.libraries`, and packaged with its `android.libraries` ([Java code](./packaging.md#java-code)) |
 | `android.resources` | Android resource directories (`res/` layout, relative to the crate's `Cargo.toml`), compiled into the package's resource overlay with the crates' AAR resources ([Java code](./packaging.md#java-code)) |
 
 ```toml
@@ -903,7 +903,10 @@ the app lists in its own `android.libraries`. When two libraries or crate resour
 name, a library the app lists wins, then the crate whose name sorts first, and within one crate its `android.resources`
 over the AARs it lists ([Java code](./packaging.md#java-code)).
 A directory listed twice, or in two crates, goes in once; a missing directory stops the build naming the crate. The
-crates' `android.java` and `android.resources` go into a development host too, as their `android.libraries` do.
+crates' `android.java` and `android.resources` go into a development host too, as their `android.libraries` do. Because
+crate resources merge under the app's package, the `R` class generated for crate Java is the app package's
+(`<applicationId>.R`) with every Java-named resource of the package; Java compiled into the app's package refers to
+`R` directly, while Java in another package imports that `R` or uses `Resources.getIdentifier`.
 NSH always writes the app's name as the string resource `@string/nsh_app_name` (`values/nsh_app_name.xml`, with
 localized `values-<qualifier>/` entries when `nsh.json` sets `localizedNames`), so a library's or crate's XML can
 reference it as the app's label. The development host's activity is `com.longbridge.nsh.DevActivity` and a packaged

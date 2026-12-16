@@ -438,8 +438,11 @@ If a library uses Java records and `d8` needs to adapt them for your minimum And
 whose `d8 --help` lists both `--globals-output` and `--globals`. NSH includes the shared class the records need.
 An nshm can also list Java source directories and Android resource directories in its `Cargo.toml`
 (`android.java` and `android.resources` in [What the packaged app needs](./nshm.md#what-the-packaged-app-needs)):
-the package compiles the Java with `javac` against the platform's `android.jar` and the listed libraries, and merges
-the resources into the overlay below.
+the package compiles the Java with `javac` against the platform's `android.jar`, the app package's generated `R`
+class and the listed libraries, and merges the resources into the overlay below. Since crate resources merge under
+the app's package, that `R` is `<applicationId>.R`, with every Java-named resource of the package (the crate's
+`android.resources` included): Java compiled into the app's package refers to `R` directly, while Java in another
+package imports it or uses `Resources.getIdentifier`.
 
 The libraries are local files: NSH does not download them or resolve Maven dependencies, so list the libraries an SDK
 depends on as well. The third-party tool [nsh-maven](https://github.com/SuperNSH/maven) resolves a library from Maven

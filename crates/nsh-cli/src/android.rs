@@ -816,10 +816,11 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
     }
     // The AARs' resources under the package's own (NSH wrote its own to
     // `work/res`); the ids it gives them for the `R` classes of the AARs
-    // whose code reads any.
+    // whose code reads any, and for the app package's `R` class the crates'
+    // Java sources compile against.
     libraries::compile_res(sdk, apk, &mut java, &work.join("res"))?;
     link.args(library_resources::link_inputs(&flat, &java.res));
-    let symbols = java.needs_symbols().then(|| work.join("R.txt"));
+    let symbols = (java.needs_symbols() || !apk.java.is_empty()).then(|| work.join("R.txt"));
     if let Some(symbols) = &symbols {
         link.arg("--output-text-symbols").arg(symbols);
     }

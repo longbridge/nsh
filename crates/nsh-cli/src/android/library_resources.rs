@@ -88,6 +88,20 @@ pub(super) fn r_type(class: &str) -> Option<(String, &str)> {
     (!kind_of.is_empty() && !kind_of.contains('$')).then(|| (package.replace('/', "."), kind_of))
 }
 
+/// The fields of the app package's `R` class from `linked` (what `aapt2
+/// link --output-text-symbols` wrote): every resource whose type and name
+/// are Java names. Crate resources merge under the app's package, so crate
+/// Java compiled against the app package's `R` reads them here.
+pub(super) fn app_r_symbols(linked: &Symbols) -> Symbols {
+    linked
+        .iter()
+        .filter(|((kind_of, name), _)| {
+            identifier(kind_of) && identifier(name) && !keyword(kind_of) && !keyword(name)
+        })
+        .map(|(key, symbol)| (key.clone(), symbol.clone()))
+        .collect()
+}
+
 /// `R.java` of the library `package`, with each field of `wanted` (its
 /// `R.txt`) and `read` (what code reads of it) that `linked` (what `aapt2
 /// link` wrote) has, the value `linked` gives it; and how many of `wanted`
@@ -565,6 +579,44 @@ public final class R {
             "icon.flat compiled-app.zip -R zeta.zip -R alpha-second.zip -R alpha-first.zip \
              -R app-second.zip -R app-first.zip -R icon.flat -R compiled-app.zip \
              --auto-add-overlay --override-styles-instead-of-overlaying"
+        );
+    }
+
+    #[test]
+    fn the_apps_r_class_has_the_java_named_resources_of_the_package() {
+        let linked = parse_linked(
+            "int string foo 0x7f050000\n\
+             int string class 0x7f050001\n\
+             int drawable café 0x7f010000\n\
+             int id root 0x7f020000\n\
+             int[] styleable Banner { 0x7f010000 }\n\
+             int styleable Banner_tint 0\n",
+        )
+        .unwrap();
+        let wanted = app_r_symbols(&linked);
+        let (java, left) = r_java("com.example.app", &wanted, &Reads::new(), &linked).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(
+            java,
+            "package com.example.app;
+
+public final class R {
+    public static final class id {
+        public static final int root = 0x7f020000;
+    }
+    public static final class string {
+        public static final int foo = 0x7f050000;
+    }
+    public static final class styleable {
+        public static final int[] Banner = { 0x7f010000 };
+        public static final int Banner_tint = 0;
+    }
+}
+"
+        );
+        assert!(
+            !java.contains("café") && !java.contains("int class"),
+            "{java}"
         );
     }
 
