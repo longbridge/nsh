@@ -2,7 +2,8 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing). With `cover`, iOS and Android decode large enough to fill
+  `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
+  apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
   both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
@@ -14,9 +15,14 @@
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
   `fadeDuration` (iOS: `CATransition`; Android: alpha over the placeholder; default 0 on iOS and 300ms on Android, as in React
   Native). Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
-  divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame); Android
+  divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
+  On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
+  holds the last frame so removing the animation leaves it visible. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
-  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Windows, Linux and GPUI decode
+  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
+  shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
+  plays on from it once it comes into sight (`ImageBox.invalidateDrawable`, `Mounter.heldImages`): hwui draws a window
+  frame for any view invalidated, seen or not. Windows, Linux and GPUI decode
   GIF and WebP with `nsh_core::image::animation` at the view's size bucket: frames over 48 MiB stream on Windows and
   Linux (the encoded file kept, a worker decoding two frames ahead of the one showing while the view is drawn, streams
   sharing 128 MiB of working memory, four at once), so an enlarged screen recording keeps its detail; GPUI, which draws
@@ -241,6 +247,15 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
+- **Picked folders** (`Picker.pickFolder`, `FilePickRequest::folder`): the same `Command::PickFiles`, `folder` set. The
+  desktops show `OpenDialog::folders()` (`FilePickRequest::dialog`) and `read_picked_files` walks the folder
+  (`folder_files`: depth first, each folder's entries in name order, links to folders not followed, at most the limit
+  plus one to tell a cut) and sets each file's `relative_path` from the folder's own name, `/`-separated as the web's
+  `webkitRelativePath`; GPUI asks `prompt_for_paths` for directories. Web: the input with `webkitdirectory`, each
+  file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
+  core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
+  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the
@@ -253,6 +268,10 @@
   for any source) or `onError`, then `onLoadEnd`. `Image.getSize` / `Image.prefetch` pick the same way, so a prefetch
   warms the bytes the views load; `getSize` returns the imported dimensions after a successful load, including when a variant has mismatched
   dimensions. Without imported dimensions it divides the variant's pixels by its scale.
+  Every layer reads an `@<n>x` suffix by the same rule: ASCII digits with at most one decimal point (digits on both
+  sides of it), a positive finite `f32` whose division of the largest bitmap dimension stays finite. Anything else
+  (a sign, exponent, hexadecimal number, whitespace, `inf` or `NaN`, zero, or a tiny number that can overflow the
+  division) is no density: the file is its pixels at 1x and does not suppress density variants of its own stem.
   The bundler finds the variants: its image `load` hook (`plugin.rs`) stats the fixed names `<stem>@<s>x.<ext>` for the
   scales of `IMAGE_SCALES` above 1 (no directory listing), only for bitmap imports without a density suffix
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones

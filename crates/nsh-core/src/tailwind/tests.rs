@@ -2045,6 +2045,72 @@ fn classes_without_a_native_meaning_are_unknown() {
 }
 
 #[test]
+fn negative_arbitrary_tracking() {
+    let s = styled("-tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(-0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(-1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    let s = styled("-tracking-[0.5rem]");
+    assert_eq!(s.text.letter_spacing, Some(px(-8.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Positive arbitrary tracking stays unchanged.
+    let s = styled("tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negating a negative arbitrary length matches Tailwind v4's `calc(<v> * -1)`.
+    let s = styled("-tracking-[-0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[-1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negated zero values normalize away `-0.0`.
+    let em = styled("-tracking-[0em]").text.letter_spacing_em.unwrap();
+    assert_eq!(em, 0.0);
+    assert!(!em.is_sign_negative());
+
+    let pts = styled("-tracking-[0px]").text.letter_spacing.unwrap();
+    assert_eq!(pts, px(0.0));
+    assert!(!pts.0.is_sign_negative());
+
+    let normal = styled("-tracking-normal").text.letter_spacing_em.unwrap();
+    assert_eq!(normal, 0.0);
+    assert!(!normal.is_sign_negative());
+
+    // Named negative tracking utilities keep working.
+    assert_eq!(
+        styled("-tracking-wide").text.letter_spacing_em,
+        Some(-0.025)
+    );
+    assert_eq!(
+        styled("-tracking-tight").text.letter_spacing_em,
+        Some(0.025)
+    );
+
+    // Non-length keywords and invalid arbitrary values are rejected.
+    let theme = themed();
+    for invalid in ["-tracking-[normal]", "-tracking-[invalid]", "-tracking-[]"] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn placeholder_and_props() {
     let (style, props) = styled_with(
         "placeholder:text-zinc-400 selection:bg-blue-500 caret-blue-500 line-clamp-2 pointer-events-none object-contain select-none",
@@ -2129,6 +2195,243 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
         Some(FontFamily::new("Fira Code"))
     );
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+}
+
+/// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
+/// `text-<step>` when the tokens have them, as Tailwind 4's `--radius-*`
+/// and `--text-*`; without them they are the theme's steps, and do not
+/// depend on the tokens.
+#[test]
+fn named_steps_read_their_tokens() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("radius", 10.0);
+    theme.set_tokens(&tokens);
+    // `radius` alone (the default theme's) names no step.
+    for class in ["rounded-md", "rounded", "text-sm", "text-sm/6"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(6.0));
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(4.0));
+    assert_eq!(styled_in(&theme, "text-sm").text.font_size, Some(px(14.0)));
+
+    tokens.set_number("radius-sm", 6.0);
+    tokens.set_number("radius-md", 8.0);
+    tokens.set_number("text-sm", 13.0);
+    // A name that is no step of the scale makes no class.
+    tokens.set_number("radius-card", 20.0);
+    tokens.set_number("text-ui", 15.0);
+    theme.set_tokens(&tokens);
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(8.0));
+    // Bare `rounded` and `rounded-t` are `sm`.
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(6.0));
+    let corners = styled_in(&theme, "rounded-t").view.corner_radius;
+    assert_eq!(corners.top_left, Some(px(6.0)));
+    assert_eq!(corners.bottom_left, None);
+    let corners = styled_in(&theme, "rounded-tl-md rounded-b-md")
+        .view
+        .corner_radius;
+    assert_eq!(corners.top_left, Some(px(8.0)));
+    assert_eq!(corners.bottom_right, Some(px(8.0)));
+    // Steps without a token, and the keywords, stay Tailwind's.
+    assert_eq!(styled_in(&theme, "rounded-lg").view.border_radius, px(8.0));
+    assert_eq!(
+        styled_in(&theme, "rounded-none").view.border_radius,
+        px(0.0)
+    );
+    assert!(parse(&theme, "rounded-card").unknown().len() == 1);
+    for class in [
+        "rounded-md",
+        "rounded",
+        "rounded-t",
+        "rounded-tl-md",
+        "text-sm",
+        "text-sm/6",
+    ] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    for class in [
+        "rounded-lg",
+        "rounded-full",
+        "rounded-[3px]",
+        "text-base",
+        "text-red-500",
+    ] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // The size is the token's; the line height stays the step's multiple,
+    // which a modifier or any `leading-*` still replaces.
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height_multiple, Some(1.25 / 0.875));
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height, Some(px(24.0)));
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(s.text.line_height_multiple, Some(1.25));
+    assert_eq!(
+        styled_in(&theme, "text-base").text.font_size,
+        Some(px(16.0))
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step of the same name,
+    // which wins over Tailwind's.
+    let mut configured = Theme::from_json(r#"{ "radius": { "md": 20, "lg": 18 } }"#).unwrap();
+    configured.set_tokens(&tokens);
+    assert_eq!(
+        styled_in(&configured, "rounded-md").view.border_radius,
+        px(8.0)
+    );
+    assert_eq!(
+        styled_in(&configured, "rounded-lg").view.border_radius,
+        px(18.0)
+    );
+
+    // A changed value resolves them again, as other classes naming tokens.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(8.0), Some(px(13.0)))
+    );
+    tokens.set_number("radius-md", 12.0);
+    tokens.set_number("text-sm", 15.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(12.0), Some(px(15.0)))
+    );
+}
+
+/// `text-<step>` takes its line height from `text-<step>--line-height`, as
+/// Tailwind 4's `--text-*--line-height`: a length when written with a unit,
+/// a multiple of the size when written without. A modifier or `leading-*`
+/// still wins, and without the token the step is as before.
+#[test]
+fn text_steps_read_their_line_height_tokens() {
+    let ratio = 1.25 / 0.875;
+    // Other step tokens, none of them a line height: as before.
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("text-sm", 13.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(13.0)), None, Some(ratio))
+    );
+    let mut plain = Theme::default();
+    plain.set_tokens(&crate::element::Tokens::default());
+    for class in ["text-base", "text-lg/7", "leading-tight text-lg"] {
+        assert_eq!(
+            format!("{:?}", styled_in(&theme, class)),
+            format!("{:?}", styled_in(&plain, class)),
+            "{class}"
+        );
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // A length.
+    tokens.set_number("text-sm--line-height", 20.0);
+    // A unitless number: a multiple of the size.
+    tokens.set_number("text-lg--line-height", 1.5);
+    tokens.mark_unitless("text-lg--line-height");
+    // A negative one is none; a name that is no step makes no class.
+    tokens.set_number("text-xs--line-height", -4.0);
+    tokens.set_number("text-2xs--line-height", 12.0);
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(13.0)), Some(px(20.0)), None)
+    );
+    // Without a size token, the step's size with the token's line height.
+    let s = styled_in(&theme, "text-lg");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(18.0)), None, Some(1.5))
+    );
+    let s = styled_in(&theme, "text-xs");
+    assert_eq!(s.text.line_height_multiple, Some(1.0 / 0.75));
+    assert!(parse(&theme, "text-2xs").unknown().len() == 1);
+    for class in ["text-sm", "text-lg", "text-sm/6"] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    // `text-lg/7`'s line height is its own, and `text-base` has no token.
+    for class in ["text-lg/7", "text-base"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // A modifier or any `leading-*` wins over the token.
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (Some(px(24.0)), None)
+    );
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (None, Some(1.25))
+    );
+    let s = styled_in(&theme, "text-lg leading-[22px]");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (Some(px(22.0)), None)
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step, with or without a
+    // line height of its own.
+    let mut configured =
+        Theme::from_json(r#"{ "fontSize": { "sm": [15, 1.6], "body": 15 } }"#).unwrap();
+    tokens.set_number("text-body--line-height", 22.0);
+    configured.set_tokens(&tokens);
+    let s = styled_in(&configured, "text-sm");
+    assert_eq!(
+        (s.text.font_size, s.text.line_height),
+        (Some(px(13.0)), Some(px(20.0)))
+    );
+    let s = styled_in(&configured, "text-body");
+    assert_eq!(
+        (s.text.font_size, s.text.line_height),
+        (Some(px(15.0)), Some(px(22.0)))
+    );
+
+    // A changed value, or the same value of another kind, resolves them
+    // again.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let line = |tailwind: &mut Tailwind| {
+        let list = tailwind.get("text-sm").0;
+        let s = applied(tailwind.theme(), &list, false);
+        (s.text.line_height, s.text.line_height_multiple)
+    };
+    assert_eq!(line(&mut tailwind), (Some(px(20.0)), None));
+    tokens.set_number("text-sm--line-height", 1.5);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (Some(px(1.5)), None));
+    tokens.mark_unitless("text-sm--line-height");
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (None, Some(1.5)));
+    tokens.set_number("text-sm--line-height", 24.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (Some(px(24.0)), None));
 }
 
 /// `classes` applied with `theme`, in light appearance.
@@ -3147,4 +3450,61 @@ fn container_queries_compare_the_container_width() {
     // A named query reads its own container.
     assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
     assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
+}
+
+#[test]
+fn non_positive_aspect_ratios_are_rejected() {
+    let theme = Theme::from_json(r#"{"aspect": {"zero": 0, "neg": -1, "photo": 1.5}}"#).unwrap();
+    for invalid in [
+        "aspect-0/1",
+        "aspect-1/0",
+        "aspect-[0]",
+        "aspect-[0/1]",
+        "aspect-[0.0]",
+        "aspect-[1e-50]",
+        "aspect-[10000000000000000000000000000000000000000/1]",
+        "aspect-zero",
+        "aspect-neg",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[invalid.into()],
+            "{invalid} should be rejected as unknown"
+        );
+    }
+
+    assert_eq!(
+        styled_in(&theme, "aspect-16/9").layout.aspect_ratio,
+        Some(16.0 / 9.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-[1.5]").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-photo").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(styled_in(&theme, "aspect-auto").layout.aspect_ratio, None);
+    // An invalid ratio must be reported unknown and must not overwrite an earlier valid one.
+    let list = parse(&theme, "aspect-video aspect-0/1");
+    assert_eq!(list.unknown(), &["aspect-0/1".into()]);
+    let group = |_: &str| 0;
+    let mut style = Style::default();
+    let context = Context {
+        env: ClassEnvironment::default(),
+        window: crate::geometry::size_pt(390.0, 844.0),
+        rtl: false,
+        states: 0,
+        position: 0,
+        group: &group,
+    };
+    list.apply(
+        &context,
+        &theme,
+        &mut style,
+        &mut ClassProps::default(),
+        |_| {},
+    );
+    assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
 }

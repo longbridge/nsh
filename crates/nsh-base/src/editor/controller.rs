@@ -312,23 +312,34 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             // Every option that is not the text's.
+            let read_only = ed.props.read_only.get();
             let _ = (
-                ed.props.read_only.get(),
                 ed.props.tab_size.get(),
                 ed.props.hard_tabs.get(),
                 ed.props.auto_close.get(),
                 ed.props.auto_indent.get(),
             );
-            let mut st = ed.st.borrow_mut();
-            let options = options_of(&ed.props, st.language);
-            let relayout = options.tab_size != st.options.tab_size;
-            st.options = options;
+            let relayout = {
+                let mut st = ed.st.borrow_mut();
+                let options = options_of(&ed.props, st.language);
+                let relayout = options.tab_size != st.options.tab_size;
+                st.options = options;
+                if relayout {
+                    let tab = st.options.tab_size;
+                    st.display.set_tab_size(tab);
+                    st.relayout();
+                }
+                relayout
+            };
             if relayout {
-                let tab = st.options.tab_size;
-                st.display.set_tab_size(tab);
-                st.relayout();
-                drop(st);
                 ed.bump_text();
+            }
+            // Dismiss active completions, ghost text, pending inline timers, and
+            // snippet sessions once editing is disabled while the editor keeps focus.
+            if read_only {
+                ed.hide_completions();
+                ed.hide_inline_completion();
+                ed.end_snippet();
             }
         });
         let ed = self.clone();
@@ -430,14 +441,16 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             let items = ed.props.decorations.get();
-            {
+            let relaid = {
                 let mut st = ed.st.borrow_mut();
                 let indexes: Vec<usize> = (0..items.len()).collect();
                 let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
-                st.set_decorations(marks, items);
-            }
+                st.set_decorations(marks, items)
+            };
             ed.marks_rev.update(|r| *r += 1);
-            ed.bump_text();
+            if relaid {
+                ed.bump_text();
+            }
         });
         let ed = self.clone();
         effect(move || {
@@ -503,11 +516,32 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
-            self.end_snippet();
-            self.bump_text();
-            self.bump_selection();
-            self.schedule_highlight();
+            self.after_text_replaced(false);
         }
+    }
+
+    /// Resets transient sessions and publishes view revisions and derived
+    /// state after a programmatic full-text replacement (`set_text` or a
+    /// controlled `value` update).
+    fn after_text_replaced(&self, report_text: bool) {
+        {
+            let st = self.st.borrow();
+            self.sel_history.borrow_mut().reset(&st.selections);
+        }
+        self.hide_completions();
+        self.hide_inline_completion();
+        self.end_snippet();
+        self.empty_sink();
+        self.bump_text();
+        self.bump_selection();
+        self.marks_rev.update(|r| *r += 1);
+        if report_text {
+            self.report_text();
+        }
+        self.report_selections();
+        self.report_search();
+        self.report_folds();
+        self.schedule_highlight();
     }
 
     // Revisions.
@@ -1076,10 +1110,16 @@ impl Ed {
     /// shows at the caret, in the caret's row (`State::row_content`), and
     /// the text waits for the commit, which asks for no completions (the
     /// input method offers its own candidates).
-    pub(crate) fn composition(&self, composing: bool, text: &str) {
+    pub(crate) fn composition(&self, composing: bool, text: &str, start: Option<usize>) {
         let (started, held) = {
             let mut sink = self.sink.borrow_mut();
             let started = composing && !sink.composing;
+            if started && let Some(start) = start {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
+                sink.emptied
+                    .take_if(|old| old.encode_utf16().count() != start);
+            }
             sink.composing = composing;
             (started, if composing { None } else { sink.held.take() })
         };
@@ -1409,10 +1449,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
-            self.bump_text();
-            self.bump_selection();
-            self.report_text();
-            self.schedule_highlight();
+            self.after_text_replaced(true);
         }
     }
 
@@ -1602,8 +1639,9 @@ impl Ed {
             if viewport == Size::default() || height <= px(0.0) {
                 return;
             }
-            // Wrapped lines do not scroll sideways (the horizontal scroll
-            // view is gone, what it last reported with it).
+            // Wrapped lines do not scroll sideways: under wrap x is 0, also
+            // in the round where the wrap turned on and the effect that
+            // resets `scroll_x` has not run yet.
             let (x, beyond) = match ed.props.soft_wrap.get() {
                 true => (px(0.0), px(0.0)),
                 false => (

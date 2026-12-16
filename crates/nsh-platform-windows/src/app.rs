@@ -21,7 +21,7 @@ use windows::{
         System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, PostQuitMessage},
         },
     },
     core::HSTRING,
@@ -101,6 +101,17 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
                 nsh_base::parts::core as nsh_base::parts::Part
             ])]
         })
+}
+
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
 }
 
 /// What [`run_app`] runs.
@@ -493,7 +504,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: self.root_context(),
+            context: nsh_engine::desktop_context(self.surface.standalone.get()),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -507,19 +518,6 @@ impl AppView {
             .native
             .set_asset_base(options.asset_base.clone());
         self.surface.start(config);
-    }
-
-    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
-    /// as it does a Rust app and as on macOS, rather than in an implicit
-    /// `main` window of its own (#4143). The app's `<Window>`s still open
-    /// windows.
-    fn root_context(&self) -> nsh_core::element::EngineContext {
-        let context = nsh_core::element::EngineContext::default();
-        #[cfg(feature = "js")]
-        if !self.surface.standalone.get() {
-            return nsh_engine::with_inline_root(context);
-        }
-        context
     }
 
     /// The login item of the app this view runs: the standalone app's alone
@@ -568,6 +566,24 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -833,7 +849,23 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::linking::launch(view.surface());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
-        AppSource::Bundle(bundle) => view.load(App::Js(bundle)),
+        AppSource::Bundle(bundle) => {
+            // A bundle that fails to load runs no JS, so nothing opens the
+            // app's windows: say so and quit, rather than leave a process
+            // with no window (a bundle that calls a runtime it was not
+            // built for: an export of `nsh:rt` this runner does not have).
+            let title = options.title.clone();
+            view.surface().set_load_failed(Box::new(move |message| {
+                fatal_error(&format!(
+                    "{title} could not start.
+
+{message}"
+                ));
+                // SAFETY: a plain call on this, the UI thread.
+                unsafe { PostQuitMessage(1) };
+            }));
+            view.load(App::Js(bundle))
+        }
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => crate::dev::start(&view, url),
     }

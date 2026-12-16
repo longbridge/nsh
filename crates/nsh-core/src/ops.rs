@@ -218,7 +218,7 @@ events! {
     Buffer = "onBuffer": "A video started or stopped buffering (payload: `isBuffering`).",
     ViewableItemsChange = "onViewableItemsChange": "The range of visible list items changed (payload: `first`, `last`).",
     BackPress = "onBackPress" as "": "The Android back button was pressed and nothing native handled it (root only).",
-    Scroll = "onScroll": "A scroll view moved, at most once per frame (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
+    Scroll = "onScroll": "A scroll view moved, coalesced within a scroll phase (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
     ScrollDragStart = "onScrollDragStart": "The user started dragging a scroll view (payload: [`EventPayload::Scroll`]).",
     ScrollDragEnd = "onScrollDragEnd": "The user let go of a scroll view (payload: [`EventPayload::Scroll`]).",
     MomentumStart = "onMomentumStart": "A scroll view started gliding after a fling (payload: [`EventPayload::Scroll`]).",
@@ -230,7 +230,7 @@ events! {
     LoadEnd = "onLoadEnd": "An image finished loading, or failed.",
     ImageInfo = "onImageInfo": "An `Image.getSize` / `Image.prefetch` request finished (root only; payload: `id`, `width` and `height` in pixels, or `error`).",
     TextLayout = "onTextLayout": "A text block was laid out (payload: [`EventPayload::TextLayout`]).",
-    ContentSizeChange = "onContentSizeChange": "The size of an input's text changed (payload: `width`, `height`; raised by the core).",
+    ContentSizeChange = "onContentSizeChange": "The content size of an input or list changed (payload: `width`, `height`; raised by the core).",
     BackRequest = "onBackRequest" as "onBackPress": "The user pressed back on a screen (the header's back button, Android back, the desktops' back keys and mouse button, the browser's back), whether or not `popOnBack` let it pop.",
     NativeEvent = "onNativeEvent": "A registered native component emitted an event (payload: [`EventPayload::Native`]).",
     Clipboard = "onClipboard": "A clipboard read finished (root only; payload: `id`, `has`: whether it holds what was asked; for text `text`, unless only `has` was asked; for an image `uri` (a `data:` URI), `width` and `height`, unless only `has` was asked, or `tooLarge` (its size in bytes) for one over `platform::clipboard::MAX_IMAGE_BYTES`; for files `files`, their `file:` URLs one per line).",
@@ -285,6 +285,15 @@ events! {
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
     Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
     Prefetch = "onPrefetch": "Rows of a list came within a few rows past its render window, in the direction of travel (payload: `first`, `last`, the items newly in that lookahead; raised by the core).",
+    TransitionStart = "onTransitionStart": "A page started to come in or go (pushed, popped, or a back gesture began; payload: [`crate::navigation::transition_payload`], `closing`).",
+    TransitionEnd = "onTransitionEnd": "A page finished coming in or going (payload: [`crate::navigation::transition_payload`], `closing`).",
+    GestureCancel = "onGestureCancel": "The user let go of a back gesture without popping the page, which stays (payload: [`crate::navigation::transition_payload`], `closing`: true).",
+    DragEnter = "onDragEnter": "A drag the drop destination takes came over it (payload: [`EventPayload::Drag`]; raised by the core).",
+    DragOver = "onDragOver": "A drag the drop destination takes moved over it, and as it came (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core).",
+    DragLeave = "onDragLeave": "A drag left the drop destination without dropping on it: it moved away, ended elsewhere or was cancelled (payload: [`EventPayload::Drag`]; raised by the core).",
+    Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
+    ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
+    AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -823,6 +832,118 @@ impl MouseButton {
             MouseButton::Back => "back",
             MouseButton::Forward => "forward",
         }
+    }
+}
+
+/// A non-primary mouse button reported by [`EventKind::AuxClick`] (TS:
+/// `"right"`, `"middle"`, `"back"`, `"forward"`, or `"other"` with
+/// `nativeButton`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuxClickButton {
+    /// The secondary button.
+    Right,
+    /// The middle button (the wheel).
+    Middle,
+    /// The back button (the DOM's button 3).
+    Back,
+    /// The forward button (the DOM's button 4).
+    Forward,
+    /// A platform button beyond the five named buttons, with the platform's
+    /// native button number.
+    Other(u32),
+}
+
+impl AuxClickButton {
+    /// Its TS `button` name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            AuxClickButton::Right => "right",
+            AuxClickButton::Middle => "middle",
+            AuxClickButton::Back => "back",
+            AuxClickButton::Forward => "forward",
+            AuxClickButton::Other(_) => "other",
+        }
+    }
+
+    /// Its platform button number when [`AuxClickButton::Other`]; `None` for
+    /// the named buttons, whose TS payload omits `nativeButton`.
+    pub const fn native_button(self) -> Option<u32> {
+        match self {
+            AuxClickButton::Other(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Converts a non-primary [`MouseButton`]; `None` for
+    /// [`MouseButton::Left`], which never triggers `onAuxClick`.
+    pub const fn from_mouse_button(button: MouseButton) -> Option<Self> {
+        match button {
+            MouseButton::Left => None,
+            MouseButton::Right => Some(AuxClickButton::Right),
+            MouseButton::Middle => Some(AuxClickButton::Middle),
+            MouseButton::Back => Some(AuxClickButton::Back),
+            MouseButton::Forward => Some(AuxClickButton::Forward),
+        }
+    }
+}
+
+/// A non-primary mouse button click ([`EventKind::AuxClick`]), in points, as
+/// the DOM's `auxclick`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct AuxClickEvent {
+    /// Position in the view, its transforms undone.
+    pub position: Point<Points>,
+    /// Position in the root view the view is in (the surface, or its modal),
+    /// as touches' `page`.
+    pub page_position: Point<Points>,
+    /// The modifier keys held at release.
+    pub modifiers: crate::keymap::Modifiers,
+    /// Which non-primary button clicked.
+    pub button: AuxClickButton,
+    /// Release sequence id and original pressed view, checked by the core after
+    /// preceding `onMouseUp` handlers commit so removing the pressed view
+    /// during `onMouseUp` cancels `onAuxClick`.
+    #[doc(hidden)]
+    pub press_target: Option<(u64, NodeId)>,
+}
+
+impl Default for AuxClickEvent {
+    fn default() -> Self {
+        Self {
+            position: Point::default(),
+            page_position: Point::default(),
+            modifiers: Default::default(),
+            button: AuxClickButton::Middle,
+            press_target: None,
+        }
+    }
+}
+
+impl AuxClickEvent {
+    /// A non-primary `button` click at `position` in the view and
+    /// `page_position` in its root view, with `modifiers` held.
+    pub fn new(
+        position: Point<Points>,
+        page_position: Point<Points>,
+        modifiers: crate::keymap::Modifiers,
+        button: AuxClickButton,
+    ) -> Self {
+        Self {
+            position,
+            page_position,
+            modifiers,
+            button,
+            press_target: None,
+        }
+    }
+
+    /// Tags this event with the release `sequence` and original `target` view
+    /// so the core can drop the sequence if `onMouseUp` removed `target`.
+    #[doc(hidden)]
+    pub const fn with_press_target(mut self, sequence: u64, target: NodeId) -> Self {
+        self.press_target = Some((sequence, target));
+        self
     }
 }
 
@@ -1404,6 +1525,8 @@ pub enum EventPayload {
     /// `onMouseLeave`) or a button released over it (`onMouseUp`, its
     /// `button` naming the released one).
     Mouse(MouseEvent),
+    /// A non-primary mouse button click (`onAuxClick`).
+    AuxClick(AuxClickEvent),
     /// A context menu asked for over a view (`onContextMenu`).
     ContextMenu(ContextMenuEvent),
     /// A wheel over a view (`onWheel`).
@@ -1437,6 +1560,10 @@ pub enum EventPayload {
     /// Text dropped on a view ([`EventKind::TextDrop`]); boxed, as
     /// [`Self::Paste`], to keep every payload small.
     TextDrop(Box<TextDrop>),
+    /// A drag inside the app ([`EventKind::DragEnter`] to
+    /// [`EventKind::Drop`]); boxed, as [`Self::Paste`], to keep every
+    /// payload small.
+    Drag(Box<crate::drag::DragEvent>),
     /// The lines of a text block.
     TextLayout(Vec<crate::text::TextLine>),
     /// The files the user picked ([`EventKind::Pick`]), with their bytes.
@@ -1924,6 +2051,9 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Keeps JS menu handlers alive through presentation and event delivery.
+    #[doc(hidden)]
+    pub menu_lifetime: Option<Arc<crate::element::header::MenuLifetime>>,
     /// Whether the button shares its background with the bar buttons next
     /// to it (default true). iOS 26 and later draw neighboring buttons in
     /// one glass capsule; false gives this one a capsule of its own
@@ -1960,6 +2090,7 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            menu_lifetime: None,
             shares_background: true,
             badge: None,
         }
@@ -2203,8 +2334,8 @@ pub enum ScrollProp {
     /// `"handled"` (unless something handles the tap).
     #[prop(js = "keyboardShouldPersistTaps", with = crate::js::host_values::keyboard_taps, reset = ScrollProp::KeyboardTaps(KeyboardTaps::Never), ts = "\"never\" | \"always\" | \"handled\" | boolean", on = SCROLLING)]
     KeyboardTaps(KeyboardTaps),
-    /// `scrollEventThrottle`: minimum milliseconds between `onScroll` events (at
-    /// most one per frame anyway).
+    /// `scrollEventThrottle`: minimum milliseconds between `onScroll` events
+    /// within a phase. Subscribed drag, momentum and scroll-end events flush pending motion.
     #[prop(js = "scrollEventThrottle", on = SCROLLING)]
     EventThrottle(f32),
     /// `disableIntervalMomentum`: a fling moves one snap point at most.
@@ -2342,6 +2473,11 @@ pub enum ScreenAnimation {
     Default,
     /// Cross-fade.
     Fade,
+    /// A shared-element (hero) transition: each view of the page with a
+    /// `sharedElement` or `sharedBounds` key grows out of the view with
+    /// that key showing on the page below, and goes back into it when the
+    /// page is popped, while the rest of the page fades. A dialog fades.
+    Shared,
     /// No animation.
     None,
 }
@@ -2763,16 +2899,18 @@ pub enum OverlayProp {
     #[prop(reset = OverlayProp::Trigger(None))]
     Trigger(Option<Option<NodeId>>),
     /// Internal (components): a press outside leaves it open (`nsh-base`'s
-    /// `Popover` with `closeOnPressOutside={false}`), so a secondary click
-    /// outside it still opens the menu it asks for.
+    /// `Popover` and `Menu` with `closeOnPressOutside={false}`), so a
+    /// secondary click outside it goes on to what is under the pointer as
+    /// it hears `onPressOutside`: the view there hears `onContextMenu` (or
+    /// the platform's menu opens) rather than the click only telling it.
     #[doc(hidden)]
-    #[prop(reset = OverlayProp::StaysOpen(false))]
-    StaysOpen(bool),
-    /// Internal (components): it is on its way out (`nsh-base`'s popups
-    /// while their exit transitions run), so it takes no Escape, back or
-    /// presses outside: they go to what is under it.
-    #[doc(hidden)]
-    #[prop(reset = OverlayProp::Closing(false))]
+    #[prop(reset = OverlayProp::PassSecondaryPress(false))]
+    PassSecondaryPress(bool),
+    /// `closing`: it is on its way out (kept mounted while its exit
+    /// animation runs, as `nsh-base`'s popups do), so it takes no Escape,
+    /// back or presses outside: they go to what is under it, as if it were
+    /// gone (default `false`).
+    #[prop(js = "closing", reset = OverlayProp::Closing(false), on = OVERLAY)]
     Closing(bool),
     /// Internal (components): it hears Escape but not the back button or
     /// VoiceOver's escape gesture (`nsh-base`'s toast stack, which the app
@@ -2781,6 +2919,12 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::EscapeOnly(false))]
     EscapeOnly(bool),
+    /// It holds the drag preview of the view it is in (Rust's
+    /// `drag_preview`): hidden until that view is dragged, then shown at
+    /// the pointer (internal, `core/drag.rs`).
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::DragPreview(false))]
+    DragPreview(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the
@@ -4222,6 +4366,25 @@ pub enum Prop {
     /// events.
     #[prop(js = "tooltip", with = crate::js::host_values::tooltip, reset = Prop::Tooltip(TooltipContent::None), ts = "JSX.Element")]
     Tooltip(TooltipContent),
+    /// `dragValue`: the view is a drag source carrying this value to the
+    /// drop destinations of the app (`onDrop`): any value but `null` and
+    /// `undefined`, which make it none; JS's is kept as its JSON value. A
+    /// pointer drags once it moved 4 points, a finger after a long press,
+    /// so a press and a scroll still work; Escape cancels the drag
+    /// (`crate::drag`).
+    #[prop(js = "dragValue", with = crate::js::host_values::drag_value, reset = Prop::DragValue(None), ts = "unknown")]
+    DragValue(Option<crate::drag::DragValue>),
+    /// `dragPreview`: what follows the pointer while the view is dragged,
+    /// its top left corner at the pointer, over everything and taking no
+    /// touches (an element JS made). Without it nothing follows: the
+    /// source's `data-dragging:` classes show the drag.
+    #[prop(js = "dragPreview", with = crate::js::host_values::drag_preview, reset = Prop::DragPreview(None), ts = "JSX.Element")]
+    DragPreview(Option<NodeId>),
+    /// `canDrop`: whether the drop destination takes a drag's value, asked
+    /// once per drag (`crate::drag::CanDrop`). Without it, it takes every
+    /// value.
+    #[prop(js = "canDrop", with = crate::js::host_values::can_drop, reset = Prop::CanDrop(None), ts = "(value: unknown) => boolean")]
+    CanDrop(Option<crate::drag::CanDrop>),
     /// `focusable`: whether the view is a stop of the keyboard focus (Tab,
     /// on the platforms that move it between views): `true` makes any view
     /// one, whether or not it takes presses (a chart or a slider in a
@@ -4703,6 +4866,16 @@ pub enum Op {
         event: EventKind,
         /// Whether a handler is attached.
         enabled: bool,
+    },
+    /// Records whether a component node has any `on…` handler attached
+    /// from JS (the presence record `Scope::has_listeners` reads): JS
+    /// hosts queue it as they register or drop component handlers, since
+    /// their handler table is theirs alone.
+    SetListened {
+        /// Component node id.
+        host: NodeId,
+        /// Whether a handler is attached.
+        listened: bool,
     },
     /// Inserts (or moves) `child` into `parent` before `before`, or appends.
     Insert {

@@ -39,6 +39,7 @@ mod event;
 mod ffi;
 #[cfg(feature = "browser-core")]
 mod filesystem;
+mod gpu;
 mod net;
 mod shader;
 mod storage;
@@ -61,7 +62,7 @@ use nsh_engine::{
     LocalEngine, MountSink, Os,
 };
 
-use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
+use crate::{animation::UiAnimation, encode::Out, event::key_modifiers, text::WebTextEngine};
 pub use crate::{
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
@@ -712,6 +713,11 @@ struct Running {
 struct Sink;
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the DOM order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         #[cfg(feature = "dev")]
         TEST_MODEL.with(|m| {
@@ -913,7 +919,8 @@ fn page() -> Environment {
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
-/// without one), `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
+/// without one), `fontScale`, `uiScale` (the page's interface zoom over
+/// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
@@ -969,6 +976,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
             nsh_core::platform::LocaleSettings::parse(locale.unwrap_or(env.locale.as_str()));
         let preferences = &mut env.locale_settings;
         preferences.hour_cycle = parsed.hour_cycle;
+        preferences.short_date_pattern = parsed.short_date_pattern;
         preferences.first_day_of_week = parsed.first_day_of_week;
         preferences.measurement_system = parsed.measurement_system;
         preferences.temperature_unit = parsed.temperature_unit;
@@ -1011,6 +1019,9 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     }
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
+    }
+    if let Some(scale) = num("uiScale") {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
     }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
@@ -1055,6 +1066,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
+        e.ui_scale = env.ui_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
@@ -1529,6 +1541,7 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    gpu::clear();
     encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
@@ -1915,6 +1928,24 @@ pub unsafe extern "C" fn nsh_picked_too_large(
     PICKED.with_borrow_mut(|files| files.push(file));
 }
 
+/// The path in the folder picked (`Picker.pickFolder`: the input's
+/// `File.webkitRelativePath`) of the file [`nsh_picked_file`] or
+/// [`nsh_picked_too_large`] gave last.
+///
+/// # Safety
+///
+/// The range is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_picked_relative_path(path: *const u8, path_len: usize) {
+    // SAFETY: guaranteed by the caller.
+    let path = unsafe { string(path, path_len) };
+    PICKED.with_borrow_mut(|files| {
+        if let Some(file) = files.last_mut() {
+            file.relative_path = path;
+        }
+    });
+}
+
 /// Answers pick `request` with the files [`nsh_picked_file`] and
 /// [`nsh_picked_too_large`] gave (none: cancelled).
 #[unsafe(no_mangle)]
@@ -2191,18 +2222,6 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
     })
 }
 
-/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
-/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
-fn key_modifiers(bits: u32) -> Modifiers {
-    Modifiers {
-        ctrl: bits & 1 != 0,
-        alt: bits & 2 != 0,
-        shift: bits & 4 != 0,
-        cmd: bits & 8 != 0,
-        alt_graph: bits & 16 != 0,
-    }
-}
-
 /// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
 /// characters `text` fires, -1 for none, -2 for a held key's repeat.
 fn typed_match(
@@ -2295,7 +2314,7 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph, `repeat` for an
 /// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
 /// page's time origin, the clock of the touches' time).
 ///
@@ -2332,20 +2351,17 @@ pub unsafe extern "C" fn nsh_key_event(
     let key = unsafe { string(key, key_len) };
     // SAFETY: guaranteed by the caller.
     let code = unsafe { string(code, code_len) };
-    let modifiers = Modifiers {
-        ctrl: modifiers & 1 != 0,
-        alt: modifiers & 2 != 0,
-        shift: modifiers & 4 != 0,
-        cmd: modifiers & 8 != 0,
-        alt_graph: false,
-    };
-    let stroke = key_of(stroke).map(|key| Keystroke { key, modifiers });
-    let mut event = nsh_core::keyboard::KeyEvent::default();
-    event.key = nsh_core::element::SharedString::from(key);
-    event.code = nsh_core::element::SharedString::from(code);
-    event.modifiers = modifiers;
-    event.repeat = repeat != 0;
-    event.timestamp = time;
+    let modifiers = key_modifiers(modifiers);
+    // The capture stroke is the canonical shortcut key: AltGraph is not a
+    // part of it, as on the native backends.
+    let stroke = key_of(stroke).map(|key| Keystroke {
+        key,
+        modifiers: Modifiers {
+            alt_graph: false,
+            ..modifiers
+        },
+    });
+    let event = event::key_event(key, code, modifiers, repeat != 0, time);
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {
@@ -2670,7 +2686,8 @@ pub extern "C" fn nsh_states(id: u32, states: u32) -> f64 {
 
 /// The user gave the page input with a pointer (`modality` 1: a mouse
 /// button, a pen or a finger going down) or the keyboard (0: a key that
-/// is not a modifier alone), before it acts: `focus-visible:` follows it.
+/// is not a modifier alone nor a shortcut, `Modifiers::holds_shortcut`),
+/// before it acts: `focus-visible:` follows it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_input_modality(modality: u32) -> f64 {
     let modality = if modality == 1 {

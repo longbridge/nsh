@@ -119,3 +119,16 @@ sliding, and post-settle paint cost and memory:
 ```sh
 nsh test examples/bench/push-sidebar/slide.test.tsx --target windows --fps -v --release
 ```
+
+`falling-notes/` draws a piano roll's falling notes on a Canvas every display frame, with a glow (`shadowBlur`) on
+every note or without, about 40 notes in view or 160. `bench.test.tsx` plays each mode for 10 s while `--fps` logs
+on a desktop host; `android_bench.py` reads frames, CPU and memory per mode on an Android device:
+
+```sh
+nsh test examples/bench/falling-notes --target macos --release --fps -v
+nsh package examples/bench/falling-notes --target android --abi arm64-v8a -o out
+adb install -r "out/Falling notes bench.apk"
+python3 examples/bench/falling-notes/android_bench.py --out main.json
+```
+
+Results: `docs/dev/performance.md`.

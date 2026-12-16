@@ -195,6 +195,21 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 由你控制 `open` 并自己把它设为 `true` 时（比如你自己的快捷键，或者获得焦点的列表要打开其中某一行的菜单），菜单也这样打开：出现在触发元素下方，键盘焦点落在第一个可用的条目上，关闭后焦点回到触发元素。在 macOS 和 iOS 上，由指针打开的菜单则把焦点还回打开之前的位置：那里的按压不会把焦点交给触发元素，应用的快捷键仍能收到按键。
 
+上下文菜单打开时，在它外面右键（不论是在触发元素上还是别处）只会把它收起，和在各平台自己的菜单外面单击一样。每一行都有上下文菜单的列表（文件列表、侧边栏）可以改用桌面平台的另一种习惯：给各行的菜单设置 `closeOnPressOutside={false}`，在另一行上右键就会关闭当前打开的菜单，并在指针处打开那一行的菜单，一次单击完成。在同一行的其他位置右键，会在指针处重新打开它的菜单。打开一个菜单时会关闭另一个，所以同一时间只有一个上下文菜单；被关闭的菜单在 `onOpenChange` 里报告，原因是 `"pressOutside"`。
+
+```tsx
+<Each of={files()}>
+  {(file) => (
+    <ContextMenu closeOnPressOutside={false} trigger={<FileRow file={file()} />}>
+      <MenuItem onSelect={() => rename(file())}><Text>Rename</Text></MenuItem>
+      <MenuItem onSelect={() => remove(file())}><Text>Delete</Text></MenuItem>
+    </ContextMenu>
+  )}
+</Each>
+```
+
+除此之外，这样的菜单在外部按压时保持打开，和设置了 `closeOnPressOutside={false}` 的 `Menu` 一样（[打开状态](#open-state)）：`onCancel` 会收到这次按压；在自带 `onContextMenu` 的视图上右键，或者在平台用自己的菜单响应的地方右键，会在它旁边打开那个菜单，需要的话由应用在 `onCancel` 里关闭这个上下文菜单。在触摸屏上，手指按住另一行的触发元素时，那一行的菜单打开，这个菜单随之关闭。
+
 <a id="checkable-items"></a>
 
 ## 可勾选的条目
@@ -355,6 +370,24 @@ fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
 
 没有 `open` 时，菜单自己保存状态（`Menu` 的初始值为 `defaultOpen`）。有 `open` 时，状态由应用持有，并在 `onOpenChange({ open, reason })` 中修改它，原因为 `"triggerPress"`、`"select"`、`"pressOutside"`、`"backdropPress"`、`"cancel"`、`"contextMenu"` 或 `"longPress"`。
 
+以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
+
+```tsx
+const filterOpen = signal(false);
+
+<Menu
+  open={filterOpen()}
+  onOpenChange={({ open }) => filterOpen.set(open)}
+  closeOnPressOutside={false}
+  onCancel={() => filterOpen.set(false)}
+  trigger={<Text>Filter</Text>}
+>
+  <MenuItem onSelect={() => sortBy("newest")}><Text>Newest first</Text></MenuItem>
+</Menu>
+```
+
+在触摸屏上，保持打开的菜单外面的按压不归菜单：它传给手指下的内容，`onCancel` 也收不到。这时要关闭菜单，请在按压到达的内容里关（或保留默认值），和保持打开的 `Popover` 一样。不论 `closeOnPressOutside` 是什么，sheet 的背景层都会关闭菜单。
+
 `Submenu` 在应用没有设置它的 `open` 时自己保存状态，并在 `onOpenChange({ open, reason })` 中报告用户引起的每次打开和关闭：`"hover"`（指针移到它的条目上，或移到所在菜单的另一个条目上）、`"focus"`（键盘焦点移到所在菜单的另一个条目上）、`"triggerPress"`（按下它的条目，或在条目上按右方向键、Return 或空格）、`"cancel"`（左方向键、Escape、返回键或它的 `back` 行），整个菜单关闭时则是菜单的原因（`"select"`、`"pressOutside"` 等）。它的条目在打开时才创建，因此应用可以在第一次打开时才开始加载条目，加载到后再显示。应用自己关闭菜单时不会报告。
 
 ```tsx
@@ -425,6 +458,7 @@ import { MenuButton } from "nsh/base";
   title={email()}
   items={[
     { id: "settings", label: "设置", icon: "gearshape" },
+    { id: "model", label: "模型", subtitle: model(), icon: "cpu" },
     { id: "read", label: "全部已读", disabled: !unread() },
     { id: "", label: "语言", items: languages.map((l) => ({ id: l.id, label: l.label, checked: l.id === lang() })) },
     { id: "", label: "外观", inline: true, singleSelection: true, items: [
@@ -440,7 +474,7 @@ import { MenuButton } from "nsh/base";
 </MenuButton>;
 ```
 
-条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。
+条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。操作的 `subtitle` 是标签下方的第二行，用系统的次要文字显示（某项设置的当前值、命令作用的对象），只在苹果平台显示：iOS，以及 macOS 14.4 及以上。Android、Windows、Linux 和更早的 macOS 只显示标签；子菜单和分组的 `subtitle` 不显示。
 
 - **iOS 和 Mac Catalyst**：触发器上覆盖一个透明的 `UIButton`，它的 `UIMenu` 是主操作：点按、VoiceOver 激活或硬件键盘都会立即打开菜单，不等待 JS。`icon` 是 SF Symbol；`title` 显示在菜单顶部。菜单从触发器处长出，展开期间触发器隐藏、收起时恢复，与系统按钮一致。VoiceOver 访问的是这个按钮（名称来自 `accessibilityLabel`），而不是它下面的触发器内容。新的 `items` 在下次打开时生效。无论菜单在触发器下方还是上方展开，条目都按给出的顺序从上到下排列；iOS 15 上 UIKit 没有固定顺序，向上展开的菜单从下往上排列，第一个条目紧挨触发器。
 - **桌面（macOS、Windows、Linux）**：按下时在指针处以平台的上下文菜单显示这些条目（同 `nsh/desktop` 的 `Menu.popup`），分组之间用分隔线；不显示 `icon`、`title` 和 `destructive`。
@@ -458,7 +492,7 @@ import { MenuButton } from "nsh/base";
 
 `accessibilityHint` 跟随响应式值变化；设为 `undefined` 会移除提示。在 iOS 和 Android 上，提示传给屏幕阅读器激活的原生按钮。
 
-`MenuButtonItem` 为 `{ id, label, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`（Rust：`MenuButtonItem::new(id, label)`、`::submenu(label, items)`、`::section(label, items)`，再加 `.icon(..)`、`.svg(..)`、`.checked(..)`、`.disabled(..)`、`.destructive(..)`、`.single_selection(..)`）。唯一的事件是 `onSelect({ id })`（Rust：`.on_select(|id: &SharedString| ..)`），在菜单关闭后触发。
+`MenuButtonItem` 为 `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`（Rust：`MenuButtonItem::new(id, label)`、`::submenu(label, items)`、`::section(label, items)`，再加 `.subtitle(..)`、`.icon(..)`、`.svg(..)`、`.checked(..)`、`.disabled(..)`、`.destructive(..)`、`.single_selection(..)`）。唯一的事件是 `onSelect({ id })`（Rust：`.on_select(|id: &SharedString| ..)`），在菜单关闭后触发。
 
 ## iOS 和 Android 上的系统上下文菜单
 
@@ -518,9 +552,11 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | 以弹出层呈现时：它如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 以弹出层呈现时：触发元素与弹出层之间的间距。 |
 | `margin` | `.margin(..)` | `number` | `0` | 以弹出层呈现时：它与安全区边缘保持的距离。 |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | 以弹出层呈现时：在外部按压会关闭它。为 `false` 时它保持打开，`onCancel` 收到这次按压，在外面右键时会打开这次单击要的菜单（[打开状态](#open-state)）。 |
 | `popupClass`、`popupStyle` | `popup_class`、`popup_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层或 sheet，以及子菜单的弹出层。 |
 | `popupStartingClass`、`popupStartingStyle` | `popup_starting_class`、`popup_starting_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以弹出层呈现时：弹出层第一帧的外观，叠加在它们自己的外观之上。 |
 | `popupEndingClass`、`popupEndingStyle` | `popup_ending_class`、`popup_ending_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以弹出层呈现时：弹出层关闭后的外观，过渡播放期间保留。 |
+| `popupMacos`、`popupWindows` | `popup_macos`、`popup_windows` | `MacOSProps`、`WindowsProps` | 无 | 弹出层（或 sheet）在该平台的视图属性，写法同视图的 `macos` / `windows`：`backdrop` 给它系统材质，macOS 上如 `{ material: "menu", blending: "behindWindow" }`，Windows 11 上如 `{ material: "blur" }`。子菜单的弹出层也用它们。弹出层的背景要半透明或不设，材质才看得见。 |
 | `backdropClass`、`backdropStyle` | `backdrop_class`、`backdrop_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：它后面的背景层。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 以 sheet 呈现时：在可滚动条目上方显示固定的抓手（grabber）。弹出层呈现时忽略。 |
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：抓手的样式类与内联样式。 |
@@ -531,13 +567,14 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 ### ContextMenu
 
-`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
+`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 什么都打不开它：辅助按键、按住的手指、键盘和读屏软件都不起作用。 |
 | `offset` | `.offset(..)` | `number` | `0` | 以弹出层呈现时：指针与弹出层之间的间距。 |
 | `margin` | `.margin(..)` | `number` | `0` | 以弹出层呈现时：它与安全区边缘保持的距离。 |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | 以弹出层呈现时：在外部按压会关闭它。为 `false` 时它保持打开，`onCancel` 收到这次按压；在另一个 `ContextMenu` 的触发元素上右键会关闭它并打开那一个，在它自己触发元素的其他位置右键会在指针处重新打开它（[上下文菜单](#context-menus)）。`items` 的系统菜单不使用它。 |
 | `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | iOS 和 Android：系统的上下文菜单，代替 children。其他平台不使用它，绘制 children。 |
 | `title` | `.title(..)` | `string` | 无 | iOS 和 Android：系统菜单的标题，在条目上方。其他平台不使用它。 |
 | `preview` | `.preview(..)` | `JSX.Element` | 无 | 仅 iOS，传入 `items` 时：系统在菜单旁代替触发器抬起的内容。手指按下时创建，菜单关闭后移除。 |

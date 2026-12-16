@@ -68,10 +68,6 @@ pub(crate) fn runner_registry() -> Registry {
 /// How long a test or a hook may take unless it says (Jest's `timeout`).
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The longest a wait step may last: ten years. A longer one is no wait a
-/// test means, and the platforms differ in how far off a clock can be set.
-const LONGEST_WAIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
-
 /// A `describe` block, or the file: its tests and blocks in order, and the
 /// hooks that run around them.
 #[derive(Default)]
@@ -199,10 +195,8 @@ fn declare_hook(
 fn milliseconds(ms: Option<f64>) -> Result<Duration, String> {
     match ms {
         None => Ok(TIMEOUT),
-        Some(ms) if ms.is_finite() && ms > 0.0 => Ok(Duration::from_secs_f64(ms / 1000.0)),
-        Some(ms) => Err(format!(
-            "a timeout is a positive number of milliseconds, not {ms}"
-        )),
+        Some(ms) => crate::duration::positive_milliseconds(ms)
+            .ok_or_else(|| format!("a timeout is a positive number of milliseconds, not {ms}")),
     }
 }
 
@@ -261,15 +255,31 @@ impl Testing {
     /// platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming
     /// it): `width` and `height` on iOS and Android, a `platform` the
     /// target is not (a phone's on a desktop, a desktop's on a phone, the
-    /// other phone), `host.handlers`, `modules`, `url`.
+    /// other phone), `host.handlers`, `modules`, `url`, `reservedRegions`,
+    /// `keyboardHeight`.
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(height) = options.keyboard_height
+            && !(height.0.is_finite() && height.0 >= 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): keyboardHeight must be a number of points, 0 or more, got {}",
+                height.0
+            )));
+        }
         if let Some(scale) = options.font_scale
             && !(scale.is_finite() && scale > 0.0)
         {
             return Err(JsError::Error(format!(
                 "open({entry:?}): fontScale must be a positive number, got {scale}"
+            )));
+        }
+        if let Some(scale) = options.ui_scale
+            && !(0.5..=3.0).contains(&scale)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): uiScale must be a number from 0.5 to 3, got {scale}"
             )));
         }
         let (network, mut server) = network_setup(options.network);
@@ -288,12 +298,14 @@ impl Testing {
             height: options.height,
             safe_area: options.safe_area,
             reserved_regions: options.reserved_regions,
+            keyboard_height: options.keyboard_height,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
             font_scale: options.font_scale,
+            ui_scale: options.ui_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -432,6 +444,14 @@ pub struct OpenOptions {
     /// (none). Headless only: on a device the system reports its own, so
     /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
     pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The height of the software keyboard over the viewport in points (0:
+    /// none), as a phone shows it while an input has the focus
+    /// (`keyboardFrame().height`, `env(keyboard-inset-height)`, the overlays
+    /// that stay clear of it). With a positive height, `type`, `clear` and
+    /// `submit` preserve `inputModality()`. Headless only: the keyboard is
+    /// the system's own, so with `--target` giving it rejects with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
+    pub keyboard_height: Option<Points>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -448,6 +468,10 @@ pub struct OpenOptions {
     /// on a desktop the system's text size setting no longer changes the
     /// test's layout or screenshots.
     pub font_scale: Option<f64>,
+    /// The embedding app's interface zoom (1, from 0.5 to 3): the app is
+    /// drawn that many times as large and lays out in a window that many
+    /// times smaller, as under an embedding app's `set_ui_scale`.
+    pub ui_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -910,12 +934,7 @@ impl JsValue for Time {
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         let ms = value.as_date().or_else(|| value.as_number());
-        let since = |ms: f64| Duration::from_secs_f64(ms.abs() / 1000.0);
-        let time = match ms {
-            Some(ms) if ms.is_finite() && ms >= 0.0 => std::time::UNIX_EPOCH.checked_add(since(ms)),
-            Some(ms) if ms.is_finite() => std::time::UNIX_EPOCH.checked_sub(since(ms)),
-            _ => None,
-        };
+        let time = ms.and_then(crate::duration::system_time);
         time.map(Time)
             .ok_or_else(|| value.expected("a Date or milliseconds since the Unix epoch"))
     }
@@ -1000,13 +1019,14 @@ pub struct Dialog {
     pub sheet: bool,
 }
 
-/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`), as a
-/// test reads it.
+/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`,
+/// `Picker.pickFolder`), as a test reads it.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct PickRequest {
-    /// What was asked for: `"images"` or `"files"`.
+    /// What was asked for: `"images"`, `"files"` or `"folder"` (one folder,
+    /// whose files the handler gives with their `relativePath`).
     pub kind: String,
-    /// The user may pick several.
+    /// The user may pick several (a folder: one).
     pub multiple: bool,
     /// At most this many.
     pub limit: u32,
@@ -1020,7 +1040,7 @@ pub struct PickRequest {
     pub format: String,
     /// The file types offered (`pickFiles`); empty: any.
     pub filters: Vec<PickFilter>,
-    /// The largest file read, in bytes (`pickFiles`' `maxSize`, at most
+    /// The largest file read, in bytes (`pickFiles`' and `pickFolder`'s `maxSize`, at most
     /// 512 MiB); `null` for images. A larger file the handler gives answers
     /// with its name and size only.
     pub max_size: Option<f64>,
@@ -1054,7 +1074,7 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
                 max_size: None,
             },
             Pick::Files(request) => PickRequest {
-                kind: "files".into(),
+                kind: if request.folder { "folder" } else { "files" }.into(),
                 multiple: request.multiple(),
                 limit: request.limit,
                 max_dimension: None,
@@ -1149,15 +1169,20 @@ pub struct PickFile {
     pub mime: Option<String>,
     /// Its bytes.
     pub data: Vec<u8>,
+    /// Its path in the folder picked, from the folder's own name
+    /// (`"skills/review/SKILL.md"`: `Picker.pickFolder`); none: `""`.
+    pub relative_path: Option<String>,
 }
 
 impl PickFile {
     fn into_picked(self) -> nsh_core::picker::PickedFile {
-        nsh_core::picker::PickedFile::new(
+        let mut file = nsh_core::picker::PickedFile::new(
             self.name,
             self.mime.unwrap_or_default(),
             nsh_core::ImageData::new(self.data),
-        )
+        );
+        file.relative_path = self.relative_path.unwrap_or_default();
+        file
     }
 }
 
@@ -1231,6 +1256,35 @@ fn mime_of(name: &str) -> &'static str {
 pub struct PressOptions {
     /// The point in the view the press lands on; its middle when omitted.
     pub position: Option<Point<Points>>,
+    /// The mouse button that presses: `"primary"` when omitted.
+    pub button: Option<PressButton>,
+}
+
+/// The mouse button of a press ([`PressOptions::button`]). The secondary
+/// button is `rightClick`'s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum PressButton {
+    /// The primary button, or a finger's tap.
+    #[default]
+    Primary,
+    /// The middle button (the wheel).
+    Middle,
+    /// The mouse's back side button (the DOM's button 3).
+    Back,
+    /// The mouse's forward side button (the DOM's button 4).
+    Forward,
+}
+
+impl PressButton {
+    /// The core's button, none for the primary one (a plain press).
+    fn mouse_button(self) -> Option<nsh_core::MouseButton> {
+        match self {
+            PressButton::Primary => None,
+            PressButton::Middle => Some(nsh_core::MouseButton::Middle),
+            PressButton::Back => Some(nsh_core::MouseButton::Back),
+            PressButton::Forward => Some(nsh_core::MouseButton::Forward),
+        }
+    }
 }
 
 /// How far a drag moves the finger ([`App::drag`]), in points.
@@ -1242,6 +1296,67 @@ pub struct DragBy {
     /// Downwards (negative: upwards).
     #[prop(default)]
     pub y: Points,
+}
+
+/// How far a mouse wheel turns ([`App::wheel`]), in points, with DOM's
+/// signs: positive `y` moves the content up (`deltaY`), positive `x` left.
+#[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
+pub struct WheelBy {
+    /// Horizontal turn (`deltaX`).
+    #[prop(default)]
+    pub x: Points,
+    /// Vertical turn (`deltaY`).
+    #[prop(default)]
+    pub y: Points,
+}
+
+/// Where a drag goes ([`App::drag`]): by points, or onto the middle of
+/// what a selector names (a drop destination).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragTo {
+    /// By these points.
+    By(DragBy),
+    /// From the dragged view's middle to the middle of what this selector
+    /// names.
+    Onto(String),
+}
+
+impl JsValue for DragTo {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("{} | string", <DragBy as JsValue>::ts_type(types))
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        match value.kind() {
+            JsKind::String => <String as JsValue>::from_js(value).map(Self::Onto),
+            _ => <DragBy as JsValue>::from_js(value).map(Self::By),
+        }
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        match self {
+            Self::By(by) => JsValue::to_js(by, host),
+            Self::Onto(selector) => JsValue::to_js(selector, host),
+        }
+    }
+}
+
+impl DragTo {
+    /// How far the pointer moves from the middle of what `from` names.
+    fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, String> {
+        let target = match self {
+            Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
+            Self::Onto(target) => target,
+        };
+        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
+            let l = app
+                .layout(selector)?
+                .ok_or_else(|| format!("no view matches `{selector}`"))?;
+            Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
+        };
+        let (a, b) = (middle(from)?, middle(&target)?);
+        Ok(nsh_core::geometry::point(px(b.0 - a.0), px(b.1 - a.1)))
+    }
 }
 
 /// Timing for a finger or mouse drag: [`crate::DragOptions`] as a test
@@ -1437,7 +1552,7 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`; the corner radii and borders are listed only when the view
+/// `#rrggbbaa`; corner radii, borders and shadows are listed only when the view
 /// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
@@ -1463,28 +1578,99 @@ pub struct ViewStyle {
     /// Absent without a border.
     #[prop(skip_none)]
     pub border_colors: Option<Vec<String>>,
+    /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
+    #[prop(skip_none)]
+    pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
+/// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
+/// `box_shadow` is absent here because the snapshot carries no shadow layers.
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
+        Self::from(crate::style_protocol::snapshot(style))
+    }
+}
+
+impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
+    fn from(style: nsh_dev::protocol::ViewStyle) -> Self {
+        let borders = points(style.border_widths);
         ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
             corner_radii: points(style.corner_radii),
-            border_widths: points(style.border_widths),
-            border_colors: points(style.border_widths)
+            border_colors: borders
+                .as_ref()
                 .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
+            border_widths: borders,
+            box_shadow: (!style.box_shadow.is_empty()).then(|| {
+                style
+                    .box_shadow
+                    .into_iter()
+                    .map(|layer| ResolvedBoxShadow {
+                        x: f64::from(layer.x),
+                        y: f64::from(layer.y),
+                        blur: f64::from(layer.blur),
+                        spread: f64::from(layer.spread),
+                        color: format!("#{:08x}", layer.color),
+                        inset: layer.inset,
+                    })
+                    .collect()
+            }),
         }
     }
 }
 
+/// One resolved shadow layer as `app.viewStyle` reports it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ResolvedBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f64,
+    /// Vertical offset in points.
+    pub y: f64,
+    /// Blur radius in points.
+    pub blur: f64,
+    /// Spread in points.
+    pub spread: f64,
+    /// Resolved color as `#rrggbbaa`.
+    pub color: String,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
+}
+
 /// `values` in points, `None` when all are zero.
-fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
+fn points(values: [f32; 4]) -> Option<Vec<f64>> {
     values
         .iter()
-        .any(|v| v.0 > 0.0)
-        .then(|| values.iter().map(|v| f64::from(v.0)).collect())
+        .any(|&value| value > 0.0)
+        .then(|| values.into_iter().map(f64::from).collect())
+}
+
+/// A registered native component a view hosts (`app.nativeProps`): its
+/// name and the props the app set last.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: String,
+    /// Its props, by name, as JSON.
+    pub props: JsonValue,
+}
+
+impl From<crate::screen::NativeComponent> for NativeComponent {
+    fn from(native: crate::screen::NativeComponent) -> Self {
+        NativeComponent {
+            name: native.name.to_string(),
+            props: JsonValue::Object(
+                native
+                    .props
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// Where layout placed a view (`app.layout`), in the root's points.
@@ -1517,6 +1703,109 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
             clipped: l.clipped,
         }
     }
+}
+
+/// A view's frame in the window's points (`app.layoutTree`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct LayoutFrame {
+    /// Its left edge.
+    pub x: f64,
+    /// Its top edge.
+    pub y: f64,
+    /// Its width.
+    pub width: f64,
+    /// Its height.
+    pub height: f64,
+}
+
+/// A node of the layout tree (`app.layoutTree`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct LayoutTreeNode {
+    /// Its view type: `view`, `text`, `image`, `scroll`, `input`, `stack`,
+    /// `screen`, `modal`, `headerItem`, `inputAccessory`, `canvas`,
+    /// `webView`, `native` or `video`.
+    #[prop(rename = "type")]
+    pub kind: String,
+    /// Its `testID`, absent without one.
+    #[prop(rename = "testID", skip_none)]
+    pub test_id: Option<String>,
+    /// Its bounds, moved by the views and scroll offsets around it.
+    pub frame: LayoutFrame,
+    /// It or a view around it is hidden (`visibility: hidden`).
+    pub hidden: bool,
+    /// A view around it that clips (`overflow: hidden` or a scroll view)
+    /// cuts part or all of it off.
+    pub clipped: bool,
+    /// The views inside it, in tree order.
+    pub children: Vec<LayoutTreeNode>,
+}
+
+fn view_type(kind: nsh_core::ViewKind) -> String {
+    let name = format!("{kind:?}");
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|c| c.to_ascii_lowercase().to_string() + chars.as_str())
+        .unwrap_or_default()
+}
+
+/// Builds the tree of [`crate::Screen::layout_nodes`], which lists every
+/// view after the view it is in.
+fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
+    use std::collections::HashMap;
+    let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        match index.get(&node.parent) {
+            Some(&p) if p < i => children[p].push(i),
+            _ => roots.push(i),
+        }
+    }
+    // The area every clipping view around a node leaves it: (left, top,
+    // right, bottom), `None` when none clips.
+    type Clip = Option<(f32, f32, f32, f32)>;
+    fn build(
+        i: usize,
+        clip: Clip,
+        nodes: &[crate::screen::LayoutNode],
+        children: &[Vec<usize>],
+    ) -> LayoutTreeNode {
+        let node = &nodes[i];
+        let (x, y) = (node.bounds.origin.x.0, node.bounds.origin.y.0);
+        let (w, h) = (node.bounds.size.width.0, node.bounds.size.height.0);
+        let clipped = clip.is_some_and(|(l, t, r, b)| x < l || y < t || x + w > r || y + h > b);
+        let inner = if node.clips || node.scroll.is_some() {
+            let own = (x, y, x + w, y + h);
+            Some(clip.map_or(own, |(l, t, r, b)| {
+                (l.max(own.0), t.max(own.1), r.min(own.2), b.min(own.3))
+            }))
+        } else {
+            clip
+        };
+        LayoutTreeNode {
+            kind: view_type(node.kind),
+            test_id: node.test_id.as_deref().map(str::to_owned),
+            frame: LayoutFrame {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+            hidden: node.hidden,
+            clipped,
+            children: children[i]
+                .iter()
+                .map(|&c| build(c, inner, nodes, children))
+                .collect(),
+        }
+    }
+    roots
+        .into_iter()
+        .map(|i| build(i, None, nodes, &children))
+        .collect()
 }
 
 /// A node of the accessibility tree (`app.accessibility`).
@@ -1602,13 +1891,13 @@ impl WaitOptions {
     }
 }
 
-/// How long a wait lasts when a test gives `ms` milliseconds: a negative
-/// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
+/// How long a wait lasts when a test gives `ms` milliseconds: a finite
+/// negative number is no time, and one longer than [`crate::duration::LONGEST_WAIT`] (`Infinity`)
 /// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
 fn wait_time(ms: f64) -> Result<Duration, JsError> {
-    Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
-        .ok()
-        .filter(|time| *time <= LONGEST_WAIT)
+    crate::duration::milliseconds_or_zero(ms)
         .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
@@ -1834,12 +2123,15 @@ pub(crate) struct Launch {
     pub(crate) safe_area: Option<SafeArea>,
     /// The regions the device reserves (a headless run's only).
     pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The software keyboard's height (a headless run's only).
+    pub(crate) keyboard_height: Option<Points>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
     pub(crate) font_scale: Option<f64>,
+    pub(crate) ui_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.
@@ -2130,9 +2422,11 @@ fn stub_part(i: usize, value: &JsonValue) -> Result<(Duration, Vec<u8>), PropErr
 fn stub_delay(value: Option<&JsonValue>) -> Result<Duration, PropError> {
     match value {
         None | Some(JsonValue::Null) => Ok(Duration::ZERO),
-        Some(JsonValue::Number(ms)) => Ok(Duration::from_secs_f64(
-            ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0,
-        )),
+        Some(JsonValue::Number(ms)) => {
+            let ms = ms.as_f64().unwrap_or(f64::NAN);
+            crate::duration::milliseconds_or_zero(ms)
+                .ok_or_else(|| PropError(format!("a delay is milliseconds, not {ms}")))
+        }
         Some(other) => Err(PropError::expected("a number of milliseconds", other)),
     }
 }
@@ -2380,11 +2674,8 @@ impl Keyboard {
 
 /// `ms` milliseconds, which a test gives as a number.
 fn duration(ms: f64) -> Result<Duration, String> {
-    if ms.is_finite() && ms >= 0.0 {
-        Ok(Duration::from_secs_f64(ms / 1000.0))
-    } else {
-        Err(format!("a time is milliseconds, zero or more, not {ms}"))
-    }
+    crate::duration::milliseconds(ms)
+        .ok_or_else(|| format!("a time is milliseconds, zero or more, not {ms}"))
 }
 
 /// What a step on an app that was closed says.
@@ -2399,13 +2690,25 @@ impl App {
     /// (a sheet's backdrop around its panel). On iOS, a header button of
     /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
     /// `id:<key>` or its label: it presses it, or opens its menu.
+    /// `options.button` presses with the mouse's middle, back or forward
+    /// button instead: the view and those around it listening hear
+    /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
+    /// navigation consumed `"back"`, and no `onPress` (the back button goes
+    /// back too, as in browsers). Desktops and the web, headless only for
+    /// now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn press(
         this: Instance<Self>,
         selector: String,
         options: Option<PressOptions>,
     ) -> Result<(), JsError> {
         let at = options.and_then(|options| options.position);
-        step(&this, move |app| app.press(&selector, at)).await
+        let button = options
+            .and_then(|options| options.button)
+            .and_then(PressButton::mouse_button);
+        match button {
+            None => step(&this, move |app| app.press(&selector, at)).await,
+            Some(button) => step(&this, move |app| app.press_button(&selector, at, button)).await,
+        }
     }
 
     /// Types `text` at the end of the input `selector` names (or the first
@@ -2439,6 +2742,17 @@ impl App {
         .await
     }
 
+    /// Turns a mouse wheel over the middle of what `selector` names by `by`
+    /// points (positive `y`: content moves up, as DOM's `deltaY`). The
+    /// nearest view there listening hears `onWheel`, with the modifier keys
+    /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
+    /// the platform's rule picks moves. Headless only for now; elsewhere it
+    /// rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
+        let delta = nsh_core::geometry::point(by.x, by.y);
+        step(&this, move |app| app.wheel(&selector, delta)).await
+    }
+
     /// Drags what `selector` names: a finger lands on its middle, rests for
     /// `options.hold` milliseconds (100 by default), moves by `by` points,
     /// 10 per display frame, and lifts. On a desktop or the web it is the
@@ -2446,13 +2760,15 @@ impl App {
     /// the views listening to touches hear them (`pointerType` `"touch"`,
     /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
     /// top, it refreshes) but not with the mouse, and the press is cancelled.
+    /// `by` may be a selector instead: the drag ends on the middle of what
+    /// it names (a drop on a destination).
     pub async fn drag(
         this: Instance<Self>,
         selector: String,
-        by: DragBy,
+        by: DragTo,
         options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        let by = nsh_core::geometry::point(by.x, by.y);
+        let by = this.with(|a| a.with(|app| by.resolve(app, &selector)))?;
         let options = DragOptions::resolve(options)?;
         step(&this, move |app| app.drag(&selector, by, options)).await
     }
@@ -2463,10 +2779,10 @@ impl App {
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
-        by: DragBy,
+        by: DragTo,
         options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        let by = nsh_core::geometry::point(by.x, by.y);
+        let by = this.with(|a| a.with(|app| by.resolve(app, &selector)))?;
         let options = DragOptions::resolve(options)?;
         step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }
@@ -2515,7 +2831,9 @@ impl App {
     /// The mouse's secondary button over the middle of what `selector`
     /// names: it, or the nearest view around it listening, hears
     /// `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
-    /// with `menu()`). Desktops and the web only: a phone has no mouse.
+    /// with `menu()`), followed by `onMouseUp` (`"right"`) and, when
+    /// unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web
+    /// only: a phone has no mouse.
     pub async fn right_click(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.right_click(&selector)).await
     }
@@ -2526,7 +2844,7 @@ impl App {
     /// place of what it composed, without changing its value
     /// (`onCompositionChange`); the input is laid out with it. An empty
     /// `text` ends the composition with nothing committed: end it so before
-    /// the next step on the input. Headless, on macOS, iOS and Android for now.
+    /// the next step on the input. Headless, on macOS, Windows, iOS and Android for now.
     pub async fn compose(
         this: Instance<Self>,
         selector: String,
@@ -2617,7 +2935,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let timeout = options.unwrap_or_default().timeout()?;
-        let deadline = std::time::Instant::now() + timeout;
+        let started = std::time::Instant::now();
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());
         // On a manual clock: how far the wait moved it, which the timeout
@@ -2637,7 +2955,7 @@ impl App {
             // for what comes from outside the app, until as much real time
             // passed.
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
                 let texts = on_app(&app, |a| a.texts()).await.map_err(step_error)?;
                 let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
@@ -2725,10 +3043,23 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it); `null` when none matches. The values are
+    /// every view's around it), borders, corner radii and resolved
+    /// `boxShadow` layers; `null` when none matches. The values are
     /// those the app set last, an animation's end value while it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
+    }
+
+    /// The registered native component the view `selector` names hosts
+    /// (`native()`): its `name` and the `props` the app set last, which a
+    /// headless run keeps in place of the platform's view; `null` when
+    /// none matches. Rejects when the view hosts no native component.
+    /// Headless runs only.
+    pub fn native_props(&self, selector: String) -> Result<Option<NativeComponent>, JsError> {
+        self.with(|app| {
+            app.native_component(&selector)
+                .map(|n| n.map(NativeComponent::from))
+        })
     }
 
     /// Where layout placed the view `selector` names, in the root's
@@ -2737,6 +3068,15 @@ impl App {
     /// when none is on screen.
     pub fn layout(&self, selector: String) -> Result<Option<ViewLayout>, JsError> {
         self.with(|app| app.layout(&selector).map(|l| l.map(ViewLayout::from)))
+    }
+
+    /// The views on screen as a tree, for layout checks: each node has its
+    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// points, `hidden`, `clipped` and the nodes inside it (`children`).
+    /// Styles are not here: read them with `viewStyle` and `spanStyle`.
+    /// Headless runs only.
+    pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
+        self.with(|app| app.layout_nodes().map(|nodes| layout_tree(&nodes)))
     }
 
     /// The accessibility tree as assistive technologies read it: the
@@ -2793,7 +3133,8 @@ impl App {
     }
 
     /// Answers the picks the app asks for from now on (`Picker.pickImages`,
-    /// `Picker.pickFiles`; the request's `kind` says which):
+    /// `Picker.pickFiles`, `Picker.pickFolder`; the request's `kind` says
+    /// which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
     /// cancel. Without a handler, every pick is cancelled. Headless runs
@@ -2832,6 +3173,21 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The registered native component the view `selector` names emits
+    /// its event `name` with `data`, as its platform view does
+    /// (`onNativeEvent`), and resolves once the app is quiet. Rejects when
+    /// the view hosts no native component or nothing listens to it.
+    /// Headless runs only.
+    pub async fn native_event(
+        this: Instance<Self>,
+        selector: String,
+        name: String,
+        data: Option<JsonValue>,
+    ) -> Result<(), JsError> {
+        let data = data.unwrap_or(JsonValue::Null);
+        step(&this, move |app| app.native_event(&selector, &name, data)).await
     }
 
     /// The work the app's core did since the app opened, every step
@@ -3090,6 +3446,24 @@ impl App {
         regions: Vec<nsh_core::platform::ReservedRegion>,
     ) -> Result<(), JsError> {
         step(&this, move |app| app.set_reserved_regions(regions)).await
+    }
+
+    /// Makes the software keyboard over the viewport `height` points tall,
+    /// or puts it away with `0`, as a phone does while an input takes the
+    /// focus: `keyboardFrame()`, `env(keyboard-inset-height)` and the
+    /// overlays that stay clear of it follow. As with `keyboardHeight`, a
+    /// positive height makes text steps use the software keyboard while
+    /// `keyboard.press` still sends hardware keys. Headless only: on a device the
+    /// keyboard is the system's own. Rejects a negative or a non-finite
+    /// height.
+    pub async fn set_keyboard_height(this: Instance<Self>, height: f64) -> Result<(), JsError> {
+        if !(height.is_finite() && height >= 0.0) {
+            return Err(JsError::Range(format!(
+                "setKeyboardHeight: height must be a number of points, 0 or more, got {height}"
+            )));
+        }
+        let height = Points(height as f32);
+        step(&this, move |app| app.set_keyboard_height(height)).await
     }
 
     /// The text on the clipboard now, `null` when it holds none.
@@ -3999,6 +4373,29 @@ mod tests {
     #[test]
     fn every_export_is_documented() {
         assert_eq!(registry().undocumented(), Vec::<String>::new());
+    }
+
+    /// `app.onPick`'s handler reads a pick of a folder as its kind, and the
+    /// files it gives keep their paths in the folder.
+    #[test]
+    fn folder_picks_read_as_their_kind_and_files_keep_their_paths() {
+        use nsh_core::picker::{FilePickRequest, MAX_PICKED, Pick};
+        let request = PickRequest::from(&Pick::Files(FilePickRequest::folder(0)));
+        assert_eq!(
+            (request.kind.as_str(), request.multiple, request.limit),
+            ("folder", false, MAX_PICKED)
+        );
+        let files = PickRequest::from(&Pick::Files(FilePickRequest::default()));
+        assert_eq!(files.kind, "files");
+        let file = PickFile {
+            name: "SKILL.md".into(),
+            mime: None,
+            data: b"skill".to_vec(),
+            relative_path: Some("skills/review/SKILL.md".into()),
+        }
+        .into_picked();
+        assert_eq!(file.relative_path, "skills/review/SKILL.md");
+        assert_eq!(file.name, "SKILL.md");
     }
 
     /// Runs `checks`, a module importing `expect` from `nsh/test`, on a VM

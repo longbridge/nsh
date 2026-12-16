@@ -530,6 +530,20 @@ pub(crate) fn sheet_detent(p: &EventPayload) -> Option<Cow<'_, crate::SheetDeten
     crate::SheetDetent::from_json(value.get("detent")?).map(Cow::Owned)
 }
 
+/// A page's transition events: `closing`, the page goes rather than comes
+/// (`crate::navigation::transition_payload`; JSON from the web).
+pub(crate) fn transition_closing(p: &EventPayload) -> Option<Cow<'_, bool>> {
+    if let EventPayload::Json(value) = p {
+        return Some(Cow::Owned(
+            value
+                .get("closing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        ));
+    }
+    Some(Cow::Owned(flag(p, "closing")))
+}
+
 /// Events without data.
 pub(crate) fn unit(_: &EventPayload) -> Option<Cow<'_, ()>> {
     Some(Cow::Owned(()))
@@ -827,10 +841,24 @@ pub(crate) fn press(p: &EventPayload) -> Option<Cow<'_, PressEvent>> {
     }
 }
 
+pub(crate) fn drag(p: &EventPayload) -> Option<Cow<'_, crate::drag::DragEvent>> {
+    match p {
+        EventPayload::Drag(e) => Some(Cow::Borrowed(e)),
+        _ => None,
+    }
+}
+
 pub(crate) fn mouse(p: &EventPayload) -> Option<Cow<'_, MouseEvent>> {
     match p {
         EventPayload::Mouse(e) => Some(Cow::Borrowed(e)),
         _ => Some(Cow::Owned(MouseEvent::default())),
+    }
+}
+
+pub(crate) fn aux_click(p: &EventPayload) -> Option<Cow<'_, crate::AuxClickEvent>> {
+    match p {
+        EventPayload::AuxClick(e) => Some(Cow::Borrowed(e)),
+        _ => None,
     }
 }
 

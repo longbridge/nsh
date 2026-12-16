@@ -286,6 +286,8 @@ text(move || total.get())
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
 
+宽度由内容决定的文本（绝对定位，或在列中靠一侧对齐而不是拉伸铺满）不会比它最长的单词更窄，与网页一致：空间不够时单词保持完整，文本取最长单词的宽度。给定了宽度的文本（设置了宽度、最大宽度，或拉伸铺满所在的列）保持这个宽度，比它更长的单词在字符之间断开。
+
 `whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。同时设了 `line-clamp-*` 时，文本在行数上限内放得下就照样处理，超过上限被截断的保持原样。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
 
 ```tsx tabs
@@ -305,7 +307,7 @@ text(description).text_pretty()
 | `allowFontScaling` | `.allow_font_scaling(false)` | 设为 `false` 时字号固定。默认 `true` |
 | `maxFontSizeMultiplier` | `.max_font_size_multiplier(1.5)` | 允许的最大缩放比例，例如 `1.5`。`0` 表示不限 |
 
-Rust 中的 `font_scale()` 和 TSX 中 [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()` 是当前的缩放比例，会在用户修改设置时变化。输入框同样支持 `allowFontScaling` 和 `maxFontSizeMultiplier`。
+Rust 中的 `font_scale()` 和 TSX 中 [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()` 是当前的缩放比例，会在用户修改设置时变化。应用可以用 `set_font_scale`（`setFontScale`）设置自己的文字大小（[文字大小](./device-and-environment.md#文字大小)）。输入框同样支持 `allowFontScaling` 和 `maxFontSizeMultiplier`。
 
 ```tsx tabs
 <Text maxFontSizeMultiplier={1.3} style={{ fontSize: 13 }}>Tab label</Text>
@@ -319,7 +321,7 @@ text("Tab label").max_font_size_multiplier(1.3).text_size(px(13.0))
 
 ## 选择
 
-样式键 `userSelect: "text"`（`.select_text()`，类 `select-text`）允许用户像在系统自带的文本视图中那样选择和复制文字：长按选中手指下的词，拖动选择柄移动选区两端，编辑菜单提供“拷贝”和“全选”（iOS 还有查询、翻译和共享；Android 还有分享）。选区只在一个文本块之内。样式键 `selectionColor`（`.selection_color(..)`、`selection:text-*`）设置高亮和选择柄的颜色。设在视图上的 `userSelect` 作用于其中未自行设置的文本。
+样式键 `userSelect: "text"`（`.select_text()`，类 `select-text`）允许用户像在系统自带的文本视图中那样选择和复制文字：长按选中手指下的词，拖动选择柄移动选区两端，编辑菜单提供“拷贝”和“全选”（iOS 还有查询、翻译和共享；Android 还有分享）。选区只在一个文本块之内。样式键 `selectionColor`（`.selection_color(..)`、`selection:bg-*`）设置高亮和选择柄的颜色。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮（`selection:bg-primary/20`）。设在视图上的 `userSelect` 作用于其中未自行设置的文本。
 
 在桌面浏览器中，文字默认可以选择，和网页一样，但交互元素（带按压或触摸处理的视图，如按钮和可按压的列表行）里的文字除外；`userSelect: "none"`（`.select_none()`，类 `select-none`）让文字在那里也不可选择。手机和平板浏览器遵循原生规则。
 

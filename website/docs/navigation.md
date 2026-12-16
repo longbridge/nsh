@@ -261,7 +261,7 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `headerTitle` | `JSX.Element` | | iOS and Android: views replacing the title. |
 | `headerLargeTitle` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls. |
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
-| `animation` | `"default" \| "slide" \| "fade" \| "none"` | `"default"` | How the page enters and leaves. |
+| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS and Android: the status bar while the page is on top ([Status bar](../modules/nsh-base.md#status-bar)). |
 | `popOnSwipe` | `boolean` | `true` | The interactive back gesture (iOS swipe back, Android predictive back) pops. The back buttons pop either way. |
 | `popOnBack` | `boolean` | `true` | Every way back pops the page: the back buttons, Android's back, the desktops' back keys, the browser's back button and the swipe. |
@@ -297,6 +297,8 @@ On iOS, several trailing system bar buttons (with optional native menus) stand i
   }}
 />
 ```
+
+In TSX, if you update or clear `headerLeftItems` or `headerRightItems` while a menu is open, choosing an item still calls the `onSelect` from that menu. Once the page is disposed, NSH ignores any pending selections.
 
 In Rust, build the same list with `nsh_core::element::header::HeaderItem` and `nsh_core::element::desktop::MenuItem`:
 

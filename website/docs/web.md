@@ -374,6 +374,10 @@ Serve the directory with any static server (it needs the `application/wasm` MIME
 
 The [Playground](/playground) edits and runs an app in the browser: the page compiles the TSX with NSH's own JSX compiler (built into `nsh-playground.wasm`, without rolldown) and runs it on the browser's JavaScript engine on every pause in typing. Every demo on this site has an **Edit in Playground** link, and **Share** puts the code in the link itself, so nothing is stored on a server.
 
+The link carries the source code. Values from the running preview stay in that preview. For example, a counter written to start at zero starts at zero for the reader, even if you clicked it before sharing.
+
+Opening a share link shows its code ahead of any draft in that browser. The draft stays available from the plain Playground URL until you edit the shared code.
+
 A playground app is one module: it imports NSH's modules (`nsh` and `nsh/*`) but no other files or packages. `console.log` output and errors appear below the phone.
 
 The compiler is also a Rust function, `nsh_bundler::compile_module(name, source, ui_sets)`, available without the crate's `bundle` feature.
@@ -398,6 +402,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // dialogs: "viewport",   // Dialog, Sheet and AlertDialog over the whole browser window; by default over the container
   // overlays: "viewport",  // popovers, menus, tooltips and other anchored overlays over the whole browser window; by default inside the container
   // embedded: true,        // swipes the app does not take scroll the page; by default only in an iframe
+  // uiScale: 1.25,         // the page's interface zoom over the app (0.5 to 3); 1 by default
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -408,7 +413,7 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 
 `player.runSource(code, { name, sourceMap, capabilities, appId })` runs an ES module given as source text, with the same options. With `nsh-playground.wasm`, `player.compileAndRun(tsx, name, options)` compiles TSX first, runs it with `runSource`'s options and resolves to the compile error, or `null`; `player.compile(tsx)` returns `{ code }` or `{ error }`.
 
-The container's size is the app's window (`windowSize()`); resizing the container resizes the app. `player.setDark(true)` switches the appearance at run time, which apps observe through `colorScheme()` and `dark:` classes.
+The container's size is the app's window (`windowSize()`); resizing the container resizes the app. `player.setDark(true)` switches the appearance at run time, which apps observe through `colorScheme()` and `dark:` classes, and `player.setUiScale(1.25)` the [interface zoom](./device-and-environment.md#interface-zoom).
 
 The app's lifecycle is the page's. An app that listens to quit requests (`Application.on("quitRequest")`,
 [Quitting](../modules/nsh-desktop.md#quitting)) is asked as the user leaves the page it is embedded in, and the browser

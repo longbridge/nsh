@@ -634,6 +634,58 @@ unsafe extern "C" fn set_color_scheme(
     }
 }
 
+/// `setFontScale(scale)`: a number above 0, or `"system"`.
+unsafe extern "C" fn set_font_scale(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let value = arg(argc, argv, 0);
+    // SAFETY: inline tag checks, then a conversion of a number.
+    let scale = unsafe {
+        if qjs::JS_IsNumber(value) {
+            let mut n = 0f64;
+            qjs::JS_ToFloat64(cx, &mut n, value);
+            // Checked as the f32 the core keeps: 1e300 is no scale.
+            Some(n as f32)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(Some)
+        } else if qjs::JS_IsString(value) {
+            crate::dom::string_arg(cx, value)
+                .filter(|name| name == "system")
+                .map(|_| None)
+        } else {
+            None
+        }
+    };
+    let Some(scale) = scale else {
+        // SAFETY: throws on a live context.
+        return unsafe {
+            qjs::JS_ThrowTypeError(
+                cx,
+                c"setFontScale: expected a finite number above 0 or \"system\"".as_ptr(),
+            )
+        };
+    };
+    if let Some(scale) = scale {
+        show_font_scale(cx, scale);
+    }
+    // The engine keeps it over what the platform reports, and gives the
+    // core and JS the system's again for `"system"`.
+    let op = nsh_core::Op::Rust(nsh_core::element::RustOp {
+        call: 0,
+        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+            nsh_core::element::set_font_scale(scale);
+            Ok(Box::new(()))
+        })),
+    });
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
+}
+
 /// Takes in what the platform reports: writes the parts that changed.
 pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<(), ()> {
     let e = env(cx);
@@ -737,6 +789,10 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
                     (c"languages", languages),
                     (c"timeZone", string(cx, settings.time_zone.as_str())),
                     (c"hourCycle", string(cx, settings.hour_cycle.name())),
+                    (
+                        c"shortDatePattern",
+                        string(cx, settings.short_date_pattern.as_str()),
+                    ),
                     (c"firstDayOfWeek", number(first_day_of_week)),
                     (
                         c"measurementSystem",
@@ -955,6 +1011,22 @@ pub(crate) fn show_locale(cx: *mut JsContext, locale: nsh_core::platform::Locale
         e.signals[Part::Locale as usize].get(),
         string(cx, locale.as_str()),
     );
+}
+
+/// Shows the app's text at `scale` at once (`setFontScale`):
+/// `fontScale()` reads it from now on; the engine keeps it in the
+/// environment it reports after.
+fn show_font_scale(cx: *mut JsContext, scale: f32) {
+    let e = env(cx);
+    let mut current = e.current.borrow_mut();
+    let mut next = current.unwrap_or_default();
+    if next.font_scale == scale {
+        return;
+    }
+    next.font_scale = scale;
+    *current = Some(next);
+    drop(current);
+    reactive::set_signal(cx, e.signals[Part::FontScale as usize].get(), number(scale));
 }
 
 /// The user's locale (`Intl`'s default), read where it is used: a change
@@ -1231,8 +1303,16 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         "fontScale",
         Export::Value(|cx| accessor(cx, Part::FontScale)),
         Ts::value(
-            "The user's preferred text size relative to the default (reactive):\nthe system's, unless the embedding app set its own.",
+            "The user's preferred text size relative to the default (reactive):\nthe system's, unless the embedding app set its own; the app's own while\nit sets one (`setFontScale`).",
             "Accessor<number>",
+        ),
+    ),
+    (
+        "setFontScale",
+        Export::Function(set_font_scale, 1),
+        Ts::function(
+            "Shows the app's text at `scale` times its size whatever the user's text\nsize, at once: `fontScale()` reads it and every text that allows font\nscaling is laid out again, as when the user changes the setting; lengths\nand `rem` stay as they are. It holds when the system's setting changes\nand over an embedding app's text size; `\"system\"` follows them again.\nA desktop app gives its users a text size of its own with it. A scale\nthat is not a finite number above 0 throws a `TypeError`.",
+            &["(scale: number | \"system\"): void"],
         ),
     ),
     (
@@ -1402,6 +1482,14 @@ export interface LocaleSettings {
    * them. `TimeField`'s and `DatePicker`'s `hourCycle` is `"h12"` for
    * `"h11"` and `"h12"`, `"h23"` for the others. */
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  /** How the user writes a short date, as an ICU / CLDR date pattern
+   * (Unicode TR 35's field letters: `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`;
+   * text in single quotes is literal). The system's short date format with
+   * the user's change to it, on macOS, iOS, Windows and Android; the
+   * region's elsewhere (CLDR's for common languages, else `"y-MM-dd"`).
+   * Use it to write dates in the order and form the user set, which
+   * `Intl`'s `dateStyle: "short"` (the locale's own) does not follow. */
+  readonly shortDatePattern: string;
   /** The day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s
    * `firstDay`): 1 for Monday to 7 for Sunday. A calendar's first column.
    * The system's setting, else the region's (7 in the US, 1 in Germany).
@@ -1469,7 +1557,7 @@ pub(crate) const ACCESSIBILITY_EXPORTS: &[Item] = &[
         "screenReaderEnabled",
         Export::Value(|cx| accessor(cx, Part::ScreenReader)),
         Ts::value(
-            "Whether a screen reader (VoiceOver, TalkBack) runs (reactive).",
+            "Whether a screen reader (VoiceOver, TalkBack, Narrator, NVDA) runs (reactive). On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set; an assistive tool that only reads UI Automation without setting it is not counted.",
             "Accessor<boolean>",
         ),
     ),

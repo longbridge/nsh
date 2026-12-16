@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -76,6 +76,156 @@ test("an image's placeholder stays while a source that replaced a fading one loa
   assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
 });
 
+test("an image stays hidden while empty, loading, replaced, cleared, or failed, and shows once loaded", () => {
+  const savedDocument = globalThis.document;
+  const savedLocation = globalThis.location;
+  const savedSheet = globalThis.CSSStyleSheet;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text) {
+      this.cssRules.push({ text, style: {} });
+      return this.cssRules.length - 1;
+    }
+    replaceSync(text) { this.text = text; }
+  }
+  const makeEl = (tag) => {
+    const names = new Set();
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      style: {},
+      children: [],
+      get className() { return [...names].join(" "); },
+      set className(v) {
+        names.clear();
+        for (const n of String(v).split(/\s+/).filter(Boolean)) names.add(n);
+      },
+      classList: {
+        add: (...xs) => xs.forEach((n) => names.add(n)),
+        remove: (...xs) => xs.forEach((n) => names.delete(n)),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => ((on ?? !names.has(n)) ? names.add(n) : names.delete(n)),
+      },
+      addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+      dispatch(type) { for (const fn of listeners.get(type) ?? []) fn(); },
+      append(...nodes) { this.children.push(...nodes); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") this.src = ""; },
+      src: "",
+      complete: false,
+      naturalWidth: 0,
+      naturalHeight: 0,
+    };
+  };
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = { createElement: makeEl, adoptedStyleSheets: [], head: { append() {} } };
+  globalThis.location = { href: "https://example.test/app/", origin: "https://example.test" };
+  try {
+    const { player, sent } = fakePlayer();
+    player.views = new Map();
+    player.op_c(["c", 1, "image"]);
+    const el = player.view(1);
+    const img = el._img;
+    el._events.add("onLoad");
+    el._events.add("onError");
+
+    // Created empty: hidden so no browser placeholder frame paints.
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden when created");
+
+    // Pending load stays hidden across same-source style/mode and tint updates.
+    player.op_img([, 1, "https://a.test/1.jpg", "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden while loading");
+    player.op_img([, 1, "https://a.test/1.jpg", "contain", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden on same-source prop update while loading");
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden on applyTint while loading");
+
+    // Load completes: revealed.
+    img.complete = true;
+    img.naturalWidth = 100;
+    img.naturalHeight = 50;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), false, "visible once loaded");
+    assert.equal(sent.at(-1)[0], "onLoad");
+
+    // Replacing with a new pending source hides it again, and fading in restores visibility and transition.
+    img.complete = false;
+    img.naturalWidth = 0;
+    player.op_img([, 1, "https://a.test/2.jpg", "cover", null, 0, 200, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden again when source changes");
+    assert.equal(img.style.opacity, "0");
+    img.complete = true;
+    img.naturalWidth = 80;
+    img.naturalHeight = 40;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), false, "visible once faded replacement loads");
+    assert.equal(img.style.transition, "opacity 200ms linear");
+    assert.equal(img.style.opacity, "");
+
+    // Load failure hides it again; subsequent applyTint does not unhide it.
+    img.complete = false;
+    img.naturalWidth = 0;
+    player.op_img([, 1, "https://a.test/fail.jpg", "cover", null, 0, 0, ""]);
+    img.dispatch("error");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden on error");
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden after error");
+
+    // Synchronously cached image (`complete && naturalWidth > 0`) reveals at once without fading.
+    const origSetSrc = player.setImageSource.bind(player);
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = true;
+      target.naturalWidth = 64;
+      target.naturalHeight = 64;
+    };
+    player.op_img([, 1, "https://a.test/cached.jpg", "cover", null, 0, 200, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), false, "cached image visible immediately");
+    assert.equal(img.style.opacity, "", "cached image skips fade");
+
+    // Complete with zero naturalWidth stays hidden until `load`.
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = true;
+      target.naturalWidth = 0;
+    };
+    player.op_img([, 1, "https://a.test/broken-sync.jpg", "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "complete image with zero naturalWidth stays hidden");
+
+    // Clearing source hides img and ignores late stale `load`/`error` events.
+    const beforeClear = sent.length;
+    player.op_img([, 1, null, "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden when source cleared");
+    img.dispatch("load");
+    img.dispatch("error");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stale events after clear keep img hidden");
+    assert.equal(sent.length, beforeClear, "stale events after clear emit no event");
+
+    // Tinted image stays hidden on load, then reveals only when tint is cleared while loaded.
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = false;
+      target.naturalWidth = 0;
+    };
+    el._tint = "rgb(255, 0, 0)";
+    player.op_img([, 1, "https://a.test/tinted.png", "contain", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true);
+    img.complete = true;
+    img.naturalWidth = 24;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "tinted image keeps underlying img hidden after load");
+    el._tint = null;
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), false, "clearing tint reveals an already-loaded image");
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.location = savedLocation;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];
@@ -136,7 +286,7 @@ test("keyboard context menus have no pointer even when Chromium names a mouse", 
   let payload;
   player.event = (_, name, value) => { assert.equal(name, "onContextMenu"); payload = value; };
   const saved = globalThis.getComputedStyle;
-  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  globalThis.getComputedStyle = () => ({ direction: "ltr", transform: "none", width: "80px", height: "40px" });
   try {
     for (const [pointerType, button, keyboard] of [
       ["mouse", -1, true],
@@ -272,6 +422,7 @@ test("a right click keeps the browser menu unless an app view takes it", () => {
     player.root = root;
     player.event = (id, name) => opened.push([id, name]);
     player.point = (at) => [at.clientX, at.clientY];
+    player.mousePoint = () => [10, 10];
     player.installInput();
 
     const rightClick = () => {
@@ -1383,6 +1534,34 @@ test("events sent while a replacing app starts reach it once it has started", ()
   assert.deepEqual(events(sent), ["early"]);
 });
 
+test("stopping a player releases GPU canvases and ignores queued observer callbacks", (t) => {
+  const { document, ResizeObserver, IntersectionObserver, cancelAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver, IntersectionObserver, cancelAnimationFrame }));
+  globalThis.cancelAnimationFrame = () => {};
+  const callbacks = [];
+  let disconnected = 0, removed = 0;
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() { removed++; } }) };
+  globalThis.ResizeObserver = globalThis.IntersectionObserver = class {
+    constructor(callback) { callbacks.push(callback); }
+    observe() {}
+    disconnect() { disconnected++; }
+  };
+  const { player } = fakePlayer();
+  const el = { _id: 2, insertBefore() {} };
+  player.views = new Map([[2, el]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.stop();
+  player.stop();
+  assert.equal(removed, 1);
+  assert.equal(disconnected, 2);
+  player.op_gpu(["gpu", 2, true]);
+  // Neither callback from the first run may reach the new engine.
+  for (const callback of callbacks.slice(0, 2)) callback([{ devicePixelContentBoxSize: [{ inlineSize: 40, blockSize: 20 }] }]);
+  player.op_gpu(["gpu", 2, false]);
+  assert.equal(removed, 2);
+  assert.equal(disconnected, 4);
+});
+
 test("events sent after the app stopped wait for the next app", () => {
   // `stop` cancels the frame it asked for; node has no frames.
   globalThis.cancelAnimationFrame ??= () => {};
@@ -1674,16 +1853,82 @@ test("a browser-cancelled pan reports cancellation rather than a release", () =>
     const { player } = fakePlayer();
     const sent = [];
     player.pointers = new Map([[7, {
-      mode: "pan", pan: { _id: 12 }, touchPath: [], states: [],
+      mode: "pan", pan: { _id: 12 }, touchPath: [], states: [], layer: null,
       startX: 10, startY: 20, x: 10, y: 120,
     }]]);
     player.track = () => {};
     player.velocity = () => [0, 400];
+    player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+    player.cssZoom = () => 1;
     player.call = (f) => f({ nsh_pan: (...args) => sent.push(args) });
-    player.pointerUp({ pointerId: 7 }, cancelled);
+    player.pointerUp({ pointerId: 7, clientX: 10, clientY: 120 }, cancelled);
     assert.deepEqual(sent, [[12, phase, 0, 100, 0, 400, 10, 20]]);
     assert.equal(player.pointers.size, 0);
   }
+});
+
+test("a touch end reports where it lifted, a cancel where it last was", (t) => {
+  const savedGetSelection = Object.getOwnPropertyDescriptor(globalThis, "getSelection");
+  t.after(() => {
+    if (savedGetSelection) Object.defineProperty(globalThis, "getSelection", savedGetSelection);
+    else delete globalThis.getSelection;
+  });
+  globalThis.getSelection = () => null;
+  const { player } = fakePlayer();
+  const touches = [];
+  player.wasm.nsh_touch = (ptr, len) => {
+    const json = new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
+    touches.push(JSON.parse(json));
+  };
+  player.pointers = new Map();
+  player.root = {
+    clientWidth: 390,
+    clientHeight: 844,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    contains: () => true,
+  };
+  player.cssZoom = () => 1;
+  const target = {
+    _id: 5,
+    _kind: "view",
+    _events: new Set(["onTouch"]),
+    _tracked: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    closest: () => null,
+  };
+  player.views = new Map([[5, target]]);
+  player.viewOf = () => target;
+  player.ancestors = () => [target];
+  player.dropFieldPress = () => {};
+  player.areaOf = () => null;
+  player.areaSelects = () => false;
+  player.editable = () => false;
+  player.linkPress = () => null;
+  player.pickPress = () => ({ press: null, longPress: null });
+  player.zooms = () => false;
+  player.setState = () => {};
+  const event = (x, y, buttons) => ({
+    pointerId: 7,
+    pointerType: "touch",
+    button: 0,
+    buttons,
+    clientX: x,
+    clientY: y,
+    target,
+    pressure: 0.5,
+    tiltX: 0,
+    tiltY: 0,
+    preventDefault() {},
+  });
+  const drag = (cancelled) => {
+    touches.length = 0;
+    player.pointerDown(event(10, 20, 1));
+    player.pointerMove(event(30, 40, 1));
+    player.pointerUp(event(60, 80, 0), cancelled);
+    return touches.map((t) => [t.phase, t.points[0].pageX, t.points[0].pageY]);
+  };
+  assert.deepEqual(drag(false), [[0, 10, 20], [1, 30, 40], [2, 60, 80]]);
+  assert.deepEqual(drag(true), [[0, 10, 20], [1, 30, 40], [3, 30, 40]]);
 });
 
 test("a pan activation with a way or an edge decides as PanActivation does", () => {
@@ -1944,6 +2189,74 @@ test("a part of a Rust app's own UI set made by name loads its side module, then
   assert.deepEqual(announced, [gate]);
 });
 
+test("a part whose load failed is loaded again once the page is back online and shown", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  let fail = true;
+  const loads = [];
+  player.loadSide = async (name) => {
+    loads.push(name);
+    if (fail) throw new TypeError("Failed to fetch");
+  };
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  const on = new Map();
+  let onLine = false;
+  let visibility = "visible";
+  const saved = {
+    addEventListener: Object.getOwnPropertyDescriptor(globalThis, "addEventListener"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    warn: console.warn,
+  };
+  globalThis.addEventListener = (type, f) => on.set(type, f);
+  globalThis.document = {
+    get visibilityState() { return visibility; },
+    addEventListener: (type, f) => on.set(type, f),
+  };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, get: () => ({ onLine }) });
+  console.warn = () => {};
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  try {
+    player.watchPartRetries();
+    // The component made by name asked once; nothing asks again by itself.
+    await player.loadData("ui_set:app_ui__Editor");
+    assert.deepEqual(loads, [gate]);
+    assert.deepEqual(after, []);
+    // Shown again while offline: not yet.
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Back online while hidden: not yet.
+    onLine = true;
+    visibility = "hidden";
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 1);
+    // Shown: asked again; it fails again, and the next time asks again.
+    visibility = "visible";
+    on.get("visibilitychange")();
+    await settled();
+    assert.equal(loads.length, 2);
+    fail = false;
+    on.get("online")();
+    await settled();
+    assert.deepEqual(loads, [gate, gate, gate]);
+    // The engine makes the components still waiting for it.
+    assert.deepEqual(after, [gate]);
+    // Loaded: nothing is asked for again.
+    on.get("online")();
+    await settled();
+    assert.equal(loads.length, 3);
+  } finally {
+    for (const name of ["addEventListener", "document", "navigator"]) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+    console.warn = saved.warn;
+  }
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];
@@ -2106,6 +2419,28 @@ test("an input that takes presses is no button, and keeps the role its app gives
   assert.equal(role(element({ _kind: "view", _pressable: true, _button: true, _props: { role: "link" } })), "link");
 });
 
+test("a view that takes presses and is no element (accessible false) is no button", () => {
+  const { player } = fakePlayer();
+  const element = (props) => {
+    const attrs = new Map();
+    return {
+      attrs, style: {}, classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+      _kind: "view", _pressable: true, _button: true, _props: props,
+    };
+  };
+  const role = (el) => {
+    player.updateAria(el);
+    return el.attrs.get("role") ?? null;
+  };
+  assert.equal(role(element({})), "button");
+  assert.equal(role(element({ accessible: false })), null, "as iOS, macOS and Android make it none");
+  // A role of its app's still applies, as on macOS.
+  assert.equal(role(element({ accessible: false, role: "link" })), "link");
+});
+
 test("a view laid out at no size, as in a display none subtree, is no Tab stop, nor is its field", () => {
   const { player } = fakePlayer();
   player.updateAria = () => {};
@@ -2232,6 +2567,29 @@ test("announce writes messages that arrive together in order", (t) => {
   player.announce("Third");
   t.mock.timers.tick(50);
   assert.equal(player.live.textContent, "Third");
+});
+
+test("announce clears the live region once the message has had time to be read", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  player.live = { textContent: "" };
+  player.announce("Saved");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "Saved");
+  t.mock.timers.tick(6999);
+  assert.equal(player.live.textContent, "Saved");
+  t.mock.timers.tick(1);
+  assert.equal(player.live.textContent, "");
+  // A newer message gets its own time: the older one's clearing does not cut it short.
+  player.announce("First");
+  t.mock.timers.tick(50);
+  t.mock.timers.tick(6000);
+  player.announce("Second");
+  t.mock.timers.tick(50);
+  t.mock.timers.tick(1000);
+  assert.equal(player.live.textContent, "Second");
+  t.mock.timers.tick(6000);
+  assert.equal(player.live.textContent, "");
 });
 
 test("blur takes the focus off its own view only; the root's off any", () => {
@@ -2508,6 +2866,94 @@ test("an autoFocus input is focused as the batch that shows it is applied, not a
   player.apply([]);
   assert.deepEqual(focused, [1, 2]);
   assert.equal(player.autoFocusing.size, 0);
+});
+
+test("an autoFocus input that cannot take the keyboard focus is not focused as it appears", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    views: new Map(),
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const focused = [];
+  const input = (id) => {
+    const field = {
+      tagName: "INPUT",
+      classList: { toggle() {} },
+      getAttribute: () => null,
+      setAttribute() {},
+      removeAttribute() {},
+      focus: () => focused.push(id),
+    };
+    const el = {
+      _id: id,
+      _field: field,
+      _props: {},
+      parentElement: null,
+      isConnected: false,
+      getAttribute: () => null,
+    };
+    player.views.set(id, el);
+    return el;
+  };
+  // The input asks before it is in the page, then appears disabled itself
+  // or in a disabled view, or no keyboard stop: appearing does not focus it
+  // (a one-shot autoFocus is forgotten, not deferred).
+  for (const [id, props, parent] of [
+    [1, { disabled: true }, null],
+    [2, {}, { _props: { disabled: true } }],
+    [3, { focusable: false }, null],
+  ]) {
+    const el = input(id);
+    player.apply([["in", id, { multiline: false, autoFocus: true }, null]]);
+    el._props = props;
+    el.parentElement = parent;
+    el.isConnected = true;
+    player.apply([]);
+  }
+  assert.deepEqual(focused, []);
+  assert.equal(player.autoFocusing.size, 0);
+  // Enabled and focusable, it focuses as before.
+  const enabled = input(4);
+  enabled.isConnected = true;
+  player.apply([["in", 4, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, [4]);
+  // Inert content cannot take the browser's focus; its no-op call is not
+  // remembered as the press's focus.
+  const inert = input(5);
+  inert.isConnected = true;
+  inert.closest = (selector) => (selector === "[inert]" ? inert : null);
+  player.apply([["in", 5, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, [4]);
+  assert.equal(player.pressFocus, enabled._field);
+});
+
+test("autoFocus is read only from an input's first configuration", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    views: new Map(),
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const focused = [];
+  const field = {
+    tagName: "INPUT",
+    classList: { toggle() {} },
+    getAttribute: () => null,
+    setAttribute() {},
+    removeAttribute() {},
+    focus: () => focused.push(1),
+  };
+  const el = { _id: 1, _field: field, isConnected: true, getAttribute: () => null };
+  player.views.set(1, el);
+  // Masked as the input mounted (disabled then), the prop's later true
+  // value is no new autoFocus: only the first configuration is one.
+  player.apply([["in", 1, { multiline: false, autoFocus: false }, null]]);
+  player.apply([["in", 1, { multiline: false, autoFocus: true }, null]]);
+  assert.deepEqual(focused, []);
+  assert.equal(player.autoFocusing?.size ?? 0, 0);
 });
 
 test("Return presses a focused pressable, not a focused stop that takes no presses", () => {
@@ -2933,6 +3379,23 @@ test("the raw key event carries the time the browser saw the key", () => {
     player.keyUp(keyEvent({ key: "a", code: "KeyA", timeStamp: 1480.75, preventDefault() {}, stopPropagation() {} }));
     // `timeStamp` is on `performance.now()`'s clock, as the touches' time.
     assert.deepEqual(calls.map((c) => c.time), [1000.25, 1480.75]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("the raw key event carries AltGraph in the modifier bits it hands the engine", () => {
+  const { player, calls } = keyPlayer();
+  keyFocus(player, []);
+  try {
+    const altGraph = { getModifierState: (m) => m === "AltGraph" };
+    // AltGr is Ctrl and Alt with AltGraph (bits 1, 2 and 16).
+    player.keyDown(keyEvent({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, ...altGraph, preventDefault() {}, stopPropagation() {} }));
+    player.keyUp(keyEvent({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, ...altGraph, preventDefault() {}, stopPropagation() {} }));
+    // A plain Alt, and an event without `getModifierState`, leave it out.
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", altKey: true, getModifierState: () => false, preventDefault() {}, stopPropagation() {} }));
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", shiftKey: true, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(calls.map((c) => c.modifiers), [1 | 2 | 16, 1 | 2 | 16, 2, 4]);
   } finally {
     delete globalThis.document;
   }
@@ -3951,10 +4414,47 @@ function withCanvases(f) {
   }
 }
 
+test("two players can mount GPU canvases with the same view id", (t) => {
+  const { document, ResizeObserver } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver }));
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() {} }) };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  const mount = () => {
+    const { player } = fakePlayer();
+    const el = { _id: 2, insertBefore() {} };
+    player.views = new Map([[2, el]]);
+    player.op_gpu(["gpu", 2, true]);
+    return { player, canvas: el._gpuCanvas };
+  };
+  const a = mount(), b = mount();
+  // The renderer can ask for its canvas after the other player mounts.
+  const lookup = p => p.wasm.memory.__nshGpuCanvases?.get(2);
+  assert.equal(lookup(a.player), a.canvas);
+  assert.equal(lookup(b.player), b.canvas);
+  b.player.op_gpu(["gpu", 2, false]);
+  assert.equal(lookup(b.player), undefined);
+  assert.equal(lookup(a.player), a.canvas);
+  a.player.op_gpu(["gpu", 2, false]);
+});
+
 test("an effect hides its children under its canvas once its shader draws", () => {
   const { player, el } = shaderPlayer();
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));
   assert.ok(el.classList.contains("nsh-fx"));
+});
+
+test("animated uniform values sent before the shader mounts are written once it does (#6235)", (t) => {
+  const { requestAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { requestAnimationFrame }));
+  globalThis.requestAnimationFrame = () => 0;
+  const { player, el } = shaderPlayer();
+  el.isConnected = true;
+  // The animator writes the uniform before the lazy shader feature loads.
+  assert.doesNotThrow(() => player.op_a(["a", 2, "canvas:0", "0.75"]));
+  const layer = { ...shaderLayer(0), words: [0, 0], slots: [[1, 0]], progressSlot: -1 };
+  withCanvases(() => player.op_sh(["sh", 2, layer]));
+  assert.equal(new Float32Array(el._shader.words.buffer)[1], 0.75);
+  assert.equal(el._slots, undefined);
 });
 
 test("an effect without WebGL 2 shows its children as they are", () => {
@@ -4611,7 +5111,7 @@ test("a picture of an unchanged size draws into its canvas again without realloc
     set height(v) { sizes.push(["height", v]); this._h = v; },
     getContext: () => ({ setTransform: () => {}, clearRect: (...r) => drawn.push(r) }),
   };
-  const el = { _shader: { pictures: [canvas, null, null, null], fresh: [false, false, false, false] } };
+  const el = { _shader: { layer: {}, pictures: [canvas, null, null, null], fresh: [false, false, false, false] } };
   const saved = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 2;
   try {
@@ -4623,6 +5123,10 @@ test("a picture of an unchanged size draws into its canvas again without realloc
     assert.deepEqual(drawn, [[0, 0, 200, 100]], "cleared instead");
     player.pictureCanvas(el, 0, [120, 50, 0]);
     assert.deepEqual(sizes.slice(2), [["width", 240], ["height", 100]]);
+    // A fill's `renderScale` scales its pictures too (#6236).
+    el._shader.layer.renderScale = 0.5;
+    player.pictureCanvas(el, 0, [120, 50, 0]);
+    assert.deepEqual(sizes.slice(4), [["width", 120], ["height", 50]]);
   } finally {
     globalThis.devicePixelRatio = saved;
   }
@@ -4921,6 +5425,117 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
     globalThis.getComputedStyle = savedStyle;
   }
   assert.deepEqual(drawn, ["clean"]);
+});
+
+test("one painting stops at several views and gives each what painting up to it gives", () => {
+  const { player } = fakePlayer();
+  const node = (name, left, children = []) => ({
+    name,
+    children,
+    classList: { contains: () => false },
+    contains(el) {
+      return children.some((c) => c === el || c.contains(el));
+    },
+    getBoundingClientRect: () => ({ left, top: 0, width: 10, height: 10 }),
+  });
+  const r1 = node("r1", 20);
+  const inside = node("inside", 40, [node("deep", 41)]);
+  const r2 = node("r2", 60);
+  const hidden = node("hidden", 70, [node("r3", 70)]);
+  const r3 = hidden.children[0];
+  const host = node("host", 0, [node("a", 10), r1, inside, r2, hidden, node("z", 90)]);
+  const log = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "roundRect" ? (x) => log.push(x) : () => {}) });
+  const savedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el === hidden ? "hidden" : "visible",
+    backgroundColor: "red",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const own = new Map();
+    for (const stop of [r1, r2, r3]) {
+      log.length = 0;
+      player.paintTree(cx, host, { left: 0, top: 0 }, 1, stop, null, 0);
+      own.set(stop, [...log]);
+    }
+    log.length = 0;
+    const shared = new Map();
+    const stops = new Map([r1, r2, r3].map((el) => [el, () => shared.set(el, [...log])]));
+    assert.equal(player.paintTree(cx, host, { left: 0, top: 0 }, 1, stops, null, 0), true);
+    assert.equal(stops.size, 0, "every view reached");
+    for (const el of [r1, r2, r3]) assert.deepEqual(shared.get(el), own.get(el), el.name);
+    assert.deepEqual([...new Set(own.get(r2))], [10, 20, 40, 41], "what draws before it, its own tree not");
+    assert.ok(!log.includes(90), "painting stops once the last stop is snapped");
+  } finally {
+    globalThis.getComputedStyle = savedStyle;
+  }
+});
+
+test("backdrops close together on whole pixels share one painting", () => {
+  const { player } = fakePlayer();
+  const d = (x, y, pw = 80, ph = 60, ratio = 2) => ({ x, y, pw, ph, ratio });
+  const due = [d(0, 0), d(50, 0), d(0, 500), d(100.25, 0), d(0, 520)];
+  const sets = player.backdropSets(due);
+  assert.deepEqual(
+    sets.map((s) => s.at.map(([m, at]) => [due.indexOf(m), at])),
+    [
+      [[0, [0, 0]], [1, [100, 0]]],
+      [[2, [0, 0]], [4, [0, 40]]],
+    ],
+  );
+  assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
+  const rtl = [d(50, 20), d(0, 0)];
+  const rtlSets = player.backdropSets(rtl);
+  assert.deepEqual(
+    rtlSets.map((s) => [s.x, s.y, s.w, s.h, s.at.map(([m, at]) => [rtl.indexOf(m), at])]),
+    [[0, 0, 180, 100, [[0, [100, 40]], [1, [0, 0]]]]],
+  );
+  // A view at another `renderScale` paints at its own scale: never shared.
+  const mixed = [d(0, 0), d(50, 0, 40, 30, 1)];
+  assert.deepEqual(player.backdropSets(mixed), []);
+});
+
+test("a backdrop that meets another shader drawing this frame paints its own", () => {
+  const { player } = fakePlayer();
+  const reader = (left, top, width, height, stale = 2, dirty = false) => ({
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, width, height],
+    _shader: { layer: { role: 0, overflow: 0 }, stale, dirty, pictures: [] },
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const card = reader(0, 0, 100, 60);
+  const inCard = reader(10, 10, 40, 40);
+  const first = reader(0, 100, 40, 40);
+  const second = reader(48, 100, 40, 40);
+  const onEffect = reader(96, 100, 40, 40);
+  const effect = reader(130, 90, 20, 20, 0, true);
+  const inactive = reader(0, 100, 40, 40, 0, true);
+  const still = reader(40, 90, 4, 4, 0, false);
+  player.shaderViews = new Set([card, inCard, first, second, onEffect, effect, inactive, still]);
+  player.shaderDraws = (_, el) => el !== inactive;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  const shared = { width: 0, height: 0, getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  player._sharedBackdrop = shared;
+  let paints = 0;
+  player.paintHost = () => {
+    paints += 1;
+  };
+  const savedRatio = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 1;
+  try {
+    player.shareBackdrops();
+  } finally {
+    globalThis.devicePixelRatio = savedRatio;
+  }
+  const own = [card, inCard, first, second, onEffect].map((el) => Boolean(el._shader.stale & 2));
+  assert.deepEqual(own, [true, true, false, false, true]);
+  assert.equal(paints, 1);
+  assert.deepEqual([shared.width, shared.height], [88, 40]);
 });
 
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
@@ -6790,6 +7405,34 @@ test("imageDensity ignores query and fragment on remote URLs only", () => {
   assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
 });
 
+test("imageDensity accepts only strict positive finite decimal suffixes", () => {
+  for (const [suffix, want] of [["0.5", 0.5], ["1.5", 1.5], ["2", 2], ["2.5", 2.5], ["3", 3]]) {
+    assert.equal(imageDensity(`asset:/logo@${suffix}x.png`), want);
+  }
+  for (const suffix of [
+    "",
+    ".",
+    ".5",
+    "2.",
+    "0",
+    "-2",
+    "+2",
+    "nan",
+    "inf",
+    "infinity",
+    "1e40",
+    "1e-45",
+    "1e-308",
+    "0x10",
+    " 2 ",
+    "1..2",
+    "999999999999999999999999999999999999999999",
+    "0.000000000000000000000000000001",
+  ]) {
+    assert.equal(imageDensity(`asset:/logo@${suffix}x.png`), 1, `@${suffix}x`);
+  }
+});
+
 test("an SVG whose text failed to load gets its color when it is shown again", async (t) => {
   const { player } = fakePlayer();
   player.svgTexts = new Map();
@@ -7735,6 +8378,183 @@ test("callers loading a side module at once share one load, and a loaded one is 
   assert.deepEqual(gates, ["g"]);
 });
 
+// A player whose side modules download through a fake `fetch` with the
+// real `compileSide`, on a clock the test moves (`performance.now`).
+function fetchingSidePlayer(t, answer) {
+  const player = Object.create(Player.prototype);
+  const gates = [];
+  Object.assign(player, {
+    options: {},
+    mainExports: {},
+    sideLoads: new Map(),
+    sideModules: new Map(),
+    afterGate: (gate) => gates.push(gate),
+  });
+  const requests = [];
+  const clock = { now: 0 };
+  t.mock.method(performance, "now", () => clock.now);
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    const request = { url, signal: init?.signal };
+    requests.push(request);
+    return answer(request, requests.length - 1);
+  });
+  return { player, gates, requests, clock };
+}
+
+// A request that never answers until it is aborted, as the browser's.
+const hung = ({ signal }) => new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+const wasmResponse = (body = SIDE_WASM) => new Response(body, { headers: { "Content-Type": "application/wasm" } });
+const turns = async (n = 10) => {
+  for (let i = 0; i < n; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+test("a side module download that never answers is made again by the next load that needs it", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, (request, i) => (i === 0 ? hung(request) : wasmResponse()));
+  const first = player.loadSide("nsh_part_fields", table);
+  let settled = false;
+  first.finally(() => (settled = true)).catch(() => {});
+  await turns();
+  // Nobody asks again: the download keeps waiting, however long.
+  clock.now = 10 * SIDE_STALL_MS;
+  await turns();
+  assert.equal(requests.length, 1);
+  assert.equal(settled, false);
+  // Asked again before it stalled for the threshold: the same load.
+  clock.now = SIDE_STALL_MS;
+  assert.equal(player.loadSide("nsh_part_fields", table), first);
+  await turns();
+  assert.equal(requests.length, 1);
+  // Asked again once it made no progress for longer: the hung request is
+  // aborted and made again, and every caller gets the new one.
+  clock.now = SIDE_STALL_MS + 1;
+  assert.equal(player.loadSide("nsh_part_fields", table), first);
+  await turns();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].signal.aborted, true);
+  const exports = await first;
+  assert.equal(typeof exports.g, "function");
+  assert.equal(player.sideLoads.get("nsh_part_fields"), first);
+  // The gate runs once, for the request that got the module.
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module download that keeps receiving bytes is not made again, however long it takes", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  let body;
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, () =>
+    wasmResponse(new ReadableStream({ start: (controller) => { body = controller; } })),
+  );
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  // A byte every half threshold, for many thresholds, asked again each time.
+  for (let i = 0; i < SIDE_WASM.length - 1; i++) {
+    clock.now += SIDE_STALL_MS / 2;
+    body.enqueue(SIDE_WASM.slice(i, i + 1));
+    await turns();
+    assert.equal(player.loadSide("nsh_part_fields", table), load);
+  }
+  assert.ok(clock.now > 4 * SIDE_STALL_MS);
+  assert.equal(requests.length, 1);
+  body.enqueue(SIDE_WASM.slice(SIDE_WASM.length - 1));
+  body.close();
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(gates, ["g"]);
+  // Loaded: asked again much later, nothing is requested.
+  clock.now += 10 * SIDE_STALL_MS;
+  await player.loadSide("nsh_part_fields", table);
+  assert.equal(requests.length, 1);
+});
+
+test("a side module download whose body stops arriving is made again by the next load that needs it", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, (request, i) => {
+    if (i > 0) return wasmResponse();
+    // The headers and some bytes, then nothing.
+    const body = new ReadableStream({
+      start: (controller) => {
+        controller.enqueue(SIDE_WASM.slice(0, 4));
+        request.signal.addEventListener("abort", () => controller.error(request.signal.reason));
+      },
+    });
+    return wasmResponse(body);
+  });
+  const load = player.loadSide("nsh_part_fields", table);
+  clock.now = 1000;
+  await turns();
+  clock.now = 1000 + SIDE_STALL_MS;
+  assert.equal(player.loadSide("nsh_part_fields", table), load);
+  await turns();
+  assert.equal(requests.length, 1);
+  clock.now += 1;
+  player.loadSide("nsh_part_fields", table);
+  await turns();
+  assert.equal(requests.length, 2);
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a stalled download of a side module another needs is made again when that one is asked for again", async (t) => {
+  const table = {
+    nsh_part_base: { url: "base.wasm", needs: [] },
+    nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_part_base"] },
+  };
+  let baseTries = 0;
+  const { player, gates, requests, clock } = fetchingSidePlayer(t, (request) => {
+    if (request.url === "base.wasm" && baseTries++ === 0) return hung(request);
+    return wasmResponse();
+  });
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  clock.now = SIDE_STALL_MS + 1;
+  assert.equal(player.loadSide("nsh_part_fields", table), load);
+  await turns();
+  assert.deepEqual(requests.map((r) => r.url), ["fields.wasm", "base.wasm", "base.wasm"]);
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a stalled download made ahead, by prefetching or by the page, is made again by the next load that needs it", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  // Prefetched at a low priority, then taken over by the load.
+  const prefetching = fetchingSidePlayer(t, (request, i) => (i === 0 ? hung(request) : wasmResponse()));
+  prefetching.player.prefetchSides(table);
+  const load = prefetching.player.loadSide("nsh_part_fields", table);
+  await turns();
+  prefetching.clock.now = SIDE_STALL_MS + 1;
+  prefetching.player.loadSide("nsh_part_fields", table);
+  await turns();
+  assert.equal(prefetching.requests.length, 2);
+  assert.equal(prefetching.requests[0].signal.aborted, true);
+  assert.equal(typeof (await load).g, "function");
+  assert.deepEqual(prefetching.gates, ["g"]);
+  t.mock.restoreAll();
+  // Requested by the page's own script, which this player cannot abort.
+  const page = fetchingSidePlayer(t, () => wasmResponse());
+  page.player.options = { prefetched: () => new Promise(() => {}) };
+  const taken = page.player.loadSide("nsh_part_fields", table);
+  await turns();
+  page.player.options = {};
+  page.clock.now = SIDE_STALL_MS + 1;
+  page.player.loadSide("nsh_part_fields", table);
+  await turns();
+  assert.equal(page.requests.length, 1);
+  assert.equal(typeof (await taken).g, "function");
+  assert.deepEqual(page.gates, ["g"]);
+});
+
+test("a side module download that fails is forgotten at once, and the next load requests it again", async (t) => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player, gates, requests } = fetchingSidePlayer(t, (request, i) =>
+    i === 0 ? Promise.reject(new TypeError("Failed to fetch")) : wasmResponse(),
+  );
+  await assert.rejects(player.loadSide("nsh_part_fields", table), /Failed to fetch/);
+  assert.equal(player.sideLoads.has("nsh_part_fields"), false);
+  assert.equal(typeof (await player.loadSide("nsh_part_fields", table)).g, "function");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(gates, ["g"]);
+});
+
 test("callers sharing a failed load all see the failure, and the next load tries once more", async () => {
   const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
   const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
@@ -7801,6 +8621,40 @@ test("a side module downloads while the side modules it needs load, and runs aft
   held.get("shared.wasm")(module);
   await load;
   assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module is downloaded once per load, whether it fails, or is served with another type", async () => {
+  const player = Object.create(Player.prototype);
+  player.options = {};
+  const requests = [];
+  let answer;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    return answer();
+  };
+  const once = async (expect) => {
+    requests.length = 0;
+    await expect(player.compileSide("fields.wasm"));
+    assert.deepEqual(requests, ["fields.wasm"]);
+  };
+  try {
+    // The network: its error, not a second request.
+    answer = () => { throw new TypeError("Failed to fetch"); };
+    await once((load) => assert.rejects(load, /Failed to fetch/));
+    answer = () => new Response("missing", { status: 404 });
+    await once((load) => assert.rejects(load, /fields\.wasm: HTTP 404/));
+    // Streamed as `application/wasm`, else compiled from its bytes.
+    for (const type of ["application/wasm", "application/octet-stream"]) {
+      answer = () => new Response(SIDE_WASM, { headers: { "Content-Type": type } });
+      await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+    }
+    // A request the page made ahead that failed is made again, once.
+    player.options = { prefetched: () => Promise.reject(new TypeError("Failed to fetch")) };
+    await once(async (load) => assert.ok((await load) instanceof WebAssembly.Module));
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("prefetching skips on-demand side modules, and a failed prefetch leaves the load to fetch it", async () => {
@@ -8086,6 +8940,36 @@ test("placeChild uses moveBefore for connected same-root views and spares iframe
   }
 });
 
+test("layout completion waits for all moves in its batch, including cancelled ones", async () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { appearing: [], disappearing: [], reduceMotion: () => false });
+  const events = [];
+  const move = { duration: 500, delay: 400, easing: "linear" };
+  const start = () => {
+    let finish, cancel;
+    const finished = new Promise((resolve, reject) => { finish = resolve; cancel = reject; });
+    player.animateLayout({ animate: () => ({ finished }) }, [], move);
+    return { finish, cancel };
+  };
+  player.afterLayout(() => events.push("first"));
+  player.op_la(["la", null, move, null]);
+  const a = start();
+  player.op_la(["la", null, null, null]);
+  const b = start();
+  player.endLayoutAnimation();
+  a.cancel(new Error("replaced"));
+  // A following commit with no animated views completes independently.
+  player.afterLayout(() => events.push("second"));
+  player.reduceMotion = () => true;
+  player.op_la(["la", null, move, null]);
+  player.endLayoutAnimation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["second"]);
+  b.finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["second", "first"]);
+});
+
 test("layoutAnimation snapshots per-view create and delete transitions across resets and revivals", () => {
   const saved = [globalThis.document, globalThis.Animation];
   globalThis.Animation = function Animation() {};
@@ -8229,6 +9113,21 @@ test("animated values skip a view that left the page until it is back, and reach
   el.isConnected = true;
   player.op_a(["a", 2, "opacity", "0.6"]);
   assert.equal(inline.get("opacity"), "0.6");
+});
+
+test("a canvas slot write to a shader view with no layer draws nothing and does not throw", () => {
+  const { player } = fakePlayer();
+  // A shader view whose layer encoded as `null` (a runtime without the
+  // shader gate): no `_shader`, and no `_slots` either (only a canvas
+  // view creates them). Its animated slot writes must not throw out of
+  // the batch, which left the engine borrowed and panicked on the next pump.
+  const el = { isConnected: true, _kind: "shader" };
+  player.views = new Map([[2, el]]);
+  player.inFrame = true;
+  player.op_a(["a", 2, "canvas:0", "0.5"]);
+  assert.deepEqual(el._slots, [0.5]);
+  player.op_a(["a", 2, "canvas:0", "0.5"]);
+  assert.deepEqual(el._slots, [0.5]);
 });
 
 test("op_s applies style transform inline and coordinates with op_a animations", () => {
@@ -9009,6 +9908,7 @@ test("a link of text has the browser's menu unless its text shows one", () => {
   const handled = [];
   player.event = (id, name) => handled.push([id, name]);
   player.point = () => [0, 0];
+  player.mousePoint = () => [5, 5];
   const text = {
     _id: 8,
     _events: new Set(),
@@ -9051,7 +9951,7 @@ test("a ContextMenu's trigger takes the menu of a link inside it; a plain view's
   });
   const listening = (el) => (el._events.add("onContextMenu"), el);
   player.point = () => [0, 0];
-  player.cssZoom = () => 1;
+  player.mousePoint = () => [5, 5];
   const handled = [];
   player.event = (id) => handled.push(id);
   const menu = (target, ancestors) => {
@@ -9252,7 +10152,7 @@ test("window blur lets go of a Space press on a focused control", () => {
 test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancestor CSS zoom", () => {
   const savedStyle = globalThis.getComputedStyle;
   const styles = new Map();
-  globalThis.getComputedStyle = (node) => styles.get(node) ?? { zoom: "1", direction: "ltr" };
+  globalThis.getComputedStyle = (node) => ({ transform: "none", zoom: "1", ...styles.get(node) });
   try {
     const { player, sent } = fakePlayer();
     const host = { parentElement: null };
@@ -9278,6 +10178,7 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
       getBoundingClientRect: () => ({ left: 60, top: 45, right: 360, bottom: 195 }),
       matches: () => false,
     };
+    styles.set(view, { width: "200px", height: "100px" });
     root.currentCSSZoom = 1.5;
     assert.deepEqual(player.corner(view, null), [20, 20]);
     assert.deepEqual(player.point({ clientX: 210, clientY: 120, target: view }, null), [120, 70]);
@@ -9303,7 +10204,7 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     assert.deepEqual(sent.at(-1)[1].pagePosition, { x: 120, y: 70 });
 
     // Context menu local position and pagePosition both report logical points.
-    player.contextMenu({
+    const menuEvent = {
       target: view,
       clientX: 210,
       clientY: 120,
@@ -9314,7 +10215,8 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
       shiftKey: false,
       metaKey: false,
       preventDefault() {},
-    });
+    };
+    player.contextMenu(menuEvent);
     assert.deepEqual(sent.at(-1)[1].position, { x: 100, y: 50 });
     assert.deepEqual(sent.at(-1)[1].pagePosition, { x: 120, y: 70 });
 
@@ -9338,11 +10240,8 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     assert.deepEqual(sent.at(-1)[1].pagePosition, { x: 120, y: 70 });
 
     // mousePoint and mouseEvent fallback both undo ancestor CSS zoom.
-    styles.set(view, { transform: "none", scale: "none", zoom: "1", width: "200px", height: "100px" });
-    styles.set(host, { transform: "none", scale: "none", zoom: "1.5" });
-    styles.set(root, { transform: "none", scale: "none", zoom: "1" });
     assert.deepEqual(player.mousePoint(view, { clientX: 210, clientY: 120 }), [100, 50]);
-    styles.set(view, { transform: "none", scale: "0", zoom: "1", width: "200px", height: "100px" });
+    styles.set(view, { scale: "0", width: "200px", height: "100px" });
     const mousePayload = player.mouseEvent(
       view,
       { clientX: 210, clientY: 120, buttons: 0, pointerType: "mouse" },
@@ -9350,6 +10249,9 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     );
     assert.deepEqual(mousePayload.position, { x: 100, y: 50 });
     assert.deepEqual(mousePayload.pagePosition, { x: 120, y: 70 });
+    player.contextMenu(menuEvent);
+    assert.deepEqual(sent.at(-1)[1].position, mousePayload.position);
+    assert.deepEqual(sent.at(-1)[1].pagePosition, mousePayload.pagePosition);
 
     // Scrollbar hit-testing and drag divide viewport coordinates by CSS zoom.
     const scroll = {
@@ -10392,4 +11294,121 @@ test("single, batch, and metric probes share one contain:strict root and leave n
   } finally {
     globalThis.document = savedDocument;
   }
+});
+
+test("areaSelectionChanged avoids full-DOM scans and getComputedStyle per run", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let computedStyleCalls = 0;
+  globalThis.getComputedStyle = () => {
+    computedStyleCalls++;
+    return { visibility: "visible" };
+  };
+
+  const { player, sent } = fakePlayer();
+  let areaQueries = 0;
+  let rootQueries = 0;
+  let rectCalls = 0;
+
+  const paragraphs = [];
+  const allRuns = [];
+  const area = {
+    _id: 9,
+    _events: new Set(["onSelectionChange"]),
+    isConnected: true,
+    nodeType: 1,
+    offsetWidth: 400,
+    offsetHeight: 2000,
+    classList: { contains: (c) => c === "nsh-area" },
+    getBoundingClientRect() {
+      rectCalls++;
+      return { left: 0, top: 0, right: 400, bottom: 2000, width: 400, height: 2000 };
+    },
+    contains: (node) => node === area || paragraphs.includes(node) || allRuns.includes(node),
+    querySelectorAll(sel) {
+      if (sel === ".nsh-run") areaQueries++;
+      return allRuns;
+    },
+  };
+  for (let i = 0; i < 100; i++) {
+    const p = {
+      nodeType: 1,
+      parentElement: area,
+      parentNode: area,
+      classList: { contains: () => false },
+      style: {},
+      getBoundingClientRect() {
+        rectCalls++;
+        return { left: 20, top: i * 24, right: 380, bottom: i * 24 + 20, width: 360, height: 20 };
+      },
+      closest: (s) => (s === ".nsh-area" ? area : s === ".nsh-selectable" ? p : null),
+    };
+    const run = {
+      nodeType: 1,
+      _run: 0,
+      textContent: `Paragraph ${i}`,
+      parentNode: p,
+      parentElement: p,
+      style: i === 2 ? { visibility: "hidden" } : {},
+      classList: { contains: (c) => c === "nsh-run" },
+      contains: (n) => n === run,
+      closest: (s) => (s === ".nsh-run" ? run : s === ".nsh-selectable" ? p : s === ".nsh-area" ? area : null),
+    };
+    p.firstElementChild = run;
+    p.lastElementChild = run;
+    if (paragraphs.length) {
+      const prev = paragraphs.at(-1);
+      prev.nextElementSibling = p;
+      p.previousElementSibling = prev;
+    }
+    paragraphs.push(p);
+    allRuns.push(run);
+  }
+  area.childNodes = paragraphs;
+  area.firstElementChild = paragraphs[0];
+  area.lastElementChild = paragraphs.at(-1);
+
+  const root = {
+    contains: (n) => n === root || area.contains(n),
+    querySelectorAll(sel) {
+      if (sel === ".nsh-run") rootQueries++;
+      return allRuns;
+    },
+  };
+  player.root = root;
+
+  const targetRun = allRuns[5];
+  const at = (node, offset) => (node === area ? (offset === 0 ? -1 : Infinity) : allRuns.indexOf(node) * 1000 + offset);
+  class FakeRange {
+    constructor(sc, so, ec, eo) {
+      this.startContainer = sc;
+      this.startOffset = so;
+      this.endContainer = ec;
+      this.endOffset = eo;
+      this.commonAncestorContainer = sc === ec ? sc : area;
+    }
+    selectNodeContents(run) { this.run = run; }
+    setStart(n, o) { this.startContainer = n; this.startOffset = o; }
+    setEnd(n, o) { this.endContainer = n; this.endOffset = o; }
+    intersectsNode(run) {
+      const from = allRuns.indexOf(run) * 1000;
+      return from <= at(this.endContainer, this.endOffset) && from + run.textContent.length >= at(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+    getClientRects() { return [{ left: 20, top: 120, right: 120, bottom: 140, width: 100, height: 20 }]; }
+  }
+  globalThis.document = { createRange: () => new FakeRange(null, 0, null, 0) };
+  const activeRange = new FakeRange(targetRun, 0, targetRun, targetRun.textContent.length);
+  globalThis.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: targetRun, getRangeAt: () => activeRange });
+
+  player.areaSelectionChanged();
+  const events = sent.filter(([name]) => name === "onSelectionChange").map(([, p]) => p);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, "Paragraph 5");
+  assert.equal(computedStyleCalls, 0, "selectionchange must not call getComputedStyle");
+  assert.equal(rootQueries, 0, "selectionchange must not scan this.root for list markers");
+  assert.equal(areaQueries, 1, "only selectionStart upTo should query area runs, stopping at lastRun");
+  assert.ok(rectCalls <= 10, `expected bounded rect queries (stopped at run 5), got ${rectCalls}`);
 });

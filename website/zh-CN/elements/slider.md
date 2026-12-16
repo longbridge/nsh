@@ -149,6 +149,20 @@ const price = signal<[number, number]>([200, 800]);
 | `onChange` | `.on_change(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | 用户要一个新值：按压轨道、拖动的一步、按键、屏幕阅读器的增加或减少。 |
 | `onChangeEnd` | `.on_change_end(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | 修改结束：指针抬起，一次按键或屏幕阅读器的步进完成。每次修改一次。 |
 
+## Ref 方法
+
+可以通过 `nsh/base` 的 `SliderRef` 把键盘焦点移到滑块上。例如，音量浮层打开时调用 `volume.focus()`，
+用户就能直接用方向键调整音量。聚焦本身不会改变数值。控件禁用时，焦点留在原处。
+
+| TypeScript | Rust（`SliderApi`） | 聚焦目标 |
+|---|---|---|
+| `focus()` | `focus(None)` | 单值滑块，或按 Tab 进入范围控件时的第一个滑块（起点）。 |
+| `focus("start")` | `focus(Some(SliderThumb::Start))` | 范围的下限。 |
+| `focus("end")` | `focus(Some(SliderThumb::End))` | 范围的上限。 |
+
+对于单值控件，三种调用都会聚焦同一个滑块。如需访问宿主视图，TypeScript 使用 `ref.node`，Rust 使用
+`ComponentRef::node()`。
+
 ## 部件
 
 | 部件 | 位于 | 样式 |
@@ -226,7 +240,7 @@ const price = signal<[number, number]>([200, 800]);
 | Page Up、Page Down | 增加或减少范围的十分之一（沿刻度），至少一步。 |
 | Home、End | 滑块能到达的最低或最高处（范围的起点最高到终点）。 |
 
-在从右到左的布局里，横向滑块从右边开始，`min` 在右端：左键增加一步，右键减少一步，向左拖动增大数值。垂直滑块仍是右、上键增加一步。
+横向滑块跟随轨道的布局方向，包括从祖先继承的 `direction`。轨道从右到左时，`min` 在右端，左键增加一步，右键减少一步，向左拖动增大数值。垂直滑块仍是右、上键增加一步。
 
 每次改变数值的按键都先报告 `onChange`，再报告 `onChangeEnd`。按住方向键和翻页键会重复。只有在没有文本输入框正在编辑时，按键才会到达滑块。
 

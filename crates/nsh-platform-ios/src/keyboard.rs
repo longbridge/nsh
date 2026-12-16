@@ -733,7 +733,9 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(flags),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     // The app's shortcuts keep their precedence over the capture, as a
     // UIPress's path does.
     if crate::keymap::tab_binding_consumes(&target, stroke, false, view.takes_presses()) {
@@ -779,7 +781,9 @@ pub(crate) fn area_tab_command(view: &UIView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(command.modifierFlags()),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     if crate::keymap::tab_binding_consumes(&target, stroke, true, false) {
         return;
     }
@@ -873,8 +877,9 @@ pub(crate) fn root_tab(view: &UIView, target: &EventTarget, presses: &NSSet<UIPr
 
 /// Moves the focus from `view` (a focused view, or the root with no view
 /// focused) to the next or previous stop of its window or modal, wrapping
-/// around. True when another stop took the focus.
-fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
+/// around. True when another stop took the focus. A native component
+/// reached hears the direction ([`crate::component::NativeComponent::focus`]).
+pub(crate) fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
     let Some(window) = view.window() else {
         return false;
     };
@@ -900,7 +905,12 @@ fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
         if std::ptr::eq::<UIView>(&*stops[next], view) {
             return false;
         }
-        if stops[next].becomeFirstResponder() {
+        let direction = if backward {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        if crate::component::moving_focus(direction, || stops[next].becomeFirstResponder()) {
             request_focus(&stops[next]);
             return true;
         }

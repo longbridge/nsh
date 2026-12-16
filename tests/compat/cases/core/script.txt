@@ -59,6 +59,8 @@ frame id:faded 0 299 40 40
 frame id:box 0 356 50 20
 tap id:grow
 frame id:box 0 356 150 20
+wait 300
+expect Layout ends: 1
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
@@ -396,6 +398,28 @@ expect Child gone
 absent Child: pending
 expect Child aborts: 1
 covers [nsh] resource
+# core-loading
+tap id:case-core-loading
+# A linked signal follows its source until set, then again once it changes.
+expect Selected: a
+tap id:pick
+expect Selected: b
+tap id:options
+expect Selected: c
+covers [nsh] linkedSignal
+# The first load shows the fallback, then the content.
+expect Loads: 1
+expect Waiting
+tap id:resolve
+expect User: ready user 1
+absent Waiting
+covers [nsh] Loading
+# A new read value loads again and keeps the value; no fallback again.
+tap id:next
+expect Loads: 2
+expect User: refreshing user 1
+tap id:resolve
+expect User: ready user 2
 # asset-imports
 tap id:case-asset-imports
 # an imported video, and any file imported with `?url`, is its URL

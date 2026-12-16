@@ -615,7 +615,10 @@ impl<M: TextEngine> Core<M> {
     /// The platform reports what the user gave the surface input with
     /// last ([`InputModality`]), before the focus moves it causes: a key
     /// typed while the focus does not show makes it show, as browsers
-    /// do. A pointer leaves a focus that shows as it is: only a move of
+    /// do. A shortcut (a key held with Command, Control or Alt,
+    /// [`crate::keymap::Modifiers::holds_shortcut`]) is no input here:
+    /// platforms do not report it, so the focus a shortcut moves shows by
+    /// the input before it. A pointer leaves a focus that shows as it is: only a move of
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
@@ -643,16 +646,20 @@ impl<M: TextEngine> Core<M> {
                 .input
                 .as_ref()
                 .is_some_and(|input| input.config.editable);
-        edits || self.keyboard_moves_focus()
+        edits
+            || self.components.environment.keyboard_cues == Some(true)
+            || self.keyboard_moves_focus()
     }
 
     /// Whether the focus moving now is the keyboard's, by the surface's
     /// last input: unless that was a pointer, so the keyboard's moves
-    /// count (Tab, a group's arrows, a shortcut) and so does a move the
+    /// count (Tab, a group's arrows) and so does a move the
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// focus, except where the system hides keyboard cues until a key
+    /// (`Environment::keyboard_cues` `Some(false)`, Windows'
+    /// `UISF_HIDEFOCUS` start). `focus-visible:` ([`Self::focus_shows`]) follows it; the
     /// hints the focus shows (`Core::focus_hints`) ask for a key first
     /// and a platform whose tooltips follow the focus
     /// ([`Self::focus_shows_hints`]).
@@ -677,7 +684,24 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn keyboard_moves_focus(&self) -> bool {
-        self.modality != Some(InputModality::Pointer)
+        match self.modality {
+            Some(modality) => modality == InputModality::Keyboard,
+            None => self.components.environment.keyboard_cues != Some(false),
+        }
+    }
+
+    /// The system's keyboard cues setting changed
+    /// (`Environment::keyboard_cues`): the focus shows (or hides) by it
+    /// now, without waiting for it to move.
+    pub(super) fn keyboard_cues_changed(&mut self) {
+        let Some((key, _)) = self.focus else {
+            return;
+        };
+        let shows = self.focus_shows(key);
+        if shows != self.focus_visible {
+            self.focus_visible = shows;
+            self.focus_visible_moved = true;
+        }
     }
 
     /// Puts `FOCUS_VISIBLE` on the focus while it shows and takes it off
@@ -2021,6 +2045,19 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|c| c.deps() & deps::POSITION != 0)
     }
 
+    /// `old`, a child of `parent`, gave its slot to `new` in place
+    /// ([`Core::replace_placeholder_node_in_place`]): no child came or went,
+    /// so the positions settled for `parent` hold, with `new` as its last
+    /// element where `old` was. Otherwise `positions_changed` would read
+    /// `old`'s key after the next append, freed by then or another node's.
+    pub(super) fn child_replaced_in_place(&mut self, parent: Key, old: Key, new: Key) {
+        if let Some(state) = self.positional_parents.get_mut(&parent)
+            && state.last_element == old
+        {
+            state.last_element = new;
+        }
+    }
+
     /// Restyles the children of `parent` that depend on their position.
     pub(super) fn positions_changed(&mut self, parent: Key) {
         if self.passes_position(parent) {
@@ -2775,7 +2812,12 @@ impl<M: TextEngine> Core<M> {
             {
                 self.ch_styled.push((k, node.id));
             }
-            stack.extend_from_slice(&node.children);
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
         }
     }
 
@@ -2837,6 +2879,7 @@ impl<M: TextEngine> Core<M> {
         let mut text = crate::text::AttributedText::default();
         text.push("0", font);
         let prepared = self.text_engine.prepare(&text);
+        self.measure_cache.prepares += 1;
         let w = self.text_engine.measure(&prepared, None).width.0;
         // Fonts are few; a bound keeps scaled sizes from growing it.
         if self.zero_advances.len() >= 64 {
@@ -3194,6 +3237,9 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            // Its children as they are: not those a deferred detach still
+            // lists (released ones among them).
+            self.flush_detached_node(key);
             if self.nodes[key as usize].positional.has(Positional::QUEUED) {
                 self.nodes[key as usize]
                     .positional

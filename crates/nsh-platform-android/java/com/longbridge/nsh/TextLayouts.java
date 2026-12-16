@@ -42,24 +42,35 @@ final class TextLayouts {
     static volatile File cacheDir;
 
     private static final class Face {
-        final int weight;
+        /** The `wght` axis range, or the one weight of a static face. */
+        final int minWeight, maxWeight;
         final boolean italic;
         final Typeface typeface;
-        /** The font's file, for fallback chains of registered fonts. */
+        /** The font's file, for fallback chains and variable instances. */
         final File file;
 
-        Face(int weight, boolean italic, Typeface typeface, File file) {
-            this.weight = weight;
+        Face(int minWeight, int maxWeight, boolean italic, Typeface typeface, File file) {
+            this.minWeight = minWeight;
+            this.maxWeight = maxWeight;
             this.italic = italic;
             this.typeface = typeface;
             this.file = file;
+        }
+
+        boolean variable() {
+            return minWeight < maxWeight;
+        }
+
+        /** The covered weight nearest to `weight`. */
+        int nearest(int weight) {
+            return Math.max(minWeight, Math.min(maxWeight, weight));
         }
     }
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
 
     /** Registers a font file; returns an error message, or null. */
-    static String registerFont(String family, byte[] data, int weight, boolean italic) {
+    static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
         try {
             File dir = new File(cacheDir, "nsh-fonts");
             dir.mkdirs();
@@ -75,7 +86,7 @@ final class TextLayouts {
                 for (Face face : faces) {
                     if (file.equals(face.file)) return null;
                 }
-                faces.add(new Face(weight, italic, typeface, file));
+                faces.add(new Face(minWeight, maxWeight, italic, typeface, file));
             }
             // Resolutions made before this font existed are stale.
             synchronized (RESOLVED) {
@@ -118,9 +129,11 @@ final class TextLayouts {
             if (face != null) {
                 Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic);
                 if (chained != null) return chained;
+                int nearest = face.nearest(weight);
+                Typeface typeface = face.variable() ? instance(face, nearest) : face.typeface;
                 // Exact faces are used as is; others are synthesized.
-                if (face.weight == weight && face.italic == italic) return face.typeface;
-                return weighted(face.typeface, face.weight, face.italic, weight, italic);
+                if (nearest == weight && face.italic == italic) return typeface;
+                return weighted(typeface, nearest, face.italic, weight, italic);
             }
             Typeface base = installed(names.get(i));
             if (base != null) return weighted(base, 400, false, weight, italic);
@@ -237,7 +250,7 @@ final class TextLayouts {
             Face best = null;
             int bestScore = Integer.MAX_VALUE;
             for (Face f : faces) {
-                int score = Math.abs(f.weight - weight) + (f.italic == italic ? 0 : 1000);
+                int score = Math.abs(f.nearest(weight) - weight) + (f.italic == italic ? 0 : 1000);
                 if (score < bestScore) {
                     best = f;
                     bestScore = score;
@@ -295,8 +308,8 @@ final class TextLayouts {
         // A trailing generic family still sets the system fallback.
         if (others.isEmpty() && system.equals("sans-serif")) return null;
         try {
-            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary));
-            for (Face face : others) builder.addCustomFallback(fontFamily(face));
+            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight));
+            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight));
             builder.setSystemFallback(system);
             builder.setStyle(new android.graphics.fonts.FontStyle(clamp(weight),
                     italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -307,15 +320,32 @@ final class TextLayouts {
         }
     }
 
-    /** A registered face as a font family of one font (Android 10+). */
+    /** A registered face at `weight` as a font family of one font (Android 10+). */
     @TargetApi(29)
-    private static android.graphics.fonts.FontFamily fontFamily(Face face) throws java.io.IOException {
-        android.graphics.fonts.Font font = new android.graphics.fonts.Font.Builder(face.file)
-                .setWeight(clamp(face.weight))
+    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight) throws java.io.IOException {
+        int nearest = face.nearest(weight);
+        android.graphics.fonts.Font.Builder builder = new android.graphics.fonts.Font.Builder(face.file);
+        if (face.variable()) builder.setFontVariationSettings(wght(nearest));
+        android.graphics.fonts.Font font = builder
+                .setWeight(clamp(nearest))
                 .setSlant(face.italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
                         : android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT)
                 .build();
         return new android.graphics.fonts.FontFamily.Builder(font).build();
+    }
+
+    /** A variable face at `weight`: Android alone leaves the `wght` axis at its default. */
+    private static Typeface instance(Face face, int weight) {
+        Typeface typeface = new Typeface.Builder(face.file)
+                .setFontVariationSettings(wght(weight))
+                .setWeight(clamp(weight))
+                .setItalic(face.italic)
+                .build();
+        return typeface != null ? typeface : face.typeface;
+    }
+
+    private static String wght(int weight) {
+        return "'wght' " + weight;
     }
 
     private static int clamp(int weight) {
@@ -502,6 +532,9 @@ final class TextLayouts {
             // so the builder reuses its glyph measurements. LineBreaker's
             // constants are the setters' type (Android Lint) and equal
             // Layout's; javac inlines them, so API 26-28 never load the class.
+            // `SameLines` answers positions with these lines but `Layout`'s
+            // own arithmetic: it relies on no line spacing, hyphenation or
+            // indents here (`StaticLayout` keeps those in hidden fields).
             StaticLayout.Builder b = StaticLayout.Builder.obtain(source, 0, source.length(), paint, widthPx)
                     .setAlignment(alignment)
                     .setTextDirection(direction)
@@ -527,22 +560,34 @@ final class TextLayouts {
 
         /**
          * The layout to ask where characters are in a final layout {@code l}
-         * of this text (see {@link TextLayouts#geometry}): the same spans and
-         * width laid out without the {@code PrecomputedText}, once per final
-         * layout. Kept here, beside {@link #layouts}, so it goes when this
-         * text does; it reads the {@code l} given, which may have left the
-         * recent layouts while a view still shows it.
+         * of this text (see {@link TextLayouts#geometry}): {@code l}'s lines
+         * over the same spans without the {@code PrecomputedText}, once per
+         * final layout. Kept here, beside {@link #layouts}, so it goes when
+         * this text does; it reads the {@code l} given, which may have left
+         * the recent layouts while a view still shows it.
+         *
+         * <p>It takes {@code l}'s lines as they are ({@link SameLines}): laying
+         * the spans out again shaped the whole paragraph a second time, on
+         * every key while it is edited (#4999). A position asked of it shapes
+         * only the runs of its line, as on any layout over plain spans.
+         * Justified text is laid out again: the stretch between words is the
+         * layout's own, which a {@code Layout} outside the platform cannot set.
          */
         Layout geometry(Layout l) {
             synchronized (geometries) {
                 for (int i = 0; i < geometries.length; i++) if (drawn[i] == l) return geometries[i];
             }
-            Layout g = build(new SpannableString(l.getText()), l.getWidth());
-            // Same spans, same width: the same lines. Were they not, offsets
-            // would not mean the same places; the drawn layout answers then.
-            boolean same = g.getLineCount() == l.getLineCount();
-            for (int i = 0; same && i < l.getLineCount(); i++) same = g.getLineStart(i) == l.getLineStart(i);
-            if (!same) g = l;
+            Layout g;
+            if (justify) {
+                g = build(new SpannableString(l.getText()), l.getWidth());
+                // Same spans, same width: the same lines. Were they not, offsets
+                // would not mean the same places; the drawn layout answers then.
+                boolean same = g.getLineCount() == l.getLineCount();
+                for (int i = 0; same && i < l.getLineCount(); i++) same = g.getLineStart(i) == l.getLineStart(i);
+                if (!same) g = l;
+            } else {
+                g = new SameLines(l);
+            }
             synchronized (geometries) {
                 for (int i = 0; i < geometries.length; i++) if (drawn[i] == l) return geometries[i];
                 drawn[nextGeometry] = l;
@@ -551,6 +596,39 @@ final class TextLayouts {
             }
             return g;
         }
+    }
+
+    /**
+     * The lines of a layout over a {@code PrecomputedText}, over a copy of its
+     * spans without the measurement: positions come out of Android's
+     * {@code TextLine} like on any layout over plain spans, measuring the runs
+     * of the line asked (see {@link TextLayouts#geometry}), and no line is
+     * broken or paragraph shaped again. Everything about a line (where it
+     * starts, its height, bidirectional runs, tabs, ellipsis) is the drawn
+     * layout's; alignment, leading margins and tab stops Android reads from
+     * the spans, the same ones.
+     */
+    static final class SameLines extends Layout {
+        private final Layout lines;
+
+        SameLines(Layout lines) {
+            super(new SpannableString(lines.getText()), lines.getPaint(), lines.getWidth(), lines.getAlignment(),
+                    lines.getSpacingMultiplier(), lines.getSpacingAdd());
+            this.lines = lines;
+        }
+
+        @Override public int getLineCount() { return lines.getLineCount(); }
+        @Override public int getLineTop(int line) { return lines.getLineTop(line); }
+        @Override public int getLineDescent(int line) { return lines.getLineDescent(line); }
+        @Override public int getLineStart(int line) { return lines.getLineStart(line); }
+        @Override public int getParagraphDirection(int line) { return lines.getParagraphDirection(line); }
+        @Override public boolean getLineContainsTab(int line) { return lines.getLineContainsTab(line); }
+        @Override public Directions getLineDirections(int line) { return lines.getLineDirections(line); }
+        @Override public int getTopPadding() { return lines.getTopPadding(); }
+        @Override public int getBottomPadding() { return lines.getBottomPadding(); }
+        @Override public int getEllipsisStart(int line) { return lines.getEllipsisStart(line); }
+        @Override public int getEllipsisCount(int line) { return lines.getEllipsisCount(line); }
+        @Override public int getEllipsizedWidth() { return lines.getEllipsizedWidth(); }
     }
 
     /**
@@ -576,6 +654,14 @@ final class TextLayouts {
         return Math.min(count, owner[0].prepared.maxLines);
     }
 
+    /** Whether a final layout {@code l} is of justified text: its lines spread past their runs' advances. */
+    static boolean justified(Layout l) {
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return false;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.justify;
+    }
+
     /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},
@@ -591,9 +677,13 @@ final class TextLayouts {
      * end, the highlight and the handles landed elsewhere, and a tap could
      * miss its link. Positions at span boundaries (backgrounds, underlines)
      * are right, so drawing keeps the measured layout.
+     *
+     * <p>Android 8 has no {@code PrecomputedText} ({@link #prepare} does not
+     * make one there): naming the class throws {@code NoClassDefFoundError},
+     * so the level is checked first.
      */
     static Layout geometry(Layout l) {
-        if (l == null || !(l.getText() instanceof PrecomputedText)) return l;
+        if (l == null || android.os.Build.VERSION.SDK_INT < 28 || !(l.getText() instanceof PrecomputedText)) return l;
         Spanned text = (Spanned) l.getText();
         Owner[] owner = text.getSpans(0, text.length(), Owner.class);
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);

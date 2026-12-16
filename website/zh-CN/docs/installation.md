@@ -26,50 +26,36 @@ macOS 上的默认目标为 AppKit。Mac Catalyst（`--target catalyst`）是用
 
 每个 [GitHub release](https://github.com/longbridge/nsh/releases) 都附带 macOS（Apple silicon 和 Intel）、Linux（x86_64 和 arm64）和 Windows（x86_64 和 arm64）的预构建发行包（见下文）。无论用哪种方式安装，`PATH` 上得到的都是同一个 `nsh` 命令。
 
-**macOS 和 Linux**，使用安装脚本：
-
-```sh
+```sh tabs tab="macOS / Linux"
 curl -fsSL https://nsh.dev/install.sh | sh
 ```
 
-它把发行包安装到 `~/.nsh`，并把 `~/.local/bin/nsh` 链接过去；再次运行即可更新。`NSH_VERSION=v0.1.0` 指定版本，`NSH_INSTALL_DIR` 指定其他目录。
-
-**Windows**，在 PowerShell 中：
-
-```powershell
+```powershell tabs tab="Windows"
 irm https://nsh.dev/install.ps1 | iex
 ```
 
-它安装到 `%LOCALAPPDATA%\nsh`，并把其中的 `bin` 加入用户 `PATH`（之后打开新的终端）。`$env:NSH_VERSION` 和 `$env:NSH_INSTALL_DIR` 的用法同上。
-
-**Homebrew**（Apple silicon Mac 和 x86_64 Linux）：
-
-```sh
+```sh tabs tab="Homebrew"
 brew install longbridge/tap/nsh
 ```
 
-**Scoop**（x86_64 Windows）：
-
-```powershell
-scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.json
+```powershell tabs tab="Scoop"
+scoop install nsh
 ```
 
-**mise**（三个平台）：
-
-```sh
-mise use -g github:longbridge/nsh
+```sh tabs tab="mise"
+mise use nsh
 ```
 
-**GitHub Actions**（Linux、macOS 和 Windows，带缓存；[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh)，[见下文](#github-actions)）：
-
-```yaml
+```yaml tabs tab="GitHub Actions"
 - uses: native-shell/setup-nsh@v1
 ```
+
+安装脚本把发行包安装到 `~/.nsh`，并把 `~/.local/bin/nsh` 链接过去；再次运行即可更新。`NSH_VERSION=v0.1.0` 指定版本，`NSH_INSTALL_DIR` 指定其他目录。Windows 上它安装到 `%LOCALAPPDATA%\nsh`，并把其中的 `bin` 加入用户 `PATH`（之后打开新的终端）；`$env:NSH_VERSION` 和 `$env:NSH_INSTALL_DIR` 的用法相同。GitHub Action 的用法见[下文](#github-actions)。
 
 压缩包（`nsh-macos-arm64.tar.gz`、`nsh-macos-x86_64.tar.gz`、`nsh-linux-x86_64.tar.gz`、`nsh-linux-arm64.tar.gz`、`nsh-windows-x86_64.zip`、`nsh-windows-arm64.zip`，各带一个 `.sha256`）的文件名不含版本号，所以 `https://github.com/longbridge/nsh/releases/latest/download/<压缩包>` 总是下载最新版本。每个压缩包包含 CLI 和所在平台自己的运行时；其他平台的运行时是[组件](#组件)，第一次用到时再安装。嵌入用的 SDK 单独发布，供嵌入 NSH 的原生应用使用：`nsh-embed-ios.zip` 和 `nsh-embed-android.zip`。
 
 > [!NOTE]
-> 二进制文件暂未签名。macOS 会隔离浏览器下载的文件；安装脚本、Homebrew 和 mise 用 `curl` 下载，不受影响，否则请运行 `xattr -dr com.apple.quarantine <目录>`。Linux 运行时需要 glibc 2.39 和 GTK 4.14 或更新版本（Ubuntu 24.04 及以后）。Homebrew 和 Scoop 安装 Apple silicon、x86_64 Linux 和 x86_64 Windows 的构建，其他平台请用安装脚本。
+> 二进制文件暂未签名。macOS 会隔离浏览器下载的文件；安装脚本、Homebrew 和 mise 用 `curl` 下载，不受影响，否则请运行 `xattr -dr com.apple.quarantine <目录>`。Linux 运行时需要 glibc 2.39 和 GTK 4.14 或更新版本（Ubuntu 24.04 及以后）。Homebrew 安装 Apple silicon 和 x86_64 Linux 的构建，其他平台请用安装脚本。
 
 ## 组件
 

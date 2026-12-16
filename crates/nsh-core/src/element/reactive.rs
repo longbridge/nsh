@@ -57,6 +57,10 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// Hosts with at least one event handler registered (the core keeps
+    /// this in step with its handler lists; see
+    /// [`super::Scope::has_listeners`]).
+    listened: rustc_hash::FxHashSet<crate::NodeId>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -66,24 +70,38 @@ pub(crate) struct RustData {
     boundaries: rustc_hash::FxHashMap<Owner, Signal<Option<super::ComponentError>>>,
 }
 
-/// Makes the current owner an error boundary: what fails under it sets
-/// `failed`, for as long as it lives.
-pub(crate) fn register_boundary(failed: Signal<Option<super::ComponentError>>) {
+/// The binding that owns a boundary, inherited by its content.
+#[derive(Clone, Copy)]
+pub(super) struct BoundaryScope(Owner);
+
+/// Makes the current binding catch its own failures and those of its content.
+pub(super) fn register_boundary(failed: Signal<Option<super::ComponentError>>) -> BoundaryScope {
     let owner = Owner::current();
     with_data(|d| d.boundaries.insert(owner, failed));
     cleanup(move || {
         with_data(|d| d.boundaries.remove(&owner));
     });
+    BoundaryScope(owner)
 }
 
 /// The nearest error boundary at or above `owner`.
 pub(crate) fn boundary_of(owner: Owner) -> Option<Signal<Option<super::ComponentError>>> {
-    let mut at = Some(owner);
-    while let Some(owner) = at.filter(Owner::is_live) {
-        if let Some(signal) = with_data(|d| d.boundaries.get(&owner).copied()) {
-            return Some(signal);
+    let handle = owner.0.filter(|_| owner.is_live())?;
+    let graph = graph();
+    let boundaries = &graph.data.boundaries;
+    if let Some(&failed) = boundaries.get(&owner) {
+        return Some(failed);
+    }
+    // Placed children can outlive one run of the boundary's content.
+    // Their context still names the binding that catches their failures.
+    let mut frame = graph.context_of(handle.id);
+    while let Some(context) = frame {
+        if let Some(scope) = context.data.1.downcast_ref::<BoundaryScope>()
+            && let Some(&failed) = boundaries.get(&scope.0)
+        {
+            return Some(failed);
         }
-        at = owner.parent();
+        frame = context.parent.clone();
     }
     None
 }
@@ -107,6 +125,8 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
 
 /// The API of type `A` the component on `host` registered.
 pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
+    // What the running handler wrote reaches the component first.
+    crate::reactive::flush(Rust);
     let entry = with_data(|d| d.apis.get(&host).cloned())?;
     entry.api.downcast::<A>().ok()
 }
@@ -115,6 +135,8 @@ pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
 /// the component on `host`; `None` without one, or with one of another
 /// type.
 pub(crate) fn call_api(host: crate::NodeId, call: super::MethodCall) -> Option<super::JsResult> {
+    // What the running handler wrote reaches the component first.
+    crate::reactive::flush(Rust);
     // Out of the data first: the method writes signals.
     let entry = with_data(|d| d.apis.get(&host).cloned())?;
     call(&*entry.api)
@@ -137,6 +159,12 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
+}
+
+/// Whether any handler is registered for the component on `host` (the core
+/// records it as handlers register and go).
+pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
+    graph().data.listened.contains(&host)
 }
 
 thread_local! {
@@ -330,6 +358,17 @@ impl Runtime {
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
         std::mem::take(&mut graph().data.emits)
+    }
+
+    /// Records whether the component on `host` has any handler, as the
+    /// core registers and drops them.
+    pub(crate) fn set_listened(&self, host: crate::NodeId, listened: bool) {
+        let _entered = self.enter();
+        if listened {
+            graph().data.listened.insert(host);
+        } else {
+            graph().data.listened.remove(&host);
+        }
     }
 
     /// The graph's slots in use.
@@ -1017,6 +1056,99 @@ macro_rules! readable {
 readable!(ReadSignal, "a signal");
 readable!(Memo, "a memo");
 
+/// A writable value that follows `f` (TS: `linkedSignal(fn)`): it is `f()`
+/// and is computed again whenever what `f` reads changes, but can also be
+/// set here; a value set holds until `f`'s sources change, then `f()`
+/// replaces it. For a value seeded from another that the user can edit (a
+/// selection reset when its list changes, a draft reset when its document
+/// changes), in place of an effect writing a signal.
+///
+/// After Angular's `linkedSignal`; Solid 2 makes it `createSignal(fn)`,
+/// Svelte 5 an overridable `$derived`.
+pub fn linked_signal<T: PartialEq + Clone + 'static>(
+    f: impl Fn() -> T + 'static,
+) -> LinkedSignal<T> {
+    // How many times `f` ran: a local value counts while it was set under
+    // the latest run.
+    let runs = stored(0u64);
+    let source = computed(move || {
+        let value = f();
+        let run = untracked(|| {
+            runs.with(|r| {
+                *r += 1;
+                *r
+            })
+        });
+        (run, value)
+    });
+    let local = stored(None::<(u64, T)>);
+    let version = signal(0u64);
+    let value = computed(move || {
+        version.with(|_| ());
+        let (run, value) = source.get();
+        local
+            .with(|l| match l {
+                Some((at, v)) if *at == run => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap_or(value)
+    });
+    LinkedSignal {
+        source,
+        value,
+        local,
+        version,
+    }
+}
+
+/// A value that follows a function and can be set ([`linked_signal`]); a
+/// `Copy` handle, as signals are.
+pub struct LinkedSignal<T: 'static> {
+    source: Memo<(u64, T)>,
+    value: Memo<T>,
+    local: Stored<Option<(u64, T)>>,
+    version: Signal<u64>,
+}
+
+impl<T> Clone for LinkedSignal<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for LinkedSignal<T> {}
+
+impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
+    /// The value (a clone), subscribing the running computation.
+    pub fn get(&self) -> T {
+        self.value.get()
+    }
+
+    /// `f` of the value, subscribing the running computation.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        self.value.with(f)
+    }
+
+    /// The value, not subscribing.
+    pub fn get_untracked(&self) -> T {
+        self.value.get_untracked()
+    }
+
+    /// Sets the value until the function's sources change.
+    pub fn set(&self, value: T) {
+        let run = self.source.with_untracked(|(run, _)| *run);
+        self.local.replace(Some((run, value)));
+        self.version.update(|v| *v += 1);
+    }
+
+    /// Changes the value in place, until the function's sources change.
+    pub fn update(&self, f: impl FnOnce(&mut T)) {
+        let mut value = self.get_untracked();
+        f(&mut value);
+        self.set(value);
+    }
+}
+
 /// Runs `f` now and again whenever what it read changes, after the
 /// bindings of the change are updated (TS: `effect(fn)`). Owned by the
 /// current owner.
@@ -1212,6 +1344,50 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
         frame = f.parent.clone();
     }
     None
+}
+
+/// Provides on the current owner what `caller` sees and the current owner
+/// does not: the frames of the types it has no value of, the nearest of
+/// each. A component placed away from the code that built its element
+/// reads what is provided where it is placed first, and the rest from that
+/// code.
+pub(crate) fn provide_context_from(caller: Owner) {
+    if !caller.is_live() {
+        return;
+    }
+    let frames = {
+        let graph = graph();
+        let here = graph.context();
+        let mut frame = graph.context_of(caller.graph_id());
+        let mut frames: Vec<(TypeId, Rc<dyn Any>)> = Vec::new();
+        while let Some(f) = frame {
+            // The rest is what the current owner sees too.
+            let mut seen = here.clone();
+            let mut shadowed = false;
+            let mut shared = false;
+            while let Some(h) = seen {
+                if Rc::ptr_eq(&h, &f) {
+                    shared = true;
+                    break;
+                }
+                shadowed |= h.data.0 == f.data.0;
+                seen = h.parent.clone();
+            }
+            if shared {
+                break;
+            }
+            if !shadowed && !frames.iter().any(|(ty, _)| *ty == f.data.0) {
+                frames.push(f.data.clone());
+            }
+            frame = f.parent.clone();
+        }
+        frames
+    };
+    // Outermost first, as the caller's runs provided them.
+    for data in frames.into_iter().rev() {
+        let replaced = graph().provide(data);
+        drop(replaced);
+    }
 }
 
 /// Provides on the current owner, again, what `memo`'s run provided itself:

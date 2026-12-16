@@ -14,7 +14,8 @@
 //!   wide as the dock, and **the bottom dock** a sheet as tall, within the
 //!   area's own frame (not the window's). One at a
 //!   time is presented (`AreaCx::presented`), none when the area becomes
-//!   compact, whatever the layout's `open` says: `toggleDock` /
+//!   compact, whatever the layout's `open` says (but a dock opened in the
+//!   same turn, as when the app's `compact` follows that dock): `toggleDock` /
 //!   `setDockOpen` present one (dismissing the other) or dismiss it, and
 //!   a press on its backdrop, Escape and back dismiss it. That is the
 //!   compact presentation's own state: the layout's `open` (the full
@@ -264,7 +265,12 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .bind_translate_x(&motion.x)
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
-                .on_cancel(close);
+                // The top overlay's Escape comes before every binding: during
+                // a drag of a tab it cancels the drag, and the drawer stays.
+                .on_cancel(move || match a.drag.with_untracked(|d| d.is_some()) {
+                    true => a.cancel_drag(),
+                    false => close(),
+                });
             let header = dynamic(move || {
                 let info = info.get()?;
                 a.props

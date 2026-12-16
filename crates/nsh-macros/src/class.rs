@@ -11,8 +11,8 @@ use syn::{
 };
 
 use crate::{
-    call_cx_param, camel, decl, docs, exported, last_segment, module_cx, param_ts, result_ok,
-    strip_args, sync_returns, system_param,
+    call_cx_param, camel, decl, docs, exported, last_segment, module_cx, param_name, param_ts,
+    result_ok, strip_args, sync_returns, system_param,
 };
 
 pub(crate) fn class(item: syn::Item, interface: bool) -> syn::Result<TokenStream2> {
@@ -372,7 +372,7 @@ fn member_def(f: &ImplItemFn, class: &str) -> syn::Result<TokenStream2> {
                 "a class member's parameters are named",
             ));
         };
-        names.push(camel(&name.ident.to_string()));
+        names.push(param_name(&name.ident)?);
         if system_param(&t.ty) {
             attrs.push(&t.attrs);
             params.push(Param::System);

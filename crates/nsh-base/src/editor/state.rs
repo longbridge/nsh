@@ -546,12 +546,13 @@ impl State {
     }
 
     /// The decorations' fonts after the decorations or the editor's font
-    /// changed: the lines whose fonts changed are laid out again.
-    fn update_fonts(&mut self) {
+    /// changed: the lines whose fonts changed are laid out again. Returns
+    /// whether the layout changed.
+    fn update_fonts(&mut self) -> bool {
         let (fonts, runs) = self.font_runs();
         let measure = self.measure_font.clone();
         self.display
-            .set_fonts(&self.buffer, fonts, runs, |font| measure(font));
+            .set_fonts(&self.buffer, fonts, runs, |font| measure(font))
     }
 
     /// The decorations' fonts found again before everything is laid out
@@ -1134,7 +1135,16 @@ impl State {
             .filter(|_| self.highlighting)
             .and_then(|h| h.tokens(info.line))
             .unwrap_or_default();
-        for (range, _) in tokens {
+        let row_tokens = if tokens.is_empty() {
+            tokens
+        } else {
+            let first = tokens.partition_point(|(r, _)| line_start + r.end <= info.range.start);
+            let last = tokens[first..]
+                .partition_point(|(r, _)| line_start + r.start < info.range.end)
+                + first;
+            &tokens[first..last]
+        };
+        for (range, _) in row_tokens {
             cuts.push(line_start + range.start);
             cuts.push(line_start + range.end);
         }
@@ -1155,7 +1165,7 @@ impl State {
             cuts.push(r.start);
             cuts.push(r.end);
         }
-        let tagged: Vec<(SpanTags, Range<usize>)> = app_highlight::near(
+        let mut tagged: Vec<(SpanTags, Range<usize>)> = app_highlight::near(
             &self.diagnostics,
             &self.tag_reach,
             info.range.start,
@@ -1166,6 +1176,11 @@ impl State {
             !tags.is_empty() && r.start < info.range.end && r.end > info.range.start
         })
         .collect();
+        // `marked_range` can expand an empty line-end diagnostic backwards to
+        // the start of the preceding grapheme, breaking `near`'s start order.
+        if tagged.len() > 1 && !tagged.is_sorted_by_key(|(_, r)| r.start) {
+            tagged.sort_unstable_by_key(|(_, r)| r.start);
+        }
         for (_, r) in &tagged {
             cuts.push(r.start);
             cuts.push(r.end);
@@ -1198,7 +1213,9 @@ impl State {
         // this text's; one still composing shows at a char's start.
         let mut composed = composing
             .filter(|c| c.row == row && self.composition.is_some())
-            .map(|c| self.composed_span(c, &info.range, &decorations, tokens, &fonts, line_start));
+            .map(|c| {
+                self.composed_span(c, &info.range, &decorations, row_tokens, &fonts, line_start)
+            });
         if let Some((at, _)) = &composed {
             cuts.push(*at);
         }
@@ -1206,6 +1223,11 @@ impl State {
         cuts.sort_unstable();
         cuts.dedup();
         let mut spans: Vec<Span> = Vec::new();
+        let mut inline_labels = labels.iter().filter(|(r, _)| r.is_empty()).peekable();
+        let (mut next_token, mut next_deco, mut next_tag, mut next_font, mut next_label) =
+            (0, 0, 0, 0, 0);
+        let (mut active_decos, mut active_tags): (Vec<usize>, Vec<usize>) =
+            (Vec::new(), Vec::new());
         for pair in cuts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
             if start >= end {
@@ -1217,11 +1239,29 @@ impl State {
             if let Some((_, span)) = composed.take_if(|(at, _)| *at <= start) {
                 spans.push(span);
             }
+            // Empty-range (inline) labels at `start` appear before the text
+            // or replacing label starting there.
+            while let Some((r, item)) = inline_labels.next_if(|(r, _)| r.start <= start) {
+                let font = self.label_font(r.start);
+                let key = self.label_key(*item, font.as_ref());
+                spans.push(Span {
+                    text: String::new(),
+                    token: None,
+                    font,
+                    decorations: Vec::new(),
+                    tags: SpanTags::default(),
+                    label: Some(SpanLabel { item: *item, key }),
+                    composition: false,
+                });
+            }
             // A replaced range is one span, its label, whatever styles its
             // text.
-            if let Some((r, item)) = labels
-                .iter()
-                .find(|(r, _)| r.start <= start && end <= r.end)
+            while next_label < labels.len() && labels[next_label].0.end <= start {
+                next_label += 1;
+            }
+            if let Some((r, item)) = labels.get(next_label)
+                && r.start <= start
+                && end <= r.end
             {
                 if start == r.start {
                     let font = self.label_font(r.start);
@@ -1239,51 +1279,72 @@ impl State {
                 continue;
             }
             let display = row_text.display_range(start..end);
-            let text = row_text.text[display].to_owned();
-            if text.is_empty() {
+            let piece = &row_text.text[display];
+            if piece.is_empty() {
                 continue;
             }
-            let token = app_highlight::token(
-                &decorations,
-                &self.decorations,
-                &self.decoration_items,
-                start..end,
-            )
-            .or_else(|| {
-                tokens
-                    .iter()
-                    .find(|(r, _)| line_start + r.start <= start && line_start + r.end >= end)
-                    .map(|(_, t)| *t)
-            });
-            let decorations: Vec<usize> = decorations
+            active_decos.retain(|&k| decorations[k].1.end >= end);
+            while next_deco < decorations.len() && decorations[next_deco].1.start <= start {
+                if decorations[next_deco].1.end >= end {
+                    active_decos.push(next_deco);
+                }
+                next_deco += 1;
+            }
+            active_tags.retain(|&k| tagged[k].1.end >= end);
+            while next_tag < tagged.len() && tagged[next_tag].1.start <= start {
+                if tagged[next_tag].1.end >= end {
+                    active_tags.push(next_tag);
+                }
+                next_tag += 1;
+            }
+            while next_token < row_tokens.len()
+                && line_start + row_tokens[next_token].0.end <= start
+            {
+                next_token += 1;
+            }
+            while next_font < fonts.len() && fonts[next_font].0.end <= start {
+                next_font += 1;
+            }
+            let deco_item = |k: usize| self.decorations[decorations[k].0].item;
+            let token = active_decos
                 .iter()
-                .filter(|(_, r)| r.start <= start && r.end >= end)
-                .map(|(i, _)| self.decorations[*i].item)
-                .collect();
-            let tags = tagged
+                .rev()
+                .find_map(|&k| self.decoration_items[deco_item(k)].token)
+                .map(|t| t.syntax())
+                .or_else(|| {
+                    row_tokens
+                        .get(next_token)
+                        .filter(|(r, _)| line_start + r.start <= start && line_start + r.end >= end)
+                        .map(|(_, t)| *t)
+                });
+            let tags = active_tags
                 .iter()
-                .filter(|(_, r)| r.start <= start && r.end >= end)
-                .fold(SpanTags::default(), |all, (t, _)| all.union(*t));
+                .fold(SpanTags::default(), |all, &k| all.union(tagged[k].0));
             let font = fonts
-                .iter()
-                .find(|(r, _)| r.start <= start && r.end >= end)
-                .map(|(_, f)| f.clone());
+                .get(next_font)
+                .filter(|(r, _)| r.start <= start && r.end >= end)
+                .map(|(_, f)| f);
             match spans.last_mut() {
                 Some(last)
                     if last.label.is_none()
                         && !last.composition
                         && last.token == token
-                        && last.decorations == decorations
                         && last.tags == tags
-                        && last.font == font =>
+                        && last.font.as_ref() == font
+                        && last.decorations.len() == active_decos.len()
+                        && last
+                            .decorations
+                            .iter()
+                            .copied()
+                            .eq(active_decos.iter().copied().map(deco_item)) =>
                 {
-                    last.text.push_str(&text);
+                    last.text.push_str(piece);
                 }
                 _ => spans.push(Span {
-                    text,
+                    text: piece.to_owned(),
                     token,
-                    font,
-                    decorations,
+                    font: font.cloned(),
+                    decorations: active_decos.iter().copied().map(deco_item).collect(),
                     tags,
                     label: None,
                     composition: false,
@@ -1291,6 +1352,19 @@ impl State {
             }
         }
         spans.extend(composed.map(|(_, span)| span));
+        for (r, item) in inline_labels {
+            let font = self.label_font(r.start);
+            let key = self.label_key(*item, font.as_ref());
+            spans.push(Span {
+                text: String::new(),
+                token: None,
+                font,
+                decorations: Vec::new(),
+                tags: SpanTags::default(),
+                label: Some(SpanLabel { item: *item, key }),
+                composition: false,
+            });
+        }
         let folded = info.first
             && self
                 .display
@@ -1396,7 +1470,8 @@ impl State {
         &mut self,
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
-    ) {
+    ) -> bool {
+        let had_gutter_marks = self.has_gutter_marks();
         self.decoration_reach = app_highlight::Reach::of(&marks);
         // A labeled decoration the app gives again (its range and look)
         // keeps the width its box was laid out at.
@@ -1437,12 +1512,16 @@ impl State {
             .iter()
             .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
         self.decoration_items = items;
-        if self.has_fonts || had_fonts {
-            self.update_fonts();
-        }
+        let fonts_changed = if self.has_fonts || had_fonts {
+            self.update_fonts()
+        } else {
+            false
+        };
         // After the fonts: a label is drawn in the font around it.
         self.labels_dirty = true;
-        self.sync_labels();
+        let labels_changed = self.sync_labels();
+        let gutter_changed = had_gutter_marks != self.has_gutter_marks();
+        fonts_changed || labels_changed || gutter_changed
     }
 
     /// Sets the app's blocks (`blocks`): the first of each id. Whether
@@ -1541,18 +1620,41 @@ impl State {
         }
         self.labels_dirty = false;
         let mut shown = Vec::new();
-        // The end of the last range kept: one overlapping it is not.
+        // The end of the last non-empty range kept: another non-empty range
+        // overlapping it is skipped; `last_shown_end` tracks an actively
+        // replaced range so empty-range labels strictly inside it are skipped.
         let mut last_end = None;
+        let mut last_shown_end = None;
         for (i, m) in self.labeled.iter().enumerate() {
             let range = &m.range;
-            if range.is_empty()
-                || last_end.is_some_and(|end| range.start < end)
+            if range.is_empty() {
+                // Only decorations declared with an empty range act as inline
+                // labels; a non-empty replacing decoration collapsed to empty
+                // by an edit stays hidden until the app updates decorations.
+                let inline = self
+                    .decoration_items
+                    .get(m.item)
+                    .is_some_and(|d| d.range.start == d.range.end);
+                if !inline || last_shown_end.is_some_and(|end| range.start < end) {
+                    continue;
+                }
+                shown.push(Mark {
+                    range: range.clone(),
+                    item: Label {
+                        item: m.item,
+                        width: self.label_width(m.item, range.start),
+                    },
+                });
+                continue;
+            }
+            if last_end.is_some_and(|end| range.start < end)
                 || self.buffer.line_of(range.start) != self.buffer.line_of(range.end)
             {
                 continue;
             }
             last_end = Some(range.end);
             if touched.binary_search(&i).is_err() {
+                last_shown_end = Some(range.end);
                 shown.push(Mark {
                     range: range.clone(),
                     item: Label {
@@ -1568,6 +1670,7 @@ impl State {
 
     /// The labeled decorations (indexes into `labeled`) a selection
     /// touches, inside or at either end, while the editor has the focus.
+    /// Empty-range labels hide no text and stay shown under a selection.
     fn touched_labels(&self) -> Vec<usize> {
         if !self.focused || self.labeled.is_empty() {
             return Vec::new();
@@ -1577,7 +1680,9 @@ impl State {
             let (start, end) = (s.start(), s.end());
             touched.extend(
                 app_highlight::near(&self.labeled, &self.label_reach, start, end)
-                    .filter(|(_, m)| m.range.start <= end && m.range.end >= start)
+                    .filter(|(_, m)| {
+                        !m.range.is_empty() && m.range.start <= end && m.range.end >= start
+                    })
                     .map(|(i, _)| i),
             );
         }
@@ -2338,7 +2443,7 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{buffer::EditKind, commands::Outcome};
+    use crate::editor::{buffer::EditKind, commands::Outcome, display::units};
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -3278,21 +3383,189 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_overlapping_label_does_not_show() {
+    fn overlapping_labels_do_not_show_and_empty_labels_insert_inline() {
         let mut st = state(DUE);
         decorate(
             &mut st,
             vec![
                 labeled(0, 4, 15, "A"),
                 labeled(0, 8, 12, "B"),
+                labeled(0, 10, 10, "InsideA"),
                 labeled(0, 16, 16, "C"),
                 labeled(0, 16, 18, "D"),
                 labeled(0, 17, 24, "E"),
             ],
         );
-        assert_eq!(replaced(&st), vec![4..15, 16..18]);
+        assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
         let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
-        assert_eq!(items, vec![0, 3]);
+        assert_eq!(items, vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn label_ending_inside_grapheme_preserves_the_suffix() {
+        let mut st = state("e\u{301}");
+        decorate(&mut st, vec![labeled(0, 0, 1, "L")]);
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![("e".into(), Some(0)), ("\u{301}".into(), None)]
+        );
+    }
+
+    #[test]
+    fn label_ending_inside_grapheme_keeps_style_cuts_on_char_boundaries() {
+        let mut st = state("e\u{301}中");
+        let mut accent = decoration(0, 1, 2);
+        accent.token = Some(crate::editor::EditorToken::Keyword);
+        decorate(&mut st, vec![labeled(0, 0, 1, "L"), accent]);
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![
+                ("e".into(), Some(0)),
+                ("\u{301}".into(), None),
+                ("中".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn label_starting_inside_grapheme_wraps_as_one_unit() {
+        let mut st = state("e\u{301}x中");
+        decorate(&mut st, vec![labeled(0, 1, 3, "L")]);
+        st.display.set_wrap_width(Some(px(16.0)));
+        st.display.rebuild(&st.buffer);
+        assert_eq!(st.display.row(0).range, 0..4);
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![("e".into(), None), ("\u{301}x".into(), Some(0))]
+        );
+    }
+
+    #[test]
+    fn wrapped_labels_preserve_text_at_random_utf16_positions() {
+        let pool = [
+            "a",
+            " x",
+            "\tb",
+            "中文",
+            "🦀",
+            "e\u{301}",
+            "👩‍💻",
+            "\u{301}",
+            "🇺🇸",
+            "🇯🇵",
+            "👨‍👩‍👧‍👦",
+        ];
+        for seed in 1..=500_u64 {
+            let mut bits = seed;
+            let mut next = |limit: usize| {
+                bits ^= bits << 13;
+                bits ^= bits >> 7;
+                bits ^= bits << 17;
+                bits as usize % limit
+            };
+            let mut lines = Vec::new();
+            let mut items = Vec::new();
+            let mut diagnostics = Vec::new();
+            for line in 0..3 {
+                let text: String = (0..1 + next(20)).map(|_| pool[next(pool.len())]).collect();
+                // Pick scalar boundaries, including those inside graphemes.
+                let mut columns = vec![0];
+                for c in text.chars() {
+                    columns.push(columns.last().unwrap() + c.len_utf16() as u32);
+                }
+                let n = columns.len();
+                for _ in 0..3 {
+                    let i = next(n - 1);
+                    let j = i + 1 + next(n - i - 1);
+                    items.push(labeled(line, columns[i], columns[j], "L"));
+                    let at = columns[next(n)];
+                    items.push(labeled(line, at, at, "hint"));
+                }
+                let mut range = || {
+                    let a = columns[next(n)];
+                    let b = columns[next(n)];
+                    (a.min(b), a.max(b))
+                };
+                let (from, to) = range();
+                items.push(EditorDecoration {
+                    font_size: Some(px(26.0)),
+                    ..decoration(line, from, to)
+                });
+                let (from, to) = range();
+                diagnostics.push(tagged_diagnostic(
+                    (line, from),
+                    (line, to),
+                    EditorDiagnosticSeverity::Warning,
+                    vec![EditorDiagnosticTag::Deprecated],
+                ));
+                lines.push(text);
+            }
+            let text = lines.join("\n");
+            let mut st = state(&text);
+            decorate(&mut st, items);
+            diagnose(&mut st, diagnostics);
+            st.display.set_wrap_width(Some(px((1 + next(120)) as f32)));
+            st.display.rebuild(&st.buffer);
+
+            let mut labels = st.display.replaced().iter();
+            let mut rebuilt = String::new();
+            for row in 0..st.display.row_count() {
+                let info = st.display.row(row);
+                if info.first && row > 0 {
+                    rebuilt.push('\n');
+                }
+                assert_eq!(rebuilt.len(), info.range.start, "seed {seed}");
+                for span in st.row_content(row, None).spans {
+                    if let Some(label) = span.label {
+                        let mark = labels.next().unwrap();
+                        assert_eq!(label.item, mark.item.item, "seed {seed}");
+                        assert_eq!(rebuilt.len(), mark.range.start, "seed {seed}");
+                        assert_eq!(span.text, text[mark.range.clone()], "seed {seed}");
+                        rebuilt.push_str(&span.text);
+                    } else {
+                        // Every tab in the pool is isolated from other whitespace.
+                        let mut chars = span.text.chars().peekable();
+                        while let Some(c) = chars.next() {
+                            if c == ' ' && text.as_bytes()[rebuilt.len()] == b'\t' {
+                                while chars.next_if_eq(&' ').is_some() {}
+                                rebuilt.push('\t');
+                            } else {
+                                rebuilt.push(c);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(rebuilt.len(), info.range.end, "seed {seed}");
+            }
+            assert!(labels.next().is_none(), "seed {seed}");
+            assert_eq!(rebuilt, text, "seed {seed}");
+
+            // Every row boundary is a `Units` boundary, and the cached row
+            // widths (and `widest_row`) agree with the measured widths.
+            let replaced = st.display.replaced();
+            for line in 0..st.buffer.line_count() {
+                let start = st.buffer.line_start(line);
+                let end = st.buffer.line_end(line);
+                let bounds: Vec<usize> = units(&text[start..end], start, replaced, true)
+                    .map(|(at, _, _)| start + at)
+                    .chain([end])
+                    .collect();
+                let first = st.display.line_row(line);
+                let last = if line + 1 < st.buffer.line_count() {
+                    st.display.line_row(line + 1)
+                } else {
+                    st.display.row_count()
+                };
+                for row in first..last {
+                    let range = st.display.row(row).range.clone();
+                    assert!(
+                        bounds.contains(&range.start) && bounds.contains(&range.end),
+                        "seed {seed}: {range:?} splits a unit of {text:?}"
+                    );
+                }
+            }
+            st.display.assert_widths_measured(&st.buffer);
+        }
     }
 
     #[test]
@@ -3644,6 +3917,38 @@ mod tests {
     }
 
     #[test]
+    fn a_page_measures_its_step_from_the_collapsed_selection_edge() {
+        use crate::editor::commands::Command;
+
+        let mut st = state("aaaa\nbbbb\ncccc\ndddd\neeee\nffff");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        let page = st.page_rows(px(80.0));
+        assert_eq!(page, 3);
+
+        st.selections = Selections::single(Selection::new(6, 22));
+        st.editing(page, |e| e.run(Command::PageUp { select: false }));
+        assert_eq!(
+            st.selections.primary(),
+            Selection {
+                anchor: 1,
+                head: 1,
+                goal: Some(px(8.0)),
+            }
+        );
+
+        st.selections = Selections::single(Selection::new(22, 6));
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(
+            st.selections.primary(),
+            Selection {
+                anchor: 29,
+                head: 29,
+                goal: Some(px(16.0)),
+            }
+        );
+    }
+
+    #[test]
     fn the_blocks_in_view_are_the_apps_with_their_places() {
         let mut st = state("ab\ncd\nef");
         let mut above = block("above", 2, 30.0);
@@ -3772,5 +4077,410 @@ mod tests {
             let _ = st.gutter_row(row);
         }
         assert!(st.fold_candidates.is_none());
+    }
+
+    type LineTokens = (usize, Vec<(Range<usize>, crate::editor::EditorToken)>);
+
+    fn set_line_tokens(st: &mut State, lines: Vec<LineTokens>) {
+        use std::time::Duration;
+
+        use crate::editor::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens};
+
+        struct FixedHighlighter {
+            lines: Vec<LineTokens>,
+            done: bool,
+        }
+
+        impl EditorHighlighter for FixedHighlighter {
+            fn edited(&mut self, _: &EditorTextEdit) {}
+            fn highlight(
+                &mut self,
+                _: &EditorText,
+                _: usize,
+                _: Duration,
+                tokens: &mut EditorTokens,
+            ) -> bool {
+                if !self.done {
+                    for (line, spans) in &self.lines {
+                        tokens.line(*line, spans.iter().cloned());
+                    }
+                    self.done = true;
+                }
+                true
+            }
+            fn frontier(&self) -> usize {
+                if self.done { usize::MAX } else { 0 }
+            }
+        }
+
+        let last_line = st.buffer.line_count().saturating_sub(1);
+        let syntax = Syntax::App(Rc::new(move || {
+            Box::new(FixedHighlighter {
+                lines: lines.clone(),
+                done: false,
+            })
+        }));
+        let mut h = Highlighter::with(&syntax).expect("app highlighter");
+        h.highlight(st.buffer.rope(), last_line, Duration::from_secs(10));
+        st.syntax = syntax;
+        st.highlighter = Some(h);
+        st.highlighting = true;
+    }
+
+    #[test]
+    fn row_content_handles_unsorted_marked_range_diagnostics_on_combining_grapheme() {
+        use EditorDiagnosticSeverity::*;
+        use EditorDiagnosticTag::*;
+
+        // "e\u{301}" has byte length 3 (char boundaries 0, 1, 3; UTF-16 cols 0, 1, 2).
+        // D1 covers bytes 1..3; D2 is empty at line end (3..3), so `marked_range`
+        // expands D2 backwards via `prev_grapheme` to 0..3 -> unsorted starts [1, 0].
+        let mut st = state("e\u{301}\n");
+        diagnose(
+            &mut st,
+            vec![
+                tagged_diagnostic((0, 1), (0, 2), Warning, vec![Deprecated]),
+                tagged_diagnostic((0, 2), (0, 2), Error, vec![Unnecessary]),
+            ],
+        );
+        let got: Vec<(String, SpanTags)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.tags))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "e".to_owned(),
+                    SpanTags {
+                        severity: Some(Error),
+                        unnecessary: true,
+                        deprecated: false,
+                    }
+                ),
+                (
+                    "\u{301}".to_owned(),
+                    SpanTags {
+                        severity: Some(Error),
+                        unnecessary: true,
+                        deprecated: true,
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn row_content_preserves_nested_and_equal_start_decoration_token_precedence_and_duplicates() {
+        use crate::editor::EditorToken;
+
+        let mut st = state("abcdefgh\n");
+        set_line_tokens(&mut st, vec![(0, vec![(0..8, EditorToken::Number)])]);
+        let items = vec![
+            // Item 0: shorter range at start 0
+            EditorDecoration {
+                token: Some(EditorToken::Comment),
+                ..decoration(0, 0, 2)
+            },
+            // Item 1: longer range at equal start 0 (sorts after 0..2, so wins reverse tie-break)
+            EditorDecoration {
+                token: Some(EditorToken::Keyword),
+                ..decoration(0, 0, 6)
+            },
+            // Item 2: nested token starting later (wins over 2..4)
+            EditorDecoration {
+                token: Some(EditorToken::String),
+                ..decoration(0, 2, 4)
+            },
+            // Item 3: class-only decoration referenced twice to verify duplicate item preservation
+            EditorDecoration {
+                class: Some("hl".into()),
+                ..decoration(0, 2, 5)
+            },
+        ];
+        let mut marks = vec![
+            Mark {
+                range: 0..2,
+                item: 0,
+            },
+            Mark {
+                range: 0..6,
+                item: 1,
+            },
+            Mark {
+                range: 2..4,
+                item: 2,
+            },
+            Mark {
+                range: 2..5,
+                item: 3,
+            },
+            Mark {
+                range: 3..4,
+                item: 3,
+            },
+        ];
+        marks.sort_by_key(|m| (m.range.start, m.range.end));
+        st.set_decorations(marks, items);
+
+        let got: Vec<(String, Option<Token>, Vec<usize>)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.token, s.decorations))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("ab".to_owned(), Some(Token::Keyword), vec![0, 1]),
+                ("c".to_owned(), Some(Token::String), vec![1, 2, 3]),
+                ("d".to_owned(), Some(Token::String), vec![1, 2, 3, 3]),
+                ("e".to_owned(), Some(Token::Keyword), vec![1, 3]),
+                ("f".to_owned(), Some(Token::Keyword), vec![1]),
+                ("gh".to_owned(), Some(Token::Number), vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn row_content_preserves_interleaved_inline_and_replacing_labels_across_cuts() {
+        let mut st = state("ab@1234cd@56ef\n");
+        let items = vec![
+            labeled(0, 2, 2, "I0"),
+            labeled(0, 2, 2, "I1"),
+            labeled(0, 2, 7, "R0"),
+            // Interior styling decoration creates cuts inside replacing label 2..7.
+            EditorDecoration {
+                class: Some("inner".into()),
+                ..decoration(0, 3, 5)
+            },
+            labeled(0, 7, 7, "I2"),
+            labeled(0, 7, 12, "R1"),
+            // Styling decoration across the whole line creates cuts inside R1 too.
+            EditorDecoration {
+                class: Some("outer".into()),
+                ..decoration(0, 0, 14)
+            },
+            // Trailing inline label at line end.
+            labeled(0, 14, 14, "END"),
+        ];
+        decorate(&mut st, items);
+
+        let got: Vec<(String, Option<usize>, Vec<usize>)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.label.map(|l| l.item), s.decorations))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("ab".to_owned(), None, vec![6]),
+                (String::new(), Some(0), vec![]),
+                (String::new(), Some(1), vec![]),
+                ("@1234".to_owned(), Some(2), vec![]),
+                (String::new(), Some(4), vec![]),
+                ("cd@56".to_owned(), Some(5), vec![]),
+                ("ef".to_owned(), None, vec![6]),
+                (String::new(), Some(7), vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn row_content_wrapped_long_token_line_matches_whole_file_decoration_and_font_runs() {
+        use crate::editor::EditorToken;
+
+        // 200 space-separated 4-byte tokens (1000 bytes) + trailing line.
+        let mut line0 = String::new();
+        let mut line0_tokens = Vec::new();
+        let kinds = [
+            EditorToken::Keyword,
+            EditorToken::Built,
+            EditorToken::Title,
+            EditorToken::String,
+            EditorToken::Number,
+        ];
+        for i in 0..200 {
+            let start = line0.len();
+            line0.push_str("abcd");
+            line0_tokens.push((start..start + 4, kinds[i % kinds.len()]));
+            if i + 1 < 200 {
+                line0.push(' ');
+            }
+        }
+        let text = format!("{line0}\ntail\n");
+        let mut st = state(&text);
+        // 8 points/char -> 80px wraps into many rows, forcing wrap boundaries across tokens.
+        st.display.set_wrap_width(Some(px(80.0)));
+        st.relayout();
+        set_line_tokens(&mut st, vec![(0, line0_tokens)]);
+        let line0_rows = st.display.line_row(1);
+        assert!(
+            line0_rows >= 8,
+            "expected many wrapped rows, got {line0_rows}"
+        );
+
+        let mid = line0_rows / 2;
+        let mid_range = st.display.row(mid).range.clone();
+        // Long (> SHORT_LIMIT) whole-file decoration + font run + semantic-token override on `mid`.
+        let whole_file = EditorDecoration {
+            range: crate::editor::EditorRange::new(
+                EditorPosition::new(0, 0),
+                EditorPosition::new(1, 4),
+            ),
+            class: Some("whole".into()),
+            ..Default::default()
+        };
+        let font_run = EditorDecoration {
+            font_family: Some("Menlo".into()),
+            ..decoration(0, 10, (line0.len() - 10) as u32)
+        };
+        let override_start = mid_range.start as u32;
+        let override_end = (mid_range.start + 3).min(mid_range.end) as u32;
+        let sem_override = EditorDecoration {
+            token: Some(EditorToken::Comment),
+            ..decoration(0, override_start, override_end)
+        };
+        decorate(&mut st, vec![whole_file, font_run, sem_override]);
+
+        let menlo = SpanFont {
+            family: "Menlo".into(),
+            size: px(13.0),
+        };
+        // Reassemble all wrapped rows of line 0 and verify exact text + whole-file decoration.
+        let mut joined = String::new();
+        for r in 0..line0_rows {
+            let content = st.row_content(r, None);
+            assert!(!content.spans.is_empty());
+            for span in &content.spans {
+                assert!(
+                    span.decorations.contains(&0),
+                    "row {r} span missing whole-file decoration: {span:?}"
+                );
+                joined.push_str(&span.text);
+            }
+        }
+        assert_eq!(joined, line0);
+
+        // Middle wrapped row starts with the semantic-token override and carries the font run.
+        let mid_content = st.row_content(mid, None);
+        assert_eq!(mid_content.spans[0].token, Some(Token::Comment));
+        assert_eq!(mid_content.spans[0].font.as_ref(), Some(&menlo));
+        assert!(mid_content.spans[0].decorations.contains(&2));
+        // Later span on the same middle row falls back to the row-sliced highlighter token.
+        assert!(mid_content.spans.iter().skip(1).any(|s| s.token.is_some()
+            && s.token != Some(Token::Comment)
+            && s.font.as_ref() == Some(&menlo)));
+    }
+
+    #[test]
+    fn row_content_composition_at_row_edges_empty_row_and_clipped_offset() {
+        use crate::editor::EditorToken;
+
+        // Line 0 wraps inside a single token spanning 0..16 so row edges sit strictly inside it.
+        // Line 1 is empty. Line 2 has a multibyte char for stale mid-char clipping.
+        let mut st = state("aaaaaaaaaaaaaaaa\n\na一b\n");
+        let line2_start = st.buffer.line_start(2);
+        st.display.set_wrap_width(Some(px(64.0)));
+        st.relayout();
+        set_line_tokens(
+            &mut st,
+            vec![
+                (0, vec![(0..16, EditorToken::String)]),
+                (2, vec![(0..5, EditorToken::Keyword)]),
+            ],
+        );
+        assert_eq!(st.display.row(0).range, 0..8);
+        assert_eq!(st.display.row(1).range, 8..16);
+        let empty_row = st.display.line_row(1);
+        assert_eq!(st.display.row(empty_row).range, 17..17);
+        let multi_row = st.display.line_row(2);
+
+        // Edge 1: at == row0.end (8) strictly inside straddling token 0..16.
+        st.composition = Some("ni".to_owned());
+        let at_row0_end = Composing {
+            text: "ni".to_owned(),
+            at: 8,
+            row: 0,
+            width: px(16.0),
+        };
+        let row0_spans = st.row_content(0, Some(&at_row0_end)).spans;
+        assert_eq!(row0_spans.len(), 2);
+        assert_eq!(row0_spans[1].text, "ni");
+        assert!(row0_spans[1].composition);
+        assert_eq!(row0_spans[1].token, Some(Token::String));
+
+        // Edge 2: at == row1.start (8) strictly inside straddling token 0..16.
+        let at_row1_start = Composing {
+            text: "ni".to_owned(),
+            at: 8,
+            row: 1,
+            width: px(16.0),
+        };
+        let row1_spans = st.row_content(1, Some(&at_row1_start)).spans;
+        assert_eq!(row1_spans.len(), 2);
+        assert_eq!(row1_spans[0].text, "ni");
+        assert!(row1_spans[0].composition);
+        assert_eq!(row1_spans[0].token, Some(Token::String));
+
+        // Edge 3: at == token boundary 0 -> strict `inside` is false -> token None.
+        let at_token_start = Composing {
+            text: "ni".to_owned(),
+            at: 0,
+            row: 0,
+            width: px(16.0),
+        };
+        assert_eq!(
+            st.row_content(0, Some(&at_token_start)).spans[0].token,
+            None
+        );
+
+        // Empty row with both composition and an inline label.
+        decorate(&mut st, vec![labeled(1, 0, 0, "E")]);
+        let on_empty = Composing {
+            text: "ni".to_owned(),
+            at: 17,
+            row: empty_row,
+            width: px(16.0),
+        };
+        let empty_spans: Vec<(String, bool, Option<usize>)> = st
+            .row_content(empty_row, Some(&on_empty))
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.composition, s.label.map(|l| l.item)))
+            .collect();
+        assert_eq!(
+            empty_spans,
+            vec![
+                ("ni".to_owned(), true, None),
+                (String::new(), false, Some(0)),
+            ]
+        );
+
+        // Stale mid-UTF-8-char offset inside "a一b" (byte +2 inside '一') clips down to +1,
+        // which is strictly inside token 0..5, without slicing the char.
+        let stale_mid_char = Composing {
+            text: "da".to_owned(),
+            at: line2_start + 2,
+            row: multi_row,
+            width: px(16.0),
+        };
+        let clipped: Vec<(String, Option<Token>, bool)> = st
+            .row_content(multi_row, Some(&stale_mid_char))
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.token, s.composition))
+            .collect();
+        assert_eq!(
+            clipped,
+            vec![
+                ("a".to_owned(), Some(Token::Keyword), false),
+                ("da".to_owned(), Some(Token::Keyword), true),
+                ("一b".to_owned(), Some(Token::Keyword), false),
+            ]
+        );
     }
 }

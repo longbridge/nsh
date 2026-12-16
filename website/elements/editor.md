@@ -425,8 +425,10 @@ text is in the font a decoration's `fontFamily` / `fontSize` sets around it (a d
 unless `labelClass` sets another. While
 the editor has the focus and a caret or a selection touches the range (inside it or at either end), the range's text
 shows instead, so the caret moves through it and edits it as any text; when the caret leaves, the label comes back.
-The text stays the document's: copying, undo, search and screen readers read it. A label shows on a range on one line
-that is not empty; a range overlapping an earlier labeled one shows its text.
+The text stays the document's: copying, undo, search and screen readers read it. On an empty range (`start == end`),
+the label is inserted inline without hiding any text (parameter hints, end-of-line diagnostics) and stays shown when
+the caret touches it. A non-empty range must lie on one line; one overlapping an earlier replacing label shows its
+text, and an empty-range label inside an active replacing label is skipped while that label hides its text.
 
 ```tsx
 <Editor
@@ -988,7 +990,9 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 ## Accessibility
 
 Screen readers call the editor by its `accessibilityLabel`; its focus is a text input's, so the platform's text
-services (input methods, dictation, soft keyboards) work in it.
+services (input methods, dictation, soft keyboards) work in it. The platform also receives the whole document as the
+editor's text value, with the primary selection's range and bounds, so screen readers can read the text and where the
+selection is.
 
 ## Related
 

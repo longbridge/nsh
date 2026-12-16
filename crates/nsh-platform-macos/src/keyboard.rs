@@ -186,8 +186,11 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
     if !listens(surface, &view) || seen(surface, event) {
         return false;
     }
-    // Before the key acts: the focus it moves shows (`focus-visible:`).
-    surface.control(|c| c.set_input_modality(InputModality::Keyboard));
+    // Before the key acts: the focus it moves shows (`focus-visible:`),
+    // unless the key is a shortcut (held with Command, Control or Option).
+    if !crate::input::modifiers(event.modifierFlags()).holds_shortcut() {
+        surface.control(|c| c.set_input_modality(InputModality::Keyboard));
+    }
     let mut key = key_event(event, Phase::Down);
     key.is_composing = composing(surface, event);
     let captured = captures(surface, &view, event);

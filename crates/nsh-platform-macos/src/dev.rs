@@ -671,9 +671,10 @@ define_class!(
 const PROMPT_TITLE: &str = "Update ready · Reload";
 
 /// Shows the update prompt at the top center, clear of the window's
-/// corners (its traffic lights, a custom title bar's buttons): AppKit's
-/// inline capsule, which follows light and dark appearance, highlights when
-/// pressed and takes keyboard focus.
+/// corners (its traffic lights, a custom title bar's buttons) and below a
+/// hidden title bar's strip ([`prompt_top`]): AppKit's inline capsule,
+/// which follows light and dark appearance, highlights when pressed and
+/// takes keyboard focus.
 fn show_prompt(ui: &RefCell<DevUi>) {
     let mut state = ui.borrow_mut();
     let Some(view) = state.view.upgrade() else {
@@ -718,11 +719,12 @@ fn show_prompt(ui: &RefCell<DevUi>) {
     }
     let bounds = container.bounds();
     let size = button.frame().size;
+    let top = prompt_top(crate::window::title_bar_top(view.surface(), &container));
     // The container is not flipped: y grows upwards.
     button.setFrame(NSRect::new(
         NSPoint::new(
             ((bounds.size.width - size.width) / 2.0).round(),
-            bounds.size.height - 10.0 - size.height,
+            bounds.size.height - top - size.height,
         ),
         size,
     ));
@@ -731,6 +733,18 @@ fn show_prompt(ui: &RefCell<DevUi>) {
             | NSAutoresizingMaskOptions::ViewMaxXMargin
             | NSAutoresizingMaskOptions::ViewMinYMargin,
     );
+}
+
+/// The update prompt's top edge, from the container's top (points), under
+/// a hidden title bar `title_bar` points tall (0 under the system's): 10
+/// points below it. The strip of a hidden title bar is the window's: a
+/// press there that no app view claims drags it (`input::window_drag`),
+/// and AppKit can take a press there for the title bar's own (from macOS
+/// 27 it does for a control that is not a stop of the keyboard, as the
+/// prompt is without keyboard navigation turned on: `window::NshWindow`),
+/// so a prompt there moved the window instead of reloading (#5605).
+fn prompt_top(title_bar: f64) -> f64 {
+    title_bar.max(0.0) + 10.0
 }
 
 fn hide_prompt(ui: &RefCell<DevUi>) {

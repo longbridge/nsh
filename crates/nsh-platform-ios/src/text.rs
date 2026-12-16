@@ -10,7 +10,8 @@ use nsh_core::{
 use nsh_platform_apple::{
     core_text::{
         TruncationGrowthCache, background_key, decoration_key, ellipsis_key,
-        ellipsis_reaching_past, ellipsis_token, line_ends_paragraph, paragraph_is_rtl,
+        ellipsis_reaching_past, ellipsis_token, fixed_line_tops, is_near_natural_line_height,
+        line_ends_paragraph, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
         reaches_past, slant_fallbacks, starts_rtl, strikethrough_key, styled_face,
         truncated_line_growth, truncated_line_x, underline_key,
     },
@@ -331,6 +332,15 @@ pub struct Prepared {
     rtl: bool,
     writing_direction: Option<bool>,
     text: Arc<str>,
+    /// Fixed paragraph `lineHeight` (`0.0`: none).
+    line_height: CGFloat,
+    /// Paragraph `MaximumLineHeight` (`line_height`, or larger when a tall
+    /// inline attachment expands it).
+    max_line_height: CGFloat,
+    /// Whether `line_height` matches a span font's natural rounded height,
+    /// where CoreText can leave a fallback-font last line shorter than
+    /// `line_height`.
+    may_undermeasure_last_line: bool,
     /// How far the root strut's baseline is below its line's top with a
     /// fixed `lineHeight` (`None`: no fixed line height).
     strut_up: Option<CGFloat>,
@@ -392,8 +402,9 @@ impl Measured {
 pub(crate) struct LaidLine {
     pub(crate) line: CFRetained<CTLine>,
     pub(crate) origin: CGPoint,
-    /// The ascent the root strut reserves when the line was moved down to
-    /// its baseline (`None`: CoreText's own metrics).
+    /// Effective ascent above the baseline when the line was moved down to
+    /// the root strut or left unexpanded on CoreText's natural-line-height
+    /// fast path (`None`: CoreText's own metrics).
     strut_ascent: Option<CGFloat>,
     /// Its characters in the text (before any ellipsis).
     pub(crate) range: CFRange,
@@ -564,6 +575,24 @@ pub(crate) fn line_of(lines: &[LineBox], at: usize, affinity: Affinity) -> Optio
 }
 
 impl CoreTextLayout {
+    /// How far right of the box's left edge its lines reach with the
+    /// whitespace they end in: the box measures them without it
+    /// ([`Prepared::frame_size`]), so a line that wrapped at a space
+    /// hangs that space past the box.
+    pub(crate) fn hanging_reach(&self) -> CGFloat {
+        self.lines.iter().fold(0.0, |reach: CGFloat, line| {
+            // SAFETY: the line's own typographic bounds, no out pointers.
+            let width = unsafe {
+                line.line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            reach.max(line.origin.x + width)
+        })
+    }
+
     /// The lines in content coordinates.
     pub(crate) fn boxes(&self) -> Vec<LineBox<'_>> {
         self.lines
@@ -576,7 +605,7 @@ impl CoreTextLayout {
                         .typographic_bounds(&mut ascent, &mut descent, &mut leading)
                 } as CGFloat;
                 if let Some(strut) = l.strut_ascent {
-                    let total = ascent + descent + leading;
+                    let total = (ascent + descent + leading).max(self.line_height);
                     ascent = strut;
                     descent = (total - leading - strut).max(0.0);
                 }
@@ -708,6 +737,8 @@ pub(crate) struct CoreTextLayout {
     pub(crate) lines: Vec<LaidLine>,
     /// The box's height (lines are placed y up from its bottom).
     pub(crate) height: CGFloat,
+    /// Fixed paragraph `lineHeight` (`0.0`: none).
+    line_height: CGFloat,
     /// Some run carries a strikethrough.
     pub(crate) strikethrough: bool,
     /// Top left of each attachment's placeholder (y down), if shown.
@@ -852,11 +883,23 @@ impl CoreTextEngine {
         }
     }
 
+    #[cfg(test)]
     fn attributed_string(
         &self,
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
         indent: Option<Points>,
+    ) -> CFRetained<CFMutableAttributedString> {
+        let tallest = self.tallest_attachment_line(text, alignments);
+        self.attributed_string_with_tallest(text, alignments, indent, tallest)
+    }
+
+    fn attributed_string_with_tallest(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
+        tallest: CGFloat,
     ) -> CFRetained<CFMutableAttributedString> {
         let string =
             CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
@@ -883,8 +926,7 @@ impl CoreTextEngine {
             // because span offsets are UTF-16 units, like CFString.
             unsafe { CFMutableAttributedString::set_attribute(s, range, Some(key), Some(value)) }
         };
-        let paragraph =
-            paragraph_style(text, indent, self.tallest_attachment_line(text, alignments));
+        let paragraph = paragraph_style(text, indent, tallest);
         // SAFETY: immutable CoreText constants (here and below).
         set(
             CFRange {
@@ -1089,10 +1131,7 @@ fn hard_breaks(text: &str) -> Vec<(CFIndex, CFIndex)> {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let mut len = c.len_utf16() as CFIndex;
-        if matches!(
-            c,
-            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        ) {
+        if nsh_core::TextLineBreak::is_mandatory(c) {
             let mut width = len;
             if c == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
@@ -1454,10 +1493,38 @@ fn prepare_options(
     alignments: &nsh_core::AttachmentAlignments,
     indent: Option<Points>,
 ) -> Prepared {
-    let string = engine.attributed_string(text, alignments, indent);
+    let lh = line_height(text);
+    let tallest = engine.tallest_attachment_line(text, alignments);
+    let max_line_height = lh.max(tallest);
+    let string = engine.attributed_string_with_tallest(text, alignments, indent, tallest);
     let attributed: &CFAttributedString = &string;
     // SAFETY: a valid attributed string.
     let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    let strut_style = text.paragraph_strut_or_first();
+    let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
+        let strut_font = engine.fonts.get(&strut_style);
+        // SAFETY: a valid font.
+        let (ascent, descent, leading) = unsafe {
+            (
+                strut_font.ascent(),
+                strut_font.descent(),
+                strut_font.leading(),
+            )
+        };
+        // CoreText reports fixed-height line ascents in whole
+        // points; quantize the strut the same way so a line of only
+        // smaller spans lands exactly on a root-font line's baseline.
+        let up = (ascent + (lh - (ascent + descent + leading)) / 2.0).round();
+        let near = !text.text.is_empty()
+            && (is_near_natural_line_height(&strut_font, lh)
+                || text
+                    .spans
+                    .iter()
+                    .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
+        (Some(up), near)
+    } else {
+        (None, false)
+    };
     Prepared {
         framesetter,
         typesetting: RefCell::default(),
@@ -1469,20 +1536,11 @@ fn prepare_options(
         rtl: text.rtl,
         writing_direction: text.writing_direction,
         text: Arc::from(text.text.as_str()),
-        strut_size: text.paragraph_strut_or_first().font_size.0 as CGFloat,
-        strut_up: if line_height(text) > 0.0 {
-            let style = text.paragraph_strut_or_first();
-            let font = engine.fonts.get(&style);
-            // SAFETY: a valid font.
-            let (ascent, descent, leading) =
-                unsafe { (font.ascent(), font.descent(), font.leading()) };
-            // CoreText reports fixed-height line ascents in whole
-            // points; quantize the strut the same way so a line of only
-            // smaller spans lands exactly on a root-font line's baseline.
-            Some((ascent + (line_height(text) - (ascent + descent + leading)) / 2.0).round())
-        } else {
-            None
-        },
+        line_height: lh,
+        max_line_height,
+        may_undermeasure_last_line,
+        strut_size: strut_style.font_size.0 as CGFloat,
+        strut_up,
         attachments: text
             .attachments
             .iter()
@@ -1543,7 +1601,21 @@ impl TextEngine for CoreTextEngine {
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
         let mut typesetting = prepared.typesetting.borrow_mut();
         let size = match measured {
-            Some((frame, size)) => {
+            Some((frame, mut size)) => {
+                if prepared.may_undermeasure_last_line && size.height > 0.0 {
+                    // SAFETY: `frame` is a live `CTFrame` laid out at `MEASURE_HEIGHT`.
+                    size.height += unsafe {
+                        measure_last_line_deficit(
+                            &prepared.framesetter,
+                            Some((&frame, MEASURE_HEIGHT)),
+                            range,
+                            width,
+                            size,
+                            prepared.line_height,
+                            prepared.max_line_height,
+                        )
+                    };
+                }
                 // The width the frame was typeset at (`frame_size` caps it).
                 typesetting.measured = Some(Measured {
                     frame,
@@ -1556,14 +1628,29 @@ impl TextEngine for CoreTextEngine {
                 typesetting.measured = None;
                 // SAFETY: a range within the string, no frame attributes,
                 // no fit range out-param.
-                unsafe {
+                let mut size = unsafe {
                     prepared.framesetter.suggest_frame_size_with_constraints(
                         range,
                         None,
                         CGSize::new(width, CGFloat::MAX),
                         std::ptr::null_mut(),
                     )
+                };
+                if prepared.may_undermeasure_last_line && size.height > 0.0 {
+                    // SAFETY: `range` lies within `prepared.string`.
+                    size.height += unsafe {
+                        measure_last_line_deficit(
+                            &prepared.framesetter,
+                            None,
+                            range,
+                            width,
+                            size,
+                            prepared.line_height,
+                            prepared.max_line_height,
+                        )
+                    };
                 }
+                size
             }
         };
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
@@ -1731,19 +1818,63 @@ impl TextEngine for CoreTextEngine {
         // so move such a line down to the strut's baseline; a taller span or
         // attachment already reaches at least that far and is left as laid out.
         if let Some(strut_up) = prepared.strut_up {
-            for line in &mut lines {
-                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                // SAFETY: a valid line and out pointers.
-                unsafe {
-                    line.line
-                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                };
-                if ascent < strut_up
+            let align_line = |line: &mut LaidLine, (ascent, descent, leading), line_top| {
+                let unexpanded = ascent + descent + leading < prepared.line_height - 0.01;
+                let placed_ascent = placed_line_ascent(
+                    ascent,
+                    descent,
+                    leading,
+                    line_top,
+                    line.origin.y,
+                    prepared.line_height,
+                );
+                if placed_ascent < strut_up
                     && !line.truncated
                     && !reaches_past_strut(&line.line, prepared.strut_size)
                 {
-                    line.origin.y -= strut_up - ascent;
+                    line.origin.y -= strut_up - placed_ascent;
                     line.strut_ascent = Some(strut_up);
+                } else if unexpanded {
+                    // CoreText took its natural-line-height fast path and left
+                    // `typographic_bounds` unexpanded; record the placed ascent
+                    // so `lines()` and `boxes()` still report a full-height box.
+                    line.strut_ascent = Some(placed_ascent);
+                }
+            };
+            if prepared.max_line_height <= prepared.line_height + 1e-4 {
+                for (i, line) in lines.iter_mut().enumerate() {
+                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                    // SAFETY: a valid line and out pointers.
+                    unsafe {
+                        line.line
+                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                    };
+                    let line_top = height - i as CGFloat * prepared.line_height;
+                    align_line(line, (ascent, descent, leading), line_top);
+                }
+            } else {
+                let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
+                let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
+                    .iter()
+                    .map(|l| {
+                        let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                        // SAFETY: a valid line and out pointers.
+                        unsafe {
+                            l.line
+                                .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                        };
+                        (ascent, descent, leading)
+                    })
+                    .collect();
+                let line_tops = fixed_line_tops(
+                    height,
+                    prepared.line_height,
+                    prepared.max_line_height,
+                    &origins_y,
+                    &bounds,
+                );
+                for ((line, &b), line_top) in lines.iter_mut().zip(&bounds).zip(line_tops) {
+                    align_line(line, b, line_top);
                 }
             }
         }
@@ -1756,6 +1887,7 @@ impl TextEngine for CoreTextEngine {
             strikethrough: has_strikethrough(prepared),
             lines,
             height,
+            line_height: prepared.line_height,
             attachments,
         }))
     }
@@ -1786,7 +1918,7 @@ impl TextEngine for CoreTextEngine {
                         .typographic_bounds(&mut ascent, &mut descent, &mut leading)
                 };
                 if let Some(strut) = l.strut_ascent {
-                    let total = ascent + descent + leading;
+                    let total = (ascent + descent + leading).max(layout.line_height);
                     ascent = strut;
                     descent = (total - leading - strut).max(0.0);
                 }
@@ -2978,5 +3110,49 @@ mod frame_measure {
              {before:?}; the measuring frame reused {after:?}",
             prepared.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod hanging {
+
+    use super::*;
+
+    /// DiffView's first part of a soft-wrapped line (#6110): measured
+    /// without its trailing space, the line reaches past the box, which
+    /// the text view's overflow layer takes in while it is highlighted.
+    #[test]
+    fn a_line_that_wrapped_at_a_space_hangs_it_past_its_box() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert_eq!(laid.lines.len(), 1);
+        let reach = laid.hanging_reach();
+        assert!(reach > size.width.0 as CGFloat + 2.0, "{reach} in {size:?}");
+
+        // Without trailing whitespace, it reaches the box's edge only.
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert!(laid.hanging_reach() <= size.width.0 as CGFloat + 0.5);
     }
 }

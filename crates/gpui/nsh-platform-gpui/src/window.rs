@@ -2038,6 +2038,7 @@ impl WindowView {
         {
             crate::keymap::forget_held(&surface);
             crate::selectable_view::cancel_drag_in(&surface, self.window.id);
+            crate::input::window_deactivated(&surface, self.window.id);
             // Losing the focus closes a window that says so.
             let w = &self.window;
             if w.flag(|a| a.close_on_blur, false) && w.shown.get() && !w.hidden.get() {

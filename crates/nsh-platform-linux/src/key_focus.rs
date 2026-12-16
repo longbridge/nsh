@@ -56,6 +56,15 @@ pub(crate) fn tabbing() -> bool {
     TABBING.get()
 }
 
+/// Runs `f` as a Tab moving the focus: the stops take part in GTK's
+/// traversal ([`offer`]).
+pub(crate) fn tab_with<R>(f: impl FnOnce() -> R) -> R {
+    let was = TABBING.replace(true);
+    let res = f();
+    TABBING.set(was);
+    res
+}
+
 /// Lets a view take part in the Tab GTK is moving the focus for
 /// (`GtkWidget::focus`): only stops do, only then.
 pub(crate) fn offer(view: &NshView) {
@@ -130,6 +139,10 @@ pub(crate) fn focus(view: &NshView) {
     if !is_stop(view) || view.is_focus() {
         return;
     }
+    // A `focusable` component's own widget may take it instead.
+    if crate::native::focus(view) {
+        return;
+    }
     view.set_focusable(true);
     if !view.grab_focus() {
         view.set_focusable(false);
@@ -138,7 +151,7 @@ pub(crate) fn focus(view: &NshView) {
 
 /// `blur()` on a view that is not an input, when it has the focus.
 pub(crate) fn blur(view: &NshView) {
-    if view.is_focus()
+    if (view.is_focus() || crate::native::holds_focus_within(view))
         && let Some(root) = view.root()
     {
         root.set_focus(None::<&gtk::Widget>);
@@ -255,6 +268,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
             // The screen reader follows the keyboard focus again.
             crate::access::clear_reader_focus(&surface);
             moved(&surface, window, &current);
+            crate::native::focus_moved(&surface);
         }
     });
 }
@@ -427,7 +441,9 @@ pub(crate) fn press(
             .downcast_ref::<gdk::KeyEvent>()
             .is_some_and(gdk::KeyEvent::is_modifier)
     });
-    if !modifier {
+    // Nor does a shortcut (held with Control, Alt or Super; AltGr is
+    // Level 3, no Alt).
+    if !modifier && !crate::input::modifiers(modifiers).holds_shortcut() {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
     }
     // A binding a previous press's raw dispatch reported must not leave its
@@ -448,10 +464,7 @@ pub(crate) fn press(
         .as_ref()
         .is_some_and(|window| crate::keyboard::held(surface, window, keycode));
     // The application menu's shortcut, where a view leaves the key to it.
-    let menu_shortcut = || match (event, widget) {
-        (Some(event), Some(widget)) => crate::chrome::menu_shortcut(surface, widget, event),
-        _ => false,
-    };
+    let menu_shortcut = || event.is_some_and(|event| crate::chrome::menu_shortcut(surface, event));
     // No focus at all: the window's root hears the raw keys (a browser's
     // `document.body`), with no default of a focused stop. A native field
     // keeps its keys.
@@ -1978,6 +1991,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         }
 
@@ -2051,6 +2065,36 @@ mod tests {
                     wait_until(|| !window.is_visible()),
                     "a menu shortcut still works where no view hears keys"
                 );
+            });
+        }
+
+        #[test]
+        fn the_application_menu_runs_from_an_app_window() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                views(&surface);
+                let host = show(&surface);
+                let first = view(&surface, 2);
+                assert!(wait_until(|| first.is_mapped()));
+                set_menu(&surface, MenuRole::Close);
+                // One of the app's windows (`window::open`): the keys come
+                // from it, not from the window the menu was installed on.
+                let app_window = gtk::Window::new();
+                watch(&surface, &app_window);
+                app_window.present();
+                assert!(wait_until(|| app_window.is_mapped()));
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&app_window);
+                    assert!(wait_until(|| app_window.is_active()));
+                    assert!(x.stroke(&[crate::xtest::CONTROL_L], crate::xtest::char_keysym('n')));
+                })
+                .expect("real XTest is required");
+                let ran = wait_until(|| !host.is_visible());
+                app_window.destroy();
+                assert!(ran, "a menu shortcut works in the app's own windows");
             });
         }
 

@@ -1456,6 +1456,20 @@ fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
     label
 }
 
+/// The alerts and action sheets shown over `root`, oldest first: they stay
+/// over the app's modals ([`crate::navigation`] raises them with those).
+pub(crate) fn overlays_on(root: &NshView) -> Vec<gtk::Widget> {
+    SYSTEM.with(|system| {
+        system
+            .borrow()
+            .overlays
+            .iter()
+            .filter(|o| &o.root == root)
+            .map(|o| o.widget.clone())
+            .collect()
+    })
+}
+
 /// Native dialog controls own input over this NSH subtree until dismissal.
 pub(crate) fn blocks_activation(view: &NshView) -> bool {
     SYSTEM.with(|system| {
@@ -2337,6 +2351,7 @@ mod tests {
         let host_override = nsh_core::platform::HostEnvironment {
             locale: Locale::parse("ja-JP"),
             font_scale: Some(1.25),
+            ui_scale: None,
         };
         let mut current = base;
         host_override.apply(&mut current);

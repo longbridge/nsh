@@ -117,7 +117,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:
-  `Clipboard`'s functions (`runtime/clipboard.rs`), `Picker.pickImages`, `Picker.pickFiles`, `Sound.load` / `new AudioPlayer` (`runtime/audio.rs`), `openUrl` (`runtime/device.rs`,
+  `Clipboard`'s functions (`runtime/clipboard.rs`), `Picker.pickImages`, `Picker.pickFiles`, `Picker.pickFolder`, `Sound.load` / `new AudioPlayer` (`runtime/audio.rs`), `openUrl` (`runtime/device.rs`,
   `open_url::not_granted`) and `Image.getSize` / `prefetch` (`runtime/image.rs`, `resource` the URL). `host.call` is
   refused by the core (the commit's `Command::HostCall`) and by the SDK channel (`nsh-js` `host_channel.rs`) with
   `nsh_core::host_channel::not_granted`. A refused `fetch` rejects as every failed fetch, with a `TypeError`, which
@@ -220,10 +220,11 @@ the core for Rust callers (`false`, logged once). The embedding app's URL
 handler sees only URLs that passed both (`embedding.md` "The host channel").
 
 The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `pick_paths`, `pick_save_path`,
-`open_path`, `reveal_path`, `move_to_trash`) are Rust's only: no runtime module gives them to an app's JS, so their callers are
-native code that reaches the filesystem anyway, and no capability gates them. The dialogs give only what the user
-chose; the core refuses relative paths before the platform sees them. A JS face added later checks a capability in
-its module call, as `openUrl` does.
+`open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the
+filesystem anyway, and no capability gates them. The dialogs give only what the user chose; the core refuses relative
+paths before the platform sees them. Their JS face, `nsh/desktop`'s `openPath`, `revealPath`, `moveToTrash` and
+`pickSavePath` (`runtime/desktop_files.rs`), checks a capability in its module call, as `openUrl` does: `fs.read`
+for opening and revealing, `fs.write` for the trash (it removes), `picker` for the save dialog.
 
 `nsh`'s native SDK transport (`embedding.md` "The host channel") checks `capabilities.host` for calls and
 posts before invoking embedding code, using the same name rules and grants as the platform transport. Its bounds are checked in Rust (`nsh_core::host_channel`, `nsh-js` `host_channel.rs`): event names of 1 to 256 bytes,

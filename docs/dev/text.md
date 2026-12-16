@@ -23,8 +23,8 @@
   `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
-  Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to
-  `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
+  macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
+  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
@@ -69,7 +69,11 @@
 - **Shared and batched preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks with the
   same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's layout hash and
   checked against the text: equal, or equal but for colors when the engine draws them from the text). The states go when
-  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a live resize.
+  the commit is laid out, as each block's own went before, so no typesetting outlives a commit but during a burst of
+  width changes: a text laid out at another width than its last layout, whatever changed it (the window, or the app,
+  as a sidebar's drag or an animated width does), keeps its state for the next width, and every kept state goes once
+  the widths settle (`Core::take_text_kept`, `Core::release_kept_text`). The engine times that on its own, apart from
+  a window's resize bursts: keeping the state changes no layout, and a width the app changes does not start a burst.
   A layout (a root, or the dirty relayout boundaries) gathers the texts it has never laid out and, when the engine says
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
@@ -111,6 +115,13 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
+  not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
+  (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
+  characters. A box given its width (a size, a maximum width, a stretched or flexed item) keeps it, and a word wider
+  than that breaks between characters, as each platform's engine breaks it. A terminal gives each text the Cells it
+  has room for (`terminal_layout`). A text that grows at its end (a streamed reply) looks only at its new words for
+  its longest one (`MinContentWalk`), so each chunk costs what it brings.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover
@@ -127,7 +138,15 @@
   text unchanged, for tests and screen readers): its box is zero, and the web, which does not clip text to its box,
   would still draw the glyphs laid out in it.
   `userSelect: "text"` (or `select-text`): range selection, drawing only (`AttributedText::selectable` /
-  `selection_color`, not part of layout). iOS (`text_selection.rs`): the CoreText `TextView` adopts `UITextInput`
+  `selection_color`, not part of layout). Where a platform draws the highlight itself, its color is
+  `nsh_core::selection::highlight_color`: a translucent `selectionColor` as written (`selection:bg-primary/20`), an
+  opaque one (or the platform's accent) at the system highlight's opacity, so one color looks the same everywhere.
+  Inputs follow it too: the web sets it as a field's `::selection` (`--nsh-selection` with the class `nsh-sel`, the
+  browser's highlight without a color); Windows' RichEdit fills a selection with an opaque color (the system's acetate
+  blend without a color), so a field with a color turns acetate off and hands RichEdit the highlight blended over the
+  nearest opaque background behind it, else the window's (`text_input::backdrop`); a transparent color keeps acetate.
+  iOS inputs and single selectable texts show UIKit's highlight, which UIKit draws from the tint (`selectionColor`)
+  itself, at an opacity of its own. iOS (`text_selection.rs`): the CoreText `TextView` adopts `UITextInput`
   (non-editable: no keyboard, `inputView` is empty) and a `UITextInteraction` (`NonEditable`) attached only while the text
   is selectable gives UIKit's long press, loupe, handles, highlight (the view's tint, which `selectionColor` sets) and edit
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
@@ -136,16 +155,20 @@
   Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
   selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
-  `Layout.getSelectionPath` in `selectionColor` (55% alpha; the theme's `textColorHighlight` by default) and a floating
-  action mode offers Copy, Select all and Share. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
+  `Layout.getSelectionPath` in `selectionColor` (an opaque one at 33% alpha, `TextBox.highlightColor`; the theme's `textColorHighlight` by default) and a floating
+  action mode offers Copy, Select all and Share. The phones' handles are `nsh_core::selection::handle_color` (Java:
+  `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
+  fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
+  opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
+  start text's color, as Android's. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
   detaching ends it; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
   others' placeholders out on both. Text that is
   not selectable has no interaction, listener or extra drawing. `selectable` is `Option<bool>` (unset, or `false` from
   `userSelect: "none"` / `select-none`; a view's `userSelect` reaches the texts in it that set none) because the
   web's desktop idiom selects text that is not set off by default, as a web page does, except inside views that take presses or touches. Web: the browser's own selection, `::selection` in
-  `selectionColor`; copying joins the absolutely placed runs with each line's break ([web.md](web.md)). Linux (`text.rs`, desktop conventions): a mouse drag selects characters (past a 3 pt slop, 10 pt over a
+  `selectionColor` (an opaque one at 30%); copying joins the absolutely placed runs with each line's break ([web.md](web.md)). Linux (`text.rs`, desktop conventions): a mouse drag selects characters (past a 3 pt slop, 10 pt over a
   press target, so clicking a link still presses it), a double click words, a triple click the paragraph (drags go on by
-  them), Shift+click extends; the highlight is drawn behind the glyphs in `selectionColor` at 30% (the system blue by
+  them), Shift+click extends; the highlight is drawn behind the glyphs in `selectionColor`, an opaque one at 30% (the system blue by
   default); the view takes keyboard focus only while it has a selection, for Ctrl+C (and Ctrl+Insert), Ctrl+A and
   Escape, and a press anywhere else or losing focus ends it; a finished drag also sets the primary selection.
   Touchscreen drags scroll instead; there is no context menu. GPUI (`nsh-platform-gpui` `text.rs`): the same selection
@@ -194,7 +217,7 @@
   selection tick as a drag moves an end, as text views do. Pointers (Mac Catalyst's mouse, iPad trackpads) select as
   on the desktops, without handles. The texts are the area's `TextView`s (key: their node), listed again when a
   gesture starts and, while something is selected, after every batch and scroll; each draws its part of the highlight
-  behind its glyphs (`selectionColor`, else the tint, at 20%), and texts in an area drop their own `UITextInteraction`
+  behind its glyphs (`selectionColor`, else the tint, an opaque one at 20%), and texts in an area drop their own `UITextInteraction`
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick

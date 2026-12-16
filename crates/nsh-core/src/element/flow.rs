@@ -159,16 +159,19 @@ impl Region {
                     let error = failed.get();
                     // The view is under the boundary, the fallback is not
                     // (what fails in it goes to the boundary above).
-                    if error.is_none() {
-                        super::reactive::register_boundary(failed);
-                    }
-                    // The run's owner is under the binding, where the
-                    // boundary is: `boundary_of` finds it from there.
+                    let boundary = error
+                        .is_none()
+                        .then(|| super::reactive::register_boundary(failed));
                     let owner = run_owner();
                     let elements = untracked(|| {
-                        owner.scope(|| match error {
-                            Some(error) => fallback(error, Reset(failed)),
-                            None => view(),
+                        owner.scope(|| {
+                            if let Some(boundary) = boundary {
+                                super::reactive::provide_context(boundary);
+                            }
+                            match error {
+                                Some(error) => fallback(error, Reset(failed)),
+                                None => view(),
+                            }
                         })
                     })
                     .into_iter()
@@ -244,6 +247,57 @@ pub fn catch_error<E: IntoElements, F: IntoElements>(
         view: Rc::new(move || view().into_elements()),
         fallback: Rc::new(move |error, reset| fallback(error, reset).into_elements()),
     })
+}
+
+/// `view`'s elements, with `fallback`'s in their place while a resource
+/// made under them has its first load running (TS: `<Loading
+/// fallback={…}>`), the counterpart of [`catch_error`] for loads. The view
+/// is made at once, hidden, so its loads start; it shows once they all
+/// ended (a value or an error) and stays shown: a load again (a refetch, a
+/// new source) keeps the content, the resource's `state` tells it apart.
+/// With no load under it, the view shows at once. The view sits in a
+/// plain `view()` that takes the place's layout.
+pub fn loading<E: IntoElements, F: IntoElements>(
+    view: impl Fn() -> E + 'static,
+    fallback: impl Fn() -> F + 'static,
+) -> AnyElement {
+    use super::{Styled, builder::ParentElement};
+    let pending = signal(0u32);
+    let revealed = signal(false);
+    let seen = super::stored(false);
+    super::reactive::render_effect(move || {
+        let n = pending.get();
+        untracked(|| {
+            if n > 0 {
+                seen.replace(true);
+            } else if seen.replace(false) {
+                revealed.set(true);
+            }
+        });
+    });
+    let waiting = computed(move || pending.get() > 0 && !revealed.get());
+    let scope = super::resource::LoadingScope { pending };
+    let content = dynamic(move || {
+        untracked(|| {
+            super::provide_context(scope);
+            view().into_elements()
+        })
+    });
+    let mut body = super::view().child(content);
+    body.style().bind_value(waiting, |s, waiting: bool| {
+        s.value(
+            crate::StyleKey::Display,
+            crate::PropertyValue::Display(if waiting {
+                taffy::Display::None
+            } else {
+                taffy::Display::Flex
+            }),
+        );
+    });
+    super::view()
+        .child(body)
+        .child(when(waiting, move || fallback().into_elements()))
+        .into_element()
 }
 
 /// What tries a [`catch_error`]'s view again (TS: the fallback's `reset`).

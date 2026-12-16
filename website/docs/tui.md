@@ -162,8 +162,9 @@ The terminal reports the mouse at Cell precision, and NSH turns each Cell into t
 - **Clicks** press what is under the pointer; double and triple clicks select a word and a line in fields and
   selectable text, and a drag after them extends by words or lines. A right click opens the context menu
   (`onContextMenu`) of the nearest view that listens for one.
-- **The wheel** scrolls the scroll view under the pointer by three rows (six columns sideways; Shift turns a vertical
-  wheel sideways), and leaves the keyboard focus where it is.
+- **The wheel** scrolls the view under the pointer by three rows or six columns without moving keyboard focus.
+  Shift turns a vertical wheel sideways. The nearest enabled `onWheel` receives the original steps and modifiers.
+  A view inside a scroll view can handle the wheel itself. A listener on or around the scroll view only observes it.
 - **Hover** tracks the pointer Cell by Cell: the view under it and its ancestors take `hover:` styles and
   `onMouseEnter` / `onMouseMove` / `onMouseLeave`, a hovered control stands on a lighter band, and tooltips and hover
   cards open on the views under it. Leaving the terminal, or the terminal losing focus, clears hover.
@@ -197,6 +198,10 @@ The app's colors are read as meanings, so an app designed for screens reads well
 - a neutral color is the terminal's foreground, and a low-contrast one (secondary text, placeholders, separators) a
   fade of it;
 - canvases, color swatches and syntax highlighting keep their own colors, at the terminal's color depth.
+
+Text colors and fills are read by different rules, so a text color and the same color as a background do not
+draw the same Cell color, and there is no way to opt a text or a fill out of the mapping. A half block (`▐`, `▌`)
+colored to continue a fill will not match it: let the fill span whole Cells instead.
 
 With 256 colors or more and a known background, fills are **surfaces**: steps of the terminal's own background mixed
 toward its foreground, so a card, a sidebar or a selected row stands on a band a shade lighter or darker than what is

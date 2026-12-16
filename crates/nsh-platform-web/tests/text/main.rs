@@ -55,6 +55,12 @@ mod encode {
     }
 }
 
+/// Where `animation.rs` sends a GPU view's animated props (`src/gpu.rs`
+/// needs the browser); no test binds one.
+mod gpu {
+    pub(crate) fn set_animated<V>(_: V, _: usize, _: nsh_core::animation::AnimationValue) {}
+}
+
 mod animated;
 mod bridge_handles;
 mod events;

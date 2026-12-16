@@ -17,8 +17,12 @@ mod data_table;
 mod date_picker;
 mod dialog;
 mod diff;
+mod diff_decorations;
+mod diff_highlight;
 mod dock;
+mod drag_and_drop;
 mod dropdown_presence;
+mod dropdown_presentation;
 mod editor;
 mod editor_completion;
 mod editor_definition;
@@ -59,11 +63,49 @@ mod term;
 mod term_cells;
 #[cfg(feature = "term")]
 mod term_input;
+#[cfg(feature = "term")]
+mod term_updates;
 mod terminal;
 mod text_view;
+mod text_view_search;
 mod time_field;
 mod title_bar;
 mod toast;
 mod toggle;
 mod toolbar;
 mod tree;
+
+use std::time::Duration;
+
+use nsh_core::{EventKind, EventPayload, PayloadValue};
+use nsh_testing::Headless;
+
+/// An input method's composition in the editor's sink: started or
+/// changed (`composing`) with `text`, or ended. The headless driver has
+/// no composition step and does not expose an input's node id, so the
+/// event goes to every node; only the sink listens to it.
+fn compose(app: &mut Headless, composing: bool, text: &str) {
+    composition_event(app, composing, text, None);
+}
+
+fn composition_event(app: &mut Headless, composing: bool, text: &str, start: Option<u32>) {
+    let mut fields = vec![
+        ("composing", PayloadValue::Bool(composing)),
+        ("text", PayloadValue::Str(text.to_owned())),
+    ];
+    if let Some(start) = start {
+        fields.push(("start", PayloadValue::Number(f64::from(start))));
+    }
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::CompositionChange,
+            EventPayload::Map(fields.clone()),
+        );
+    }
+    // Until the engine ran all of them: on a busy machine the events take
+    // longer than the wait below, and a step the test takes next from its
+    // own thread (`EditorSession::dispatch`) would land between them.
+    app.settle();
+    app.wait(Duration::from_millis(50)).unwrap();
+}

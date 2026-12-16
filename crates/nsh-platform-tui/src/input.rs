@@ -1,5 +1,8 @@
 pub use nsh_core::keymap::Modifiers;
-use nsh_core::{EventKind, EventPayload, NodeId, Point, Points, PressEvent, input::Press};
+use nsh_core::{
+    AuxClickButton, AuxClickEvent, EventKind, EventPayload, NodeId, Point, Points, PressEvent,
+    input::{AuxClickTracker, Press},
+};
 use nsh_engine::EngineControl;
 use ratatui_core::layout::{Position, Rect};
 
@@ -188,6 +191,7 @@ pub(crate) struct Pointer {
     last: Option<MouseInput>,
     drag: Option<Drag>,
     active_states: Vec<NodeId>,
+    aux_clicks: AuxClickTracker<NodeId, NodeId, ()>,
 }
 
 struct Drag {
@@ -269,6 +273,7 @@ impl Pointer {
         mouse: MouseInput,
         cx: &mut PointerContext<'_>,
     ) -> Handled {
+        self.aux_clicks.cancel_any_button(AuxClickButton::Right);
         let position = Position::new(mouse.column, mouse.row);
         if !cx.area.contains(position) {
             return Handled::Ignored;
@@ -312,6 +317,19 @@ impl Pointer {
         };
         touch.report(cx.control, nsh_core::TouchPhase::Start);
         touch.report(cx.control, nsh_core::TouchPhase::Cancel);
+        if let Some(link) = context_link_at(cx.tree, cx.geometry, hit.node, page) {
+            cx.control.dispatch_event(
+                link.node,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(nsh_core::ContextMenuEvent::new(
+                    page - hit.node_origin,
+                    page,
+                    mouse.modifiers,
+                    Some(nsh_core::PointerType::Mouse),
+                )),
+            );
+            return Handled::Yes;
+        }
         let mut node = Some(hit.node);
         while let Some(id) = node {
             let Some(view) = cx.tree.get(id) else {
@@ -340,8 +358,21 @@ impl Pointer {
             node = if id == scope { None } else { view.parent };
         }
         if scope == nsh_core::ROOT_ID {
-            Handled::Ignored
+            self.record_aux_press(hit.node, scope, page, AuxClickButton::Right, cx.tree);
+            if cx
+                .tree
+                .get(hit.node)
+                .is_some_and(|_| self.chain_hears_aux(hit.node, scope, cx.tree))
+            {
+                Handled::Yes
+            } else {
+                Handled::Ignored
+            }
         } else {
+            let backdrop = hit.node == scope && hit.target.is_none();
+            if !backdrop {
+                self.record_aux_press(hit.node, scope, page, AuxClickButton::Right, cx.tree);
+            }
             Handled::Yes
         }
     }
@@ -392,6 +423,97 @@ impl Pointer {
                 );
             }
             node = if id == scope { None } else { view.parent };
+        }
+    }
+
+    fn chain_of(&self, start: NodeId, scope: NodeId, tree: &Mounter) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut node = Some(start);
+        while let Some(id) = node {
+            let Some(view) = tree.get(id) else {
+                break;
+            };
+            chain.push(id);
+            node = if id == scope { None } else { view.parent };
+        }
+        chain
+    }
+
+    fn chain_hears_aux(&self, start: NodeId, scope: NodeId, tree: &Mounter) -> bool {
+        self.chain_of(start, scope, tree).into_iter().any(|id| {
+            tree.get(id).is_some_and(|view| {
+                !view.props.accessibility.state.disabled
+                    && view.events.contains(EventKind::AuxClick)
+            })
+        })
+    }
+
+    fn record_aux_press(
+        &mut self,
+        start: NodeId,
+        scope: NodeId,
+        page: Point<Points>,
+        button: AuxClickButton,
+        tree: &Mounter,
+    ) {
+        let chain = self.chain_of(start, scope, tree);
+        self.aux_clicks.press(scope, (), button, page, chain);
+    }
+
+    /// Dispatches `onAuxClick` after [`Self::mouse_up`] for a completed
+    /// non-primary mouse press.
+    pub(crate) fn aux_click(&mut self, mouse: MouseInput, cx: &PointerContext<'_>) {
+        let aux = match mouse.kind {
+            MouseKind::Up(MouseButton::Right) => AuxClickButton::Right,
+            MouseKind::Up(MouseButton::Middle) => AuxClickButton::Middle,
+            _ => return,
+        };
+        let scope = crate::navigation::focus_scope(cx.tree);
+        let position = Position::new(mouse.column, mouse.row);
+        if !cx.area.contains(position) {
+            self.aux_clicks.cancel_button(&scope, &(), aux);
+            return;
+        }
+        let modal = scope != nsh_core::ROOT_ID;
+        let hit = cx.hits.iter().rev().find(|hit| {
+            hit.area.contains(position) && crate::keyboard::contains(cx.tree, scope, hit.node)
+        });
+        let backdrop = modal && hit.is_none_or(|hit| hit.node == scope && hit.target.is_none());
+        let release_chain = match hit {
+            Some(hit) if !backdrop => self.chain_of(hit.node, scope, cx.tree),
+            _ => Vec::new(),
+        };
+        let page = page_point(mouse, cx.area, cx.cells);
+        let Some(release) = self.aux_clicks.release(
+            &scope,
+            &(),
+            aux,
+            page,
+            &release_chain,
+            |&id| visible_target(cx.tree, id) && crate::keyboard::contains(cx.tree, scope, id),
+            |&id| {
+                cx.tree.get(id).is_some_and(|view| {
+                    !view.props.accessibility.state.disabled
+                        && view.events.contains(EventKind::AuxClick)
+                })
+            },
+        ) else {
+            return;
+        };
+        for id in release.listeners {
+            let origin = cx
+                .geometry
+                .iter()
+                .find(|g| g.id == id)
+                .map_or_else(Point::default, |g| g.frame.origin);
+            cx.control.dispatch_event(
+                id,
+                EventKind::AuxClick,
+                EventPayload::AuxClick(
+                    AuxClickEvent::new(page - origin, page, mouse.modifiers, aux)
+                        .with_press_target(release.sequence, release.target),
+                ),
+            );
         }
     }
 
@@ -461,12 +583,16 @@ impl Pointer {
     /// Hovers what is under the pointer's last position; true when the
     /// hovered views changed.
     pub(crate) fn rehover(&mut self, cx: &mut PointerContext<'_>) -> bool {
+        let scope = crate::navigation::focus_scope(cx.tree);
+        self.aux_clicks.cancel_removed(|&id| {
+            !visible_target(cx.tree, id) || !crate::keyboard::contains(cx.tree, scope, id)
+        });
         if self
             .drag
             .as_ref()
             .is_some_and(|drag| !visible_target(cx.tree, drag.target))
         {
-            self.cancel(cx.tree, Some(cx.control));
+            self.cancel_primary(cx.tree, Some(cx.control));
         }
         let Some(mouse) = self.last else {
             return false;
@@ -517,6 +643,11 @@ impl Pointer {
     }
 
     pub(crate) fn cancel(&mut self, tree: &mut Mounter, control: Option<&EngineControl>) {
+        self.aux_clicks.cancel_all();
+        self.cancel_primary(tree, control);
+    }
+
+    pub(crate) fn cancel_primary(&mut self, tree: &mut Mounter, control: Option<&EngineControl>) {
         self.backdrop = None;
         self.release_states(tree, control);
         if let Some(drag) = self.drag.take()
@@ -586,16 +717,21 @@ impl Pointer {
             .as_ref()
             .is_some_and(|(press, _)| !crate::keyboard::contains(tree, scope, press.view))
         {
-            self.cancel(tree, Some(control));
+            self.cancel_primary(tree, Some(control));
         }
         let position = Position::new(mouse.column, mouse.row);
         let page = page_point(mouse, area, cells);
+        if matches!(mouse.kind, MouseKind::Move) {
+            self.aux_clicks.move_pointer(&scope, &(), page);
+        } else if matches!(mouse.kind, MouseKind::Down(MouseButton::Middle)) {
+            self.aux_clicks.cancel_any_button(AuxClickButton::Middle);
+        }
         if self
             .drag
             .as_ref()
             .is_some_and(|drag| !crate::keyboard::contains(tree, scope, drag.target))
         {
-            self.cancel(tree, Some(control));
+            self.cancel_primary(tree, Some(control));
         }
         if matches!(
             mouse.kind,
@@ -700,20 +836,20 @@ impl Pointer {
         }
         if !area.contains(position) {
             if matches!(mouse.kind, MouseKind::Up(MouseButton::Left)) {
-                self.cancel(tree, Some(control));
+                self.cancel_primary(tree, Some(control));
             }
             return Handled::Ignored;
         }
         if backdrop {
             if matches!(mouse.kind, MouseKind::Down(MouseButton::Left)) {
-                self.cancel(tree, Some(control));
+                self.cancel_primary(tree, Some(control));
                 self.backdrop = Some(scope);
             }
             return Handled::Yes;
         }
         match mouse.kind {
             MouseKind::Down(MouseButton::Left) => {
-                self.cancel(tree, Some(control));
+                self.cancel_primary(tree, Some(control));
                 if let Some(hit) = hit {
                     let mut grab = nsh_core::input::Grab::default();
                     // An edge pan's edges are the terminal area's.
@@ -825,6 +961,25 @@ impl Pointer {
                 }
                 Handled::Yes
             }
+            MouseKind::Down(MouseButton::Middle) => {
+                if let Some(hit) = hit {
+                    self.record_aux_press(hit.node, scope, page, AuxClickButton::Middle, tree);
+                    if self.chain_hears_aux(hit.node, scope, tree) {
+                        Handled::Yes
+                    } else {
+                        unused
+                    }
+                } else {
+                    unused
+                }
+            }
+            MouseKind::Up(MouseButton::Middle | MouseButton::Right) => {
+                if hit.is_some_and(|hit| self.chain_hears_aux(hit.node, scope, tree)) {
+                    Handled::Yes
+                } else {
+                    unused
+                }
+            }
             _ => unused,
         }
     }
@@ -857,6 +1012,36 @@ fn link_at(
     text.link_at(range.start)
         .filter(|link| nsh_core::input::has_press(link.events))
         .copied()
+}
+
+/// The innermost inline span hearing `onContextMenu` at `page` inside text
+/// view `id`, if `id` is enabled.
+fn context_link_at(
+    tree: &Mounter,
+    geometry: &[Geometry],
+    id: NodeId,
+    page: Point<Points>,
+) -> Option<nsh_core::TextLink> {
+    let view = tree.get(id)?;
+    if view.props.accessibility.state.disabled {
+        return None;
+    }
+    let text = view.text_content.as_ref()?;
+    if text.links.is_empty() {
+        return None;
+    }
+    let frame = geometry.iter().rev().find(|g| g.id == id)?.text_frame?;
+    let layout = view
+        .text
+        .as_ref()?
+        .0
+        .downcast::<crate::text::CellLayout>()?;
+    let point = page - frame.origin;
+    let (_, range) = layout
+        .glyphs
+        .iter()
+        .find(|(bounds, range)| !range.is_empty() && bounds.contains(&point))?;
+    nsh_core::input::context_menu_link(&text.links, range.start)
 }
 
 pub(crate) fn dispatch(

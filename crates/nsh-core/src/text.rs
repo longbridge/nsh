@@ -18,7 +18,9 @@ use crate::{
     },
 };
 
+mod ui_scale;
 pub mod woff;
+pub(crate) use ui_scale::UiScaled;
 
 /// Fully resolved character style of a text run.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1730,7 +1732,9 @@ pub trait TextEngine {
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout;
 
     /// The lines of a final layout (`onTextLayout`); `text` is left empty
-    /// (the core fills it in).
+    /// (the core fills it in). Consecutive ranges meet at a soft wrap; a
+    /// hard separator may end its line or occupy the gap before the next
+    /// one.
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
         let _ = layout;
         Vec::new()
@@ -1904,6 +1908,45 @@ pub struct TextLine {
     pub x_height: Points,
 }
 
+/// What follows a visual line in [`TextGeometry::lines`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TextLineBreak {
+    /// The next line continues the text at the same offset.
+    Soft,
+    /// A mandatory separator, in UTF-16 units (two for CRLF).
+    Hard(u32),
+    /// The last reported line, without a separator.
+    End,
+}
+
+impl TextLineBreak {
+    /// Whether a character forces a line break (Unicode BK, CR, LF or NL).
+    #[doc(hidden)]
+    pub const fn is_mandatory(c: char) -> bool {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    }
+}
+
+/// The two logical caret edges of a visual line, in source UTF-16 offsets.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextLineBoundary {
+    /// The first caret on the line.
+    pub start: TextPosition,
+    /// The last caret before any separator (equal to `start` on an empty line).
+    /// Trailing spaces on a soft wrap are kept here; callers that want to skip
+    /// them (such as `RichEditor`) strip them themselves.
+    pub end: TextPosition,
+    /// How the line ends.
+    pub kind: TextLineBreak,
+}
+
 /// Which side a caret offset is on where one offset is two places on
 /// screen: the end of a wrapped line and the start of the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -2046,7 +2089,8 @@ pub struct ApproxPrepared {
     /// `textIndent`: how far each paragraph's first line starts in, in
     /// points (0 by default).
     indent: Points,
-    attachments: Vec<TextAttachment>,
+    /// Character index and aligned attachment, in text order.
+    attachments: Vec<(u32, TextAttachment)>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
     /// The indices of its word joiners (the glue of spans' padding,
@@ -2081,7 +2125,7 @@ impl Default for ApproxPrepared {
 }
 
 /// A deterministic, platform-free [`TextEngine`] for headless runs and
-/// tests: every character is `0.55 × font size` wide (in the largest span's
+/// tests: attachments take their own widths, every other character is `0.55 × font size` wide (in the largest span's
 /// font; a word joiner, [`PADDING_GLUE`], none) and lines are as tall as the spans' `lineHeight` (or `1.2 × font size`
 /// by default); a text with line breaks measures as wide as its widest line and
 /// as tall as its lines (each wrapped on its own), their baseline placed with
@@ -2107,7 +2151,7 @@ impl TextEngine for ApproxTextEngine {
     ) -> Self::Prepared {
         let (font, line) = text.approx_metrics();
         // Empty (no allocation) for text in the Basic Multilingual Plane.
-        let astral = text
+        let astral: Vec<u32> = text
             .text
             .chars()
             .enumerate()
@@ -2133,6 +2177,29 @@ impl TextEngine for ApproxTextEngine {
             .filter_map(|(i, _)| u32::try_from(i).ok())
             .collect();
         let metrics = FontExtent::new(font * 1.2, Points::ZERO, font * 0.5);
+        // Attachment indices count UTF-16 units. Count each surrogate pair
+        // before a placeholder only once, as the line measurements do.
+        let mut pairs = 0;
+        let attachments = text
+            .attachments
+            .iter()
+            .map(|a| {
+                while astral
+                    .get(pairs)
+                    .is_some_and(|&at| at as usize + pairs < a.index as usize)
+                {
+                    pairs += 1;
+                }
+                let k = a.index.saturating_sub(pairs as u32);
+                (
+                    k,
+                    TextAttachment {
+                        height: alignments.ascent(a, metrics),
+                        ..*a
+                    },
+                )
+            })
+            .collect();
         ApproxPrepared {
             chars: text.text.chars().count(),
             font,
@@ -2145,14 +2212,7 @@ impl TextEngine for ApproxTextEngine {
             line,
             max_lines: text.max_lines,
             indent: Points::ZERO,
-            attachments: text
-                .attachments
-                .iter()
-                .map(|a| TextAttachment {
-                    height: alignments.ascent(a, metrics),
-                    ..*a
-                })
-                .collect(),
+            attachments,
             astral,
             breaks,
             joiners,
@@ -2179,48 +2239,7 @@ impl TextEngine for ApproxTextEngine {
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
-        // The order of the products is kept: it decides the last bit.
-        let wrap = |chars: usize| {
-            let width = Points(chars as f32 * prepared.font.0 * 0.55);
-            match max_width {
-                // No indent: the historic product order decides the last
-                // bit, and with it how many lines a width gives.
-                Some(max) if max > Points::ZERO && prepared.indent == Points::ZERO => {
-                    match width > max {
-                        true => (max, (width / max).ceil()),
-                        false => (width, 1.0),
-                    }
-                }
-                Some(max) if max > Points::ZERO => {
-                    // A paragraph's first line starts `indent` in, so it
-                    // holds `indent` less and is `indent` wider as a box.
-                    let first = (max - prepared.indent).max(Points::ZERO);
-                    if width <= first {
-                        (width + prepared.indent, 1.0)
-                    } else {
-                        (
-                            first + prepared.indent,
-                            1.0 + ((width - first) / max).ceil(),
-                        )
-                    }
-                }
-                _ => (width + prepared.indent, 1.0),
-            }
-        };
-        let (width, mut lines) = match prepared.breaks.is_empty() {
-            true => wrap(prepared.chars - prepared.joiners.len()),
-            false => prepared
-                .breaks
-                .iter()
-                .fold((Points::ZERO, 0.0), |(w, n), &c| {
-                    let (lw, ln) = wrap(c);
-                    (w.max(lw), n + ln)
-                }),
-        };
-        if prepared.max_lines > 0 {
-            lines = lines.min(prepared.max_lines as f32);
-        }
-        size(width, prepared.line * lines)
+        prepared.flow(max_width, |_, _, _| {})
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
@@ -2250,35 +2269,19 @@ impl TextEngine for ApproxTextEngine {
         layout.attachment_widths = prepared
             .attachments
             .iter()
-            .map(|a| (layout.char_at(a.index), a.width))
+            .map(|&(at, a)| (at, a.width))
             .chain(prepared.joiners.iter().map(|&k| (k, Points::ZERO)))
             .collect();
         layout.attachment_widths.sort_unstable_by_key(|&(k, _)| k);
-        // Where `measure` wraps a character: as if the joiners were not
-        // there.
-        let visible = |k: u32| k as usize - prepared.joiners.partition_point(|&j| j < k);
-        // An attachment sits on the line its character wraps to, as
-        // `measure` wraps the text in a box this wide.
-        layout.attachments = prepared
-            .attachments
-            .iter()
-            .map(|a| {
-                let (row, x) = approx_place(
-                    visible(layout.char_at(a.index)),
-                    prepared.chars - prepared.joiners.len(),
-                    font,
-                    &prepared.breaks,
-                    size.width,
+        if !prepared.attachments.is_empty() {
+            layout.attachments.reserve(prepared.attachments.len());
+            prepared.flow(Some(size.width), |a, row, x| {
+                let visible = prepared.max_lines == 0 || row < prepared.max_lines as f32;
+                layout.attachments.push(
+                    visible.then(|| point(x, line * row + (baseline - a.height).max(Points::ZERO))),
                 );
-                if prepared.max_lines > 0 && row >= prepared.max_lines as f32 {
-                    return None;
-                }
-                Some(point(
-                    x,
-                    line * row + (baseline - a.height).max(Points::ZERO),
-                ))
-            })
-            .collect();
+            });
+        }
         TextLayout(Arc::new(layout))
     }
 
@@ -2328,43 +2331,63 @@ impl TextEngine for ApproxTextEngine {
     }
 }
 
-/// Where [`ApproxTextEngine`] puts character `k` of a text of `chars`
-/// characters in a box `width` wide (`breaks`: each line's character count
-/// when the text has line breaks): its line, counted from 0, and its x. A
-/// line wraps as `measure` wraps it: at the box's width, the characters
-/// running on.
-fn approx_place(
-    k: usize,
-    chars: usize,
-    font: Points,
-    breaks: &[usize],
-    width: Points,
-) -> (f32, Points) {
-    let whole = [chars];
-    let lines: &[usize] = if breaks.is_empty() { &whole } else { breaks };
-    // The order of the products is `measure`'s: it decides the last bit.
-    let wraps = |chars: usize| {
-        let w = Points(chars as f32 * font.0 * 0.55);
-        match w > width && width > Points::ZERO {
-            true => (w / width).ceil(),
-            false => 1.0,
-        }
-    };
-    let (mut row, mut start) = (0.0, 0);
-    for (i, &n) in lines.iter().enumerate() {
-        if k <= start + n || i + 1 == lines.len() {
-            let x = Points(k.saturating_sub(start) as f32 * font.0 * 0.55);
-            let n_wraps = wraps(n);
-            if n_wraps <= 1.0 {
-                return (row, x);
+impl ApproxPrepared {
+    // Measure and place with the same advances. A run of text flows across
+    // the available width; an inline view wraps as one box.
+    fn flow(
+        &self,
+        width: Option<Points>,
+        mut place: impl FnMut(&TextAttachment, f32, Points),
+    ) -> Size<Points> {
+        let limit = width
+            .filter(|w| *w > Points::ZERO)
+            .unwrap_or(Points(f32::INFINITY));
+        let whole = [self.chars - self.joiners.len()];
+        let paragraphs = if self.breaks.is_empty() {
+            &whole[..]
+        } else {
+            &self.breaks
+        };
+        let mut views = self
+            .attachments
+            .iter()
+            .map(|(k, a)| (*k as usize - self.joiners.partition_point(|j| j < k), a))
+            .peekable();
+        let mut widest = Points::ZERO;
+        let mut row = 0.;
+        let mut start = 0;
+        for &chars in paragraphs {
+            let end = start + chars;
+            let mut x = self.indent;
+            loop {
+                let next = views.next_if(|&(k, _)| k < end);
+                let k = next.map_or(end, |(k, _)| k);
+                x += Points(k.saturating_sub(start) as f32 * self.font.0 * 0.55);
+                if x > limit {
+                    let wraps = (x / limit).ceil() - 1.;
+                    row += wraps;
+                    x -= limit * wraps;
+                    widest = limit;
+                }
+                let Some((_, a)) = next else { break };
+                if x > Points::ZERO && x + a.width > limit {
+                    widest = limit;
+                    row += 1.;
+                    x = Points::ZERO;
+                }
+                place(a, row, x);
+                x += a.width.min(limit);
+                start = k + 1;
             }
-            let wrapped = (x / width).floor().min(n_wraps - 1.0);
-            return (row + wrapped, x - width * wrapped);
+            widest = widest.max(x);
+            row += 1.;
+            start = end + 1;
         }
-        row += wraps(n);
-        start += n + 1;
+        if self.max_lines > 0 {
+            row = row.min(self.max_lines as f32);
+        }
+        size(widest, self.line * row)
     }
-    (row, Points::ZERO)
 }
 
 /// [`ApproxTextEngine`]'s final layout: reported as one line.
@@ -2488,6 +2511,11 @@ impl ApproxLayout {
 pub(crate) struct MeasureCache<P> {
     current: FxHashMap<(u64, u32), Size<Points>>,
     previous: FxHashMap<(u64, u32), Size<Points>>,
+    /// Final layouts of plain text by content, in two generations like the
+    /// sizes: a text equal to the one laid out (colors aside), in a box of
+    /// the same size, shows the same layout ([`MeasureCache::laid_out`]).
+    laid: FxHashMap<(u64, u32, u32), SharedLayout>,
+    laid_previous: FxHashMap<(u64, u32, u32), SharedLayout>,
     pixel_ratio: f32,
     cell: Option<Size<Points>>,
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
@@ -2503,6 +2531,12 @@ pub(crate) struct MeasureCache<P> {
     /// How many text measurements the node or this cache held
     /// ([`crate::WorkCounts::text_cache_hits`]).
     pub(crate) hits: u64,
+    /// How many texts were prepared for typesetting where this cache was at
+    /// hand ([`crate::WorkCounts::text_prepares`]).
+    pub(crate) prepares: u64,
+    /// How many final layouts [`MeasureCache::laid_out`] gave
+    /// ([`crate::WorkCounts::text_layout_shared`]).
+    pub(crate) laid_shared: u64,
     /// Whether the text engine's work is timed (`Core::set_phase_timing`).
     pub(crate) timing: bool,
     /// The text engine's time since the last commit phase took it, while
@@ -2512,10 +2546,15 @@ pub(crate) struct MeasureCache<P> {
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
+    /// Layout nodes of texts that keep `TextContext::prepared` past their
+    /// commit, laid out at another width in a burst of width changes, until
+    /// it ends (`Core::release_kept_text`).
+    pub(crate) kept: Vec<taffy::NodeId>,
+    /// A commit kept a text's typesetting state since the driver last
+    /// asked (`Core::take_text_kept`).
+    pub(crate) kept_by_commit: bool,
     /// Typesetting states equal texts share ([`SharedPrepared`]).
     pub(crate) shared: SharedPrepared<P>,
-    /// How many times the text engine prepared a text.
-    pub(crate) prepares: u64,
 }
 
 /// The typesetting state ([`TextEngine::Prepared`]) of the texts a
@@ -2542,6 +2581,14 @@ pub(crate) struct SharedPrepared<P> {
     previous: FxHashMap<u64, SharedEntry<P>>,
     /// How many times a block took a state another block prepared.
     pub(crate) hits: u64,
+}
+
+/// A final layout kept by [`MeasureCache::laid_out`], with the text and
+/// options it was laid out for.
+struct SharedLayout {
+    text: Arc<AttributedText>,
+    options: TextOptions,
+    layout: TextLayout,
 }
 
 struct SharedEntry<P> {
@@ -2647,17 +2694,22 @@ impl<P> Default for MeasureCache<P> {
         Self {
             current: FxHashMap::default(),
             previous: FxHashMap::default(),
+            laid: FxHashMap::default(),
+            laid_previous: FxHashMap::default(),
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
             lines: Vec::new(),
             measures: 0,
             hits: 0,
+            prepares: 0,
+            laid_shared: 0,
             timing: false,
             typeset: std::time::Duration::ZERO,
             prepared_layouts: Vec::new(),
+            kept: Vec::new(),
+            kept_by_commit: false,
             shared: SharedPrepared::default(),
-            prepares: 0,
         }
     }
 }
@@ -2667,6 +2719,9 @@ impl<P> MeasureCache<P> {
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
+    /// The most final layouts per generation ([`MeasureCache::laid_out`]):
+    /// both generations hold as many as the sizes' ones.
+    const LAYOUTS: usize = 512;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
     pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
@@ -2735,10 +2790,17 @@ impl<P> MeasureCache<P> {
         ))
     }
 
+    /// Whether it measures on a grid surface (a terminal's Cells).
+    pub(crate) fn on_grid(&self) -> bool {
+        self.cell.is_some()
+    }
+
     /// Drops every measurement (the fonts changed), keeping the ratio.
     pub(crate) fn clear(&mut self) {
         self.current.clear();
         self.previous.clear();
+        self.laid.clear();
+        self.laid_previous.clear();
         self.lines.clear();
         // Typesetting states hold the fonts they were made with.
         self.shared.clear();
@@ -2800,11 +2862,77 @@ impl<P> MeasureCache<P> {
     }
 
     fn insert_key(&mut self, key: (u64, u32), size: Size<Points>) {
-        if self.current.len() >= Self::GENERATION {
+        // Taking the place of an entry of this generation fills nothing.
+        if self.current.len() >= Self::GENERATION && !self.current.contains_key(&key) {
             self.previous = std::mem::take(&mut self.current);
             self.current.reserve(Self::GENERATION);
         }
         self.current.insert(key, size);
+    }
+
+    /// The final layout kept for a text with `layout_hash` in a box of
+    /// `size`, when one is cached for a text that typesets and draws as
+    /// `text` does with `options`: colors aside, as [`SharedPrepared`]
+    /// matches texts, since the hash alone may collide and the platform keeps
+    /// what it draws other than colors (decorations) in the layout.
+    pub(crate) fn laid_out(
+        &mut self,
+        layout_hash: u64,
+        size: Size<Points>,
+        text: &Arc<AttributedText>,
+        options: &TextOptions,
+    ) -> Option<TextLayout> {
+        let key = Self::laid_key(layout_hash, size);
+        let fits = |e: &SharedLayout| {
+            e.options == *options && (Arc::ptr_eq(&e.text, text) || e.text.same_but_colors(text))
+        };
+        if let Some(e) = self.laid.get(&key) {
+            if !fits(e) {
+                return None;
+            }
+            self.laid_shared += 1;
+            return Some(e.layout.clone());
+        }
+        let e = self.laid_previous.remove(&key)?;
+        if !fits(&e) {
+            return None;
+        }
+        self.laid_shared += 1;
+        let layout = e.layout.clone();
+        self.insert_laid_key(key, e);
+        Some(layout)
+    }
+
+    /// Keeps `layout`, the final layout of `text` with `options` (its
+    /// hash `layout_hash`) in a box of `size` ([`MeasureCache::laid_out`]).
+    pub(crate) fn insert_laid(
+        &mut self,
+        layout_hash: u64,
+        size: Size<Points>,
+        text: &Arc<AttributedText>,
+        options: &TextOptions,
+        layout: TextLayout,
+    ) {
+        self.insert_laid_key(
+            Self::laid_key(layout_hash, size),
+            SharedLayout {
+                text: text.clone(),
+                options: *options,
+                layout,
+            },
+        );
+    }
+
+    fn laid_key(layout_hash: u64, size: Size<Points>) -> (u64, u32, u32) {
+        (layout_hash, size.width.0.to_bits(), size.height.0.to_bits())
+    }
+
+    fn insert_laid_key(&mut self, key: (u64, u32, u32), entry: SharedLayout) {
+        // Taking the place of an entry of this generation fills nothing.
+        if self.laid.len() >= Self::LAYOUTS && !self.laid.contains_key(&key) {
+            self.laid_previous = std::mem::take(&mut self.laid);
+        }
+        self.laid.insert(key, entry);
     }
 
     #[cfg(test)]
@@ -2871,6 +2999,63 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_layout_overwritten_in_a_full_generation_keeps_the_older_ones() {
+        let mut cache = MeasureCache::<()>::default();
+        let text = Arc::new(AttributedText::default());
+        let options = TextOptions::default();
+        let boxed = Size::new(Points(10.0), Points(10.0));
+        let layout = || TextLayout(Arc::new(()));
+        let key = |hash| MeasureCache::<()>::laid_key(hash, boxed);
+        // 0..512 fill a generation; 1000..1512 push them to the older one.
+        for hash in (0..512).chain(1000..1512) {
+            cache.insert_laid(hash, boxed, &text, &options, layout());
+        }
+        assert!(cache.laid.contains_key(&key(1511)));
+        assert!(cache.laid_previous.contains_key(&key(0)));
+        // Overwriting a layout of the full current generation takes no new place.
+        cache.insert_laid(1000, boxed, &text, &options, layout());
+        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (512, 512));
+        assert!(
+            cache.laid_previous.contains_key(&key(0)),
+            "the older generation stands"
+        );
+        // A new key does push it out, from both generations.
+        cache.insert_laid(2000, boxed, &text, &options, layout());
+        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (1, 512));
+        assert!(!cache.laid_previous.contains_key(&key(0)));
+        assert!(!cache.laid.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
+        let mut cache = MeasureCache::<()>::default();
+        let size = Size::new(Points(1.0), Points(1.0));
+        // 0..512 fill a generation; 1000..1512 push them to the older one.
+        for hash in (0..512).chain(1000..1512) {
+            cache.insert(hash, None, size);
+        }
+        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        // Overwriting a size of the full current generation takes no new place.
+        cache.insert(1000, None, Size::new(Points(2.0), Points(2.0)));
+        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        assert!(
+            cache
+                .previous
+                .contains_key(&MeasureCache::<()>::key(0, None)),
+            "the older generation stands"
+        );
+        // A new key does push it out. Checked without `get`: a hit there
+        // promotes its key and pushes the generation out by itself.
+        cache.insert(2000, None, size);
+        assert_eq!((cache.current.len(), cache.previous.len()), (1, 512));
+        assert!(
+            !cache
+                .previous
+                .contains_key(&MeasureCache::<()>::key(1, None))
+        );
+    }
 
     #[test]
     fn shared_prepared_states_match_their_text_and_stay_bounded() {
@@ -3357,6 +3542,32 @@ mod tests {
     }
 
     #[test]
+    fn approx_engine_keeps_adjacent_inline_views_apart() {
+        let engine = ApproxTextEngine;
+        let style = ResolvedTextStyle {
+            font_size: px(10.0),
+            ..ResolvedTextStyle::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("😀", style);
+        text.push_attachment(size(px(70.), px(6.)), style);
+        text.push(" ", style);
+        text.push_attachment(size(px(45.), px(6.)), style);
+        let prepared = engine.prepare(&text);
+        let natural = engine.measure(&prepared, None);
+        assert_eq!(natural, size(px(126.), px(12.)));
+        let layout = engine.layout(&prepared, natural);
+        assert_eq!(
+            engine.attachments(&layout),
+            [Some(point(px(5.5), px(6.))), Some(point(px(81.), px(6.)))]
+        );
+        let wrapped = engine.measure(&prepared, Some(px(100.)));
+        assert_eq!(wrapped, size(px(100.), px(24.)));
+        let layout = engine.layout(&prepared, wrapped);
+        assert_eq!(engine.attachments(&layout)[1], Some(point(px(0.), px(18.))));
+    }
+
+    #[test]
     fn approx_engine_places_attachments_on_the_lines_they_wrap_to() {
         let engine = ApproxTextEngine;
         let style = ResolvedTextStyle {
@@ -3435,6 +3646,94 @@ mod tests {
         fn lines(&self, _: &TextLayout) -> Vec<TextLine> {
             self.0.clone()
         }
+    }
+
+    #[test]
+    fn line_boundaries_agree_with_and_without_separators_in_the_ranges() {
+        use Affinity::{Downstream, Upstream};
+        for separator in [
+            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let mut text = AttributedText::default();
+            text.push(&format!("😀 {separator}{separator}xy"), Default::default());
+            let text = Arc::new(text);
+            let n = utf16_len(separator);
+            let second = 3 + n;
+            let third = second + n;
+            for included in 0..=n {
+                let engine = std::rc::Rc::new(LinesOnly(vec![
+                    line(0, 3 + included, 0.0),
+                    line(second, second + included, 20.0),
+                    line(third, third + 1, 40.0),
+                    line(third + 1, third + 2, 60.0),
+                ]));
+                let layout = engine.layout(&(), Size::default());
+                let g = TextGeometry::new(engine, layout, text.clone(), &[]);
+                let lines = g.lines();
+                let boundary = |i| TextGeometry::line_boundary(&lines, i).unwrap();
+                assert_eq!(boundary(0).end, TextPosition::new(3, Upstream));
+                assert_eq!(boundary(0).kind, TextLineBreak::Hard(n));
+                assert_eq!(boundary(1).start, TextPosition::new(second, Downstream));
+                assert_eq!(boundary(1).end, boundary(1).start);
+                assert_eq!(boundary(1).kind, TextLineBreak::Hard(n));
+                assert_eq!(boundary(2).kind, TextLineBreak::Soft);
+                assert_eq!(boundary(2).end.offset, boundary(3).start.offset);
+                assert_eq!(boundary(3).kind, TextLineBreak::End);
+                for i in 0..lines.len() {
+                    assert_eq!(boundary(i).start.line(&lines), Some(i));
+                    assert_eq!(boundary(i).end.line(&lines), Some(i));
+                }
+                assert_eq!(TextGeometry::line_boundary(&lines, lines.len()), None);
+            }
+        }
+    }
+
+    #[test]
+    fn line_boundaries_handle_the_last_reported_line() {
+        let mut lines = [line(0, 1, 0.0)];
+        lines[0].text = "\n".into();
+        let boundary = TextGeometry::line_boundary(&lines, 0).unwrap();
+        assert_eq!(boundary.kind, TextLineBreak::Hard(1));
+        assert_eq!(boundary.end, boundary.start);
+        lines[0].text = " ".into();
+        let boundary = TextGeometry::line_boundary(&lines, 0).unwrap();
+        assert_eq!(boundary.kind, TextLineBreak::End);
+        assert_eq!(boundary.end.offset, 1);
+        assert!(TextGeometry::line_boundary(&[], 0).is_none());
+        for start in [0, 4] {
+            let inconsistent = [lines[0].clone(), line(start, start, 20.0)];
+            let boundary = TextGeometry::line_boundary(&inconsistent, 0).unwrap();
+            assert_eq!(boundary.start, TextPosition::new(0, Affinity::Downstream));
+            assert_eq!(boundary.end, TextPosition::new(1, Affinity::Upstream));
+            assert_eq!(boundary.kind, TextLineBreak::End);
+        }
+        let mut short = [line(2, 3, 0.0)];
+        short[0].text = "\r\n".into();
+        let boundary = TextGeometry::line_boundary(&short, 0).unwrap();
+        assert_eq!(boundary.start, TextPosition::new(2, Affinity::Downstream));
+        assert_eq!(boundary.end, TextPosition::new(3, Affinity::Upstream));
+        assert_eq!(boundary.kind, TextLineBreak::End);
+    }
+
+    #[test]
+    fn line_boundaries_use_source_positions_around_padding() {
+        let mut text = AttributedText::default();
+        text.push(
+            &format!("{ATTACHMENT_CHAR}a{ATTACHMENT_CHAR}\r\nb"),
+            Default::default(),
+        );
+        let engine = std::rc::Rc::new(LinesOnly(vec![line(0, 5, 0.0), line(5, 6, 20.0)]));
+        let layout = engine.layout(&(), Size::default());
+        let g = TextGeometry::new(engine, layout, Arc::new(text), &[0, 2]);
+        let lines = g.lines();
+        assert_eq!(lines[0].text, "a\r\n");
+        let first = TextGeometry::line_boundary(&lines, 0).unwrap();
+        assert_eq!(first.end.offset, 1);
+        assert_eq!(first.kind, TextLineBreak::Hard(2));
+        assert_eq!(
+            TextGeometry::line_boundary(&lines, 1).unwrap().start.offset,
+            3
+        );
     }
 
     #[test]
@@ -3786,6 +4085,44 @@ impl TextGeometry {
             line.end = self.to_source(line.end);
         }
         lines
+    }
+
+    /// The caret edges of line `index` and what ends it. Takes the lines
+    /// returned by [`Self::lines`] so repeated queries need no new layout
+    /// or allocation. Trailing spaces before the break stay in the line
+    /// (callers strip them on soft wraps if needed). Returns `None` only
+    /// when `index` is out of bounds; inconsistent ranges fall back to
+    /// `line.start..line.end`.
+    #[doc(hidden)]
+    pub fn line_boundary(lines: &[TextLine], index: usize) -> Option<TextLineBoundary> {
+        let line = lines.get(index)?;
+        let next = lines.get(index + 1);
+        let included = if line.text.ends_with("\r\n") {
+            2
+        } else {
+            u32::from(line.text.ends_with(TextLineBreak::is_mandatory))
+        };
+        let after = next.map_or(line.end, |n| n.start);
+        let fallback = || (line.end.max(line.start), TextLineBreak::End);
+        let (end, kind) = match line.end.checked_sub(included) {
+            Some(end) if end >= line.start && after >= line.end => match (after - end, next) {
+                (0, None) => (end, TextLineBreak::End),
+                (0, Some(_)) => (end, TextLineBreak::Soft),
+                (n @ 1..=2, _) => (end, TextLineBreak::Hard(n)),
+                _ => fallback(),
+            },
+            _ => fallback(),
+        };
+        let affinity = if end == line.start {
+            Affinity::Downstream
+        } else {
+            Affinity::Upstream
+        };
+        Some(TextLineBoundary {
+            start: TextPosition::new(line.start, Affinity::Downstream),
+            end: TextPosition::new(end, affinity),
+            kind,
+        })
     }
 
     /// The caret position nearest `point` (content box).
