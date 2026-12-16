@@ -193,9 +193,24 @@ struct Drag {
     /// Set when the press started inside the selection (or on a draggable
     /// node): the drag moves what is selected rather than selecting.
     moving: Option<Moving>,
+    /// The node the press selected, by its position: it stays selected
+    /// until the pointer gets past it ([`at_pressed_node`]).
+    node: Option<usize>,
     /// Pressed with Mod: a selection the drag makes across blocks covers
     /// them whole on release (Tiptap's NodeRange).
     blocks: bool,
+}
+
+/// Whether a drag at `pos` has not got past the node at `node` its press
+/// selected: `pos` is the node's own, or for an inline node the one right
+/// after it (a point on its box is nearest one or the other by halves).
+/// prosemirror-view likewise selects nothing new while the pointer is at
+/// the position it pressed.
+fn at_pressed_node(doc: &Node, pos: usize, node: usize) -> bool {
+    // An edit made during the drag may have taken the node away.
+    doc.node_at(node)
+        .filter(NodeSelection::is_selectable)
+        .is_some_and(|n| pos == node || (n.is_inline() && pos == node + n.node_size()))
 }
 
 /// What a drag that started inside the selection carries
@@ -2965,6 +2980,7 @@ impl Rv {
         let pos = match hit {
             Hit::Text(pos, _) | Hit::Node(pos) => pos,
         };
+        let pressed_node = matches!(hit, Hit::Node(_)).then_some(pos);
         if let Hit::Node(node_pos) = hit
             && let Some(node) = doc.node_at(node_pos)
             && let Some(view) = self.node_view(node.ty().name())
@@ -3010,6 +3026,7 @@ impl Rv {
                     click: click_sel,
                     source: None,
                 }),
+                node: pressed_node,
                 blocks: false,
             });
             return;
@@ -3064,6 +3081,7 @@ impl Rv {
             shift,
             scroll,
             moving: None,
+            node: pressed_node,
             blocks: mod_key,
         });
     }
@@ -3326,6 +3344,7 @@ impl Rv {
                 click: None,
                 source: Some((from, to)),
             }),
+            node: None,
             blocks: false,
         });
         // The content may have moved on the page since its last layout.
@@ -3385,6 +3404,21 @@ impl Rv {
         let at = Point::new(page.x + drag.shift.x, page.y + drag.shift.y + scrolled);
         if let Some(moving) = &drag.moving {
             let state = self.session.state();
+            // On the node it carries, or moving it right beside itself, the
+            // drag changes nothing: a press that wobbles stays a press. A
+            // copy may go beside its source.
+            if let Some(node) = drag.node
+                && (self.on_node(at, node)
+                    || (moving.moved
+                        && self
+                            .hit_clamped(at)
+                            .is_some_and(|pos| at_pressed_node(state.doc(), pos, node))))
+            {
+                if self.drop_at.get_untracked().is_some() {
+                    self.drop_at.set(None);
+                }
+                return;
+            }
             // A whole block goes between blocks, by the half of the block
             // the pointer is over (ProseMirror's drop point, as Tiptap's
             // drag handle sees it), wherever the pointer is across: a
@@ -3442,15 +3476,36 @@ impl Rv {
         let (Ok(a), Ok(h)) = (doc.resolve(drag.anchor), doc.resolve(pos)) else {
             return;
         };
-        let selection = self.between(&state, &a, &h);
         let current = state.selection();
-        if selection.anchor() == current.anchor() && selection.head() == current.head() {
-            return;
-        }
+        let selection = match drag.node {
+            // Not past the pressed node yet, or back on it.
+            Some(node) if at_pressed_node(doc, pos, node) => {
+                if current.as_node().is_some() && current.from() == node {
+                    return;
+                }
+                NodeSelection::create(doc, node)
+            }
+            _ => {
+                let selection = self.between(&state, &a, &h);
+                if selection.anchor() == current.anchor() && selection.head() == current.head() {
+                    return;
+                }
+                selection
+            }
+        };
         let mut tr = state.tr();
         tr.set_selection(selection);
         tr.set_meta(POINTER_META, Value::Bool(true));
         self.dispatch(tr);
+    }
+
+    /// Whether the content point `at` is on the node at `node` itself: an
+    /// atom block, or an inline node view's box.
+    fn on_node(&self, at: Point<Points>, node: usize) -> bool {
+        match self.hit(at) {
+            Some(Hit::Node(p)) => p == node,
+            _ => self.inline_view_at(at) == Some(node),
+        }
     }
 
     /// The position at content point `at`; above or below the content, on
