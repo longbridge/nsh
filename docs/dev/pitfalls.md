@@ -1265,10 +1265,11 @@ Things that were found the hard way. Read the section of the area you change bef
   shows (`backdrop.rs`).
 - **`IDCompositionVisual::AddVisual(visual, TRUE, NULL)` puts the visual below all its siblings**, not on top: to
   stack bottom to top, insert each one above the one added before it (`compose.rs`).
-- **A focused WebView2 page has the keyboard in a window of its own** (`Chrome_WidgetWin_0`, a child of the
-  surface's window): the surface's window gets no keys until it takes the focus back, so alerts and dialogs take it
-  (`native::take_keyboard`), and the test agent's typing and keys post to that window while it has the focus. A
-  `MoveFocus` right after the click needs a few hundred milliseconds before typed characters reach the page.
+- **A focused WebView2 page has the keyboard in a window of its own** (`Chrome_WidgetWin_0`, a child of the window
+  showing the page — an app window's own HWND in `<Window>` apps, else the surface's window): that window gets no keys
+  until it takes the focus back, so alerts and modals take it (`native::take_keyboard`), and the test agent's typing
+  and keys post to that window while it has the focus. A `MoveFocus` right after the click needs a few hundred
+  milliseconds before typed characters reach the page.
 - **`std::fs::canonicalize` returns verbatim paths** (`\\?\C:\…`), which rolldown and path prefix comparisons do not
   take: the bundler and the CLI canonicalize with `dunce::canonicalize`, which keeps plain paths when they are valid;
   capability checks, trusted anchors and grant roots all go through `nsh_core::access::canonicalize`, which does the
