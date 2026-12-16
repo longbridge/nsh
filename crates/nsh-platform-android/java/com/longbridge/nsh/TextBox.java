@@ -995,12 +995,33 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
                 if (d.underline) {
-                    float y = baseline + (Float.isNaN(d.offsetPx) ? d.sizePx * 0.11f : d.offsetPx + thickness / 2);
+                    float y = baseline + (Float.isNaN(d.offsetPx) ? underlineBelow(d.sizePx, thickness) : d.offsetPx + thickness / 2);
                     line(canvas, d.style, x1, x2, y, thickness);
                 }
                 if (d.strike) line(canvas, d.style, x1, x2, baseline - d.sizePx * 0.27f, thickness);
             }
         }
+    }
+
+    private android.graphics.Rect descenderBounds;
+
+    /**
+     * How far below the baseline the center of a solid underline of
+     * {@code thickness} px goes at {@code sizePx} in the text's font: its
+     * usual place (center 0.11 em down), moved below the ink of
+     * {@code g j p q y} with a gap of the thickness, at least a point, as
+     * {@code nsh_core::TextDecoration::underline_top} places it on every
+     * backend, instead of crossing the descenders.
+     */
+    private float underlineBelow(float sizePx, float thickness) {
+        android.text.TextPaint paint = layout.getPaint();
+        if (descenderBounds == null) descenderBounds = new android.graphics.Rect();
+        float size = paint.getTextSize();
+        paint.setTextSize(sizePx);
+        paint.getTextBounds("gjpqy", 0, 5, descenderBounds);
+        paint.setTextSize(size);
+        float point = getResources().getDisplayMetrics().density;
+        return TextLayouts.Decoration.underlineTop(sizePx * 0.11f - thickness / 2, thickness, descenderBounds.bottom, point) + thickness / 2;
     }
 
     /** One decoration line centered on {@code y}. */

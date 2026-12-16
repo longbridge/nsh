@@ -23,7 +23,8 @@ use nsh_platform_apple::{
         ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor,
         is_near_natural_line_height, line_ends_paragraph, measure_last_line_deficit,
         placed_line_ascent, reaches_past, run_visual_span, slant_fallbacks, starts_rtl,
-        strikethrough_key, stroke_decoration, styled_face, truncated_line_growth, underline_key,
+        strikethrough_key, stroke_decoration, styled_face, truncated_line_growth, underline_below,
+        underline_key,
     },
     generations::Generations,
 };
@@ -48,7 +49,6 @@ use objc2_core_text::{
     kCTFontOpenTypeFeatureValue, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTForegroundColorFromContextAttributeName, kCTKernAttributeName, kCTLanguageAttributeName,
     kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
-    kCTUnderlineStyleAttributeName,
 };
 
 mod raster;
@@ -859,17 +859,10 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            if style.decoration.underline && custom {
+            // Every underline is drawn by `draw_decorations`: CoreText's
+            // own breaks around descenders, NSH's goes below them.
+            if style.decoration.underline {
                 set(range, underline_key(), yes);
-            } else if style.decoration.underline {
-                // kCTUnderlineStyleSingle, in the decoration color
-                // ([`draw_underlines`]).
-                let single = CFNumber::new_i32(1);
-                set(
-                    range,
-                    unsafe { kCTUnderlineStyleAttributeName },
-                    single.as_ref(),
-                );
             }
             if style.decoration.line_through {
                 set(range, strikethrough_key(), yes);
@@ -3952,11 +3945,6 @@ struct Stretches<'a> {
     ellipsis: Option<ResolvedTextStyle>,
     /// Each glyph's character (UTF-16 offset), reused from run to run.
     indices: Vec<CFIndex>,
-    /// A line's underlined stretches: color, left and right edge
-    /// ([`draw_underlines`]).
-    pieces: Vec<(Color, CGFloat, CGFloat)>,
-    /// Glyph positions, reused.
-    positions: Vec<CGPoint>,
 }
 
 impl<'a> Stretches<'a> {
@@ -3969,8 +3957,6 @@ impl<'a> Stretches<'a> {
             text,
             ellipsis: text.span_at(last).map(|s| s.style),
             indices: Vec::new(),
-            pieces: Vec::new(),
-            positions: Vec::new(),
         }
     }
 
@@ -4033,13 +4019,9 @@ impl<'a> Stretches<'a> {
 }
 
 /// Draws a line's glyphs (y-up text space), each in its character's color
-/// in the drawn text, and CoreText's underlines in their decoration color.
+/// in the drawn text.
 fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     let c = Some(cx);
-    let mut pieces = std::mem::take(&mut stretches.pieces);
-    let mut positions = std::mem::take(&mut stretches.positions);
-    let mut advances = Vec::new();
-    pieces.clear();
     let mut fill = None;
     // The identity text matrix the text is drawn in, which each run's
     // replaces while it draws.
@@ -4050,37 +4032,11 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
         let runs = line.line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
-            let underlined = (run.attributes().cast_unchecked() as &CFDictionary<CFString, CFType>)
-                .get(kCTUnderlineStyleAttributeName)
-                .is_some();
             stretches.each(run, |range, style| {
                 // Nothing of a hidden run is drawn: not its color emoji,
                 // which keep their own colors, nor its underline.
                 if style.hidden {
                     return;
-                }
-                if underlined {
-                    let n = range.length as usize;
-                    positions.clear();
-                    positions.resize(n, CGPoint::new(0.0, 0.0));
-                    advances.clear();
-                    advances.resize(n, CGSize::new(0.0, 0.0));
-                    run.positions(
-                        range,
-                        NonNull::new(positions.as_mut_ptr()).expect("a buffer"),
-                    );
-                    run.advances(
-                        range,
-                        NonNull::new(advances.as_mut_ptr()).expect("a buffer"),
-                    );
-                    let (left, right) = positions
-                        .iter()
-                        .zip(&advances)
-                        .fold((CGFloat::MAX, CGFloat::MIN), |(l, r), (p, a)| {
-                            (l.min(p.x), r.max(p.x + a.width))
-                        });
-                    let color = style.decoration_color.unwrap_or(style.color);
-                    pieces.push((color, line.origin.x + left, line.origin.x + right));
                 }
                 if style.color.0 & 0xff == 0 {
                     return;
@@ -4113,56 +4069,10 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
         }
     }
     CGContext::set_text_matrix(c, matrix);
-    if !pieces.is_empty() {
-        draw_underlines(cx, line, &pieces);
-    }
-    stretches.pieces = pieces;
-    stretches.positions = positions;
 }
 
-/// CoreText's underlines of a line, which a run does not draw and a line
-/// draws in the typeset string's color whatever the context's: per color,
-/// the line's underlines alone (its glyphs invisible) in a layer clipped to
-/// the stretches of `pieces` (color, left and right edge) in that color,
-/// painted over in the color where they drew. They keep CoreText's
-/// thickness, position and gaps around descenders.
-fn draw_underlines(cx: &CGContext, line: &LaidLine, pieces: &[(Color, CGFloat, CGFloat)]) {
-    let c = Some(cx);
-    // Far past the line's own height: only the stretches' edges clip.
-    let (bottom, height) = (line.origin.y - 1.0e4, 2.0e4);
-    for (i, &(color, ..)) in pieces.iter().enumerate() {
-        if color.0 & 0xff == 0 || pieces[..i].iter().any(|p| p.0 == color) {
-            continue;
-        }
-        CGContext::save_g_state(c);
-        for &(_, left, right) in pieces[i..].iter().filter(|p| p.0 == color) {
-            CGContext::add_rect(
-                c,
-                CGRect::new(
-                    CGPoint::new(left, bottom),
-                    CGSize::new(right - left, height),
-                ),
-            );
-        }
-        CGContext::clip(c);
-        // SAFETY: no auxiliary info; a valid line and context.
-        unsafe {
-            CGContext::begin_transparency_layer(c, None);
-            CGContext::set_text_drawing_mode(c, objc2_core_graphics::CGTextDrawingMode::Invisible);
-            CGContext::set_text_position(c, line.origin.x, line.origin.y);
-            line.line.draw(cx);
-        }
-        CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
-        CGContext::set_fill_color_with_color(c, Some(&cg_color(color)));
-        CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
-        CGContext::end_transparency_layer(c);
-        CGContext::restore_g_state(c);
-    }
-}
-
-/// Draws the decoration lines CoreText does not (y-up text space):
-/// strikethroughs, and underlines with a style, thickness or offset, each
-/// stretch of one span in its decoration color.
+/// Draws the decoration lines (y-up text space): strikethroughs and
+/// underlines, each stretch of one span in its decoration color.
 fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine;
@@ -4207,6 +4117,15 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 .and_then(|n| n.downcast::<CFNumber>().ok())
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
+            // Below the baseline: under the font's descenders, or the
+            // offset.
+            let below = if !under {
+                0.0
+            } else if offset.is_nan() {
+                underline_below(&font, thickness)
+            } else {
+                offset + thickness / 2.0
+            };
             let mut positions = Vec::new();
             stretches.each(run, |range, span| {
                 if span.hidden {
@@ -4222,12 +4141,6 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                     stroke_decoration(cx, &color, style, x, y, width, thickness);
                 }
                 if under {
-                    // Below the baseline: the font's position, or the offset.
-                    let below = if offset.is_nan() {
-                        -font.underline_position()
-                    } else {
-                        offset + thickness / 2.0
-                    };
                     stroke_decoration(
                         cx,
                         &color,

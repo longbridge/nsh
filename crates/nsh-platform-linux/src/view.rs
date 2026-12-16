@@ -285,7 +285,8 @@ impl ViewState {
                 -m,
                 -m,
                 self.frame.size.width.0 + 2.0 * m,
-                self.frame.size.height.0 + 2.0 * m,
+                // Underlines moved below the descenders reach under it.
+                self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
             ),
         );
     }
@@ -779,11 +780,13 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
+                // Underlines moved below the descenders may reach under it.
+                let below = crate::text::underline_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
                     0.0,
                     state.frame.size.width.0,
-                    state.frame.size.height.0,
+                    state.frame.size.height.0 + below,
                 ));
             }
             crate::shader::draw(snapshot, &state);
