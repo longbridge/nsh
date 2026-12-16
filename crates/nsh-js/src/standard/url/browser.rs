@@ -123,7 +123,7 @@ mod tests {
             );
             assert_eq!(
                 file_url_to_path(cx, Coerced("file:///a%20b".to_owned())).unwrap(),
-                "/a%20b"
+                "/a b"
             );
         });
     }
