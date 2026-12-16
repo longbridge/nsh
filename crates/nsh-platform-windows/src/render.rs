@@ -1340,7 +1340,8 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
         left: -o,
         top: -o,
         right: w + o,
-        bottom: h + o,
+        // Underlines moved below the descenders reach under the frame.
+        bottom: h + o + crate::text::underline_overflow(state),
     };
     for native in &state.natives {
         let r = native.rect;
@@ -1391,7 +1392,7 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         left: -o,
         top: -o,
         right: w + o,
-        bottom: h + o,
+        bottom: h + o + crate::text::underline_overflow(&state),
     };
     // A mask cuts what overflows the box, as a clip does.
     if state.clips() || crate::decor::masked(&state) {
@@ -1486,7 +1487,9 @@ pub(super) fn draw_content_inner(
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store.
-        cx.push_clip_rect(0.0, 0.0, w, h);
+        // Underlines moved below the descenders may reach under it.
+        let below = crate::text::underline_overflow(&state);
+        cx.push_clip_rect(0.0, 0.0, w, h + below);
     }
     if content {
         crate::text::draw(cx, &state);
