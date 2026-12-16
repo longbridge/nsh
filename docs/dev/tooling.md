@@ -1131,7 +1131,7 @@ program that describes them, builds the hosts and runners with them, and does ev
     `nsh check`, `nsh test` and the other targets never resolve the terminal's crates, which nsh's crates.io releases
     before the terminal backend lack.
     The hosts and runners of Windows, macOS, Linux, iOS and Android (`<platform>-host`, `<platform>-app`, `rust-<platform>`,
-    `android`, `rust-android`) also register each crate's native components: `#[native_components(<platform>)]`
+    `android`, `rust-android`) and `tui-host` also register each crate's native components: `#[native_components(<platform>)]`
     (`nsh-macros` `native_components.rs`) on a `fn(&nsh_platform_<platform>::Components)` (or `&nsh::Components` on Android) at the crate's root makes,
     under the platform's `cfg`, a hidden entry `__nsh_native_components_<platform>`, which the generated
     `app_components()` calls for each listed crate (a glob of the crate in a block over NSH's stand-in
@@ -1139,7 +1139,9 @@ program that describes them, builds the hosts and runners with them, and does ev
     the glob would shadow a `components` with a value of that name the crate exports) and passes to the platform's
     `set_components` before the host starts (on Android: `nsh::components!`, which `NshView` queries per view); each `AppView` / `NshView` calls it on its own registry
     when made, before an embedding app can register. The entry's parameter is hygienic (`Span::mixed_site`), so the app's
-    function may share its name. Root checks and a second entry fail as `#[native_module]`'s do. The web has no native
+    function may share its name. Root checks and a second entry fail as `#[native_module]`'s do. `tui`'s `cfg` is the
+    desktops' (`any(target_os = "linux", target_os = "macos", windows)`, as `gpui-host`'s): the terminal host is built for
+    the desktop nsh runs on, and an app's crate built for a phone or the web lacks `nsh-platform-tui`. The web has no native
     components; `gpui-host` registers none either, since a crate depending on `nsh-platform-gpui` under the desktops'
     `cfg` would build GPUI for every desktop target.
 

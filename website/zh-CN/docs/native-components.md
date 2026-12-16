@@ -16,7 +16,7 @@ NSH 本身就用系统原生视图渲染，所以原生组件只是同一视图�
 
 > [!NOTE]
 > 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
-> 在 Windows、macOS、Linux、iOS 和 Android 上也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
+> 在 Windows、macOS、Linux、iOS、Android 和终端里也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
 > 没有任何地方注册的名称会渲染成一个空视图（并记录一次“未知名称”日志）。
 
 ## 整体流程
@@ -780,6 +780,22 @@ nsh-platform-android = { version = "0.6", default-features = false }
 ```
 
 宿主在创建每个视图时注册 crate 的组件，早于持有该视图的代码自己的注册：之后在视图上注册的同名组件（`AppView::register_component`）会替换 crate 的。
+
+在[终端](./tui.md)里（`nsh run --target tui`、`nsh test --target tui`、`nsh package --target tui`），平台是 `tui`，组件来自
+`nsh_platform_tui`：`NativeComponent` 把一个 ratatui 组件绘制到它所在区域的 Cell 中。终端在 Linux、macOS 和 Windows 上运行，
+所以这个函数在这三个系统上都会编译，与该桌面平台自己的函数并存：请给它另起一个名字，并在这些系统上依赖 `nsh-platform-tui`：
+
+```rust
+#[native_components(tui)]
+fn tui_components(components: &nsh_platform_tui::Components) {
+    components.register("embed.badge", Box::new(|| Box::new(TerminalBadge::default())));
+}
+```
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nsh-platform-tui = { version = "0.6", default-features = false }
+```
 
 ## 规则与限制
 

@@ -41,9 +41,12 @@ pub use perf::{FrameMetrics, MeasuredBackend, MeasuredWriter};
 #[cfg(feature = "run-app")]
 pub use crate::run::{RunEvent, run_app};
 pub use crate::{
-    app::{AppOptions, AppView, ColorDepth, Graphics, TerminalCapabilities, WakeCallback},
+    app::{
+        AppOptions, AppView, ColorDepth, Graphics, TerminalCapabilities, WakeCallback,
+        set_components,
+    },
     geometry::CellSize,
     input::{CursorStyle, Handled, Input, Modifiers, MouseButton, MouseInput, MouseKind},
-    native::{ComponentFactory, NativeComponent},
+    native::{ComponentFactory, Components, NativeComponent},
     text::{CellTextEngine, PreparedText},
 };
