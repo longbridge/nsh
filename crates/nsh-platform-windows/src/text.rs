@@ -3772,7 +3772,8 @@ fn selection_tint(text: &AttributedText) -> Color {
 
 /// How far below the bottom of its frame a text's underlines may reach
 /// (points; 0 without underlines): an underline is moved below the
-/// descenders, under the line's own descent ([`underline_top`]), and its
+/// descenders, under the line's own descent
+/// (`TextDecoration::underline_top`), and its
 /// view widens the clip of its content by this much, as a browser draws
 /// decorations outside the box (`overflow: hidden` still cuts them).
 pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
