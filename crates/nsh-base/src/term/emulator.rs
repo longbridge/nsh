@@ -125,23 +125,6 @@ pub struct TerminalModes {
     pub bracketed_paste: bool,
 }
 
-/// Pointer reports a program requested. The view sends cell coordinates;
-/// in byte mode reports use SGR (1006) so every position is valid UTF-8.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TerminalMouseTracking {
-    /// Scroll and select locally.
-    #[default]
-    None,
-    /// Button presses only.
-    X10,
-    /// Button presses, releases and wheel.
-    Vt200,
-    /// Also motion while holding a button.
-    Drag,
-    /// Also motion without a button.
-    Any,
-}
-
 /// What an emulator reports while it takes output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -167,22 +150,6 @@ pub trait TerminalEmulator {
     fn line_count(&self) -> usize;
     /// Line `index`; past the last, an empty one.
     fn line(&self, index: usize) -> TerminalLine;
-    /// Visits runs in order. An emulator with borrowed text can skip
-    /// assembling an owned line. Each slice is valid only during the call.
-    fn visit_line(&self, index: usize, visit: &mut dyn FnMut(&str, TerminalStyle)) {
-        for run in self.line(index).runs {
-            visit(&run.text, run.style);
-        }
-    }
-    /// The actual screen size when it can differ from the last requested
-    /// size (a remote program still at its previous size, for example).
-    fn screen_size(&self) -> Option<TerminalSize> {
-        None
-    }
-    /// The pointer reports requested by the program.
-    fn mouse_tracking(&self) -> TerminalMouseTracking {
-        TerminalMouseTracking::None
-    }
     /// The cursor, `None` while the program hides it.
     fn cursor(&self) -> Option<TerminalCursor>;
     /// Where the cursor is, shown or hidden: where an input method's

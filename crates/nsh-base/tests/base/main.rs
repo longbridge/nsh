@@ -62,8 +62,6 @@ mod term;
 #[cfg(feature = "term")]
 mod term_cells;
 #[cfg(feature = "term")]
-mod term_external;
-#[cfg(feature = "term")]
 mod term_input;
 #[cfg(feature = "term")]
 mod term_updates;

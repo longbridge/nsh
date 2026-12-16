@@ -10,12 +10,12 @@ pub(super) enum KeyBytes {
     /// An arrow, Home or End: `ESC [ x`, or `ESC O x` in application
     /// cursor mode.
     Cursor(char),
-    /// An arrow, Home, End or F1–F4 with modifiers: `ESC [ 1 ; m x` (xterm's
+    /// An arrow, Home or End with modifiers: `ESC [ 1 ; m x` (xterm's
     /// modifier parameter `m`, in every cursor mode).
     ModCursor(char, u8),
-    /// Editing keys and F5–F12 with modifiers: `ESC [ n ; m ~`.
+    /// Delete, Page Up or Page Down with modifiers: `ESC [ n ; m ~`.
     ModTilde(u8, u8),
-    /// Alt with a letter or digit: the letter after `ESC` (Meta).
+    /// Alt with a letter: the letter after `ESC` (Meta).
     Meta(char),
 }
 
@@ -93,22 +93,7 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
         ("left", Cursor('D')),
         ("home", Cursor('H')),
         ("end", Cursor('F')),
-        ("insert", Fixed("\x1b[2~")),
         ("delete", Fixed("\x1b[3~")),
-        ("ctrl+space", Fixed("\x00")),
-        ("ctrl+2", Fixed("\x00")),
-        ("ctrl+3", Fixed("\x1b")),
-        ("ctrl+4", Fixed("\x1c")),
-        ("ctrl+5", Fixed("\x1d")),
-        ("ctrl+6", Fixed("\x1e")),
-        ("ctrl+7", Fixed("\x1f")),
-        ("ctrl+8", Fixed("\x7f")),
-        ("ctrl+[", Fixed("\x1b")),
-        ("ctrl+\\", Fixed("\x1c")),
-        ("ctrl+]", Fixed("\x1d")),
-        ("ctrl+/", Fixed("\x1f")),
-        ("ctrl+-", Fixed("\x1f")),
-        ("ctrl+backspace", Fixed("\x08")),
         ("pageup", Fixed("\x1b[5~")),
         ("pagedown", Fixed("\x1b[6~")),
         ("alt+left", Fixed("\x1bb")),
@@ -145,26 +130,7 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
             }
             out.push((format!("{prefix}{key}"), ModCursor(c, m)));
         }
-        for (key, c) in [("f1", 'P'), ("f2", 'Q'), ("f3", 'R'), ("f4", 'S')] {
-            if !apple && prefix == "alt+" && key == "f4" {
-                continue;
-            }
-            out.push((format!("{prefix}{key}"), ModCursor(c, m)));
-        }
-        for (key, n) in [
-            ("insert", 2),
-            ("delete", 3),
-            ("pageup", 5),
-            ("pagedown", 6),
-            ("f5", 15),
-            ("f6", 17),
-            ("f7", 18),
-            ("f8", 19),
-            ("f9", 20),
-            ("f10", 21),
-            ("f11", 23),
-            ("f12", 24),
-        ] {
+        for (key, n) in [("delete", 3), ("pageup", 5), ("pagedown", 6)] {
             out.push((format!("{prefix}{key}"), ModTilde(n, m)));
         }
     }
@@ -175,11 +141,7 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
                 .map(|&(keys, bytes)| (keys.to_owned(), Fixed(bytes))),
         );
     } else {
-        out.extend(
-            ('a'..='z')
-                .chain('0'..='9')
-                .map(|c| (format!("alt+{c}"), Meta(c))),
-        );
+        out.extend(('a'..='z').map(|c| (format!("alt+{c}"), Meta(c))));
     }
     out
 }
@@ -293,29 +255,6 @@ mod tests {
             None,
             "Option types on Apple platforms"
         );
-        for (keys, data) in [
-            ("insert", "\x1b[2~"),
-            ("ctrl+insert", "\x1b[2;5~"),
-            ("ctrl+space", "\x00"),
-            ("ctrl+2", "\x00"),
-            ("ctrl+3", "\x1b"),
-            ("ctrl+[", "\x1b"),
-            ("ctrl+\\", "\x1c"),
-            ("ctrl+]", "\x1d"),
-            ("ctrl+6", "\x1e"),
-            ("ctrl+/", "\x1f"),
-            ("ctrl+-", "\x1f"),
-            ("ctrl+8", "\x7f"),
-            ("ctrl+backspace", "\x08"),
-            ("alt+backspace", "\x1b\x7f"),
-            ("alt+9", "\x1b9"),
-            ("ctrl+f3", "\x1b[1;5R"),
-            ("shift+f12", "\x1b[24;2~"),
-        ] {
-            assert_eq!(sends(false, keys).as_deref(), Some(data), "{keys}");
-        }
-        assert_eq!(sends(false, "alt+f4"), None);
-        assert_eq!(sends(true, "alt+9"), None);
         // The modifier parameter holds in application cursor mode.
         let app = TerminalModes {
             application_cursor: true,

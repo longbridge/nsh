@@ -12,7 +12,7 @@ use vte::{Params, Parser, Perform};
 
 use super::emulator::{
     TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent, TerminalLine,
-    TerminalModes, TerminalMouseTracking, TerminalRun, TerminalSize, TerminalStyle,
+    TerminalModes, TerminalRun, TerminalSize, TerminalStyle,
 };
 
 /// How much of a character a cell holds.
@@ -145,8 +145,6 @@ struct State {
     cursor_visible: bool,
     auto_wrap: bool,
     modes: TerminalModes,
-    mouse: TerminalMouseTracking,
-    sgr_mouse: bool,
     events: Vec<TerminalEmulatorEvent>,
 }
 
@@ -179,8 +177,6 @@ impl VtEmulator {
                 cursor_visible: true,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
-                mouse: TerminalMouseTracking::None,
-                sgr_mouse: false,
                 events: Vec::new(),
             },
         }
@@ -228,14 +224,6 @@ impl TerminalEmulator for VtEmulator {
 
     fn take_events(&mut self) -> Vec<TerminalEmulatorEvent> {
         std::mem::take(&mut self.state.events)
-    }
-
-    fn mouse_tracking(&self) -> TerminalMouseTracking {
-        if self.state.sgr_mouse {
-            self.state.mouse
-        } else {
-            TerminalMouseTracking::None
-        }
     }
 
     fn modes(&self) -> TerminalModes {
@@ -446,20 +434,6 @@ impl State {
                 (true, 1) => self.modes.application_cursor = on,
                 (true, 7) => self.auto_wrap = on,
                 (true, 25) => self.cursor_visible = on,
-                (true, mode @ (9 | 1000 | 1002 | 1003)) => {
-                    let tracking = match mode {
-                        9 => TerminalMouseTracking::X10,
-                        1000 => TerminalMouseTracking::Vt200,
-                        1002 => TerminalMouseTracking::Drag,
-                        _ => TerminalMouseTracking::Any,
-                    };
-                    if on {
-                        self.mouse = tracking;
-                    } else if self.mouse == tracking {
-                        self.mouse = TerminalMouseTracking::None;
-                    }
-                }
-                (true, 1006) => self.sgr_mouse = on,
                 (true, 2004) => self.modes.bracketed_paste = on,
                 (true, 47 | 1047 | 1049) => self.alternate(on, p[0] == 1049),
                 _ => {}
@@ -1010,25 +984,6 @@ mod tests {
                 TerminalEmulatorEvent::Bell,
             ]
         );
-    }
-
-    #[test]
-    fn mouse_reports_require_sgr_and_follow_the_active_tracking_mode() {
-        let mut t = term(10, 3);
-        for (number, mode) in [
-            (9, TerminalMouseTracking::X10),
-            (1000, TerminalMouseTracking::Vt200),
-            (1002, TerminalMouseTracking::Drag),
-            (1003, TerminalMouseTracking::Any),
-        ] {
-            t.feed(format!("\x1b[?{number}h").as_bytes());
-            assert_eq!(t.mouse_tracking(), TerminalMouseTracking::None);
-            t.feed(b"\x1b[?1006h");
-            assert_eq!(t.mouse_tracking(), mode);
-            t.feed(format!("\x1b[?{number}l").as_bytes());
-            assert_eq!(t.mouse_tracking(), TerminalMouseTracking::None);
-            t.feed(b"\x1b[?1006l");
-        }
     }
 
     #[test]

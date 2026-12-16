@@ -5774,7 +5774,7 @@ expect Typed [ls]
 style id:terminal-cursor backgroundColor #00ff00ff
 style id:terminal-cursor opacity 0.5
 # With blinking off the cursor stays visible past the first blink.
-wait 500
+wait 600
 nostyle id:terminal-cursor visibility
 covers [props] Terminal.cursorBlink
 covers [props] Terminal.cursorClass
@@ -5790,30 +5790,23 @@ covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
 
-# base-terminal-input
-tap id:case-base-terminal-input
-tap id:term-focus
-expect Keyboard Editing
-type label:Remote t
+# base-terminal-options
+tap id:case-base-terminal-options
+type label:Console t
 key left
-expect Actions [t:left] Bytes []
-tap id:term-blur
-expect Keyboard Released
-tap id:term-focus
-expect Keyboard Editing
+expect Sent [t<ESC>[D]
+# Output still uses the palette. Inverse text takes the background color.
 tap id:term-lock
-expect Keyboard Released
 expect Read-only output
 style text:"Read-only output" color #ddddddff
+style text:Inverse color #112233ff
+# A read-only terminal ignores focus and sends no further keys.
 tap id:term-focus
-absent Keyboard Editing
-expect Keyboard Released
+key left
+absent [t<ESC>[D<ESC>[D]
+expect Sent [t<ESC>[D]
 covers [props] Terminal.readOnly
-covers [props] Terminal.structuredInput
 covers [props] Terminal.palette
-covers [events] Terminal.onInput
-covers [events] onFocus
-covers [events] onBlur
 
 # base-terminal-props
 tap id:case-base-terminal-props

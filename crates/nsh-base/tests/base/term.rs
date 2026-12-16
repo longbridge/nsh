@@ -1,8 +1,9 @@
-//! `Terminal`: reports its size in cells once it is laid out, whatever that
-//! size is, the one its emulator starts at (80 × 24) included.
+//! `Terminal`: sizing, keyboard focus, the cursor and the palette.
 
-use nsh_base::{Terminal, TerminalApi, TerminalEvent, terminal};
-use nsh_core::{Size, element::measure_text, prelude::*};
+use std::time::Duration;
+
+use nsh_base::{Terminal, TerminalAnsi, TerminalApi, TerminalEvent, TerminalPalette, terminal};
+use nsh_core::{Color, EventKind, EventPayload, Size, ViewKind, element::measure_text, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
@@ -55,8 +56,6 @@ fn the_first_layout_reports_the_size_even_at_the_one_the_emulator_starts_at() {
 
 #[test]
 fn blinking_updates_only_the_cursor_and_stops_after_ten_idle_seconds_on_linux() {
-    use std::time::Duration;
-
     #[component]
     fn Shell() -> impl IntoElement {
         view()
@@ -84,6 +83,288 @@ fn blinking_updates_only_the_cursor_and_stops_after_ten_idle_seconds_on_linux() 
     let resumed = total(&items);
     app.run_for(Duration::from_millis(600)).unwrap();
     assert_eq!(total(&items), resumed + 1);
+}
+
+/// The terminal starts in a collapsed box. Observe focus on the box so
+/// removing the input is also visible to the test.
+#[component]
+fn OptionsHarness() -> impl IntoElement {
+    let field = component_ref::<Terminal>();
+    let api = move || field.api::<TerminalApi>().unwrap();
+    let area = element_ref();
+    let other = element_ref();
+    let focused = signal(false);
+    area.on_focus_in(move || focused.set(true));
+    area.on_focus_out(move || focused.set(false));
+    let open = signal(false);
+    let read_only = signal(false);
+    let blink = signal(true);
+    let sent = signal(String::new());
+    let mut palette = TerminalPalette::default();
+    palette.foreground = Some(Color(0x1234_56ff).into());
+    palette.background = Some(Color(0x1020_30ff).into());
+    let mut ansi = TerminalAnsi::default();
+    for (index, color) in ansi.0.iter_mut().enumerate() {
+        *color = Color::rgba(index as u8, 0x60, 0x80, 0xff).into();
+    }
+    palette.ansi = Some(ansi);
+    let button = |id: &'static str| view().test_id(id).size(px(20.0));
+    view()
+        .child(
+            view()
+                .element_ref(&area)
+                .test_id("box")
+                .w(px(400.0))
+                .h(move || if open.get() { px(90.0) } else { px(0.0) })
+                .child(
+                    terminal()
+                        .component_ref(&field)
+                        .accessibility_label("Shell")
+                        .read_only(move || read_only.get())
+                        .cursor_blink(move || blink.get())
+                        .palette(Some(palette))
+                        .on_data(move |data: &SharedString| sent.update(|s| s.push_str(data)))
+                        .flex_1(),
+                ),
+        )
+        .child(button("open").on_press(move || open.set(true)))
+        .child(button("focus").on_press(move || api().focus()))
+        .child(
+            button("other")
+                .element_ref(&other)
+                .focusable(true)
+                .on_press(move || other.focus()),
+        )
+        .child(button("toggle").on_press(move || read_only.update(|v| *v = !*v)))
+        .child(button("edit").on_press(move || {
+            read_only.set(false);
+            api().focus();
+        }))
+        .child(button("blink").on_press(move || blink.update(|v| *v = !*v)))
+        .child(button("move").on_press(move || api().write_bytes(b"\x1b[C")))
+        .child(button("query").on_press(move || api().write_bytes(b"\x1b[6n")))
+        .child(button("history").on_press(move || {
+            api().write((0..30).map(|i| format!("line{i}\r\n")).collect());
+        }))
+        .child(button("colors").on_press(move || {
+            let mut output = String::from("default\r\n");
+            for (code, label) in (30..=37).chain(90..=97).zip('A'..='P') {
+                output.push_str(&format!("\x1b[{code}m{label}"));
+            }
+            output.push_str("\r\n\x1b[38;5;196mcube\r\n\x1b[38;2;1;2;3mrgb\r\n\x1b[0;7minverse");
+            api().write(output);
+        }))
+        .child(text(move || {
+            if focused.get() {
+                "focused"
+            } else {
+                "unfocused"
+            }
+        }))
+        .child(text(move || {
+            format!("Sent [{}]", sent.get().replace('\x1b', "<ESC>"))
+        }))
+}
+
+fn start_options() -> Headless {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<OptionsHarness>());
+    config.viewport = Size::new(px(650.0), px(600.0));
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:open").unwrap();
+    app
+}
+
+#[test]
+fn cursor_follows_focus_input_movement_blink_preferences_and_read_only() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    let cursor = app.screen().id("id:terminal-cursor").unwrap();
+    let style = |app: &Headless| {
+        app.screen()
+            .view_style("id:terminal-cursor")
+            .unwrap()
+            .unwrap()
+    };
+    let hidden = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == cursor)
+            .unwrap()
+            .hidden
+    };
+    let tick = |app: &mut Headless| app.run_for(Duration::from_millis(550)).unwrap();
+    let outline = style(&app);
+    assert_eq!(outline.border_widths, [px(1.0); 4]);
+    assert_eq!(outline.border_colors, [0x1234_5699; 4]);
+    assert_eq!(outline.background_color, None);
+    app.press("id:focus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    assert_eq!(style(&app).background_color, Some(0x1234_5699));
+    assert_eq!(style(&app).border_widths, [px(0.0); 4]);
+    tick(&mut app);
+    assert!(hidden(&app));
+    app.type_text("label:Shell", "x").unwrap();
+    assert!(!hidden(&app));
+    tick(&mut app);
+    assert!(hidden(&app));
+    app.press_key("left").unwrap();
+    assert!(!hidden(&app));
+    tick(&mut app);
+    assert!(hidden(&app));
+    let mut paste = PasteEvent::default();
+    paste.text = "hello".into();
+    app.paste("label:Shell", &paste).unwrap();
+    assert!(!hidden(&app));
+    tick(&mut app);
+    assert!(hidden(&app));
+    app.press("id:move").unwrap();
+    assert!(!hidden(&app));
+    tick(&mut app);
+    assert!(hidden(&app));
+    app.press("id:blink").unwrap();
+    assert!(!hidden(&app));
+    tick(&mut app);
+    assert!(!hidden(&app));
+    app.press("id:blink").unwrap();
+    tick(&mut app);
+    assert!(hidden(&app));
+    app.set_environment("reduced motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(!hidden(&app));
+    tick(&mut app);
+    assert!(!hidden(&app));
+    app.set_environment("motion", |env| env.reduce_motion = false)
+        .unwrap();
+    tick(&mut app);
+    assert!(hidden(&app));
+    app.press("id:other").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    assert_eq!(style(&app), outline);
+    tick(&mut app);
+    assert!(!hidden(&app));
+    app.press("id:focus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    assert!(!app.screen().layout_nodes().iter().any(|n| n.id == cursor));
+}
+
+#[test]
+fn focus_waits_for_layout_and_for_the_input_to_mount_again() {
+    let mut app = start_options();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    app.press("id:open").unwrap();
+    app.wait_for("text:focused").unwrap();
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    app.press("id:edit").unwrap();
+    app.wait_for("text:focused").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:Sent [<ESC>[D]").unwrap();
+}
+
+#[test]
+fn read_only_cancels_focus_blocks_input_and_keeps_replies_and_selectable_history() {
+    let mut app = start_options();
+    app.press("id:focus").unwrap();
+    app.press("id:toggle").unwrap();
+    app.press("id:open").unwrap();
+    app.press("id:focus").unwrap();
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:Sent []").unwrap();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    let old = app.screen().id("label:Shell").unwrap();
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    assert!(
+        !app.screen()
+            .layout_nodes()
+            .iter()
+            .any(|n| n.kind == ViewKind::Input)
+    );
+    // A final edit from the old input can arrive after the switch.
+    app.engine().control().dispatch_event(
+        old,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "late".into(),
+            count: 1,
+        },
+    );
+    app.press("id:focus").unwrap();
+    app.press_key("ctrl+left").unwrap();
+    assert!(app.type_text("label:Shell", "x").is_err());
+    let mut paste = PasteEvent::default();
+    paste.text = "blocked".into();
+    assert!(app.paste("label:Shell", &paste).is_err());
+    app.press("id:query").unwrap();
+    app.wait_for("text:Sent [<ESC>[1;1R]").unwrap();
+
+    app.press("id:history").unwrap();
+    let visible = |row: &'static str| {
+        move |screen: &nsh_testing::Screen| {
+            screen
+                .layout(row)
+                .unwrap()
+                .is_some_and(|layout| (0.0..90.0).contains(&layout.bounds.origin.y.0))
+        }
+    };
+    app.wait_until("last line", Duration::from_secs(3), visible("text:line29"))
+        .unwrap();
+    assert!(!visible("text:line24")(app.screen()));
+    app.wheel("id:box", point(px(0.0), px(-90.0))).unwrap();
+    app.wait_until(
+        "scrolled up",
+        Duration::from_secs(3),
+        visible("text:line24"),
+    )
+    .unwrap();
+    assert_eq!(app.screen().in_selectable_view("text:line24"), Ok(true));
+    let row = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|node| node.text)
+        .find(|t| t.text.text.as_str() == "line24")
+        .unwrap();
+    assert_eq!(row.text.copied_text(0..6), "line24");
+}
+
+#[test]
+fn palette_overrides_defaults_and_the_sixteen_ansi_colors_only() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:colors").unwrap();
+    app.wait_for("text:default").unwrap();
+    let screen = app.screen();
+    let color = |label: &str| screen.span_style(&format!("text:{label}")).unwrap().color;
+    assert_eq!(color("default"), Color(0x1234_56ff));
+    let rows = screen
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.kind == ViewKind::Scroll)
+        .unwrap();
+    let style = screen
+        .view_style(&format!("view:{}", rows.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(style.background_color, Some(0x1020_30ff));
+    assert_eq!(color("inverse"), Color(0x1020_30ff));
+    for (index, label) in ('A'..='P').enumerate() {
+        assert_eq!(
+            color(&label.to_string()),
+            Color::rgba(index as u8, 0x60, 0x80, 0xff)
+        );
+    }
+    assert_eq!(color("cube"), Color(0xff00_00ff));
+    assert_eq!(color("rgb"), Color(0x0102_03ff));
 }
 
 /// A terminal whose box widens a column every 10ms from 80 to 90, as a
