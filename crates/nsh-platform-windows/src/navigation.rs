@@ -23,7 +23,8 @@
 //! what is under the stack shows through it.
 //!
 //! Going back (Escape, Alt+Left, the Browser Back key, the mouse's back
-//! button; Escape in a focused text field only leaves it) sends
+//! button; Escape in a focused text field only leaves it, unless it is in
+//! the newest modal, which then goes back as below) sends
 //! `onBackPress` (`BackRequest`) to the top screen when the app listens,
 //! then pops natively unless its `popOnBack` is false, then sends
 //! `onDismiss`, which removes the route in JS; until the app removes the
@@ -1647,8 +1648,9 @@ pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
 /// A key nothing in the window used: Escape, Alt+Left and the Browser Back
 /// key go back. Whether it was taken. Escape in a focused text field only
 /// leaves the field (a desktop convention: it never navigates away from
-/// what is being typed); Alt+Left and the Back key still go back. A key
-/// held down goes back once.
+/// what is being typed) unless the field is in the newest dialog, which
+/// then goes back; Alt+Left and the Back key still go back. A key held
+/// down goes back once.
 pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if !event.down || event.repeat || !is_back_key(event.vk, event.modifiers) {
         return false;
@@ -1656,10 +1658,27 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if event.vk == VK_ESCAPE
         && let Some(field) = crate::text_input::focused_in(surface, surface.input_root().id())
     {
+        // A field in the newest dialog hands its Escape to the dialog, as
+        // native dialogs close on the first Escape; the field keeps the
+        // focus until the app removes the dialog.
+        if focus_in_modal(surface, &field) && go_back(surface) {
+            return true;
+        }
         crate::text_input::blur(&field);
         return true;
     }
     go_back(surface)
+}
+
+/// Whether `field` is inside the newest modal presented in the window the
+/// input is in (not in a popup over it).
+fn focus_in_modal(surface: &Surface, field: &NshView) -> bool {
+    let window = Nav::input_window(surface).map(|w| w.id());
+    surface.nav.try_borrow().is_ok_and(|nav| {
+        nav.newest(window)
+            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
+            .is_some_and(|modal| is_ancestor(modal, field))
+    })
 }
 
 /// A view is about to be removed or deleted: when it is (or is inside) the
@@ -3017,6 +3036,171 @@ mod tests {
 
         // SAFETY: test child window owned by hwnd7.
         let _ = unsafe { DestroyWindow(child_hwnd) };
+        crate::text_input::destroyed(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// Escape in a field of the newest dialog goes to the dialog, as native
+    /// dialogs close on the first Escape: the field keeps the focus while the
+    /// app hears `onRequestClose`, and a `closeOnEscape` dialog closes. A field
+    /// outside a dialog only leaves.
+    #[test]
+    fn escape_in_a_dialogs_field_goes_to_the_dialog() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let escape = KeyEvent {
+            vk: VK_ESCAPE,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            sys: false,
+            modifiers: Default::default(),
+            translated: false,
+            time: None,
+        };
+        let make_field = |surface: &Rc<Surface>, parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::Input);
+            v.state_mut().frame = rect(0.0, 0.0, 120.0, 32.0);
+            crate::text_input::create(surface, &v);
+            crate::text_input::config(surface, &v, &nsh_core::InputConfig::default());
+            v
+        };
+
+        for close_on_escape in [false, true] {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+            let modal = NshView::new(20, ViewKind::Modal);
+            modal.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            modal_config(
+                surface,
+                &modal,
+                &ModalConfig {
+                    close_on_escape,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            let field = make_field(surface, &modal, 21);
+            present(surface, &modal);
+            crate::text_input::focus(&field);
+            assert_eq!(
+                crate::text_input::focused_in(surface, ROOT_ID),
+                Some(field.clone())
+            );
+            let _ = surface.take_events();
+
+            assert!(key_pressed(surface, &escape));
+            let events = surface.take_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|(id, kind, _)| *id == 20 && *kind == EventKind::RequestClose),
+                "close_on_escape={close_on_escape}: dialog should hear RequestClose, got {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Dismiss),
+                close_on_escape,
+                "close_on_escape={close_on_escape}: Dismiss should match close_on_escape, got {events:?}"
+            );
+            if close_on_escape {
+                assert!(
+                    crate::text_input::focused_in(surface, ROOT_ID).is_none(),
+                    "close_on_escape=true: closing the modal natively releases the field's focus"
+                );
+            } else {
+                assert_eq!(
+                    crate::text_input::focused_in(surface, ROOT_ID),
+                    Some(field.clone()),
+                    "close_on_escape=false: the field keeps focus until the app removes the dialog"
+                );
+            }
+
+            crate::text_input::destroyed(surface);
+            // SAFETY: test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+
+        // Outside any dialog, Escape still only leaves the focused field.
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let outside = make_field(surface, &surface.root, 30);
+        crate::text_input::focus(&outside);
+        assert_eq!(
+            crate::text_input::focused_in(surface, ROOT_ID),
+            Some(outside)
+        );
+        let _ = surface.take_events();
+        assert!(key_pressed(surface, &escape));
+        assert!(
+            crate::text_input::focused_in(surface, ROOT_ID).is_none(),
+            "outside a dialog the field only leaves"
+        );
+        assert!(
+            !surface
+                .take_events()
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::RequestClose),
+            "outside a dialog Escape must not send RequestClose"
+        );
+
+        // Inside a secondary app window's modal, first Escape closes that
+        // window's modal without dismissing another window's modal.
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+
+        let modal8 = NshView::new(81, ViewKind::Modal);
+        modal8.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+        modal_config(
+            surface,
+            &modal8,
+            &ModalConfig {
+                window: 8,
+                close_on_escape: true,
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        present(surface, &modal8);
+
+        let modal7 = NshView::new(71, ViewKind::Modal);
+        modal7.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+        modal_config(
+            surface,
+            &modal7,
+            &ModalConfig {
+                window: 7,
+                close_on_escape: true,
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        let field7 = make_field(surface, &modal7, 72);
+        present(surface, &modal7);
+        crate::text_input::focus(&field7);
+        let _ = surface.take_events();
+        {
+            let _guard = crate::app_window::enter(surface, 7).unwrap();
+            assert!(key_pressed(surface, &escape));
+        }
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 71 && *kind == EventKind::Dismiss),
+            "first Escape in window 7's modal field should dismiss window 7's modal, got {events:?}"
+        );
+        assert!(
+            !events.iter().any(|(id, _, _)| *id == 81),
+            "window 8's modal must remain untouched, got {events:?}"
+        );
+
         crate::text_input::destroyed(surface);
         crate::app_window::close_all(surface);
         // SAFETY: test app host window.
