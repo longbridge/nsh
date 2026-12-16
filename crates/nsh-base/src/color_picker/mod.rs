@@ -906,7 +906,11 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
     let disabled = move || props.disabled.get() || picker.disabled();
     // What the user is typing, until the field is left.
     let draft = signal(None::<String>);
+    // Whether this draft already published a `Change` (channel fields apply
+    // each typed number live), so dropping it still owes a `ChangeEnd`.
+    let live = stored(false);
     let take = move || {
+        live.replace(false);
         let text = draft.get_untracked();
         if text.is_some() {
             draft.set(None);
@@ -919,7 +923,12 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
     // blur/submit cannot commit stale text and re-enabling shows the real color.
     effect(move || {
         if disabled() {
-            let _ = take();
+            // A channel draft was already applied and reported as `Change`;
+            // close that edit with its `ChangeEnd` before discarding it.
+            let published = live.get();
+            if take().is_some() && published {
+                picker.end();
+            }
             if focused.replace(false) {
                 field.blur();
             }
@@ -988,7 +997,11 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
                 && let Ok(v) = text.trim().parse::<f64>()
                 && v.is_finite()
             {
-                picker.set(picker.now().with_channel(space, channel, v));
+                let before = picker.now();
+                picker.set(before.with_channel(space, channel, v));
+                if picker.now() != before {
+                    live.replace(true);
+                }
             }
         })
         .on_blur(move || {

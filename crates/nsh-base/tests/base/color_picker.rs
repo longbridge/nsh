@@ -1124,3 +1124,50 @@ fn disabled_channel_color_field_ignores_edits_and_commits() {
     app.wait_for("text:Hex #ff82f6").unwrap();
     assert_eq!(ends(app.screen()), vec!["#ff82f6"]);
 }
+
+#[test]
+fn disabling_channel_color_field_mid_edit_ends_the_change() {
+    let mut app = start_toggle_disabled_fields();
+    assert_eq!(app.screen().input_text("label:Red").unwrap(), Some("59"));
+
+    // A channel field applies each typed number live as `Change`.
+    app.clear("label:Red").unwrap();
+    app.type_text("label:Red", "200").unwrap();
+    app.wait_for("text:Hex #c882f6").unwrap();
+    assert!(!app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+
+    // Disabling mid-edit closes the published change with one `ChangeEnd`.
+    app.press("id:toggle-field").unwrap();
+    app.wait_for("text:FieldDisabled true").unwrap();
+    app.settle();
+    assert_eq!(ends(app.screen()), vec!["#c882f6"]);
+    let changes = changes_text(app.screen());
+
+    // Nothing more after the field is disabled.
+    let red_id = app.screen().id("label:Red").unwrap();
+    app.engine().control().dispatch_event(
+        red_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "10".into(),
+            count: 30,
+        },
+    );
+    app.engine()
+        .control()
+        .dispatch_event(red_id, EventKind::Blur, EventPayload::None);
+    app.settle();
+    assert!(app.shows("Hex #c882f6"));
+    assert_eq!(ends(app.screen()), vec!["#c882f6"]);
+    assert_eq!(changes_text(app.screen()), changes);
+}
+
+fn changes_text(screen: &Screen) -> String {
+    screen
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Changes "))
+        .unwrap_or_default()
+        .to_owned()
+}
