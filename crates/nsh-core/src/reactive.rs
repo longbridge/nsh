@@ -1862,6 +1862,26 @@ pub fn handler_batch<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// [`handler_batch`] in two halves, for a host that ends the batch from
+/// inside its own call frame: `None` inside a running round.
+pub fn begin_handler_batch<H: Host>(h: H) -> Option<(bool, bool)> {
+    let wait = begin_updates(h, false)?;
+    let was = std::mem::replace(&mut g(h).flushable, !wait);
+    Some((wait, was))
+}
+
+/// How many computations and effects the running round queued.
+pub fn queued<H: Host>(h: H) -> usize {
+    let graph = g(h);
+    graph.updates.as_ref().map_or(0, Vec::len) + graph.effects.as_ref().map_or(0, Vec::len)
+}
+
+/// Ends what [`begin_handler_batch`] began.
+pub fn end_handler_batch<H: Host>(h: H, (wait, was): (bool, bool)) {
+    g(h).flushable = was;
+    end_updates(h, wait);
+}
+
 /// Runs now what the running handler's batch ([`handler_batch`]) queued so
 /// far (its computations, then its effects, as its end would) and goes on
 /// batching the rest. Called before a component's API is read or called:
