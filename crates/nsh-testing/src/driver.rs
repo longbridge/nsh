@@ -11,7 +11,7 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestStep, ViewStyle};
+use nsh_dev::protocol::{ClockChange, TestMouseButton, TestStep, ViewStyle};
 use serde_json::Value;
 
 use crate::{
@@ -729,6 +729,20 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::PressAt { selector, x, y } => {
             format!("press({selector}, {}, {})", Points(*x), Points(*y))
         }
+        TestStep::PressButton {
+            selector,
+            button,
+            x: Some(x),
+            y: Some(y),
+        } => format!(
+            "press({selector}, {}, {}, {})",
+            Points(*x),
+            Points(*y),
+            button.name()
+        ),
+        TestStep::PressButton {
+            selector, button, ..
+        } => format!("press({selector}, {})", button.name()),
         TestStep::LongPress { selector } => format!("longPress({selector})"),
         TestStep::Type { selector, text } => format!("type({selector}, {text:?})"),
         TestStep::Submit { selector } => format!("submit({selector})"),
@@ -829,6 +843,27 @@ impl Driver for Remote {
             None => TestStep::Press {
                 selector: selector.into(),
             },
+        })
+    }
+    fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        let button = match button {
+            nsh_core::MouseButton::Middle => TestMouseButton::Middle,
+            nsh_core::MouseButton::Back => TestMouseButton::Back,
+            nsh_core::MouseButton::Forward => TestMouseButton::Forward,
+            nsh_core::MouseButton::Left | nsh_core::MouseButton::Right => {
+                return self.press(selector, at);
+            }
+        };
+        self.action(TestStep::PressButton {
+            selector: selector.into(),
+            button,
+            x: at.map(|p| p.x.0),
+            y: at.map(|p| p.y.0),
         })
     }
     fn long_press(&mut self, selector: &str) -> Result<(), String> {
