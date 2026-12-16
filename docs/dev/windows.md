@@ -87,7 +87,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   one. While a window shows backdrop views, the tree moves to the upper one (`Composition::backdrops_placed`) and a
   `DesktopWindowTarget` in the lower one holds a sprite of the brush per view, under everything NSH draws, clipped to the
   rectangle around its ancestors' clips (so, as with a web view, it can show past an ancestor's rounded corners), rounded
-  by its largest corner radius and placed each frame from the view's `Placement`, as a composed component's visual is.
+  by its own corners and placed each frame from the view's `Placement`. Continuous or unequal corners use a
+  `CompositionPath` backed by the same Direct2D outline as the view. Moving the sprite reuses its path.
   An overlay shown in a popup window (`popup.rs`) gets the same blur in the popup's own composition (`draw_popup` collects
   the placements and `popup_frame` hands them to `backdrops_placed`); a `backdropFilter` there reads the popup's cleared
   transparent pixels, so it blurs nothing (#5557).
@@ -459,22 +460,51 @@ whole frame byte for byte. A test-only probe counts the decoration entry points 
 misses the damage reaches `draw_backdrop`, `draw_background` and the outer-shadow bake zero times (1, 1, 1 before the
 skip), while the parent whose shadow meets the damage reaches all three.
 
-A rounded box's `ID2D1Geometry` is made lazily (`decor::BoxShape`): a uniform fill draws `FillRoundedRectangle`, a
-multi-fill clip takes one geometry once and forgets it after squaring the corners, and only corners that differ
-(`FillGeometry`) make one.
+A rounded box's `ID2D1Geometry` is made lazily (`decor::BoxShape`). Equal circular corners use
+`FillRoundedRectangle`. Unequal or continuous corners share the geometry cache with content clips.
+Solid border and outline rings share that bounded cache. Their keys include edge widths or outline
+width and offset, so movement and color changes reuse the path. Multi-fill backgrounds take one
+clip and draw square fills inside it. Continuous outlines use
+`nsh_core::shape::rounded_rect` for fills, clips, borders and shadows. The geometry and shadow keys
+include the curve, and shadow slices keep the full corner transition outside the stretched center.
+Separately hosted native windows and DirectComposition rectangle clips retain circular corners.
 
-Decoration bitmaps (blurred shadows, conic gradients) live in a 96 MiB LRU cache whose eviction now knows the
+Small solid continuous fills and single-color border rings reuse rasterized coverage after a second request.
+The key includes the color, scale, local bounds, radii, border widths and fractional device-pixel
+translation on each axis. The bake snaps outwards in target pixels. Movement by whole pixels can
+then reuse it without shifting the antialiased edge. Fades applied to the brush, larger shapes and
+transforms other than translation use the vector path. The size limit is 512 physical pixels per side.
+
+Large translated panels with simple shape children can record the children once and replay them
+through disjoint pixel-aligned bands (`render::corner_clip`). The center uses a rectangle. The top,
+bottom and any fractional side pixels keep the geometric mask. Dense command lists, transforms,
+text and native content keep the whole clip. When partial damage stays inside the straight center,
+the damage clip already excludes the corners and a rectangle suffices.
+
+Decoration bitmaps (fills, rings, blurred shadows and conic gradients) live in a 96 MiB LRU cache whose eviction knows the
 drawing pass: `render::draw_into` opens a frame (`decor::begin_frame`, nested offscreen passes share it, `Drop`
 closes it on early returns), `get_or_make` records it beside the LRU use, and eviction drops other passes' bitmaps
 first, so a pass keeps what it draws with. When every cached bitmap is current the bound still wins and the oldest
 current bitmaps go; the bitmap just returned is already cloned out for its caller.
 
-Outer shadows stay whole-bitmap bakes. A nine-patch of one small square's blur was implemented and measured, then
-removed: Direct2D's Gaussian blur is translation-invariant in the corner, edge and middle for the same local shape on
-different bitmap sizes, but a destination whose shape extent differs moves the faint outer tail by one alpha unit
-(a 66 × 66 shape and a 200 × 80 one on the same 224 × 104 canvas differ at alpha 1 versus 0), so sliced pixels cannot
-equal a whole-frame bake byte for byte. The reference bake and its cache key stay, and the deferral is recorded on
-the performance page.
+Outer shadows and translated continuous inset shadows use a compact bitmap where the middle can
+be stretched. The outer slices retain the blur and full corner transitions of both the mask and the
+spread shape. Width changes preserve the fractional pixel extent, and the joins land on target pixel
+boundaries. Small boxes keep a whole bitmap. Blur rounding can change the faint tail by a few levels.
+
+To compare continuous and circular corners, run the same 100 moving cards as the Linux benchmark.
+The first command opens a window. Keep it visible and run the test alone. The other two run offscreen.
+
+```sh
+cargo test --release -p nsh-platform-windows --lib continuous_corner_frame_cost -- --ignored --nocapture --test-threads=1
+cargo test --release -p nsh-platform-windows --lib continuous_corner_throughput -- --ignored --nocapture --test-threads=1
+cargo test --release -p nsh-platform-windows --lib continuous_corner_extended -- --ignored --nocapture --test-threads=1
+```
+
+Each scene warms up for 30 frames and samples 180. Window intervals measure ticker cadence, including
+display pacing. The offscreen result is the median time per frame across batches of ten full redraws
+at 1200 × 800 points, including one readback per batch. The extended cases cover half-point scrolling,
+large clipped panels and resizing shadows at the reported scales. Compare builds at the same settings.
 
 What a frame costs then follows what changed: the gallery's Stocks page (~690 views, 1200 × 800 points on a 150%
 display) changes ~34 views a frame (pulsing sparklines, prices, the chart's live point), drawn in ~1.4 ms of
@@ -615,7 +645,7 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   scroll snapping does, rather than moving on in the scroll's direction.
 - **`mixBlendMode` and `backdropFilter`** are drawn (unlike Linux), except inside a view that is itself drawn
   offscreen (a filtered or 3D-transformed ancestor): there the blend is normal and the backdrop unfiltered.
-  `borderCurve: "continuous"` draws circular corners; Android's `elevation` is not drawn.
+  Android's `elevation` is not drawn.
 - **Text**: head and middle ellipses apply to a single line only (more lines fall back to a tail ellipsis); the
   paragraph direction is set per text, not per paragraph; color emoji come from COLR fonts only (Segoe UI Emoji is
   one); small caps are not synthesized (only fonts with the `smcp` feature have them).

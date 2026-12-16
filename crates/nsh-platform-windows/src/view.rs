@@ -311,11 +311,8 @@ impl ViewState {
 
     /// The corner radii (top left, top right, bottom right, bottom left),
     /// clamped as CSS clamps them to the box.
-    pub(crate) fn radii(&self) -> [f32; 4] {
-        let s = &self.style;
-        let corners = s.corner_radius.to_array();
-        let r: [f32; 4] = std::array::from_fn(|i| corners[i].unwrap_or(s.border_radius).0);
-        crate::geom::fit_radii(self.frame.size.width.0, self.frame.size.height.0, r)
+    pub(crate) fn radii(&self) -> nsh_core::CornerRadii {
+        self.style.radii().fit(self.frame.size)
     }
 
     /// True if its children are clipped to its rounded bounds.

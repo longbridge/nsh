@@ -263,8 +263,9 @@ Different, or not supported:
   page does not blur it. `baseUrl` takes `http(s)` URLs. A native component that brings a window of its own
   stays above everything NSH draws.
 - **Video**: the formats the installed codecs decode; the control bar always shows with `controls`.
-- **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform;
-  `borderCurve: "continuous"` draws circular corners.
+- **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform.
+- **`borderCurve: "continuous"`** smooths view backgrounds, borders, shadows and clips. Separate native surfaces
+  such as WebView2 keep circular corners.
 - **Text**: head and middle ellipses on a single line only (more lines get a tail ellipsis); color emoji from COLR
   fonts only; small caps only where the font has them.
 - **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text
