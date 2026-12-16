@@ -8,7 +8,7 @@
 //! cancels what it awaited (an HTTP request, a timer), so only the latest
 //! load ever ends.
 
-use std::{future::Future, rc::Rc};
+use std::{cell::Cell, future::Future, rc::Rc};
 
 use super::{
     Spawned,
@@ -219,15 +219,22 @@ where
         .with_untracked(Option::is_none)
         .then(use_context::<LoadingScope>)
         .flatten();
-    let counted = stored(false);
-    let uncount = move || {
-        if counted.replace(false)
-            && let Some(scope) = scope
-        {
-            scope.pending.update(|n| *n = n.saturating_sub(1));
+    // Outside the graph: the owner's cleanups run after what it made is
+    // disposed, so a value of the owner's is gone by then. The boundary's
+    // count is still there: it was made before the boundary's content,
+    // and what an owner made goes last made first.
+    let counted = Rc::new(Cell::new(false));
+    let uncount = {
+        let counted = counted.clone();
+        move || {
+            if counted.replace(false)
+                && let Some(scope) = scope
+            {
+                scope.pending.update(|n| *n = n.saturating_sub(1));
+            }
         }
     };
-    cleanup(uncount);
+    cleanup(uncount.clone());
     // Before the bindings: what a load starts with is there when they run.
     render_effect(move || {
         resource.trigger.with(|_| ());
@@ -250,6 +257,7 @@ where
                 scope.pending.update(|n| *n += 1);
             }
             let load = fetcher(source, ResourceInfo { refetching });
+            let uncount = uncount.clone();
             task.replace(Some(spawn(async move {
                 let loaded = load.await;
                 batch(|| match loaded {
