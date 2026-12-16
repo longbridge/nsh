@@ -101,7 +101,15 @@ pub(crate) fn certify_key(
     let root = read_secret(root)?;
     let key = read_public(key)?;
     let from = now();
-    let cert = certify(&root, &key, apps, from, from + days * 86_400);
+    // Checked: release builds wrap on overflow, which would sign a
+    // certificate that ends within hours while this reports `days`.
+    let Some(until) = days
+        .checked_mul(86_400)
+        .and_then(|seconds| from.checked_add(seconds))
+    else {
+        bail!("--days {days} ends past the latest time a certificate can hold");
+    };
+    let cert = certify(&root, &key, apps, from, until);
     write(out, cert.to_json().as_bytes())?;
     println!(
         "{}: key {} certified by root {} for {} until {} days from now",
@@ -673,6 +681,37 @@ mod tests {
                 "{keys:?} {packages:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A number of days whose end does not fit in a timestamp is refused,
+    /// not wrapped into a certificate that ends within hours.
+    #[test]
+    fn certify_refuses_days_past_the_end_of_time() {
+        let dir = std::env::temp_dir().join(format!("nsh-certify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = SecretKey::generate().unwrap();
+        let key = SecretKey::generate().unwrap();
+        write(&dir.join("root.secret"), root.to_base64().as_bytes()).unwrap();
+        write(&dir.join("key.pub"), key.public().to_base64().as_bytes()).unwrap();
+        let out = dir.join("key.cert");
+        let apps = ["*".to_owned()];
+        let certify = |days| {
+            certify_key(
+                &dir.join("root.secret"),
+                &dir.join("key.pub"),
+                &apps,
+                days,
+                &out,
+            )
+        };
+
+        assert!(certify(u64::MAX / 86_400 + 1).is_err());
+        assert!(certify(u64::MAX / 86_400).is_err());
+        assert!(!out.exists());
+        certify(365).unwrap();
+        assert!(out.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
