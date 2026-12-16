@@ -65,7 +65,7 @@ pub(crate) struct JsData {
     /// made on the first event ([`call_listener`]).
     listener_call: Option<(JsValue, JsValue)>,
     /// The batches of the listeners running now, innermost last.
-    listener_batches: Vec<Option<(bool, bool)>>,
+    listener_batches: Vec<(bool, bool)>,
 }
 
 /// A context value set by a provider.
@@ -2252,69 +2252,111 @@ unsafe extern "C" fn end_listener_batch(
     _argv: *mut JsValue,
 ) -> JsValue {
     // SAFETY: a short borrow of the graph.
-    if let Some(Some(batch)) = unsafe { graph(cx) }.data.listener_batches.pop() {
+    if let Some(batch) = unsafe { graph(cx) }.data.listener_batches.pop() {
         r::end_handler_batch(Js(cx), batch);
     }
     UNDEFINED
 }
 
-/// Calls listener `f` with `payload` (both borrowed) in one handler batch.
-/// The batch's effects run inside a JS frame (a small trampoline): QuickJS
-/// calls made with JS on the stack are cheaper, so effects run there cost
-/// what they did when a listener's write ran them. `true` when the
-/// listener threw (exception pending).
+/// The trampoline `(end) => end()` and its native `end`, made once per
+/// context; `None` when they could not be made.
+fn listener_call(cx: *mut JsContext) -> Option<(JsValue, JsValue)> {
+    // SAFETY: a short borrow of the graph.
+    if let Some(v) = unsafe { graph(cx) }.data.listener_call {
+        return Some(v);
+    }
+    let src = c"(function (end) { end() })";
+    // SAFETY: a valid context and NUL-terminated source.
+    let call = unsafe {
+        qjs::JS_Eval(
+            cx,
+            src.as_ptr(),
+            src.to_bytes().len() as _,
+            c"<listener>".as_ptr(),
+            0,
+        )
+    };
+    // SAFETY: as above.
+    if unsafe { qjs::JS_IsException(call) } {
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        return None;
+    }
+    // SAFETY: a valid context and a static C function.
+    let end = unsafe {
+        qjs::JS_NewCFunction2(
+            cx,
+            Some(end_listener_batch),
+            c"end".as_ptr(),
+            0,
+            qjs::JSCFunctionEnum_JS_CFUNC_generic,
+            0,
+        )
+    };
+    // SAFETY: as above; `call` is ours to free on failure.
+    if unsafe { qjs::JS_IsException(end) } {
+        unsafe {
+            qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+            qjs::JS_FreeValue(cx, call);
+        }
+        return None;
+    }
+    // SAFETY: a short borrow of the graph; it owns both values from here.
+    unsafe { graph(cx) }.data.listener_call = Some((call, end));
+    Some((call, end))
+}
+
+/// Queued runs from which a listener's batch ends through the trampoline.
+const TRAMPOLINE_MIN: usize = 4;
+
+/// Calls listener `f` with `payload` (both borrowed) in one handler batch,
+/// as [`r::handler_batch`] does, but ends the batch inside a JS frame (a
+/// small trampoline) when it queued work. QuickJS calls made with no JS
+/// frame on the stack cost about 25 ns more each, so a press fanning out
+/// to hundreds of effects ran them slower than when the listener's write
+/// ran them nested (T-15451). `true` when the listener threw (exception
+/// pending).
 pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) -> bool {
     let batch = r::begin_handler_batch(Js(cx));
     let mut args = [payload];
     // SAFETY: borrowed live values.
     let called = unsafe { qjs::JS_Call(cx, f, UNDEFINED, 1, args.as_mut_ptr()) };
+    // SAFETY: `called` is owned here; an exception value needs no free.
     let threw = unsafe { qjs::JS_IsException(called) };
-    let Some(batch) = batch else {
-        if !threw {
-            unsafe { qjs::JS_FreeValue(cx, called) }
-        };
-        return threw;
-    };
     if !threw {
         unsafe { qjs::JS_FreeValue(cx, called) };
     }
-    if !r::has_queued(Js(cx)) {
-        r::end_handler_batch(Js(cx), batch);
-        return threw;
-    }
-    let exception = if threw {
-        Some(unsafe { qjs::JS_GetException(cx) })
+    let Some(batch) = batch else { return threw };
+    // The trampoline costs about one call; it pays off from a few queued
+    // runs on (each saves ~25 ns), so a lone effect ends from here.
+    let trampoline = if r::queued(Js(cx)) >= TRAMPOLINE_MIN {
+        listener_call(cx)
     } else {
         None
     };
-    let (call, end) = match unsafe { graph(cx) }.data.listener_call {
-        Some(v) => v,
-        None => unsafe {
-            let src = c"(function (end) { end() })";
-            let call = qjs::JS_Eval(
-                cx,
-                src.as_ptr(),
-                src.to_bytes().len() as _,
-                c"<listener>".as_ptr(),
-                0,
-            );
-            let end = qjs::JS_NewCFunction2(
-                cx,
-                Some(end_listener_batch),
-                c"end".as_ptr(),
-                0,
-                qjs::JSCFunctionEnum_JS_CFUNC_generic,
-                0,
-            );
-            graph(cx).data.listener_call = Some((call, end));
-            (call, end)
-        },
+    let Some((call, end)) = trampoline else {
+        r::end_handler_batch(Js(cx), batch);
+        return threw;
     };
-    unsafe { graph(cx) }.data.listener_batches.push(Some(batch));
+    // Effects must not see the listener's pending exception.
+    // SAFETY: takes the pending exception, owned until rethrown.
+    let exception = threw.then(|| unsafe { qjs::JS_GetException(cx) });
+    let depth = unsafe { graph(cx) }.data.listener_batches.len();
+    unsafe { graph(cx) }.data.listener_batches.push(batch);
     let mut args = [end];
+    // SAFETY: the graph's own live values.
     let r = unsafe { qjs::JS_Call(cx, call, UNDEFINED, 1, args.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, r) };
+    if unsafe { qjs::JS_IsException(r) } {
+        // The trampoline failed (e.g. stack overflow): end the batch here.
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+    } else {
+        unsafe { qjs::JS_FreeValue(cx, r) };
+    }
+    if unsafe { graph(cx) }.data.listener_batches.len() > depth {
+        let batch = unsafe { graph(cx) }.data.listener_batches.pop().unwrap();
+        r::end_handler_batch(Js(cx), batch);
+    }
     if let Some(e) = exception {
+        // SAFETY: rethrows the owned exception.
         unsafe { qjs::JS_Throw(cx, e) };
     }
     threw

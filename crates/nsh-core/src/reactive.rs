@@ -1672,11 +1672,10 @@ pub fn begin_handler_batch<H: Host>(h: H) -> Option<(bool, bool)> {
     Some((wait, was))
 }
 
-/// Whether the running round queued computations or effects.
-pub fn has_queued<H: Host>(h: H) -> bool {
+/// How many computations and effects the running round queued.
+pub fn queued<H: Host>(h: H) -> usize {
     let graph = g(h);
-    graph.updates.as_ref().is_some_and(|q| !q.is_empty())
-        || graph.effects.as_ref().is_some_and(|q| !q.is_empty())
+    graph.updates.as_ref().map_or(0, Vec::len) + graph.effects.as_ref().map_or(0, Vec::len)
 }
 
 /// Ends what [`begin_handler_batch`] began.
