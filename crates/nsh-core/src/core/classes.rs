@@ -2659,17 +2659,11 @@ impl<M: TextEngine> Core<M> {
                 vertical_align,
                 direction: _,
                 logical,
-                pending,
+                mut pending,
                 perspective,
             } = style;
             let has_logical = !logical.is_empty();
-            let sticky = super::prepare_layout(
-                &mut layout,
-                &mut view,
-                &logical,
-                rtl,
-                pending.sticky_position,
-            );
+            let sticky = super::prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);

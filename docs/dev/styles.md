@@ -394,11 +394,12 @@
   colors per side, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` / `flexBasis`,
   grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and a `null`
   longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
-  (`corner_radius` over `border_radius`), start / end properties are placed after the physical ones
-  (`apply_direction`). Between layers (classes, then the inline style; a Rust component's own style, then the app's)
-  order still decides, and classes keep "later wins". `outlineStyle: "none"` hides the outline whatever the width, and
-  the `animation*` timing keys apply with or before `animationName` (`Style::pending` keeps them); `transition*` keys
-  already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
+  (`corner_radius` over `border_radius`); within one style object, logical `start` / `end` properties win over
+  shorthands (`StyleKey::longhands`) and physical horizontal sides (`StylePatch::set`). Between layers (classes,
+  then the inline style; a Rust component's own style, then the app's) and within classes, declaration order
+  decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep
+  "later wins". `outlineStyle: "none"` hides the outline whatever the width, and the `animation*` timing keys apply with
+  or before `animationName` (`Style::pending` keeps them); `transition*` keys already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
   `text-shadow-*` do),
   `fontVariant` (OpenType `smcp` / `onum` / `lnum` / `tnum` / `pnum`: CoreText feature settings, `Paint.setFontFeatureSettings`)
   and `writingDirection`.
