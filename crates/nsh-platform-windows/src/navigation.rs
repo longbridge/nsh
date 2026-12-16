@@ -1887,6 +1887,14 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
     })
 }
 
+/// Whether `view` is attached, belongs to the window receiving input, and is
+/// within that window's active modal focus scope.
+pub(crate) fn in_input_scope(surface: &Surface, view: &NshView) -> bool {
+    view.attached()
+        && crate::app_window::window_of(surface, view) == surface.input_root().id()
+        && in_focus_scope(surface, view)
+}
+
 /// Window `window` of the app's own opened: the modals presented for it
 /// earlier in the batch (a dialog open from the first render is inserted
 /// before the window that holds it) were hosted by the surface's root,
