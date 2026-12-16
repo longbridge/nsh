@@ -2694,8 +2694,8 @@ impl App {
     /// button instead: the view and those around it listening hear
     /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
     /// navigation consumed `"back"`, and no `onPress` (the back button goes
-    /// back too, as in browsers). Desktops and the web, headless only for
-    /// now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// back too, as in browsers). Desktops and the web, headless and on
+    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn press(
         this: Instance<Self>,
         selector: String,

@@ -1116,5 +1116,5 @@ GPUI control API.
 and `"forward"`. The secondary button stays `rightClick`'s, which opens a context menu (and emits `onMouseUp` plus,
 when unconsumed by `onContextMenu`, `onAuxClick`). A non-primary button is a mouse button's release (`onMouseUp` with
 that `button`, followed by `onAuxClick` unless back navigation consumed `"back"`) and no `onPress`, as the hosts report
-it; there is no separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless only for now
-(`Driver::press_button` rejects on a `--target` host).
+it; there is no separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless and `--target windows`
+for now (`TestStep::PressButton` carries it to a real host; `Native::press_button` rejects on other `--target` hosts).
