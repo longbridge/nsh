@@ -2229,4 +2229,117 @@ mod tests {
             "[0,1,2]"
         );
     }
+
+    #[test]
+    fn host_collect_garbage_compaction_keeps_event_dispatch_safe() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nsh_core::{EventKind, EventPayload, Op};
+
+        let mut host = crate::Host::new().unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            super::install_globals(&cx);
+        });
+        let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+        let err_log = errors.clone();
+        host.set_error_handler(Box::new(move |err| {
+            err_log.borrow_mut().push(err.message.clone());
+        }));
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            globalThis.disposeBranch = globalThis.__nsh_reactive.createRoot((dispose) => {
+                const btn = element("view");
+                prop(btn, "onPress", () => { throw new Error("late click"); });
+                globalThis.staleBtn = btn;
+                return dispose;
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let btn_id = ops
+            .iter()
+            .rev()
+            .find_map(|op| match *op {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("branch element created");
+
+        let btn_owner = host.with_raw(|raw| crate::dom::owner_of_node(raw, btn_id));
+        assert_ne!(btn_owner, super::NONE_OWNER);
+
+        // Unmount the root and compact its tail slot via idle GC.
+        host.eval_source("globalThis.disposeBranch();").unwrap();
+        host.collect_garbage();
+
+        host.with_raw(|raw| {
+            // SAFETY: short borrow between JS calls.
+            let total_slots = unsafe { super::graph(raw) }.slots().1;
+            assert!(total_slots <= btn_owner as usize);
+            assert_eq!(crate::dom::owner_of_node(raw, btn_id), super::NONE_OWNER);
+            let (child_root, has_live) =
+                super::with_root_under(raw, btn_owner, || super::has_owner(raw));
+            assert!(has_live);
+            super::dispose_owner(raw, child_root);
+            super::dispose_owner(raw, btn_owner);
+        });
+
+        // A throwing listener on the still-referenced node walks
+        // `catch_listener_failure -> boundary_of -> is_live_owner` with the compacted owner.
+        host.dispatch_event(btn_id, EventKind::Press, &EventPayload::None);
+        let caught = errors.borrow();
+        assert_eq!(caught.len(), 1, "uncaught listener error: {caught:?}");
+        assert!(caught[0].contains("late click"), "{:?}", caught[0]);
+
+        // Double dispose from JS across `collect_garbage()` must also be safe.
+        host.collect_garbage();
+        host.eval_source("globalThis.disposeBranch();").unwrap();
+    }
+
+    #[test]
+    fn owner_handle_queries_with_root_under_and_double_dispose_survive_compaction() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default());
+            super::install_globals(&cx);
+            let raw = cx.as_raw().as_ptr();
+
+            let (tail_root, handle) = super::with_root(raw, || {
+                let sig = super::new_signal(raw, super::UNDEFINED);
+                super::provide(raw, super::boundary_key(raw), sig);
+                // SAFETY: `raw` is live and `sig` is an owned JSValue from `new_signal`.
+                unsafe { rquickjs::qjs::JS_FreeValue(raw, sig) };
+                super::owner_handle(raw)
+            });
+            assert_eq!(super::live_owner(raw, handle), tail_root);
+            let b = super::boundary_of(raw, handle).expect("live boundary");
+            // SAFETY: owned value returned by `boundary_of`.
+            unsafe { rquickjs::qjs::JS_FreeValue(raw, b) };
+
+            super::dispose_owner(raw, tail_root);
+            let total_slots = {
+                // SAFETY: short borrow between JS calls.
+                let g = unsafe { super::graph(raw) };
+                g.compact();
+                g.slots().1
+            };
+            assert!(total_slots <= tail_root as usize);
+            assert_eq!(super::live_owner(raw, handle), super::NONE_OWNER);
+            assert!(super::boundary_of(raw, handle).is_none());
+
+            let (child_root, has_live) =
+                super::with_root_under(raw, tail_root, || super::has_owner(raw));
+            assert!(has_live);
+            super::dispose_owner(raw, child_root);
+            super::dispose_owner(raw, tail_root);
+
+            crate::state::uninstall(&cx);
+        });
+    }
 }
