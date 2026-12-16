@@ -1513,9 +1513,11 @@ How users get it (`website/docs/installation.md`):
   x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
   release build and `nsh component list` through the installed symlink.
   Pull requests and pushes to `main` that change the package files run these checks without writing to the tap.
-- Scoop: the release job fills in `.github/packages/nsh.json` and attaches it as `nsh.json`; Scoop installs from
-  `releases/latest/download/nsh.json` and updates from the same URL, so nothing is committed anywhere.
-- mise: its `github:` backend picks the archive by OS and architecture, strips `nsh/` and finds `bin/`.
+- Scoop: `nsh` is in Scoop's Main bucket (`scoop install nsh`, x86_64 and arm64); its manifest's `checkver` and
+  `autoupdate` follow the GitHub releases, so Scoop's own bot picks up a new version. The release job still fills in
+  `.github/packages/nsh.json` and attaches it as `nsh.json`, for `scoop install <url>`.
+- mise: `nsh` is in mise's registry (`mise use nsh`), backed by `github:longbridge/nsh`; that backend picks the archive
+  by OS and architecture, strips `nsh/` and finds `bin/`.
 
 ### Runners
 
