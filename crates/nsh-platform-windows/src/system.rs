@@ -1146,10 +1146,8 @@ pub(crate) fn window_resized(surface: &Surface, id: NodeId, width: f32, height: 
 
 /// Hosts a new overlay over `surface`'s views and fades it in.
 fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
-    if matches!(kind, OverlayKind::Dialog(_)) {
-        // Its keys (Return, Escape) are the window's, not a page's.
-        crate::native::take_keyboard(surface);
-    }
+    let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     let env = surface.environment.get();
     place(surface, &kind, env.window.width.0, env.window.height.0);
     OVERLAYS.with(|o| {
@@ -1159,6 +1157,8 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Its keys (Return, Escape) are the window's, not a page's.
+    crate::native::take_keyboard(surface, window);
     if env.reduce_motion {
         kind.opacity().set(1.0);
     } else {
