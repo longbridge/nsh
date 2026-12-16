@@ -113,8 +113,10 @@ or bottom of the editor scrolls the document along, faster the further the point
 An editor is sized as a block with `height: auto`: without a height it is as tall as its document laid out at its
 width, plus its padding, and it grows and shrinks with each edit. `maxHeight` (`max-h-*`) stops it there, and the
 document scrolls inside it from then on, keeping the caret in view, as a multiline `Input` does; `minHeight`
-(`min-h-*`) keeps it at least that tall. A height or flex sizing (`h-*`, `flex-1`) gives it a fixed box that the
-document scrolls in. A chat composer is an editor with a `maxHeight` and no height:
+(`min-h-*`) keeps it at least that tall. Scroll views around the editor keep the caret in view too, so an editor
+without a height inside a `Scroll` follows the line being typed as it grows. A height or flex sizing (`h-*`,
+`flex-1`) gives it a fixed box that the document scrolls in. A chat composer is an editor with a `maxHeight` and
+no height:
 
 ```tsx
 <RichEditor editor={editor} class="max-h-40 px-3 py-2" />
