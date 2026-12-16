@@ -10417,6 +10417,108 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
   }
 });
 
+test("after a two-finger transform gesture ends, the remaining finger reports its touch moves and end", () => {
+  const { player, sent } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.ancestors = () => [];
+  player.stopZoom = () => {};
+  const phases = [];
+  const states = [];
+  const pans = [];
+  const scrolls = [];
+  const view = (id, events = [], props = {}) => ({
+    _id: id,
+    _events: new Set(events),
+    _props: props,
+    _tracked: 1,
+    _states: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }),
+  });
+  const press = view(3, ["onPressIn", "onPressOut", "onPress"]);
+  const state = view(4);
+  const pan = view(5, [], { panActivation: [20, null, null, null, null, null] });
+  const scroll = { _id: 6, _kind: "scroll", _events: new Set(), _behavior: {}, scrollLeft: 0, scrollTop: 0 };
+  player.wasm.nsh_pan = (...args) => (pans.push(args), -1);
+  player.wasm.nsh_states = (id, next) => (states.push([id, next]), -1);
+  player.wasm.nsh_scroll_ended = () => -1;
+  player.event = (id, name) => sent.push([name, id]);
+  player.scrollEvent = (el, name) => scrolls.push([el._id, name]);
+  const a = { touchPath: [1], states: [], x: 0, y: 0 };
+  const b = {
+    touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
+    layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
+    press, longPress: press, pressed: true,
+    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
+  };
+  player.pointers = new Map([[1, a], [2, b]]);
+  player.twoFinger = { el: { _gestures: {} } };
+  player.touchEvent = (phase, id) => phases.push([phase, id]);
+  player.pointerUp({ pointerId: 1, pointerType: "touch" }, false);
+  player.pointerMove({ pointerId: 2, pointerType: "touch", clientX: 80, clientY: 60, preventDefault() {} });
+  player.pointerUp({ pointerId: 2, pointerType: "touch" }, false);
+  assert.deepEqual(phases, [[2, 1], [1, 2], [2, 2]]);
+  assert.equal(player.twoFinger, null);
+  assert.equal(player.pointers.size, 0);
+  assert.deepEqual(states, [[4, 0]], "the remaining finger's pressed state clears");
+  assert.deepEqual(sent, [], "the remaining finger presses nothing");
+  assert.deepEqual(pans, [], "the remaining finger starts no pan");
+  assert.deepEqual(scrolls, [], "the remaining finger starts no scroll");
+});
+
+test("after a two-finger pinch zoom ends, the remaining finger reports its touch moves and end", () => {
+  const { player, sent } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.ancestors = () => [];
+  player.stopZoom = () => {};
+  const phases = [];
+  const states = [];
+  const pans = [];
+  const scrolls = [];
+  const zoomEnds = [];
+  const view = (id, events = [], props = {}) => ({
+    _id: id,
+    _events: new Set(events),
+    _props: props,
+    _tracked: 1,
+    _states: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }),
+  });
+  const press = view(3, ["onPressIn", "onPressOut", "onPress"]);
+  const state = view(4);
+  const pan = view(5, [], { panActivation: [20, null, null, null, null, null] });
+  const scroll = { _id: 6, _kind: "scroll", _events: new Set(), _behavior: {}, scrollLeft: 0, scrollTop: 0 };
+  const zoom = { _id: 7, clientWidth: 200, clientHeight: 100 };
+  player.wasm.nsh_pan = (...args) => (pans.push(args), -1);
+  player.wasm.nsh_states = (id, next) => (states.push([id, next]), -1);
+  player.wasm.nsh_scroll_ended = () => -1;
+  player.event = (id, name) => sent.push([name, id]);
+  player.scrollEvent = (el, name) => scrolls.push([el._id, name]);
+  player.zoomEnded = (el, fx, fy) => zoomEnds.push([el, fx, fy]);
+  const a = { touchPath: [1], states: [], x: 0, y: 0 };
+  const b = {
+    touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
+    layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
+    press, longPress: press, pressed: true,
+    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
+  };
+  player.pointers = new Map([[1, a], [2, b]]);
+  player.twoFinger = { zoom };
+  player.touchEvent = (phase, id) => phases.push([phase, id]);
+  player.pointerUp({ pointerId: 1, pointerType: "touch" }, false);
+  player.pointerMove({ pointerId: 2, pointerType: "touch", clientX: 80, clientY: 60, preventDefault() {} });
+  player.pointerUp({ pointerId: 2, pointerType: "touch" }, false);
+  assert.deepEqual(phases, [[2, 1], [1, 2], [2, 2]]);
+  assert.deepEqual(zoomEnds, [[zoom, 100, 50]]);
+  assert.equal(player.twoFinger, null);
+  assert.equal(player.pointers.size, 0);
+  assert.deepEqual(states, [[4, 0]], "the remaining finger's pressed state clears");
+  assert.deepEqual(sent, [], "the remaining finger presses nothing");
+  assert.deepEqual(pans, [], "the remaining finger starts no pan");
+  assert.deepEqual(scrolls, [], "the remaining finger starts no scroll");
+});
+
 
 test("a registered native component fills its view, takes props and commands and emits events", () => {
   const log = [];
