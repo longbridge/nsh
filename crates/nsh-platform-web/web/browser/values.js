@@ -187,10 +187,23 @@ export class Values {
   reconcile() { if (this.trace && !this.closed) this.schedule(this.trace); }
   bind(wasm) {
     this.trace = () => wasm.nsh_browser_trace();
+    this.attachReactive(wasm, this.trace);
     return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name,
       typeof value === "function" && name !== "nsh_browser_trace"
         ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value,
     ]));
+  }
+  attachReactive(wasm, trace) {
+    if (typeof wasm.nsh_browser_read === "function") {
+      this.readSignal = (id, gen) => this.boundary(() => this.result(wasm.nsh_browser_read(id, gen)), trace);
+    }
+    if (typeof wasm.nsh_browser_write === "function") {
+      this.writeSignal = (id, gen, value) => this.boundary(() => {
+        const vid = this.put(value);
+        this.ok(wasm.nsh_browser_write(id, gen, vid));
+        return value;
+      }, trace);
+    }
   }
   retain(id) { id >>>= 0; this.slot(id).refs++; return id; }
   release(id) {
@@ -226,8 +239,12 @@ export class Values {
       for (let i = ids.length - 1; i >= 0; i--) this.release(ids[i]);
     }
   }
+  ok(id) {
+    if ((id >>> 0) === EXCEPTION || this.hasError) this.result(EXCEPTION);
+  }
   result(id) {
-    if ((id >>> 0) === EXCEPTION) {
+    if ((id >>> 0) === EXCEPTION || this.hasError) {
+      if ((id >>> 0) !== EXCEPTION) this.release(id);
       const error = this.error, pending = this.hasError;
       this.error = null;
       this.hasError = false;

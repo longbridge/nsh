@@ -3183,6 +3183,8 @@ impl NshView {
                 layer.setSublayerTransform(IDENTITY);
             }
         }
+        // A fading-edge mask covers the bounds.
+        crate::scroll::update_fade(self);
     }
 
     /// The origin of the container's bounds as AppKit has it: the last
@@ -3236,6 +3238,8 @@ impl NshView {
             layer.setSublayerTransform(IDENTITY);
         }
         crate::scroll::place_shifted(self);
+        // A fading-edge mask stays over the viewport the bounds moved to.
+        crate::scroll::update_fade(self);
     }
 
     /// Something it draws changed: content (text, canvas) is drawn again
@@ -4346,11 +4350,20 @@ impl NshView {
         container: &NSView,
         before: Option<&NshView>,
     ) -> Option<Retained<NSView>> {
+        // A built-in bar lifted out of a scroll view's container, above it
+        // (its fading edges, `crate::scroll::update_fade`), is above every
+        // child: what goes below it goes on top of them.
+        let lifted = |b: &NshView| {
+            parent.with_body(|body| {
+                !std::ptr::eq(body, container)
+                    && superview(b.ns()).is_some_and(|p| std::ptr::eq(&*p, body))
+            })
+        };
         match before {
-            Some(b) => Some(Retained::from(b.ns())),
+            Some(b) if !lifted(b) => Some(Retained::from(b.ns())),
             // A lifted input's pad is not what children stack under: it
             // rides directly above its own anchor, out of their way.
-            None => first_foreign(container).filter(|v| !parent.is_raised(v)),
+            _ => first_foreign(container).filter(|v| !parent.is_raised(v)),
         }
     }
 
@@ -4403,6 +4416,7 @@ impl NshView {
         if inputs != 0 {
             crate::scroll::commit_ancestors(self);
         }
+        crate::scroll::inserted(parent, self);
     }
 
     /// Puts its content layer in `parent`'s container layer, below

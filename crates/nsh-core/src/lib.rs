@@ -159,7 +159,7 @@ pub use crate::{
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
         BackProgressEvent, CellSlot, CoalescedSample, Command, ContextMenuEvent, DialogButton,
-        DialogButtonStyle, DialogInput, EditAction, EventKind, EventMask, EventPayload,
+        DialogButtonStyle, DialogInput, EditAction, EventKind, EventMask, EventPayload, FadingEdge,
         FileContents, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderItem,
         HeaderItemContent, HeaderSlot, HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp,
         ImageScales, ImageSource, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,

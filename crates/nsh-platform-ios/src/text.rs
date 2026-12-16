@@ -32,8 +32,7 @@ use objc2_core_text::{
     kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
     kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorAttributeName,
     kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
-    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineColorAttributeName,
-    kCTUnderlineStyleAttributeName,
+    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
 };
 use objc2_ui_kit::{
     UIFont, UIFontWeight, UIFontWeightBlack, UIFontWeightBold, UIFontWeightHeavy,
@@ -1020,21 +1019,10 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            if style.decoration.underline && custom {
+            // Every underline is drawn by `draw_decorations`: CoreText's
+            // own breaks around descenders, NSH's goes below them.
+            if style.decoration.underline {
                 set(range, underline_key(), decoration.as_ref());
-            } else if style.decoration.underline {
-                // kCTUnderlineStyleSingle.
-                let single = CFNumber::new_i32(1);
-                set(
-                    range,
-                    unsafe { kCTUnderlineStyleAttributeName },
-                    single.as_ref(),
-                );
-                set(
-                    range,
-                    unsafe { kCTUnderlineColorAttributeName },
-                    decoration.as_ref(),
-                );
             }
             if style.decoration.line_through {
                 set(range, strikethrough_key(), decoration.as_ref());

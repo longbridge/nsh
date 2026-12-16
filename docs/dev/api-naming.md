@@ -327,6 +327,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | `pinchGestureEnabled` | `zoomable` (default `true`) | States | The user's pinch; `zoomTo` still zooms |
 | `showsIndicator` | `scrollbar` (default `true`) | States | The part's name, as `caret` |
 | `scrollIndicatorInsets` | `scrollbarInset` (`Partial<Edges>`) | Geometry | The part's name, as `scrollbar`; `Inset` as `contentInset` |
+| `fadingEdgeLength` | `fadingEdgeLength` (`number \| { start?, end? }`) | Same name | React Native's and Android's name, kept; `start` / `end` are the axis's top / left and bottom / right, as React Native's object form |
 | `onScrollBeginDrag`, `onScrollEndDrag` | `onScrollDragStart`, `onScrollDragEnd` | Begin and end | `onDrag*` stays free for drag and drop |
 | `onMomentumScrollBegin`, `onMomentumScrollEnd` | `onMomentumStart`, `onMomentumEnd` | Begin and end | |
 | List `onEndReached`, `onEndReachedThreshold` | `onLoadMore`, `loadMoreThreshold` | Intent over geometry | `ListDelegate::load_more`, `load_more_threshold`; also in `ListItemsProps` |

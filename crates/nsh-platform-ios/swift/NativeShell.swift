@@ -259,6 +259,16 @@ public final class NshAppView: UIView {
         }
     }
 
+    /// The host app's appearance, standing in for the system's: `.light` or
+    /// `.dark` (the host's own mode), `.unspecified` to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins.
+    public var appearance: UIUserInterfaceStyle = .unspecified {
+        didSet {
+            nsh_app_set_appearance(app, UInt32(appearance.rawValue))
+        }
+    }
+
     /// The host app's text size relative to the default (1), standing in for
     /// Dynamic Type's: texts and inputs are laid out again at it and
     /// `fontScale()` reads it, at once and for every app loaded later; lengths

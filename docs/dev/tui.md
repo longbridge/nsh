@@ -336,8 +336,10 @@ placeholders (`TERM` naming kitty or Ghostty, `TERM_PROGRAM=ghostty`, `KITTY_WIN
 pass the query through: they get half blocks. Without a `CSI 16 t` answer the Cell's pixels come from the window's
 size (`TIOCGWINSZ`), else they are guessed from the Cell's proportion. Embedding defaults to bounded limits; the Development host explicitly selects standalone limits.
 `register_component` creates per-node widgets with ordered property updates, commands and buffer rendering;
-reserved `nsh/` names are rejected. Native component input, sizing and richer context belong to the native
-component ticket. The Release runner is a separate slice.
+reserved `nsh/` names are rejected. The view's registry is a `Components`: an app's crate registers into it with
+`#[native_components(tui)]`, whose entry the generated `tui-host` passes to `set_components`, and `AppView::new` calls
+that before the code holding the view can register, so a name registered on the view afterwards replaces the crate's.
+Native component input, sizing and richer context belong to the native component ticket. The Release runner is a separate slice.
 
 The surface reports the Terminal idiom (`Idiom::Terminal`, `platform.idiom` `"terminal"`) and the machine's
 operating system (macOS, Windows or Linux), as the desktop development hosts report theirs, so `fs/promises` and

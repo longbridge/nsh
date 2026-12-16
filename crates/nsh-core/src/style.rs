@@ -472,6 +472,30 @@ impl TextDecoration {
     pub const fn is_none(self) -> bool {
         !self.underline && !self.line_through
     }
+
+    /// How far below the baseline the top edge of a solid underline goes
+    /// when no `underlineOffset` is set: the font's own position
+    /// (`font_top`, the top edge below the baseline), moved down when the
+    /// Latin descenders of the font (`descender`, how far the ink of
+    /// `g j p q y` reaches below the baseline, 0 for a font without them)
+    /// would reach it, leaving a gap of the line's `thickness`, at least a
+    /// point. The line stays whole: it is not broken around the glyphs.
+    ///
+    /// Fonts put their underline 7–16% of the em below the baseline while
+    /// their descenders reach 18–23% (SF, Helvetica, Arial, Segoe UI,
+    /// PingFang, Roboto), so drawn there, `g` and `y` cross the line.
+    /// Browsers and Apple's text views break the line around them
+    /// (skip-ink); NSH moves it below them, as CSS's
+    /// `text-underline-position: under` and Pango's low underline do.
+    /// Every backend that draws underlines itself follows this; apps do
+    /// not call it.
+    #[doc(hidden)]
+    pub fn underline_top(font_top: f32, thickness: f32, descender: f32) -> f32 {
+        if descender <= 0.0 {
+            return font_top;
+        }
+        font_top.max(descender + thickness.max(1.0))
+    }
 }
 
 /// How decoration lines are drawn (`textDecorationStyle`).
@@ -4754,6 +4778,20 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_underline_sits_below_the_descenders() {
+        use super::TextDecoration;
+        // SF at 14 pt: its underline (top 1.7 pt below the baseline) is
+        // above the bottom of `g` (2.5 pt): moved a thickness (0.8, at
+        // least a point) under it.
+        assert_eq!(TextDecoration::underline_top(1.7, 0.8, 2.5), 3.5);
+        assert_eq!(TextDecoration::underline_top(1.7, 1.5, 2.5), 4.0);
+        // A font whose underline is already clear of its descenders, or
+        // one without them (emoji), keeps its own.
+        assert_eq!(TextDecoration::underline_top(5.0, 1.0, 2.5), 5.0);
+        assert_eq!(TextDecoration::underline_top(1.7, 1.0, 0.0), 1.7);
+    }
+
     #[test]
     fn vertical_align_takes_baseline_shifts() {
         use super::{StyleKey, StyleValue, VerticalAlign};

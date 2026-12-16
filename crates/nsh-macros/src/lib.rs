@@ -3543,10 +3543,13 @@ mod tests {
 /// }
 /// ```
 ///
-/// The platform is `windows`, `macos`, `linux`, `ios` or `android`; the
-/// function and what it makes compile only there (`#[cfg(target_os = "…")]`),
-/// so the crate depends on the platform's crate under the same `cfg` (with
-/// `default-features = false`). A crate has at most one per platform, at
+/// The platform is `windows`, `macos`, `linux`, `ios`, `android` or `tui`
+/// (the terminal, `nsh_platform_tui::Components`); the function and what it
+/// makes compile only there (`#[cfg(target_os = "…")]`; for `tui`, on Linux,
+/// macOS and Windows, where its host runs), so the crate
+/// depends on the platform's crate under the same `cfg` (with
+/// `default-features = false`). `tui`'s compiles beside the desktop's own,
+/// so it takes another name (`fn tui_components`). A crate has at most one per platform, at
 /// its root: a second fails as the entry defined twice, one in a module as
 /// not at the root. A crate without one registers nothing.
 #[proc_macro_attribute]

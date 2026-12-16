@@ -181,8 +181,8 @@ fn show(container: &UIView) -> AppView {
 The view resizes with its superview. `AppView::run` replaces whatever ran; `AppView::load` runs a TSX bundle instead
 (`Bundle::source`, or `unsafe { Bundle::bytecode(bytes) }` for a `bundle.nshc` in the app bundle). `SurfaceOptions`
 holds the limits, the granted capabilities, the data directory and the native components, as `NshAppView`'s members
-below do; `AppView::set_locale`, `set_font_scale`, `set_ui_scale` and `set_error_handler` match `locale`, `fontScale`,
-`uiScale` and `onError`.
+below do; `AppView::set_appearance`, `set_locale`, `set_font_scale`, `set_ui_scale` and `set_error_handler` match
+`appearance`, `locale`, `fontScale`, `uiScale` and `onError`.
 `nsh package --target ios` builds this kind of app for you, with your root mounted.
 
 Without `set_ui_sets`, an `AppView` serves `nsh/base`'s core part (`Button`, `Checkbox`, `Switch`, `Tabs`, `Slider`,
@@ -312,6 +312,7 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `limits: NshLimits` | The VM limits of the apps loaded from now on. |
 | `handoff: Bool` | Gives the address the apps loaded from now on set with [`UrlScheme.setUrl`](../modules/nsh.md#handoff) to the system, so Handoff continues it on the user's other devices. An address of the app's own scheme needs `<bundle id>.url` in your Info.plist's `NSUserActivityTypes`, and comes back to the other device's `scene(_:continue:)` with the URL in `userInfo["url"]`: pass it to `openURL(_:)`. Off by default. |
 | `grantCapabilities(_ json: String?) throws` | The most the apps loaded from now on may do, as JSON in the form of `nsh.json`'s `capabilities`; `nil` grants what each app declares. Throws `NshError` for invalid JSON. |
+| `appearance: UIUserInterfaceStyle` | The light or dark mode in place of the system's: `.light` or `.dark`, at once and for the apps loaded later; `.unspecified` (the default) follows the system's. An appearance the app sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins. |
 | `locale: Locale?` | The app's language and region in place of the user's: `Intl`, `locale()` and the components follow it at once, and the apps loaded later start in it. `nil` follows the system's. |
 | `fontScale: CGFloat?` | The text size in place of Dynamic Type's (1 is the default): texts and inputs are laid out again at it and `fontScale()` reads it, at once and for the apps loaded later; lengths keep their size. `nil` follows the system's. |
 | `uiScale: CGFloat` | The interface zoom (1 is the default, 0.5 to 3): text, spacing, sizes, borders and images grow together and the app lays out in a view that many times smaller, at once and for the apps loaded later ([Interface zoom](./device-and-environment.md#interface-zoom)). |

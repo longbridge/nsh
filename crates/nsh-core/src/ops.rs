@@ -2223,6 +2223,32 @@ pub enum KeyboardTaps {
     Handled,
 }
 
+/// How far a scroll view's content fades out at each end of its axis
+/// (`fadingEdgeLength`): `start` at the top (a horizontal view's left),
+/// `end` at the bottom (right). Zero is no fade.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FadingEdge {
+    /// The fade's length at the top (left) edge.
+    pub start: Points,
+    /// The fade's length at the bottom (right) edge.
+    pub end: Points,
+}
+
+impl FadingEdge {
+    /// The same length at both ends.
+    pub fn both(length: Points) -> Self {
+        Self {
+            start: length,
+            end: length,
+        }
+    }
+
+    /// Whether neither end fades.
+    pub fn is_none(&self) -> bool {
+        self.start.0 <= 0.0 && self.end.0 <= 0.0
+    }
+}
+
 /// Which scroll bar a scroll view or list shows (`scrollbar`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ScrollbarSetting {
@@ -2326,6 +2352,14 @@ pub enum ScrollProp {
     /// `scrollIndicatorInsets`); the content still scrolls under them.
     #[prop(js = "scrollbarInset", on = SCROLLING)]
     ScrollbarInset(EdgeInsets),
+    /// `fadingEdgeLength`: the content fades out over this many points at
+    /// an edge with more content beyond it, the scroll indicator left
+    /// whole (Android's fading edges): a number for both ends of the
+    /// axis, or `{ start, end }` (top / bottom; a horizontal view's left /
+    /// right). The fade grows in as content passes the edge and is gone at
+    /// the end it has reached. Default none.
+    #[prop(js = "fadingEdgeLength", with = crate::js::host_values::fading_edge, reset = ScrollProp::FadingEdge(FadingEdge::default()), ts = "number | { start?: number; end?: number }", on = SCROLLING)]
+    FadingEdge(FadingEdge),
     /// `contentOffset`: where it starts.
     #[prop(js = "contentOffset", with = crate::js::host_values::content_offset, once, ts = "Partial<Point>", on = SCROLLING)]
     ContentOffset(Point<Points>),

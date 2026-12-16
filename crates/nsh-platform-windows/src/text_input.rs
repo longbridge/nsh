@@ -2303,11 +2303,20 @@ pub(crate) fn destroyed(surface: &Surface) {
     FOCUS.with(|f| f.borrow_mut().remove(&surface.key()));
 }
 
-fn window_active_in(surface: &Surface, window: NodeId) -> bool {
+pub(crate) fn window_active_in(surface: &Surface, window: NodeId) -> bool {
     FOCUS.with(|f| {
         f.borrow()
             .get(&surface.key())
             .is_none_or(|f| f.active.allows(window))
+    })
+}
+
+/// True when another window of `surface` is known to hold keyboard focus.
+pub(crate) fn another_window_active(surface: &Surface, window: NodeId) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|f| matches!(f.active, ActiveWindow::Window(w) if w != window))
     })
 }
 
