@@ -94,11 +94,12 @@
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
   texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
-  `ScrollState::can_zoom` (GPUI and Windows; Linux leaves it off and ignores the zoom props); the children are drawn
-  scaled by the zoom (`ViewState::child_matrix`, which hit tests follow), glyphs at the zoomed size every frame. Windows
-  draws, hit tests and exposes to UI Automation through the same matrix (`ViewState::child_place`); two fingers, a
-  precision touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the pointer. Zoom
-  reports go to the core (`EngineControl::zoom`).
+  `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
+  which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
+  through the same matrix (`ViewState::child_place`); Linux puts the zoom in each child's GTK allocation transform, which
+  its picking, conversions, accessibility and snapshots follow, and draws scaled children without clip culling. On
+  Windows and Linux, two fingers, a touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the
+  pointer. Zoom reports go to the core (`EngineControl::zoom`).
 - **Nested horizontal scroll views on iOS** (a table's columns in a page of a pager, `scroll_handoff.rs`, the rules in
   `nsh_core::scroll::handoff`): a drag on the inner view moves it while it can; one that reaches its edge moves the
   nearest horizontal scroll view around by the rest, and turning back moves that one back to where it was first, then
