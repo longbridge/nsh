@@ -1169,11 +1169,15 @@ fn longest_run(text: &str, c: char) -> usize {
     best
 }
 
-/// A code span whose fence is longer than the backtick runs inside, padded
-/// when the text starts or ends with a backtick.
+/// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    // Keep backticks apart from the fence. CommonMark also strips one space
+    // from each end when both are present, unless the span is all spaces.
+    let pad = if text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' ') && text.bytes().any(|b| b != b' '))
+    {
         " "
     } else {
         ""
@@ -1607,6 +1611,23 @@ mod tests {
         assert_eq!(out, md);
         let para = doc.child(0);
         assert!(para.child(0).marks().iter().any(|m| m.ty.name() == "bold"));
+    }
+
+    #[test]
+    fn code_spans_preserve_surrounding_spaces() {
+        for md in [
+            "`  a  `\n",
+            "`   a  `\n",
+            "`  \t  `\n",
+            "`\ta\t`\n",
+            "` a`\n",
+            "`a `\n",
+            "`   `\n",
+            "`` `a` ``\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
+        }
     }
 
     #[test]
