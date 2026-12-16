@@ -7,7 +7,7 @@ use nsh_core::{
     Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind, id_table::IdTable,
 };
 
-use crate::{Appearance, ComponentFactory, canvas::CanvasView, view::NshView};
+use crate::{Appearance, Components, canvas::CanvasView, view::NshView};
 
 // Component IDs keep increasing across replacements. Box each view so
 // a sparse page kept by one long-lived node holds only pointers.
@@ -17,7 +17,7 @@ pub(crate) struct Mounter {
     pub(crate) animator: nsh_core::animation::Animator,
     pub(crate) responder: Option<NodeId>,
     pub(crate) views: Views,
-    pub(crate) components: HashMap<String, ComponentFactory>,
+    pub(crate) components: Components,
     pub(crate) appearance: Option<Appearance>,
     pub(crate) exit: bool,
     /// The last input was the pointer's (a press): the focus it moved
@@ -69,7 +69,7 @@ impl Default for Mounter {
             animator: Default::default(),
             responder: None,
             views: Views::new(),
-            components: HashMap::new(),
+            components: Components::default(),
             appearance: None,
             exit: false,
             pointer_focus: false,
@@ -563,7 +563,7 @@ impl Mounter {
                 }
                 MountItem::Appearance { appearance } => self.appearance = Some(appearance),
                 MountItem::Component { id, name } => {
-                    let component = self.components.get(name.as_ref()).map(|factory| factory());
+                    let component = self.components.make(&name);
                     if component.is_none() && self.unsupported.insert(name.to_string()) {
                         log::warn!(
                             "terminal: native component {name} is not supported in the terminal and is left out"

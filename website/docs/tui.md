@@ -398,7 +398,8 @@ let due = view.next_frame_deadline();
 `load` also takes a `Bundle` (`Bundle::read(path)`, a TSX app that `nsh build` wrote). `AppView::set_wake_callback`
 tells the app's loop that the view has a frame to draw, from the engine's thread; `set_focused` gives or takes the
 keyboard focus; `set_appearance` sets light or dark mode; `register_component` adds the app's own native components,
-drawn into their Cells. `AppOptions` sets the Cell size (`cells`), the terminal's colors and depth (`capabilities`),
+drawn into their Cells (an app's Rust crate registers them with `#[native_components(tui)]`:
+[Registering from the app's crate](./native-components.md#registering-from-the-apps-crate)). `AppOptions` sets the Cell size (`cells`), the terminal's colors and depth (`capabilities`),
 the limits, storage, assets and clipboard. With feature `run-app`, `run_app(&mut terminal, &mut view, poll)` is a
 ready loop for an app that gives the whole terminal to one view, as the development host does.
 
