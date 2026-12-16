@@ -158,9 +158,17 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
         },
         |run, left, right| {
             let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
+            // The strikethrough's line ends with the text: the underline's
+            // `extend` is not its.
+            let strike_right = run
+                .iter()
+                .map(|p| p.x + p.width)
+                .fold(CGFloat::MIN, CGFloat::max);
+            let strike_extent = (extent.0, strike_right - extent.0);
             for p in run {
                 if let Some((color, y)) = &p.strike {
-                    stroke_decoration(cx, color, p.style, p.x, *y, p.width, p.thickness, extent);
+                    let (w, t) = (p.width, p.thickness);
+                    stroke_decoration(cx, color, p.style, p.x, *y, w, t, strike_extent);
                 }
                 if let Some((color, y, u)) = &p.under {
                     let width = p.width + u.extend;

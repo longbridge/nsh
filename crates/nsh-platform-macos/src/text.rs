@@ -4260,9 +4260,25 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
     };
     nsh_core::decoration_strokes(&pieces, edges, |run, left, right| {
         let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
+        // The strikethrough's line ends with the text: the underline's
+        // `extend` is not its.
+        let strike_right = run
+            .iter()
+            .map(|p| p.x + p.width)
+            .fold(CGFloat::MIN, CGFloat::max);
+        let strike_extent = (extent.0, strike_right - extent.0);
         for p in run {
             if let Some(y) = p.strike {
-                stroke_decoration(cx, &p.color, p.style, p.x, y, p.width, p.thickness, extent);
+                stroke_decoration(
+                    cx,
+                    &p.color,
+                    p.style,
+                    p.x,
+                    y,
+                    p.width,
+                    p.thickness,
+                    strike_extent,
+                );
             }
             if let Some(u) = &p.under {
                 let width = p.width + u.extend;
