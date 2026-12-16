@@ -17407,9 +17407,12 @@ fn measure_leaf_size<M: TextEngine>(
     // A wrapping text sized by its content is no narrower than its longest
     // word ([`fit_content_width`]), but its box is no wider than its
     // maximum width: Taffy clamps what is measured to it, and the text
-    // breaks within that width.
+    // breaks within that width. Every text, wrapping or not, measures no
+    // wider than its maximum width: Taffy leaves the maximum out of the
+    // content size it asks for a flex basis, and a row sized by its items
+    // grew past a clamped text (#6322), as a column did past an input.
     let text_max_width = match &cx {
-        Some(LeafContext::Text(cx)) if cx.field.is_none() && !cx.text.no_wrap => {
+        Some(LeafContext::Text(cx)) if cx.field.is_none() => {
             let parent = input.parent_size;
             let max: Option<f32> = style.max_size.width.maybe_resolve(parent.width, |_, _| 0.0);
             max.map(|max| {
@@ -17579,6 +17582,13 @@ fn measure_content<M: TextEngine>(
                 }
                 (None, AvailableSpace::MaxContent, None) => None,
             };
+            // A text sized by its content wraps within its maximum width.
+            let max_width = match (known.width, max.width) {
+                (None, Some(limit)) if !cx.text.no_wrap => {
+                    Some(max_width.map_or(limit, |w| w.min(limit)))
+                }
+                _ => max_width,
+            };
             let width = known.width.or(field_width.and(max_width));
             // A single-line input uses the field sample's width. When its font
             // determines the line height too, shaping the edited value would
@@ -17593,8 +17603,12 @@ fn measure_content<M: TextEngine>(
                 }
                 _ => measure_text(engine, cache, cx, max_width),
             };
+            let content_width = match max.width {
+                Some(limit) if width.is_none() => measured.width.0.min(limit),
+                _ => measured.width.0,
+            };
             taffy::Size {
-                width: width.unwrap_or(measured.width.0),
+                width: width.unwrap_or(content_width),
                 height: known.height.unwrap_or(match max.height {
                     Some(max) => measured.height.0.min(max),
                     None => measured.height.0,

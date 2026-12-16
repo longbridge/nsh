@@ -86328,3 +86328,79 @@ fn disabled_views_unmount_on_aux_click_and_rust_elements_receive_aux_clicks() {
         assert!(rc.commit().is_none());
     }
 }
+
+/// A row sized by its content, around a text with a maximum width and a
+/// fixed 24pt sibling: the frames of the row and of the text (#6322).
+fn row_around_max_width_text(
+    text_style: &[(&str, StyleValue<'_>)],
+    class: Option<&str>,
+) -> (Bounds<Points>, Bounds<Points>) {
+    let mut c = core();
+    let mut style = vec![("maxWidth", StyleValue::Number(120.0))];
+    style.extend_from_slice(text_style);
+    let mut ops = vec![
+        Op::Create {
+            id: 7,
+            tag: Tag::View,
+        },
+        style_op(7, &[("alignItems", StyleValue::Str("flex-start"))]),
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("flexDirection", StyleValue::Str("row"))]),
+        Op::Create {
+            id: 4,
+            tag: Tag::Text,
+        },
+        style_op(4, &style),
+        Op::CreateText {
+            id: 5,
+            text: "x".repeat(50),
+        },
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+        style_op(
+            6,
+            &[
+                ("width", StyleValue::Number(24.0)),
+                ("height", StyleValue::Number(24.0)),
+                ("flexShrink", StyleValue::Number(0.0)),
+            ],
+        ),
+    ];
+    if let Some(class) = class {
+        ops.push(class_op(4, class));
+    }
+    for (parent, child) in [(4, 5), (2, 4), (2, 6), (7, 2), (ROOT_ID, 7)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    (frame_of(&batch, 2).unwrap(), frame_of(&batch, 4).unwrap())
+}
+
+#[test]
+fn a_row_around_a_text_stops_at_the_text_max_width() {
+    for (style, class) in [
+        (vec![], None),
+        (
+            vec![
+                ("numberOfLines", StyleValue::Number(1.0)),
+                ("textOverflow", StyleValue::Str("ellipsis")),
+            ],
+            None,
+        ),
+        (vec![], Some("truncate")),
+    ] {
+        let (row, text) = row_around_max_width_text(&style, class);
+        assert_eq!(text.size.width.0, 120.0, "{style:?}");
+        assert_eq!(row.size.width.0, 144.0, "{style:?}");
+    }
+}
