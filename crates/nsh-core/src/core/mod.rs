@@ -1346,6 +1346,16 @@ impl Node {
         style
     }
 
+    /// Whether [`Self::mounted_props`] carries overlay-derived fields
+    /// (`overlay_anchor`, `beyond_root`, `tab_after`) even when `self.props` is
+    /// `None` (`beyond_root` is only ever set alongside `native_anchor`).
+    fn has_overlay_props(&self) -> bool {
+        self.root
+            .as_ref()
+            .and_then(|root| root.overlay.as_ref())
+            .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -12053,6 +12063,7 @@ impl<M: TextEngine> Core<M> {
             || node.spare
             || node.hidden_in_text
             || node.list.as_ref().is_some_and(|l| l.parent)
+            || node.has_overlay_props()
         {
             flags |= dirty::VIEW_PROPS;
         }
