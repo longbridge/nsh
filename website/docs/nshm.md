@@ -886,6 +886,8 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
+| `android.java` | Java source directories of the crate, relative to its `Cargo.toml`, compiled by the package's `javac` against the platform's `android.jar` and packaged with its `android.libraries` ([Java code](./packaging.md#java-code)) |
+| `android.resources` | Android resource directories (`res/` layout, relative to the crate's `Cargo.toml`), compiled into the package's resource overlay with the crates' AAR resources ([Java code](./packaging.md#java-code)) |
 
 ```toml
 [package.metadata.nsh.ios]
@@ -897,8 +899,16 @@ Each entry is one argument of the linker, not of `rustc` (`-ObjC`, `-Wl,-rpath,/
 
 A crate does not set `android.manifestPlaceholders`, which is an error: the values of placeholders (a service's key) are
 the app's, set in its `nsh.json`. The version of an Android library two crates carry in different versions is the one
-the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
-lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
+the app lists in its own `android.libraries`. When two libraries or crate resource directories define a resource of one
+name, a library the app lists wins, then the crate whose name sorts first, and within one crate its `android.resources`
+over the AARs it lists ([Java code](./packaging.md#java-code)).
+A directory listed twice, or in two crates, goes in once; a missing directory stops the build naming the crate. The
+crates' `android.java` and `android.resources` go into a development host too, as their `android.libraries` do.
+NSH always writes the app's name as the string resource `@string/nsh_app_name` (`values/nsh_app_name.xml`, with
+localized `values-<qualifier>/` entries when `nsh.json` sets `localizedNames`), so a library's or crate's XML can
+reference it as the app's label. The development host's activity is `com.longbridge.nsh.DevActivity` and a packaged
+app's is `com.longbridge.nsh.AppActivity`: a static resource or XML entry that hard-codes `AppActivity` (such as a
+`voice-interaction-service`'s `settingsActivity`) reaches the packaged app, not `nsh run`.
 
 The app's own `nsh.json` wins: a key it sets keeps its value, and arrays (such as `UIBackgroundModes`) are joined. When
 two crates set one key to different values (two usage descriptions of the camera), the app chooses by setting the key
@@ -933,11 +943,19 @@ same public hooks NSH's own modules use, so it behaves as they do:
 | A file of the app's storage another app reads (Android) | `nsh::activity::content_uri(env, path)` |
 | A Java listener or callback (Android) | `nsh::proxy::implement` ([Android](./android.md#java-listeners-in-rust)) |
 | A broadcast an API answers with (Android) | `nsh::receiver::register(env, action, handler)` ([Android](./android.md#broadcasts-in-rust)) |
+| An event source's listener loop | `cx.listen(work)` on a module function's `CallCx`: waits for the VM's life without keeping the app busy (`Core::async_calls_pending`); keep its state weak or stop it from `cx.on_cleanup` |
 
 Check the path first, then hand it on: a file the app may not read never reaches the other app. Native views and
 windows are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or removes a
 view NSH owns. Under an embedding backend without these hooks (GPUI) the views and windows are `None`, so a module
 falls back or reports the UI unavailable.
+
+On Android a module's `#[native_module]` entry runs on the UI thread as an app loads into an `NshView`: after the
+view's constructor has set the application `Context` in `ndk_context::android_context()` (so
+`nsh::receiver::register` and JNI setup work there) and before the app's JS or Rust root first runs. It runs again
+whenever an app is loaded into that view, a development reload included, so setup there should be idempotent or tied
+to the module's own state. The UI-thread task hooks (`presenting_activity`, `native_view`) are current only inside a
+`run_on_main_thread` task of a module call, not in the `#[native_module]` entry itself.
 
 ### Wrapping a native SDK
 

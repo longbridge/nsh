@@ -61,7 +61,7 @@ fn valid_application_id(id: &str) -> bool {
         })
 }
 
-pub(crate) use libraries::{Library, file_sha256};
+pub(crate) use libraries::{Library, SourceDir, directory_sha256, file_sha256};
 
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
 pub(crate) const MIN_SDK: u32 = 26;
@@ -359,6 +359,12 @@ pub(crate) struct Apk<'a> {
     /// jar, dex and AAR files, packaged after the runtime's
     /// ([`libraries::prepare`], [`libraries::dex`]).
     pub(crate) libraries: &'a [Library],
+    /// Java source directories the crates declare (`android.java`),
+    /// compiled by `javac` into jars with the libraries.
+    pub(crate) java: &'a [SourceDir],
+    /// Resource directories the crates declare (`android.resources`),
+    /// compiled as overlays under the app's own resources.
+    pub(crate) resources: &'a [SourceDir],
     /// The values of the placeholders (`${name}`) in the libraries'
     /// manifests and the crates' manifest entries: `nsh.json`
     /// `android.manifestPlaceholders`. `${applicationId}` is `package`.
@@ -704,9 +710,10 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
-    // The app's name in other languages: the string resource the
-    // manifest's label names.
-    if !apk.localized_labels.is_empty() {
+    // The app's name: the default in `values/`, each language's in its
+    // own directory. Always written so libraries and services can name
+    // `@string/nsh_app_name` in their XML too.
+    {
         let res = work.join("res");
         let mut files = Vec::new();
         for (dir, xml) in label_resources(apk.label, apk.localized_labels) {
@@ -2214,8 +2221,13 @@ mod tests {
                 "values-b+zh+Hant+HK",
             ]
         );
+        // Without localized names, `values/nsh_app_name.xml` is still
+        // generated so libraries and services can name the app's label.
+        let plain = label_resources("A & 'B' \"C\" \\", &BTreeMap::new());
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].0, "values");
         assert_eq!(
-            label_resources("A & 'B' \"C\" \\", &BTreeMap::new())[0].1,
+            plain[0].1,
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
              <string name=\"nsh_app_name\">A &amp; \\'B\\' \\\"C\\\" \\\\</string>\n</resources>\n"
         );
@@ -2531,6 +2543,8 @@ mod tests {
             microphone: false,
             camera: false,
             libraries: &[],
+            java: &[],
+            resources: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],

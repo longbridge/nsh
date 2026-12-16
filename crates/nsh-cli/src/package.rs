@@ -561,6 +561,16 @@ pub(crate) struct AndroidConfig {
     /// package takes, whichever its crates list.
     #[serde(default)]
     pub(crate) libraries: Vec<crate::android::Library>,
+    /// Java source directories the app's crates declare (`android.java`),
+    /// compiled by `javac` into the package. Filled by
+    /// [`crate::module_meta`], not `nsh.json`.
+    #[serde(skip)]
+    pub(crate) java: Vec<crate::android::SourceDir>,
+    /// Resource directories the app's crates declare (`android.resources`),
+    /// compiled as overlays under the app's own resources. Filled by
+    /// [`crate::module_meta`], not `nsh.json`.
+    #[serde(skip)]
+    pub(crate) resources: Vec<crate::android::SourceDir>,
     /// The values of the placeholders (`${name}`) the libraries' manifests
     /// and the crates' manifest entries use: a service's key, for one.
     /// Only the app sets them; `${applicationId}` is its package.
@@ -2657,6 +2667,8 @@ fn package_android(
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
             libraries: &config.android.libraries,
+            java: &config.android.java,
+            resources: &config.android.resources,
             library_cache: &library_cache,
             manifest_placeholders: Some(&config.android.manifest_placeholders),
             permissions: &permissions,

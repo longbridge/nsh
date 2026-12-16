@@ -51,6 +51,18 @@ impl From<PathBuf> for Library {
     }
 }
 
+/// A crate's directory of Android Java sources or resources
+/// (`android.java`, `android.resources` in `[package.metadata.nsh]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceDir {
+    /// The directory, relative to the crate's `Cargo.toml`.
+    pub(crate) path: PathBuf,
+    /// Who lists it, for errors: `<crate>: [package.metadata.nsh] `android.java``.
+    pub(crate) listed: String,
+    /// The crate that lists it; `None`: the app itself.
+    pub(crate) owner: Option<String>,
+}
+
 /// What a library file is, by its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -256,6 +268,23 @@ pub(super) fn prepare(apk: &Apk<'_>, work: &Path) -> anyhow::Result<Contents> {
     let placeholders = Placeholders::new(apk.package, apk.manifest_placeholders);
     let mut manifests = Vec::new();
     let mut warnings = Vec::new();
+    // The crates' own resources (`android.resources`): overlays with the
+    // crates' AARs, under the app's own resources. Listed before the AARs
+    // so a crate's resources win over its libraries', as the app's do.
+    for (i, source) in apk.resources.iter().enumerate() {
+        let files = read_res_dir(source)?;
+        if files.is_empty() {
+            continue;
+        }
+        let sha256 = resources_sha256(&files);
+        contents.res_files.push(LibraryRes {
+            owner: source.owner.clone(),
+            from: source.listed.clone(),
+            sha256,
+            files,
+            dir: work.join("res-src").join(i.to_string()),
+        });
+    }
     for (i, aar) in choose(aars)?.into_iter().enumerate() {
         if !aar.res.is_empty() {
             contents.res_files.push(LibraryRes {
@@ -351,6 +380,7 @@ pub(super) fn dex(
     contents: &mut Contents,
     symbols: Option<&Path>,
 ) -> anyhow::Result<()> {
+    let compiled_java = compile_java(sdk, apk, work, &contents.jars)?;
     let r_classes = match symbols {
         Some(symbols) if contents.needs_symbols() => Some(r_classes(
             sdk,
@@ -362,7 +392,12 @@ pub(super) fn dex(
         )?),
         _ => None,
     };
-    let jars: Vec<&Checked> = contents.jars.iter().chain(&r_classes).collect();
+    let jars: Vec<&Checked> = contents
+        .jars
+        .iter()
+        .chain(&compiled_java)
+        .chain(&r_classes)
+        .collect();
     if jars.is_empty() {
         return Ok(());
     }
@@ -758,6 +793,188 @@ fn intermediate_dex(
         }
         Ok(())
     })
+}
+
+/// The files of `source`'s `res/` directory (`<type>[-<qualifiers>]/<file>`),
+/// checked as an AAR's `res/` is: (path under `res/`, contents).
+fn read_res_dir(source: &SourceDir) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let root = &source.path;
+    let metadata = fs::metadata(root)
+        .with_context(|| format!("{}: read {}", source.listed, root.display()))?;
+    if !metadata.is_dir() {
+        bail!("{}: {} is not a directory", source.listed, root.display());
+    }
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect(&path, out)?;
+            } else {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut paths = Vec::new();
+    collect(root, &mut paths)?;
+    paths.sort();
+    let mut files = Vec::new();
+    let mut res_paths: BTreeMap<String, String> = BTreeMap::new();
+    for path in paths {
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let name = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            bail!(
+                "{}: {} has `{name}`, a resource path with an empty, `.` or `..` part",
+                source.listed,
+                root.display()
+            );
+        }
+        if let Some(other) = res_paths.insert(name.to_lowercase(), name.clone()) {
+            bail!(
+                "{}: {} has `res/{other}` and `res/{name}`, whose paths differ only in case",
+                source.listed,
+                root.display()
+            );
+        }
+        let bytes = fs::read(&path)
+            .with_context(|| format!("{}: read {}", source.listed, path.display()))?;
+        files.push((name, bytes));
+    }
+    Ok(files)
+}
+
+/// The SHA-256 of resource files `files` (paths and contents), in hex.
+fn resources_sha256(files: &[(String, Vec<u8>)]) -> String {
+    let mut hasher = Sha256::new();
+    for (path, bytes) in files {
+        hasher.update(path.as_bytes());
+        hasher.update([0]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    crate::hex(&hasher.finalize())
+}
+
+/// Compiles the crates' Java sources (`android.java`) with the JDK's `javac`
+/// against the platform's `android.jar` and the listed Java libraries, into
+/// jars that go through `d8` with the libraries.
+fn compile_java(
+    sdk: &Sdk,
+    apk: &Apk<'_>,
+    work: &Path,
+    classpath: &[Checked],
+) -> anyhow::Result<Vec<Checked>> {
+    compile_java_with(&super::java_tool("javac"), sdk, apk, work, classpath)
+}
+
+/// [`compile_java`], with the `javac` program `javac`.
+fn compile_java_with(
+    javac: &Path,
+    sdk: &Sdk,
+    apk: &Apk<'_>,
+    work: &Path,
+    classpath: &[Checked],
+) -> anyhow::Result<Vec<Checked>> {
+    if apk.java.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The source directories of one crate compile together, in the order
+    // the crate lists them.
+    let mut groups: Vec<(Option<String>, Vec<&SourceDir>)> = Vec::new();
+    for source in apk.java {
+        if let Some((_, dirs)) = groups.iter_mut().find(|(owner, _)| *owner == source.owner) {
+            dirs.push(source);
+        } else {
+            groups.push((source.owner.clone(), vec![source]));
+        }
+    }
+    let mut jars = Vec::new();
+    for (owner, dirs) in groups {
+        let mut files = Vec::new();
+        for source in &dirs {
+            files.extend(java_files(source)?);
+        }
+        if files.is_empty() {
+            continue;
+        }
+        files.sort();
+        files.dedup();
+        let listed = dirs[0].listed.clone();
+        let from = dirs
+            .iter()
+            .map(|source| source.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dir = work.join("java").join(jars.len().to_string());
+        let classes = dir.join("classes");
+        fs::create_dir_all(&classes)?;
+        let mut paths = vec![sdk.android_jar(apk.target_sdk)?];
+        paths.extend(classpath.iter().map(|library| library.path.clone()));
+        let paths = std::env::join_paths(&paths).context("join the javac classpath")?;
+        let output = Command::new(javac)
+            .args(["--release", "11", "-encoding", "UTF-8", "-nowarn", "-d"])
+            .arg(&classes)
+            .arg("-classpath")
+            .arg(&paths)
+            .args(&files)
+            .output()
+            .with_context(|| format!("run javac for {listed} (is a JDK installed?)"))?;
+        if !output.status.success() {
+            bail!(
+                "javac could not compile the Java sources of {listed}:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let jar = dir.join("classes.jar");
+        write_jar(&classes, &jar)?;
+        let sha256 = file_sha256(&jar)?;
+        jars.push(Checked {
+            path: jar,
+            listed,
+            shown: format!("the Java sources in {from}"),
+            owner,
+            kind: Kind::Jar,
+            sha256,
+        });
+    }
+    Ok(jars)
+}
+
+/// The `.java` files under `source`'s directory, sorted.
+fn java_files(source: &SourceDir) -> anyhow::Result<Vec<PathBuf>> {
+    let metadata = fs::metadata(&source.path)
+        .with_context(|| format!("{}: read {}", source.listed, source.path.display()))?;
+    if !metadata.is_dir() {
+        bail!(
+            "{}: {} is not a directory",
+            source.listed,
+            source.path.display()
+        );
+    }
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect(&path, out)?;
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("java"))
+            {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(&source.path, &mut files)?;
+    files.sort();
+    Ok(files)
 }
 
 /// Compiles the AARs' resources into `contents.res`, lowest priority first,
@@ -1289,6 +1506,42 @@ fn java_resources(jars: &[&Checked]) -> anyhow::Result<JavaResources> {
 /// The SHA-256 of `path`'s contents, in hex.
 pub(crate) fn file_sha256(path: &Path) -> anyhow::Result<String> {
     Ok(crate::hex(&Sha256::digest(fs::read(path)?)))
+}
+
+/// The SHA-256 of every file under `dir` (relative path and contents), in
+/// hex. It keys a crate's Java sources and resources in the development
+/// host's build stamp.
+pub(crate) fn directory_sha256(dir: &Path) -> anyhow::Result<String> {
+    fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, root, out)?;
+            } else {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let name = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((name, path));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (name, path) in files {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(crate::hex(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -2063,5 +2316,179 @@ esac
         let error = native_for(&nsh, "arm64-v8a").unwrap_err().to_string();
         assert!(error.contains("the name of NSH's own library"), "{error}");
         assert!(stored_asset("sounds/ding.OGG") && !stored_asset("config.json"));
+    }
+
+    #[test]
+    fn crate_resources_are_checked_and_hashed_like_libraries() {
+        let root = dir("crate-res");
+        let res = root.join("android/res");
+        fs::create_dir_all(res.join("values")).unwrap();
+        fs::create_dir_all(res.join("xml")).unwrap();
+        fs::write(res.join("values/strings.xml"), b"<resources/>").unwrap();
+        fs::write(res.join("xml/config.xml"), b"<config/>").unwrap();
+        let source = SourceDir {
+            path: res.clone(),
+            listed: "assistant: [package.metadata.nsh] `android.resources`".into(),
+            owner: Some("assistant".into()),
+        };
+        let files = read_res_dir(&source).unwrap();
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["values/strings.xml", "xml/config.xml"]);
+        let hash = resources_sha256(&files);
+        fs::write(res.join("xml/config.xml"), b"<config changed='1'/>").unwrap();
+        let files = read_res_dir(&source).unwrap();
+        assert_ne!(resources_sha256(&files), hash);
+        // Same path, differing only in case: one would overwrite the other
+        // on a case-insensitive file system.
+        fs::write(res.join("values/Strings.xml"), b"<resources/>").unwrap();
+        let error = read_res_dir(&source).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "has `res/values/Strings.xml` and `res/values/strings.xml`, whose paths differ only in case"
+            ) && error.starts_with(&source.listed),
+            "{error}"
+        );
+        let missing = SourceDir {
+            path: root.join("gone"),
+            ..source
+        };
+        let error = read_res_dir(&missing).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: read ", missing.listed)),
+            "{error}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crate_resources_compile_into_the_overlay_and_leave_nshs_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = dir("crate-res-overlay");
+        let res = root.join("android/res");
+        fs::create_dir_all(res.join("drawable")).unwrap();
+        fs::create_dir_all(res.join("mipmap-hdpi")).unwrap();
+        fs::write(res.join("drawable/lib_logo.xml"), b"<shape/>").unwrap();
+        fs::write(res.join("mipmap-hdpi/ic_launcher.png"), b"own").unwrap();
+        let source = SourceDir {
+            path: res,
+            listed: "assistant: [package.metadata.nsh] `android.resources`".into(),
+            owner: Some("assistant".into()),
+        };
+        let work = root.join("work");
+        fs::create_dir_all(work.join("res/mipmap-hdpi")).unwrap();
+        fs::write(work.join("res/mipmap-hdpi/ic_launcher.png"), b"nsh").unwrap();
+        let sdk = Sdk {
+            root: root.clone(),
+            build_tools: root.join("build-tools/35.0.1"),
+        };
+        fs::create_dir_all(&sdk.build_tools).unwrap();
+        let aapt2 = sdk.tool("aapt2");
+        fs::write(
+            &aapt2,
+            "#!/bin/sh\nset -eu\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$out\" ]; then : > \"$out\"; fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&aapt2, fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = root.join("cache");
+        let apk = Apk {
+            resources: std::slice::from_ref(&source),
+            library_cache: &cache,
+            ..super::super::tests::apk(false, false)
+        };
+        let mut contents = prepare(&apk, &work).unwrap();
+        assert_eq!(contents.res_files.len(), 1);
+        assert_eq!(contents.res_files[0].owner.as_deref(), Some("assistant"));
+        assert_eq!(contents.res_files[0].from, source.listed);
+        compile_res(&sdk, &apk, &mut contents, &work.join("res")).unwrap();
+        assert_eq!(contents.res.len(), 1);
+        let staged = contents.res_files[0].dir.join("res");
+        assert!(staged.join("drawable/lib_logo.xml").is_file());
+        assert!(!staged.join("mipmap-hdpi/ic_launcher.png").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crate_java_sources_compile_to_a_jar_for_d8() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = dir("crate-java");
+        let src = root.join("android/src");
+        fs::create_dir_all(src.join("com/example")).unwrap();
+        fs::write(src.join("com/example/Greeter.java"), b"class Greeter {}").unwrap();
+        let source = SourceDir {
+            path: src,
+            listed: "assistant: [package.metadata.nsh] `android.java`".into(),
+            owner: Some("assistant".into()),
+        };
+        let sdk = Sdk {
+            root: root.clone(),
+            build_tools: root.join("build-tools/35.0.1"),
+        };
+        let platform = sdk.root.join("platforms/android-35");
+        fs::create_dir_all(&platform).unwrap();
+        fs::write(platform.join("android.jar"), b"").unwrap();
+        let javac = root.join("fake-javac");
+        fs::write(
+            &javac,
+            "#!/bin/sh\nset -eu\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-d\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nmkdir -p \"$out/com/example\"\nprintf compiled > \"$out/com/example/Greeter.class\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&javac, fs::Permissions::from_mode(0o755)).unwrap();
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let apk = Apk {
+            java: std::slice::from_ref(&source),
+            ..super::super::tests::apk(false, false)
+        };
+        let jars = compile_java_with(&javac, &sdk, &apk, &work, &[]).unwrap();
+        assert_eq!(jars.len(), 1);
+        assert_eq!(jars[0].kind, Kind::Jar);
+        assert_eq!(jars[0].listed, source.listed);
+        assert_eq!(jars[0].owner.as_deref(), Some("assistant"));
+        assert!(jars[0].shown.contains("/android/src"), "{}", jars[0].shown);
+        let mut archive = zip::ZipArchive::new(fs::File::open(&jars[0].path).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("com/example/Greeter.class").unwrap(),
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"compiled");
+        // A missing source directory names the crate and key; an empty one
+        // has nothing to compile.
+        let missing = SourceDir {
+            path: root.join("gone"),
+            ..source.clone()
+        };
+        let apk = Apk {
+            java: std::slice::from_ref(&missing),
+            ..super::super::tests::apk(false, false)
+        };
+        let error = compile_java_with(&javac, &sdk, &apk, &work, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!("{}: read ", missing.listed)),
+            "{error}"
+        );
+        let empty = root.join("android/empty");
+        fs::create_dir_all(&empty).unwrap();
+        let empty = SourceDir {
+            path: empty,
+            ..source
+        };
+        let apk = Apk {
+            java: std::slice::from_ref(&empty),
+            ..super::super::tests::apk(false, false)
+        };
+        assert!(
+            compile_java_with(&javac, &sdk, &apk, &work, &[])
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

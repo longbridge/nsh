@@ -324,9 +324,14 @@ impl<'a> CallCx<'a> {
 
     /// Runs `work` as [`CallCx::start`] does, for a listener's loop: work
     /// that waits for events for the VM's life (`Storage.on`'s,
-    /// `UrlScheme.on`'s). The app is not busy with it: it can be idle
-    /// while it waits (`Core::async_calls_pending`).
-    pub(crate) fn listen(&self, work: impl Future<Output = ()> + 'static) {
+    /// `UrlScheme.on`'s, an nshm's event source). The app is not busy with
+    /// it: it can be idle while it waits (`Core::async_calls_pending`).
+    ///
+    /// The task runs while the VM lives; it is not tied to what owns the
+    /// call (a reactive owner or a module). Keep what it listens to weakly
+    /// and end the loop when it is gone, or stop it from a cleanup
+    /// registered with [`CallCx::on_cleanup`].
+    pub fn listen(&self, work: impl Future<Output = ()> + 'static) {
         self.host.start_task(listener_task(work));
     }
 

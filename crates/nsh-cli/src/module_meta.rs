@@ -55,9 +55,11 @@
 //! `android.queries`
 //! (`<intent>`, `<package>` and `<provider>` elements) and
 //! `android.application` (`<service>`, `<receiver>`, `<provider>`,
-//! `<activity>` and `<meta-data>` elements) and `android.libraries` (jar,
-//! AAR and dex files, relative to the directory of the crate's `Cargo.toml`,
-//! which [`crate::android`] packages) are read; `android.manifestPlaceholders`
+//! `<activity>` and `<meta-data>` elements), `android.libraries` (jar,
+//! AAR and dex files), `android.java` (Java source directories) and
+//! `android.resources` (Android `res/` directories), relative to the
+//! directory of the crate's `Cargo.toml`, which [`crate::android`]
+//! packages are read; `android.manifestPlaceholders`
 //! is an error (only the app sets them); other keys are
 //! reported and left out. Each Android entry is one balanced element of
 //! those, so a crate cannot close `<application>` or `<queries>` to write
@@ -77,7 +79,12 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value};
 
-use crate::{android::Library, apple::ApplePlatform, package::AppConfig, ui};
+use crate::{
+    android::{Library, SourceDir},
+    apple::ApplePlatform,
+    package::AppConfig,
+    ui,
+};
 
 /// The elements `android.queries` takes.
 const QUERY_ELEMENTS: &[&str] = &["intent", "package", "provider"];
@@ -114,6 +121,10 @@ pub(crate) struct ModuleMeta {
     pub(crate) android_application: Vec<String>,
     /// Java libraries (jar and dex files), each file once.
     pub(crate) android_libraries: Vec<Library>,
+    /// Java source directories (`android.java`), each directory once.
+    pub(crate) android_java: Vec<SourceDir>,
+    /// Android resource directories (`android.resources`), each directory once.
+    pub(crate) android_resources: Vec<SourceDir>,
     /// Which package set each key, for errors.
     owners: BTreeMap<String, String>,
     /// Keys two crates set to different values: the first crate's value is
@@ -597,6 +608,26 @@ impl ModuleMeta {
                         .collect();
                     join_libraries(&mut self.android_libraries, libraries);
                 }
+                "java" | "resources" => {
+                    let key = key.as_str();
+                    let listed = format!("{name}: {at} `android.{key}`");
+                    let dir = dir.with_context(|| {
+                        format!("{listed}: cargo metadata names no Cargo.toml for the crate")
+                    })?;
+                    let dirs = strings()?
+                        .into_iter()
+                        .map(|path| SourceDir {
+                            path: dir.join(path),
+                            listed: listed.clone(),
+                            owner: Some(name.to_owned()),
+                        })
+                        .collect();
+                    if key == "java" {
+                        join_sources(&mut self.android_java, dirs);
+                    } else {
+                        join_sources(&mut self.android_resources, dirs);
+                    }
+                }
                 // A placeholder's value (a service's key) is the app's: a
                 // crate's default would ship in every app that uses it.
                 "manifestPlaceholders" => bail!(
@@ -674,6 +705,11 @@ impl ModuleMeta {
         join_libraries(
             &mut config.android.libraries,
             self.android_libraries.clone(),
+        );
+        join_sources(&mut config.android.java, self.android_java.clone());
+        join_sources(
+            &mut config.android.resources,
+            self.android_resources.clone(),
         );
         Ok(())
     }
@@ -833,6 +869,16 @@ fn join_libraries(list: &mut Vec<Library>, more: Vec<Library>) {
     for library in more {
         if !list.iter().any(|have| have.path == library.path) {
             list.push(library);
+        }
+    }
+}
+
+/// Appends each of `more` whose directory `list` does not have yet: the
+/// first that lists a directory is the one errors name.
+fn join_sources(list: &mut Vec<SourceDir>, more: Vec<SourceDir>) {
+    for source in more {
+        if !list.iter().any(|have| have.path == source.path) {
+            list.push(source);
         }
     }
 }
@@ -1597,6 +1643,113 @@ mod tests {
         assert!(
             error.starts_with("x: [package.metadata.nsh] `android.libraries`"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn crates_java_and_resources_are_relative_to_their_cargo_toml() {
+        let assistant = json!({ "nsh": {
+            "android": {
+                "java": ["android/src"],
+                "resources": ["android/res"],
+            },
+            "features": { "voice": { "android": {
+                "java": ["android/voice/src", "android/src"],
+                "resources": ["android/voice/res", "android/res"],
+            } } },
+        } });
+        let other = json!({ "nsh": { "android": {
+            "resources": ["android/res"],
+        } } });
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            ("assistant", assistant.clone(), &["voice"]),
+            ("other", other, &[]),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let java: Vec<(&Path, &str)> = meta
+            .android_java
+            .iter()
+            .map(|d| (d.path.as_path(), d.listed.as_str()))
+            .collect();
+        assert_eq!(
+            java,
+            [
+                (
+                    Path::new("/work/assistant/android/src"),
+                    "assistant: [package.metadata.nsh] `android.java`"
+                ),
+                (
+                    Path::new("/work/assistant/android/voice/src"),
+                    "assistant: [package.metadata.nsh.features.voice] `android.java`"
+                ),
+            ]
+        );
+        let res: Vec<(&Path, &str)> = meta
+            .android_resources
+            .iter()
+            .map(|d| (d.path.as_path(), d.listed.as_str()))
+            .collect();
+        assert_eq!(
+            res,
+            [
+                (
+                    Path::new("/work/assistant/android/res"),
+                    "assistant: [package.metadata.nsh] `android.resources`"
+                ),
+                (
+                    Path::new("/work/assistant/android/voice/res"),
+                    "assistant: [package.metadata.nsh.features.voice] `android.resources`"
+                ),
+                (
+                    Path::new("/work/other/android/res"),
+                    "other: [package.metadata.nsh] `android.resources`"
+                ),
+            ]
+        );
+        assert_eq!(meta.android_java[0].owner.as_deref(), Some("assistant"));
+        // The app gets the same directories, and another crate listing the
+        // same directory does not list it twice.
+        let mut config = AppConfig::default();
+        meta.apply(&mut config, Platform::Android).unwrap();
+        assert_eq!(config.android.java, meta.android_java);
+        assert_eq!(config.android.resources, meta.android_resources);
+        // A feature off leaves its directories out.
+        let (off, _) =
+            ModuleMeta::from_metadata(&metadata(&[("assistant", assistant, &[])])).unwrap();
+        assert_eq!(off.android_java.len(), 1);
+        assert_eq!(off.android_resources.len(), 1);
+        // A directory named by two crates goes in once, as a library file does.
+        let shared = ModuleMeta::from_metadata(&metadata(&[
+            (
+                "a",
+                json!({ "nsh": { "android": { "java": ["/work/shared/java"] } } }),
+                &[],
+            ),
+            (
+                "b",
+                json!({ "nsh": { "android": { "java": ["/work/shared/java"] } } }),
+                &[],
+            ),
+        ]))
+        .unwrap()
+        .0;
+        assert_eq!(shared.android_java.len(), 1);
+        assert_eq!(shared.android_java[0].path, Path::new("/work/shared/java"));
+        assert_eq!(shared.android_java[0].owner.as_deref(), Some("a"));
+        // Wrong types are errors naming the crate and key.
+        let bad = ModuleMeta::from_metadata(&metadata(&[(
+            "assistant",
+            json!({ "nsh": { "android": { "java": "android/src" } } }),
+            &[],
+        )]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad.starts_with(
+                "assistant: [package.metadata.nsh] `android.java` is a list of strings"
+            ),
+            "{bad}"
         );
     }
 

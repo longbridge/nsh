@@ -436,6 +436,10 @@ no libraries is packaged as before, without `d8`.
 
 If a library uses Java records and `d8` needs to adapt them for your minimum Android version, use SDK Build Tools
 whose `d8 --help` lists both `--globals-output` and `--globals`. NSH includes the shared class the records need.
+An nshm can also list Java source directories and Android resource directories in its `Cargo.toml`
+(`android.java` and `android.resources` in [What the packaged app needs](./nshm.md#what-the-packaged-app-needs)):
+the package compiles the Java with `javac` against the platform's `android.jar` and the listed libraries, and merges
+the resources into the overlay below.
 
 The libraries are local files: NSH does not download them or resolve Maven dependencies, so list the libraries an SDK
 depends on as well. The third-party tool [nsh-maven](https://github.com/SuperNSH/maven) resolves a library from Maven
@@ -470,12 +474,15 @@ without the `R.txt` Android's build writes next to them.
 
 Resources share one namespace, as in any Android app. When several define a resource of one name for one configuration
 (density, night mode, language...), the package's own win (`android/res/`), then the libraries the app's `nsh.json`
-lists, an earlier one over a later one, then its crates' libraries, the crate whose name sorts first over the others.
+lists, an earlier one over a later one, then its crates' libraries and `android.resources`, the crate whose name sorts
+first over the others, and within one crate its resources over its AARs.
 A style is taken whole from the one that wins, not item by item. What NSH makes for the package (its icon, launch
-screen and notification sounds) is the package's in every configuration: a library's resources of those names are left
-out, with a warning. A library's `R.txt` also lists the resources of the libraries it was built with; those no library
-listed defines are left out of its `R` class, with one note. A library's code that reads such a resource stops the
-build, naming the library, the class and the resource: list the library that has it.
+screen, app name and notification sounds) is the package's in every configuration: a library's resources of those names
+are left out, with a warning. The app's name is always the string resource `@string/nsh_app_name`, so a library's XML
+can reference it even when the app has no `localizedNames`. A library's `R.txt` also lists the resources of the
+libraries it was built with; those no library listed defines are left out of its `R` class, with one note. A library's
+code that reads such a resource stops the build, naming the library, the class and the resource: list the library that
+has it.
 
 Compile your own Java sources against the platform's `android.jar` into a jar:
 

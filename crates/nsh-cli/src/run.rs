@@ -1196,6 +1196,13 @@ fn android_host_version(
             version.push_str(&format!(" ({owner})"));
         }
     }
+    for dir in meta.android_java.iter().chain(&meta.android_resources) {
+        let sha256 = crate::android::directory_sha256(&dir.path).unwrap_or_default();
+        version.push_str(&format!("\n{} {sha256} {}", dir.path.display(), dir.listed));
+        if let Some(owner) = &dir.owner {
+            version.push_str(&format!(" ({owner})"));
+        }
+    }
     let target_sdk = app.map_or(crate::android::DEFAULT_TARGET_SDK, |app| {
         app.target_sdk.max(crate::android::DEFAULT_TARGET_SDK)
     });
@@ -1359,6 +1366,8 @@ pub(crate) fn install_android_host(
                 microphone: true,
                 camera: true,
                 libraries: &libraries,
+                java: &meta.android_java,
+                resources: &meta.android_resources,
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
                 permissions: &meta.android_permissions,
@@ -3636,6 +3645,50 @@ mod tests {
         assert_ne!(with_icon, named);
         std::fs::write(&png, "v2").unwrap();
         assert_ne!(stamp(&host("Notes", icon)), with_icon);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn android_host_stamp_tracks_crates_java_and_resources() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-android-host-java-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let java = dir.join("java");
+        let resources = dir.join("res");
+        std::fs::create_dir_all(&java).unwrap();
+        std::fs::create_dir_all(resources.join("values")).unwrap();
+        let java_file = java.join("Greeter.java");
+        std::fs::write(&java_file, "class Greeter {}").unwrap();
+        let res_file = resources.join("values/strings.xml");
+        std::fs::write(&res_file, "<resources/>").unwrap();
+        let mut meta = crate::module_meta::ModuleMeta::default();
+        meta.android_java.push(crate::android::SourceDir {
+            path: java,
+            listed: "assistant: [package.metadata.nsh] `android.java`".into(),
+            owner: Some("assistant".into()),
+        });
+        meta.android_resources.push(crate::android::SourceDir {
+            path: resources,
+            listed: "assistant: [package.metadata.nsh] `android.resources`".into(),
+            owner: Some("assistant".into()),
+        });
+        let stamp = |meta: &crate::module_meta::ModuleMeta| {
+            super::android_host_version("runtime-v1".to_owned(), meta, &[], None)
+        };
+        let base = stamp(&crate::module_meta::ModuleMeta::default());
+        let initial = stamp(&meta);
+        assert_ne!(initial, base);
+        assert!(initial.contains("`android.java`"), "{initial}");
+        assert!(initial.contains("`android.resources`"), "{initial}");
+        std::fs::write(&java_file, "class Greeter { int x; }").unwrap();
+        let java_changed = stamp(&meta);
+        assert_ne!(java_changed, initial);
+        std::fs::write(
+            &res_file,
+            "<resources><string name=\"a\">b</string></resources>",
+        )
+        .unwrap();
+        assert_ne!(stamp(&meta), java_changed);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

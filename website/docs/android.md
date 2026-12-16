@@ -436,8 +436,11 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 ```
 
 `ndk-context` holds one context per process and panics when it is set again, so do not call
-`ndk_context::initialize_android_context` yourself in an NSH app. To show a system UI from the activity in front,
-start one for a result through `activity` below, or ask for permissions through `permissions` above.
+`ndk_context::initialize_android_context` yourself in an NSH app. A crate's or nshm's `#[native_module]` entry runs on
+the UI thread as an app loads into an `NshView`, after this context is set and before the app's JS or Rust root first
+runs, so JNI setup and `receiver::register` work there ([What the packaged app needs](./nshm.md#what-the-packaged-app-needs)).
+To show a system UI from the activity in front, start one for a result through `activity` below, or ask for
+permissions through `permissions` above.
 
 ## Activities from Rust
 

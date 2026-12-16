@@ -1201,6 +1201,8 @@ mod tests {
             microphone: false,
             camera: false,
             libraries: &[],
+            java: &[],
+            resources: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: None,
             permissions: &[],

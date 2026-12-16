@@ -5,7 +5,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, atomic::AtomicUsize, atomic::Ordering},
     time::Duration,
 };
 
@@ -427,6 +427,85 @@ fn an_engine_waiting_on_an_async_call_into_rust_is_not_idle() {
     RELEASE.notify_one();
     assert_eq!(shown(&rx, "done"), "done loaded");
     assert!(flush(&engine), "idle once it answered");
+}
+
+/// How many [`Watch`] listeners the owner cleaned up.
+static WATCH_CLEANED: AtomicUsize = AtomicUsize::new(0);
+
+/// A module listener on a `CallCx`, like an nshm's event source: it waits
+/// for notes for the VM's life without keeping the app busy, and stops
+/// when the reactive owner of the call goes.
+#[module]
+pub(crate) struct Watch;
+
+#[module]
+impl Watch {
+    /// Calls `listener` with each note the test sends, until the returned
+    /// function is called or the owner of the call goes.
+    pub(crate) fn on(listener: Callback<String>, cx: CallCx<'_>) -> Stop {
+        let listener = std::rc::Rc::new(std::cell::RefCell::new(Some(listener)));
+        let cleanup = listener.clone();
+        cx.on_cleanup(move || {
+            cleanup.borrow_mut().take();
+            WATCH_CLEANED.fetch_add(1, Ordering::SeqCst);
+        });
+        let held = listener.clone();
+        cx.listen(async move {
+            let mut notes = NOTE.subscribe();
+            loop {
+                let Some(listener) = held.borrow().clone() else {
+                    return;
+                };
+                listener.post(notes.borrow_and_update().clone());
+                if notes.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        Stop::new(move || {
+            listener.borrow_mut().take();
+        })
+    }
+}
+
+const WATCH: &str = r#"import { mount, signal, Text, View, nativeModule } from "nsh";
+
+const { Watch } = nativeModule<{ Watch: { on(listener: (note: string) => void): () => void } }>("host/watch");
+
+const open = signal(true);
+function Child() {
+  Watch.on(() => {});
+  return <View />;
+}
+
+mount(() => (
+  <View>
+    <If when={open()}>{() => <Child />}</If>
+    <Text>{open() ? "watching" : "closed"}</Text>
+  </View>
+));
+setTimeout(() => open.set(false), 50);
+"#;
+
+#[test]
+fn a_module_listener_is_idle_while_waiting_and_cleaned_up_with_its_owner() {
+    let mut r = Registry::ui_set("host/watch");
+    r.module::<Watch>();
+    let before = WATCH_CLEANED.load(Ordering::SeqCst);
+    let (engine, rx) = start(WATCH, vec![r], EngineContext::default());
+    assert_eq!(shown(&rx, "watching"), "watching");
+    assert!(
+        flush(&engine),
+        "a listener task waiting on events leaves the engine idle"
+    );
+    assert_eq!(shown(&rx, "closed"), "closed");
+    for _ in 0..200 {
+        if WATCH_CLEANED.load(Ordering::SeqCst) > before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(WATCH_CLEANED.load(Ordering::SeqCst), before + 1);
 }
 
 /// State Rust owns, read by TSX through an accessor its graph tracks.
