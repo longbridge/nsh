@@ -65,7 +65,8 @@ fn shell() -> impl IntoElement {
 | `fontSize` | `number` | `13` | 字号，单位为点。 |
 | `lineHeight` | `number` | `18` | 每行高度，单位为点。 |
 | `accessibilityLabel` | `string` | 无 | 屏幕阅读器读出的终端名称。 |
-| `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 光标：覆盖在所在单元格上、一格宽的方块，颜色和形状由应用决定。 |
+| `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 覆盖默认光标样式：聚焦时为半透明前景色方块，失焦时为空心框，只读时隐藏。 |
+| `cursorBlink` | `boolean` | `true` | 聚焦时闪烁。输入或移动光标时重新显示。开启减少动态效果时保持常亮。 |
 | `readOnly` | `boolean` | `false` | 只查看输出，仍可滚动、选择和复制。设为只读时释放键盘焦点，并取消待处理的聚焦请求。 |
 | `structuredInput` | `boolean` | `false` | 通过 `onInput` 发送原始输入而非编码后的 `onData`。程序查询的应答仍走 `onData`。 |
 | `palette` | `TerminalPalette` | 无 | 可选的 `foreground`、`background` 和 `ansi`（16 个 CSS 颜色，先普通后高亮）。 |

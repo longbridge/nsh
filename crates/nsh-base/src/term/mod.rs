@@ -30,7 +30,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{Style, measure_text},
+    element::{Os, Style, measure_text},
     prelude::*,
     time::{Instant, now},
 };
@@ -64,8 +64,11 @@ pub struct TerminalProps {
     pub line_height: Prop<Points>,
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
-    /// The Tailwind classes of the cursor, a box one cell wide over the
-    /// cell it is at (its color, shape: `bg-foreground/60`, `w-0.5`).
+    /// Blink the focused cursor unless the user prefers reduced motion.
+    #[prop(default = true)]
+    pub cursor_blink: Prop<bool>,
+    /// Tailwind classes over the one-cell cursor (a foreground block
+    /// while focused, an outline otherwise). Read-only views have no cursor.
     pub cursor_class: Prop<Option<SharedString>>,
     /// The style of the cursor, over `cursorClass`.
     #[prop(default)]
@@ -197,6 +200,7 @@ struct Term {
     cx: Scope<TerminalEvent>,
     sink: ElementRef,
     focused: Signal<bool>,
+    input_rev: Signal<u64>,
     /// What an input method is composing in the hidden input (empty
     /// before it shows any text), `None` when nothing is: drawn at the
     /// cursor, which is hidden while it lasts.
@@ -530,6 +534,7 @@ impl Term {
         if self.read_only.get_untracked() {
             return;
         }
+        self.input_rev.update(|r| *r += 1);
         if !self.structured_input.get_untracked() {
             return self.send(typed);
         }
@@ -551,6 +556,7 @@ impl Term {
         if self.read_only.get_untracked() {
             return;
         }
+        self.input_rev.update(|r| *r += 1);
         if matches!(stroke, "shift+pageup" | "shift+pagedown") {
             let emu = self.emu.borrow();
             if emu.line_count() > usize::from(self.screen_size(emu.as_ref()).rows) {
@@ -591,6 +597,7 @@ impl Term {
         if self.read_only.get_untracked() {
             return;
         }
+        self.input_rev.update(|r| *r += 1);
         if self.structured_input.get_untracked() {
             self.cx.emit(TerminalEvent::Input(TerminalInput::Paste {
                 text: Arc::<str>::from(text).into(),
@@ -639,6 +646,13 @@ fn font_css(family: &str, size: Points) -> String {
             &families
         }
     )
+}
+
+fn foreground(props: TerminalProps) -> AdaptiveColor {
+    props
+        .palette
+        .with(|palette| palette.as_ref().and_then(|p| p.foreground))
+        .map_or_else(|| theme().foreground, AdaptiveColor::from)
 }
 
 fn font_family(family: Option<SharedString>) -> SharedString {
@@ -707,6 +721,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         cx,
         sink: element_ref(),
         focused: signal(false),
+        input_rev: signal(0),
         composition: signal(None),
         rows_frame: signal(Bounds::default()),
         sink_text: RefCell::default(),
@@ -774,12 +789,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         .overflow_hidden()
         .font_family(family)
         .text_size(move || Length::from(props.font_size.get()))
-        .text_color(move || {
-            props
-                .palette
-                .with(|palette| palette.as_ref().and_then(|p| p.foreground))
-                .map_or_else(|| theme().foreground, AdaptiveColor::from)
-        })
+        .text_color(move || foreground(props))
         .on_press(move |_: &PressEvent| press_term.focus())
         // A press focuses the sink: Tab goes to the sink, not to the box.
         .focusable(false)
@@ -862,10 +872,12 @@ fn row(
         caret.get()?;
         composition.get().filter(|text| !text.is_empty())
     });
+    let focused = term.focused;
+    let input_rev = term.input_rev;
     let cursor = computed(move || {
         // Hidden while an input method composes: a composition carries no
         // caret of its own, so no column would be where its caret is.
-        if composition.with(Option::is_some) {
+        if props.read_only.get() || composition.with(Option::is_some) {
             return None;
         }
         term.rev.get();
@@ -873,7 +885,7 @@ fn row(
         let rows = term.screen_size(emu.as_ref()).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
-        (at.index() == first_screen + cursor.row as usize).then_some(cursor.col)
+        (at.index() == first_screen + cursor.row as usize).then_some(cursor)
     });
     view()
         .h(move || Length::from(lh.get()))
@@ -946,18 +958,55 @@ fn row(
         ))
         .child(when(
             move || cursor.get().is_some(),
-            move || {
-                view()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(move || Length::from(cell_width.get() * cursor.get().unwrap_or(0) as f32))
-                    .w(move || Length::from(cell_width.get()))
-                    .pointer_events(PointerEvents::None)
-                    .app_class(props.cursor_class)
-                    .inline_style(props.cursor_style)
-            },
+            move || cursor_view(props, cursor, cell_width, focused, input_rev),
         ))
+}
+
+// GTK stops blinking after ten seconds of inactivity.
+const BLINK_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn cursor_view(
+    props: TerminalProps,
+    cursor: Memo<Option<TerminalCursor>>,
+    cell_width: Memo<Points>,
+    focused: Signal<bool>,
+    input_rev: Signal<u64>,
+) -> impl IntoElement {
+    let blink_on = signal(true);
+    effect(move || {
+        blink_on.set(true);
+        if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
+        {
+            return;
+        }
+        input_rev.get();
+        let task = set_interval(Duration::from_millis(530), move || {
+            blink_on.update(|on| *on = !*on);
+        });
+        if os() == Os::Linux {
+            set_timeout(BLINK_TIMEOUT, move || {
+                task.cancel();
+                blink_on.set(true);
+            });
+        }
+    });
+    let color = move || foreground(props).opacity(0.6);
+    view()
+        .test_id("terminal-cursor")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(move || Length::from(cell_width.get() * cursor.get().unwrap_or_default().col as f32))
+        .w(move || Length::from(cell_width.get()))
+        .pointer_events(PointerEvents::None)
+        .style_when(focused, move |s| s.bg(color))
+        .style_when(
+            move || !focused.get(),
+            move |s| s.border(px(1.0)).border_color(color),
+        )
+        .style_when(move || !blink_on.get(), |s| s.invisible())
+        .app_class(props.cursor_class)
+        .inline_style(props.cursor_style)
 }
 
 impl TerminalLine {

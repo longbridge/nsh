@@ -21,6 +21,9 @@ fn TerminalHarness() -> impl IntoElement {
     let api = move || field.api::<TerminalApi>().unwrap();
     let read_only = signal(false);
     let structured = signal(true);
+    let blink = signal(true);
+    let mut palette = TerminalPalette::default();
+    palette.foreground = Some(Color(0x1234_56ff).into());
     let visible = signal(false);
     let focus = signal(0);
     let blur = signal(0);
@@ -37,6 +40,8 @@ fn TerminalHarness() -> impl IntoElement {
                         .component_ref(&field)
                         .accessibility_label("Shell")
                         .read_only(move || read_only.get())
+                        .palette(Some(palette))
+                        .cursor_blink(move || blink.get())
                         .structured_input(move || structured.get())
                         .on_focus(move || focus.update(|n| *n += 1))
                         .on_blur(move || blur.update(|n| *n += 1))
@@ -87,6 +92,12 @@ fn TerminalHarness() -> impl IntoElement {
                 .size(px(20.0))
                 .on_press(move || read_only.update(|v| *v = !*v)),
         )
+        .child(view().test_id("blink").size(px(20.0)).on_press(move || {
+            blink.update(|v| *v = !*v);
+        }))
+        .child(view().test_id("move").size(px(20.0)).on_press(move || {
+            api().write("\x1b[C".into());
+        }))
         .child(view().test_id("edit").size(px(20.0)).on_press(move || {
             read_only.set(false);
             api().focus();
@@ -131,6 +142,86 @@ fn see(app: &mut Headless, label: &str) {
         screen.texts().contains(&label)
     })
     .unwrap();
+}
+
+#[test]
+fn cursor_follows_focus_input_movement_blink_preferences_and_read_only() {
+    const INK: Color = Color(0x1234_5699);
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TerminalHarness>());
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = Headless::start(config).unwrap();
+    let (tx, rx) = mpsc::channel();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item
+                && (style.background_color == INK || style.borders.colors[0] == INK)
+            {
+                tx.send((*id, style.clone())).unwrap();
+            }
+        }
+    });
+    let latest = || rx.try_iter().last().expect("cursor paint");
+    let tick = |app: &mut Headless| app.run_for(Duration::from_millis(550)).unwrap();
+    app.wait_for("id:open").unwrap();
+    app.press("id:open").unwrap();
+    let (_, outline) = latest();
+    assert_eq!(outline.borders.widths.to_array(), [px(1.0); 4]);
+    assert_eq!(outline.borders.colors, [INK; 4]);
+    assert_eq!(outline.background_color, Color::TRANSPARENT);
+    app.press("id:focus").unwrap();
+    see(&mut app, "focus:1 blur:0");
+    let (cursor, block) = latest();
+    assert_eq!(block.background_color, INK);
+    assert!(!block.hidden && !block.borders.is_visible());
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    app.type_text("label:Shell", "x").unwrap();
+    assert!(!latest().1.hidden);
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    app.press_key("left").unwrap();
+    assert!(!latest().1.hidden);
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    let mut paste = PasteEvent::default();
+    paste.text = "hello".into();
+    app.paste("label:Shell", &paste).unwrap();
+    assert!(!latest().1.hidden);
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    app.press("id:move").unwrap();
+    assert!(!latest().1.hidden);
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    app.press("id:blink").unwrap();
+    assert!(!latest().1.hidden);
+    tick(&mut app);
+    assert!(rx.try_recv().is_err());
+    app.press("id:blink").unwrap();
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    app.set_environment("reduced motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(!latest().1.hidden);
+    tick(&mut app);
+    assert!(rx.try_recv().is_err());
+    app.set_environment("motion", |env| env.reduce_motion = false)
+        .unwrap();
+    tick(&mut app);
+    assert!(latest().1.hidden);
+    app.press("id:blur").unwrap();
+    see(&mut app, "focus:1 blur:1");
+    assert_eq!(latest().1, outline);
+    tick(&mut app);
+    assert!(rx.try_recv().is_err());
+    app.press("id:focus").unwrap();
+    see(&mut app, "focus:2 blur:1");
+    assert_eq!(latest().0, cursor);
+    app.press("id:toggle").unwrap();
+    see(&mut app, "focus:2 blur:2");
+    assert!(!app.screen().layout_nodes().iter().any(|n| n.id == cursor));
+    tick(&mut app);
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

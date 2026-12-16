@@ -53,6 +53,39 @@ fn the_first_layout_reports_the_size_even_at_the_one_the_emulator_starts_at() {
     wider.wait_for("text:Sizes 81x24").unwrap();
 }
 
+#[test]
+fn blinking_updates_only_the_cursor_and_stops_after_ten_idle_seconds_on_linux() {
+    use std::time::Duration;
+
+    #[component]
+    fn Shell() -> impl IntoElement {
+        view()
+            .w(px(400.0))
+            .h(px(90.0))
+            .child(terminal().accessibility_label("Shell").flex_1())
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Shell>());
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Shell").unwrap();
+    app.type_text("label:Shell", "a").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    let items = count_items(&mut app);
+    app.run_for(Duration::from_millis(1100)).unwrap();
+    assert_eq!(items.lock().unwrap().get("ViewStyle"), Some(&2));
+    assert_eq!(total(&items), 2);
+    app.run_for(Duration::from_secs(9)).unwrap();
+    let idle = total(&items);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert_eq!(total(&items), idle);
+    app.press_key("left").unwrap();
+    let resumed = total(&items);
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert_eq!(total(&items), resumed + 1);
+}
+
 /// A terminal whose box widens a column every 10ms from 80 to 90, as a
 /// split's handle dragged across it does, and the sizes it reported.
 #[component]

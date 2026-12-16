@@ -73,7 +73,8 @@ default).
 | `fontSize` | `number` | `13` | The font size, in points. |
 | `lineHeight` | `number` | `18` | The height of a row, in points. |
 | `accessibilityLabel` | `string` | none | What screen readers say the terminal is. |
-| `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | The cursor: a box one cell wide over the cell it is at; its color and shape are the app's. |
+| `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | Override the default cursor: a translucent foreground block when focused, an outline when blurred, hidden when read-only. |
+| `cursorBlink` | `boolean` | `true` | Blink while focused. Input and cursor movement restart the visible phase. Reduced motion keeps the cursor steady. |
 | `readOnly` | `boolean` | `false` | Keep scrolling, selection and copy without keyboard or mouse input to the program. Turning it on releases the keyboard and cancels pending focus. |
 | `structuredInput` | `boolean` | `false` | Send user input to `onInput` instead of encoding it for `onData`. Answers to program queries still go to `onData`. |
 | `palette` | `TerminalPalette` | none | Optional `foreground`, `background` and `ansi` (16 CSS colors, normal then bright). |

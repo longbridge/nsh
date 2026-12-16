@@ -5771,6 +5771,14 @@ expect Size truextrue
 # What the user types goes to the app as data.
 type label:Shell ls
 expect Typed [ls]
+style id:terminal-cursor backgroundColor #00ff00ff
+style id:terminal-cursor opacity 0.5
+# With blinking off the cursor stays visible past the first blink.
+wait 500
+nostyle id:terminal-cursor visibility
+covers [props] Terminal.cursorBlink
+covers [props] Terminal.cursorClass
+covers [props] Terminal.cursorStyle
 # The ref's text, then a reset clears it.
 tap id:read
 expect Typed [red lide]
