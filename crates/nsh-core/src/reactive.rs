@@ -1807,7 +1807,9 @@ pub fn component_body<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 /// Such a write runs the graph again from inside a run: a value that
 /// follows another is a `computed` or a `linked_signal`; a reaction to an
 /// event belongs in its listener. Writes in `untracked` code are not
-/// reported (a deliberate step, as a resource's load).
+/// reported (a deliberate step, as a resource's load), nor a memo
+/// publishing its new value: that write brings the memos it feeds up to
+/// date, and only the signal written first is the app's.
 #[cfg(debug_assertions)]
 #[inline(never)]
 fn warn_write<H: Host>(h: H, id: u32) {
@@ -1815,6 +1817,9 @@ fn warn_write<H: Host>(h: H, id: u32) {
     let Some(node) = graph.slot(id) else {
         return;
     };
+    if node.kind != Kind::Signal {
+        return;
+    }
     let in_effect = graph
         .slot(graph.listener)
         .is_some_and(|n| matches!(n.kind, Kind::Effect | Kind::UserEffect));

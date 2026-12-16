@@ -4671,13 +4671,25 @@ const report = (v) => text(String(v));
             static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         }
 
+        thread_local! {
+            static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// The reactive graph's debug warnings (`warn_write`).
+        fn reactive(metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nsh_core::reactive" && metadata.level() == log::Level::Warn
+        }
+
         impl log::Log for Capture {
             fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.target() == "js" && metadata.level() == log::Level::Error
+                (metadata.target() == "js" && metadata.level() == log::Level::Error)
+                    || reactive(metadata)
             }
 
             fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
+                if reactive(record.metadata()) {
+                    WARNINGS.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+                } else if self.enabled(record.metadata()) {
                     LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
                 }
             }
@@ -4693,16 +4705,51 @@ const report = (v) => text(String(v));
             static INSTALL: std::sync::Once = std::sync::Once::new();
             INSTALL.call_once(|| {
                 if log::set_logger(&CAPTURE).is_ok() {
-                    log::set_max_level(log::LevelFilter::Error);
+                    log::set_max_level(log::LevelFilter::Warn);
                 }
             });
             LINES.with_borrow_mut(Vec::clear);
+            WARNINGS.with_borrow_mut(Vec::clear);
         }
 
         /// The lines logged since the last call.
         pub(super) fn take() -> Vec<String> {
             LINES.with_borrow_mut(std::mem::take)
         }
+
+        /// The reactive graph's warnings logged since the last call.
+        #[cfg(debug_assertions)]
+        pub(super) fn take_warnings() -> Vec<String> {
+            WARNINGS.with_borrow_mut(std::mem::take)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signals_written_in_an_effect_are_reported() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { computed, effect, linkedSignal, signal } from "nsh";
+const source = signal(1);
+const copy = signal(0);
+// Computeds the write brings up to date are not reported along with it.
+const double = computed(() => copy() * 2);
+const quadruple = computed(() => double() * 2);
+effect(() => quadruple());
+effect(() => copy.set(source()));
+// A linked signal's `set` is the app's write: still reported.
+const picked = linkedSignal(() => source());
+effect(() => picked.set(source() + 1));
+source.set(2);"#,
+        )
+        .unwrap();
+        let warnings = logs::take_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("written in an effect")),
+            "{warnings:?}"
+        );
     }
 
     /// Lines about unhandled rejections among `lines`.
