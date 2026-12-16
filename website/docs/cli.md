@@ -369,6 +369,14 @@ nsh component remove <NAME>...
 
 If a component download stalls, the command reports the URL and the timeout.
 
+## nsh compat record
+
+Writes the API record of a Rust nshm into its crate, `nsh-api/`: the TypeScript declarations apps build against and the version that first offered each declaration and member ([Recording its API](./nshm.md#recording-its-api)). It describes the crate with all of its features unless `--features` names some (`--features ""`: its defaults only).
+
+```sh
+nsh compat record [DIR] [--features <FEATURE>,...]
+```
+
 ## Signing commands
 
 These commands make and check signed packages (`.nshpkg`): app bundles that apps embedding NSH download and verify before running them. [Signed packages](./signed-packages.md) explains the model (an offline root key certifies release keys for some app ids).

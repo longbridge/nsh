@@ -811,3 +811,124 @@ fn bench_layout_time_with_hidden_terminals() {
         }
     }
 }
+
+#[test]
+fn external_emulator_screen_size_places_cursor_and_input_on_actual_rows() {
+    use nsh_base::{
+        TerminalCursor, TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorFactory,
+        TerminalLine, TerminalRun, TerminalSize, TerminalStyle,
+    };
+
+    struct RemoteScreen {
+        lines: &'static [&'static str],
+        rows: u16,
+        cursor: TerminalCursor,
+    }
+
+    impl TerminalEmulator for RemoteScreen {
+        fn feed(&mut self, _: &[u8]) {}
+        fn resize(&mut self, _: TerminalSize) {}
+        fn screen_size(&self) -> Option<TerminalSize> {
+            Some(TerminalSize::new(24, self.rows))
+        }
+        fn line_count(&self) -> usize {
+            self.lines.len()
+        }
+        fn line(&self, index: usize) -> TerminalLine {
+            let Some(&text) = self.lines.get(index) else {
+                return TerminalLine::default();
+            };
+            TerminalLine::new(vec![TerminalRun::new(text, TerminalStyle::default())])
+        }
+        fn cursor(&self) -> Option<TerminalCursor> {
+            Some(self.cursor)
+        }
+        fn take_events(&mut self) -> Vec<TerminalEmulatorEvent> {
+            Vec::new()
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct RemoteProps {
+        scrollback: bool,
+        cursor_row: u16,
+    }
+
+    #[component]
+    fn Remote(props: RemoteProps) -> impl IntoElement {
+        let mut cursor = TerminalCursor::default();
+        cursor.row = props.cursor_row;
+        let lines: &'static [&'static str] = if props.scrollback {
+            &["history", "top", "bottom"]
+        } else {
+            &["row0", "row1"]
+        };
+        provide_context(TerminalEmulatorFactory::new(move |_, _| {
+            Box::new(RemoteScreen {
+                lines,
+                rows: 2,
+                cursor,
+            })
+        }));
+        view().w(px(400.0)).h(px(90.0)).child(terminal().flex_1())
+    }
+
+    // With scrollback (3 lines, 2 screen rows) inside a 5-row box: cursor and IME
+    // input sit on the first screen row (y = 54), not shifted up by the 5-row layout.
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root_with::<Remote>(|| RemoteProps {
+            scrollback: true,
+            cursor_row: 0,
+        }),
+    ))
+    .unwrap();
+    app.wait_for("text:top").unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    let input = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.kind == ViewKind::Input)
+        .unwrap();
+    let top = app.screen().layout("text:top").unwrap().unwrap().bounds;
+    let cursor = app
+        .screen()
+        .layout("id:terminal-cursor")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert_eq!(
+        input.bounds.origin.y,
+        px(54.0),
+        "two screen rows (90 - 2 * 18), not the five requested by layout"
+    );
+    assert!(
+        cursor.origin.y.0 <= top.origin.y.0 + 1.0
+            && cursor.origin.y.0 + cursor.size.height.0 > top.origin.y.0,
+        "cursor must sit on the first screen row: {cursor:?} {top:?}"
+    );
+
+    // Without scrollback (2 lines, 2 screen rows) inside a 5-row box: line_count <
+    // layout rows must still show the cursor rather than hiding it via checked_sub.
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root_with::<Remote>(|| RemoteProps {
+            scrollback: false,
+            cursor_row: 1,
+        }),
+    ))
+    .unwrap();
+    app.wait_for("text:row1").unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    let row1 = app.screen().layout("text:row1").unwrap().unwrap().bounds;
+    let cursor = app
+        .screen()
+        .layout("id:terminal-cursor")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        cursor.origin.y.0 <= row1.origin.y.0 + 1.0
+            && cursor.origin.y.0 + cursor.size.height.0 > row1.origin.y.0,
+        "cursor must sit on row1 even when line_count < layout rows: {cursor:?} {row1:?}"
+    );
+}

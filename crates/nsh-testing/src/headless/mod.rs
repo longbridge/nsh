@@ -3447,13 +3447,13 @@ impl Headless {
 
     /// The user's edit of input `id`: `onChangeText` with `payload` and
     /// the caret it leaves ([`Self::report_selection`]), in the order the
-    /// platform reports them. AppKit tells of the selection
-    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
-    /// so an app reads the caret against the text it set last, not against
-    /// the value it sets for this edit; GTK and Win32 report the text
-    /// first.
+    /// platform reports them. AppKit and UIKit tell of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`,
+    /// `textViewDidChange:`), so an app reads the caret against the text it
+    /// set last, not against the value it sets for this edit; Android, GTK
+    /// and Win32 report the text first.
     pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
-        let selection_first = self.environment.os == Os::MacOs;
+        let selection_first = matches!(self.environment.os, Os::MacOs | Os::Ios);
         if selection_first {
             self.report_selection(id);
         }
@@ -6225,9 +6225,8 @@ mod tests {
             }))
     }
 
-    /// One Escape in a dialog's focused field closes the dialog on macOS,
-    /// Linux and the web, as native dialogs do; on Windows it only leaves
-    /// the field, and the next one closes the dialog.
+    /// One Escape in a dialog's focused field closes the dialog on the
+    /// desktops and the web, as native dialogs do.
     #[test]
     fn escape_in_a_dialogs_field_closes_the_dialog() {
         for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
@@ -6245,12 +6244,6 @@ mod tests {
             };
             assert_eq!(app.screen().focused(), Some(field), "{os:?}");
             app.press_key("escape").unwrap();
-            if os == Os::Windows {
-                app.wait(Duration::from_millis(100)).unwrap();
-                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
-                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
-                app.press_key("escape").unwrap();
-            }
             app.wait_for_gone("id:field", Duration::from_secs(2))
                 .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }

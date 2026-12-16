@@ -622,6 +622,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     };
     let ios_simulator = IosSimulatorConfig::of(&entry, manifest.as_ref());
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
         nsh,
         crates: Vec::new(),
@@ -634,6 +635,40 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         modules: Vec::new(),
         minimums,
         ios_simulator,
+        shared: false,
+    };
+    app.write_workspace()?;
+    Ok(app)
+}
+
+/// A workspace that describes the crate `package` in `dir` alone, with
+/// `features` on (`nsh compat record`): an nshm's own repository, with no
+/// app around it. It is written in the crate's `.nsh/rust-describe` and
+/// builds in the crate's `target`.
+pub(crate) fn for_crate(
+    dir: &Path,
+    package: String,
+    features: Vec<String>,
+) -> anyhow::Result<RustApp> {
+    let krate = AppCrate::new(package, dir.to_owned()).with_features(features);
+    check_crates(&[(dir.display().to_string(), krate.clone())])?;
+    let crates = vec![krate];
+    let nsh = Nsh::for_app(&crates)?;
+    let watched = watched(&crates, nsh.source());
+    let retargeted = retargeted(&crates, &nsh)?;
+    let app = RustApp {
+        dir: dir.to_owned(),
+        workspace: dir.join(".nsh/rust-describe"),
+        nsh,
+        crates,
+        watched,
+        watch_ignored: Vec::new(),
+        root: None,
+        retargeted,
+        unify: false,
+        modules: Vec::new(),
+        minimums: AppleMinimums::default(),
+        ios_simulator: IosSimulatorConfig::of(dir, None),
         shared: false,
     };
     app.write_workspace()?;
@@ -760,6 +795,7 @@ pub(crate) fn of(
         None
     };
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace,
         nsh,
         crates,
