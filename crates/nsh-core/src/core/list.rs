@@ -2390,6 +2390,16 @@ impl ListState {
         }
     }
 
+    /// A spare or pending paced cell can resize and return without a render.
+    /// Measure it before anchoring, leaving newly adopted rows to
+    /// [`Self::measured_unknown`].
+    pub(super) fn item_to_measure(&self, slot: &Slot) -> Option<u32> {
+        slot.ready().or_else(|| {
+            let i = slot.rendered?;
+            (slot.requested == Some(i) && self.sizes.items.contains_key(&i)).then_some(i)
+        })
+    }
+
     /// Records a measured size. Returns the change if the item's row lies
     /// above the visible rows (the caller scrolls by it so the visible
     /// content stays put): entirely before the viewport, or, measured for
