@@ -6918,6 +6918,7 @@ impl<M: TextEngine> Core<M> {
                 self.restyle(key);
             }
             self.parts_direction_changed(key);
+            self.scroll_direction_changed(key);
         }
     }
 
@@ -7058,10 +7059,6 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &mut self.nodes[key as usize];
         node.rtl = rtl;
-        if let Some(list) = node.list.as_mut() {
-            let mirrored = rtl && list.horizontal;
-            list.set_mirrored(mirrored);
-        }
         // A spaced child's margin is on its end side.
         let logical = node.has_logical || node.spaced();
         let kind = node.kind;
@@ -7083,8 +7080,29 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         self.parts_direction_changed(key);
+        self.scroll_direction_changed(key);
+        match kind {
+            Kind::Text => self.mark_text_block(key),
+            Kind::Input => {
+                self.measure_input(key);
+                self.mark(key, dirty::INPUT);
+            }
+            _ => {}
+        }
+    }
+
+    /// Updates a horizontal scroll view or list after its resolved direction
+    /// flipped: keeps a list's mirrored flag in step, re-emits its
+    /// `ScrollConfig`, resets a scroll view to its new start edge, and forces
+    /// frame re-emission when a horizontal scroll view's children mirror in
+    /// `emit_frames_in` despite its Taffy layout staying `Ltr`.
+    fn scroll_direction_changed(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
-        let id = node.id;
+        let rtl = node.rtl;
+        if let Some(list) = node.list.as_mut() {
+            list.set_mirrored(rtl && list.horizontal);
+        }
+        let (id, kind, layout, created) = (node.id, node.kind, node.layout, node.created);
         if let Some(scroll) = node.scroll.as_mut()
             && scroll.horizontal
             && node.list.as_ref().is_none_or(|l| !l.parent)
@@ -7092,7 +7110,7 @@ impl<M: TextEngine> Core<M> {
             // Back to the start side: the right end right to left (once the
             // content is known again).
             scroll.content = None;
-            if !rtl {
+            if !rtl && created {
                 self.commands.push((
                     id,
                     Command::ScrollTo {
@@ -7102,15 +7120,19 @@ impl<M: TextEngine> Core<M> {
                     },
                 ));
             }
-            self.mark(key, dirty::SCROLL);
-        }
-        match kind {
-            Kind::Text => self.mark_text_block(key),
-            Kind::Input => {
-                self.measure_input(key);
-                self.mark(key, dirty::INPUT);
+            if kind == Kind::Scroll {
+                let children = node.children.clone();
+                for child in children {
+                    if self.nodes.contains(child as usize) {
+                        self.nodes[child as usize].emitted = None;
+                    }
+                }
+                if let Some(layout) = layout {
+                    self.layout.mark_dirty(layout);
+                }
+                self.needs_layout = true;
             }
-            _ => {}
+            self.mark(key, dirty::SCROLL);
         }
     }
 
