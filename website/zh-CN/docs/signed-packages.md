@@ -364,7 +364,7 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --source-
 ```
 
 ```text
-✓ wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
+✓ Wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
 ```
 
 这时设备上报的是 bundle 中的位置（`at n (bundle.js:1:80)`）。把 source map 和对应的包一起保存好，再用 `nsh symbolicate`

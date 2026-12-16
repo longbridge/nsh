@@ -87,7 +87,7 @@ nsh dev App.tsx --server-only
 ```
 
 ```text
-✓ built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
+✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   devices on this network: ws://192.168.1.20:8790/ws
 ```
