@@ -434,13 +434,18 @@ pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
     shared::thumb_end(&Host::new(surface, view));
 }
 
+/// A scroll view's content fade ([`content_fade`]): whether its axis is x,
+/// the viewport's length along it and the mask's `(opacity, position)`
+/// stops.
+pub(crate) type ContentFade = (bool, f32, [(f32, f32); 4]);
+
 /// The `(opacity, position)` stops of the mask that fades a scroll view's
 /// content at the ends of its axis (`fadingEdgeLength`), as it is
 /// scrolled now, with the axis (`true` along x) and the viewport's length
 /// along it: positions run over the viewport from the view's own edges
 /// (not the content inset). `None` when neither end fades, so nothing is
 /// pushed.
-pub(crate) fn content_fade(state: &ViewState) -> Option<(bool, f32, [(f32, f32); 4])> {
+pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let s = state.scroll.as_ref()?;
     let fade = s.behavior.fading_edge;
     if fade.is_none() {
@@ -493,7 +498,7 @@ pub(crate) fn pinned_to_viewport(state: &ViewState, child: NodeId) -> bool {
 /// large, until the matching pop.
 pub(crate) fn push_fade(
     snapshot: &gtk::Snapshot,
-    (horizontal, length, stops): (bool, f32, [(f32, f32); 4]),
+    (horizontal, length, stops): ContentFade,
     size: (f32, f32),
 ) {
     let end = if horizontal {

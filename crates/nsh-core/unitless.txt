@@ -273,6 +273,8 @@ props::LayoutTransition.duration_ms                              # time
 props::LayoutTransition::new(duration_ms)                        # time
 props::LayoutTransition::run_ms ->                               # time
 props::ViewProps.long_press_delay                                # time
+scroll::EdgeFade.strength                                        # a fade strength, 0..1
+scroll::EdgeFade::edge_opacity ->                                # an opacity, 0..1
 scroll::KeyMove::Pages.0                                         # a number of viewports
 scroll::KeyMove::sign ->                                         # a direction, -1 or 1
 scroll::Live.alpha                                               # an opacity, 0..1
@@ -284,6 +286,7 @@ scroll::drag_end(vx)                                             # a velocity, p
 scroll::drag_end(vy)                                             # a velocity, points per second
 scroll::ease_out ->                                              # easing curve coordinates (unit square)
 scroll::ease_out(t)                                              # easing curve coordinates (unit square)
+scroll::fading_edge_strength ->                                  # a fade strength, 0..1
 scroll::deadline ->                                              # time
 scroll::deadline(now)                                            # time
 scroll::frame(now)                                               # time
