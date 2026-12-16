@@ -334,9 +334,239 @@ pub fn underline_below(font: &CTFont, thickness: CGFloat) -> CGFloat {
     CGFloat::from(top.0) + thickness / 2.0
 }
 
+/// How far the bottom of an underline drawn by the backends (y-up text
+/// space, `stroke_decoration`) reaches below the baseline in `font`:
+/// `style`, `thickness` (0: the font's) and `offset` (NaN: none) as
+/// encoded by the text engine (`decoration_key`), a pixel more for
+/// antialiasing. A text view lets its content draw this far under its
+/// frame, whose bottom is no higher than the last baseline.
+pub fn underline_reach(font: &CTFont, style: i32, thickness: CGFloat, offset: CGFloat) -> CGFloat {
+    run_underline(font, style, thickness, offset).reach()
+}
+
+/// The underline of a run in `font` before it joins its neighbors'
+/// ([`line_underlines`]): `style`, `thickness` (0: the font's) and
+/// `offset` (NaN: none) as the text engine encodes them.
+pub fn run_underline(
+    font: &CTFont,
+    style: i32,
+    thickness: CGFloat,
+    offset: CGFloat,
+) -> RunUnderline {
+    let thickness = if thickness > 0.0 {
+        thickness
+    } else {
+        // SAFETY: a metric of a live font.
+        unsafe { font.underline_thickness() }.max(1.0)
+    };
+    let center = if offset.is_nan() {
+        underline_below(font, thickness)
+    } else {
+        offset + thickness / 2.0
+    };
+    RunUnderline {
+        below: center,
+        thickness,
+        style,
+        shift: 0.0,
+        extend: 0.0,
+    }
+}
+
+/// A run's underline as the backends draw it (y-up text space).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunUnderline {
+    /// How far below the baseline its center goes.
+    pub below: CGFloat,
+    pub thickness: CGFloat,
+    /// The decoration style, as `decoration_key` encodes it.
+    pub style: i32,
+    /// The run's baseline shift (up), which its line goes with.
+    pub shift: CGFloat,
+    /// How much longer the line of the stretch that ends the run on the
+    /// right is drawn: to the left edge of the next run sharing its line,
+    /// across the room CoreText leaves between a CJK and a Latin run
+    /// (`中文 gypsy` in an English locale), which no run's bounds hold.
+    pub extend: CGFloat,
+}
+
+impl RunUnderline {
+    /// How far its bottom reaches below the baseline, a pixel more for
+    /// antialiasing: double lines go a thickness lower, a wave 1.5
+    /// (`stroke_decoration`).
+    pub fn reach(&self) -> CGFloat {
+        let spread = match self.style {
+            1 => self.thickness,
+            4 => self.thickness * 1.5,
+            _ => 0.0,
+        };
+        (self.below + spread + self.thickness / 2.0 + 1.0 - self.shift.min(0.0)).max(0.0)
+    }
+}
+
+/// The underlines of the runs of `line`, by run (`None`: not underlined).
+///
+/// Neighboring runs underlined at the default position and thickness (no
+/// `underlineOffset` or `textDecorationThickness`) and in one style share
+/// one line, at the lowest of
+/// their positions (`underline_below`) and in the thickest of their
+/// thicknesses: a run in a fallback font (`中文` in a Latin span, or the
+/// other way around) puts its own lower or thinner, and the line would
+/// step where the font changes.
+pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
+    // Each run's own, whether it takes the default position, and its left
+    // and right edges.
+    type Own = Option<(RunUnderline, bool, (CGFloat, CGFloat))>;
+    let mut own: Vec<Own> = Vec::new();
+    let mut positions = Vec::new();
+    // SAFETY: the line's own run array (of CTRuns) and their attribute
+    // dictionaries, whose values have the types the text engines set.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let attributes = run.attributes();
+            let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+            if attributes.get(underline_key()).is_none() || is_attachment_run(run) {
+                own.push(None);
+                continue;
+            }
+            let Some(font) = attributes
+                .get(kCTFontAttributeName)
+                .and_then(|f| f.downcast::<CTFont>().ok())
+            else {
+                own.push(None);
+                continue;
+            };
+            let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
+            if let Some(d) = attributes
+                .get(decoration_key())
+                .and_then(|d| d.downcast::<objc2_core_foundation::CFArray>().ok())
+            {
+                let n = |i: CFIndex| {
+                    (*d.value_at_index(i)
+                        .cast::<objc2_core_foundation::CFNumber>())
+                    .as_cgfloat()
+                    .unwrap_or(0.0)
+                };
+                style = n(0) as i32;
+                thickness = n(1);
+                offset = n(2);
+            }
+            let default = offset.is_nan() && thickness <= 0.0;
+            if thickness <= 0.0 {
+                thickness = font.underline_thickness().max(1.0);
+            }
+            let shift = attributes
+                .get(objc2_core_text::kCTBaselineOffsetAttributeName)
+                .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
+                .and_then(|n| n.as_cgfloat())
+                .unwrap_or(0.0);
+            let below = if offset.is_nan() {
+                underline_below(&font, thickness)
+            } else {
+                offset + thickness / 2.0
+            };
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let (left, width) = run_visual_span(run, whole, &mut positions).unwrap_or((0.0, 0.0));
+            own.push(Some((
+                RunUnderline {
+                    below,
+                    thickness,
+                    style,
+                    shift,
+                    extend: 0.0,
+                },
+                default,
+                (left, left + width),
+            )));
+        }
+    }
+    let mut out: Vec<Option<RunUnderline>> = own.iter().map(|u| u.map(|(u, ..)| u)).collect();
+    let mut i = 0;
+    while i < own.len() {
+        let Some((first, true, _)) = own[i] else {
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while matches!(own.get(end), Some(Some((u, true, _))) if u.style == first.style) {
+            end += 1;
+        }
+        if end - i > 1 {
+            let group = || own[i..end].iter().flatten();
+            let thickness = group().map(|(u, ..)| u.thickness).fold(0.0, CGFloat::max);
+            let top = group()
+                .map(|(u, ..)| u.below - u.thickness / 2.0)
+                .fold(CGFloat::MIN, CGFloat::max);
+            // A gap narrower than this between runs is CoreText's spacing,
+            // not the text's: about a fifth of an em.
+            let gap = top * 0.8;
+            for (u, o) in out[i..end].iter_mut().zip(&own[i..end]) {
+                let (Some(u), Some((.., (_, right)))) = (u, o) else {
+                    continue;
+                };
+                let right = *right;
+                u.below = top + thickness / 2.0;
+                u.thickness = thickness;
+                if let Some(next) = group()
+                    .map(|&(_, _, (left, _))| left)
+                    .filter(|&left| left > right - 0.5)
+                    .min_by(CGFloat::total_cmp)
+                    && next - right <= gap
+                {
+                    u.extend = (next - right).max(0.0);
+                }
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// How far the underlines of `line` reach below its baseline
+/// ([`RunUnderline::reach`]; 0 when none is underlined).
+pub fn line_underline_reach(line: &CTLine) -> CGFloat {
+    line_underlines(line)
+        .iter()
+        .flatten()
+        .map(RunUnderline::reach)
+        .fold(0.0, CGFloat::max)
+}
+
 /// How far the ink of `g j p q y` in `font` reaches below the baseline (0
-/// when it has none of them, as an emoji font).
+/// when it has none of them, as an emoji font). Cached per font object on
+/// each thread: every underlined run asks on every draw, and CoreText hands
+/// runs the same font objects.
 fn latin_descender(font: &CTFont) -> CGFloat {
+    use std::{cell::RefCell, collections::HashMap};
+
+    use objc2_core_foundation::Type;
+    thread_local! {
+        // By address, the font kept alive with its entry so that the
+        // address is not reused while it is here.
+        static CACHE: RefCell<HashMap<usize, (CFRetained<CTFont>, CGFloat)>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = font as *const CTFont as usize;
+    if let Some(d) = CACHE.with_borrow(|c| c.get(&key).map(|e| e.1)) {
+        return d;
+    }
+    let d = measure_latin_descender(font);
+    CACHE.with_borrow_mut(|c| {
+        // Fonts of every size an app has shown: few, but not bounded.
+        if c.len() >= 256 {
+            c.clear();
+        }
+        c.insert(key, (font.retain(), d));
+    });
+    d
+}
+
+fn measure_latin_descender(font: &CTFont) -> CGFloat {
     let mut chars: [u16; 5] = (*b"gjpqy").map(u16::from);
     let mut glyphs = [0u16; 5];
     let mut rects = [CGRect::default(); 5];
@@ -1575,11 +1805,21 @@ mod tests {
                 unsafe { (-font.underline_position(), font.underline_thickness()) };
             let descender = latin_descender(&font);
             assert!(descender > own, "{family}: {descender} {own}");
+            // Measured once per font, then cached.
+            assert_eq!(latin_descender(&font), descender);
+            assert_eq!(measure_latin_descender(&font), descender);
             let center = underline_below(&font, thickness);
             assert!(
                 center - thickness / 2.0 >= descender + 1.0,
                 "{family}: {center} {descender}"
             );
+            // The view's room for it: past its bottom edge, and past the
+            // font's descent (the bottom of a box sized to one line).
+            let reach = underline_reach(&font, 0, 0.0, CGFloat::NAN);
+            // SAFETY: a metric of a live font.
+            let descent = unsafe { font.descent() };
+            assert!(reach >= center + thickness.max(1.0) / 2.0 + 1.0, "{family}");
+            assert!(reach > descent, "{family}: {reach} {descent}");
         }
         let name = CFString::from_static_str("Apple Color Emoji");
         // SAFETY: as above.
@@ -1588,6 +1828,77 @@ mod tests {
         // SAFETY: as above.
         let own = -unsafe { emoji.underline_position() };
         assert!((underline_below(&emoji, 1.0) - own).abs() < 1e-3);
+    }
+
+    /// `中文 gypsy` in the system font: CoreText draws `中文` in a fallback font
+    /// whose own line sits elsewhere; the underlined runs share one line,
+    /// no higher and no thinner than any run's own.
+    #[test]
+    fn fallback_runs_share_one_underline() {
+        let text = "中文 gypsy";
+        let attr = CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+        let s = Some(&*attr);
+        let content = CFString::from_str(text);
+        let whole = CFRange {
+            location: 0,
+            length: 0,
+        };
+        // SAFETY: valid mutable attributed string and whole range.
+        unsafe { CFMutableAttributedString::replace_string(s, whole, Some(&content)) };
+        let range = CFRange {
+            location: 0,
+            length: text.encode_utf16().count() as CFIndex,
+        };
+        // The system font, which leaves room in English.
+        let name = CFString::from_static_str(".AppleSystemUIFont");
+        // SAFETY: a font by name; no matrix.
+        let font = unsafe { CTFont::with_name(&name, 20.0, std::ptr::null()) };
+        let yes = objc2_core_foundation::CFBoolean::new(true);
+        // SAFETY: valid range and attribute values.
+        unsafe {
+            CFMutableAttributedString::set_attribute(
+                s,
+                range,
+                Some(kCTFontAttributeName),
+                Some(font.as_ref()),
+            );
+            CFMutableAttributedString::set_attribute(
+                s,
+                range,
+                Some(underline_key()),
+                Some(yes.as_ref()),
+            );
+        }
+        // SAFETY: `attr` is a valid CFAttributedString.
+        let line = unsafe { CTLine::with_attributed_string(&attr) };
+        // SAFETY: the line's own runs.
+        let fonts: Vec<CFRetained<CTFont>> = unsafe {
+            let runs = line.glyph_runs();
+            (0..runs.count())
+                .map(|i| {
+                    let run = &*runs.value_at_index(i).cast::<CTRun>();
+                    let attributes = run.attributes();
+                    let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+                    attributes
+                        .get(kCTFontAttributeName)
+                        .and_then(|f| f.downcast::<CTFont>().ok())
+                        .expect("a run's font")
+                })
+                .collect()
+        };
+        assert!(fonts.len() >= 2, "a fallback run");
+        let underlines = line_underlines(&line);
+        assert_eq!(underlines.len(), fonts.len());
+        let first = underlines[0].expect("underlined");
+        for (u, font) in underlines.iter().zip(&fonts) {
+            let u = u.expect("underlined");
+            assert_eq!((u.below, u.thickness), (first.below, first.thickness));
+            // SAFETY: a metric of a live font.
+            let own = unsafe { font.underline_thickness() }.max(1.0);
+            assert!(u.thickness >= own);
+            assert!(u.below - u.thickness / 2.0 >= underline_below(font, own) - own / 2.0 - 1e-9);
+        }
+        assert_eq!(line_underline_reach(&line), first.reach());
     }
 
     fn test_font() -> CFRetained<CTFont> {
