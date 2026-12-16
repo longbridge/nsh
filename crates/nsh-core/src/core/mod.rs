@@ -6907,6 +6907,7 @@ impl<M: TextEngine> Core<M> {
             if self.reads_direction(key) {
                 self.restyle(key);
             }
+            self.parts_direction_changed(key);
         }
     }
 
@@ -7071,6 +7072,7 @@ impl<M: TextEngine> Core<M> {
         if logical || self.reads_direction(key) {
             self.restyle(key);
         }
+        self.parts_direction_changed(key);
         let node = &mut self.nodes[key as usize];
         let id = node.id;
         if let Some(scroll) = node.scroll.as_mut()
