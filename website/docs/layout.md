@@ -91,6 +91,8 @@ view()
 
 Because minimum sizes default to 0, a `flex: 1` text in a row shrinks and wraps instead of pushing its siblings out. `minWidth: "auto"` / `minHeight: "auto"` (`min-w-auto` / `min-h-auto`, `.min_w(auto())` in Rust) is CSS's automatic minimum: a shrinking item stops at its content's smallest size, the longest word of a text, as on the web.
 
+Because `flexShrink` defaults to 0, a child of a row keeps its content width and overflows rather than shrinking. Set `flexShrink: 1` (`shrink`, `.flex_shrink(1.0)` in Rust) or `flex: 1` on items that should narrow to the space left by their siblings, including a nested `flexWrap: "wrap"` row whose items should wrap within the outer row (or `maxWidth: "100%"` when it wraps onto its own line).
+
 > [!NOTE]
 > `display: "flex"` means a row, in a style, a class (`flex`) and Rust (`.flex()`) alike, unless a direction is set: `{ display: "flex", flexDirection: "column" }`, `flex flex-col`, `.flex().flex_col()`. A view without `display` needs nothing to be a column.
 
