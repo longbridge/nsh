@@ -799,12 +799,16 @@ fn packaged(dir: &Path) -> anyhow::Result<String> {
 }
 
 /// Step 2: the files of `wanted` (the record's) that `list` (`cargo
-/// package --list`) leaves out.
+/// package --list`) leaves out. Cargo lists paths with the platform's
+/// separator, `\` on Windows, so they are compared with `/` throughout.
 fn shipped(list: &str, wanted: &[String]) -> Vec<Finding> {
-    let listed: Vec<&str> = list.lines().map(str::trim).collect();
+    let listed: Vec<String> = list
+        .lines()
+        .map(|line| line.trim().replace('\\', "/"))
+        .collect();
     wanted
         .iter()
-        .filter(|path| !listed.contains(&path.as_str()))
+        .filter(|path| !listed.contains(path))
         .map(|path| {
             Finding::error(
                 Code::NotShipped,
@@ -1307,6 +1311,9 @@ mod tests {
         );
         let list = format!("{list}nsh-api/types/my-gauge.d.ts\n");
         assert!(shipped(&list, &wanted).is_empty());
+        // Cargo on Windows lists them with `\`.
+        let list = "Cargo.toml\r\nnsh-api\\since.txt\r\nnsh-api\\types\\my-gauge.d.ts\r\n";
+        assert!(shipped(list, &wanted).is_empty());
     }
 
     fn candidate(version: &str, yanked: bool) -> Candidate {
