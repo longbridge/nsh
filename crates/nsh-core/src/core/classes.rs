@@ -3645,4 +3645,325 @@ mod tests {
         let batch = c.commit();
         assert_eq!(header_bg(batch), Some(Color::rgba(0, 0, 255, 255)));
     }
+
+    #[test]
+    fn horizontal_list_own_direction_flips_mirrored_and_scroll_config() {
+        let mut c = test_core();
+        let mirrored_of = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.and_then(|b| {
+                b.items.iter().rev().find_map(|item| match item {
+                    MountItem::ScrollConfig { id, mirrored, .. } if *id == target => {
+                        Some(*mirrored)
+                    }
+                    _ => None,
+                })
+            })
+        };
+        let has_scroll_zero = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.is_some_and(|b| {
+                b.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        MountItem::Command {
+                            id,
+                            command: crate::ops::Command::ScrollTo { x, y, animated: false },
+                        } if *id == target && *x == Points::ZERO && *y == Points::ZERO
+                    )
+                })
+            })
+        };
+
+        // 1. Horizontal list created with its own `direction: "rtl"` and logical
+        //    `contentClass="ps-4 pe-2"` under an LTR root.
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(true),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::ListContentClass("ps-4 pe-2".into()),
+                },
+                set_direction(2, StyleValue::Str("rtl")),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(true));
+        let key2 = c.key(2).unwrap();
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0,
+            "own direction: rtl must set list.mirrored so ps-4 lands at blocks().body"
+        );
+
+        // 2. Toggling its own direction to LTR updates ScrollConfig, resets scroll to 0,
+        //    and flips list.mirrored back to false.
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(false));
+        assert!(has_scroll_zero(batch.as_ref(), 2));
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0
+        );
+
+        // 3. Physical padding (`pl-4 pr-2`) swaps main-axis start when toggling own
+        //    direction LTR -> RTL -> LTR so left/right keep their visual sides.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::ListContentClass("pl-4 pr-2".into()),
+            }],
+        );
+        c.commit();
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0
+        );
+
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("rtl"))]);
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(true));
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            8.0,
+            "mirrored RTL horizontal list must place physical pr-2 at blocks().body"
+        );
+
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(mirrored_of(batch.as_ref(), 2), Some(false));
+        assert!(has_scroll_zero(batch.as_ref(), 2));
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().blocks().body,
+            16.0
+        );
+    }
+
+    #[test]
+    fn horizontal_scroll_view_own_direction_flips_mirror_and_scroll() {
+        let mut c = Core::new(ApproxTextEngine, size(px(200.0), px(100.0)));
+        let set_box = |id: NodeId, w: f32, h: f32, dir: Option<&'static str>| {
+            let mut s = Style::default();
+            let mut patch = StylePatch::default();
+            patch.set(&mut s, "width", StyleValue::Number(w)).unwrap();
+            patch.set(&mut s, "height", StyleValue::Number(h)).unwrap();
+            if let Some(d) = dir {
+                patch.set(&mut s, "direction", StyleValue::Str(d)).unwrap();
+            }
+            Op::SetStyle {
+                id,
+                style: Box::new(s),
+                patch,
+            }
+        };
+        let scroll_to_x = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.and_then(|b| {
+                b.items.iter().rev().find_map(|item| match item {
+                    MountItem::Command {
+                        id,
+                        command: crate::ops::Command::ScrollTo { x, .. },
+                    } if *id == target => Some(x.0),
+                    _ => None,
+                })
+            })
+        };
+        let child_xs = |c: &Core<ApproxTextEngine>| -> [f32; 3] {
+            [3, 4, 5].map(|id| {
+                let k = c.key(id).unwrap();
+                c.nodes[k as usize].frame.origin.x.0
+            })
+        };
+
+        // Zero-padding, zero-border horizontal scroll view with explicit-LTR children
+        // so flipping the scroll view's own direction does not restyle the children.
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(true),
+                },
+                set_box(2, 200.0, 100.0, None),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                set_box(3, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                set_box(4, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                set_box(5, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+
+        // 1. Flip own style to RTL -> children mirror and scroll jumps to right end (100pt).
+        apply_ops(&mut c, vec![set_box(2, 200.0, 100.0, Some("rtl"))]);
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [200.0, 100.0, 0.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(100.0));
+
+        // 2. Flip own style back to LTR -> children un-mirror and scroll resets to 0.
+        apply_ops(&mut c, vec![set_box(2, 200.0, 100.0, Some("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(0.0));
+    }
+
+    #[test]
+    fn horizontal_scroll_view_inherited_direction_flips_mirror_and_scroll() {
+        let mut c = Core::new(ApproxTextEngine, size(px(200.0), px(100.0)));
+        let set_box = |id: NodeId, w: f32, h: f32, dir: Option<&'static str>| {
+            let mut s = Style::default();
+            let mut patch = StylePatch::default();
+            patch.set(&mut s, "width", StyleValue::Number(w)).unwrap();
+            patch.set(&mut s, "height", StyleValue::Number(h)).unwrap();
+            if let Some(d) = dir {
+                patch.set(&mut s, "direction", StyleValue::Str(d)).unwrap();
+            }
+            Op::SetStyle {
+                id,
+                style: Box::new(s),
+                patch,
+            }
+        };
+        let scroll_to_x = |batch: Option<&MountBatch>, target: NodeId| {
+            batch.and_then(|b| {
+                b.items.iter().rev().find_map(|item| match item {
+                    MountItem::Command {
+                        id,
+                        command: crate::ops::Command::ScrollTo { x, .. },
+                    } if *id == target => Some(x.0),
+                    _ => None,
+                })
+            })
+        };
+        let child_xs = |c: &Core<ApproxTextEngine>| -> [f32; 3] {
+            [3, 4, 5].map(|id| {
+                let k = c.key(id).unwrap();
+                c.nodes[k as usize].frame.origin.x.0
+            })
+        };
+
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(true),
+                },
+                set_box(2, 200.0, 100.0, None),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                set_box(3, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                set_box(4, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                set_box(5, 100.0, 50.0, Some("ltr")),
+                Op::Insert {
+                    parent: 2,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+
+        // 1. Inherited LTR -> RTL from root.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(true),
+            }],
+        );
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [200.0, 100.0, 0.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(100.0));
+
+        // 2. Inherited RTL -> LTR from root: children must un-mirror instead of
+        //    staying at their mirrored RTL x positions via `frames_stand`.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(false),
+            }],
+        );
+        let batch = c.commit();
+        assert_eq!(child_xs(&c), [0.0, 100.0, 200.0]);
+        assert_eq!(scroll_to_x(batch.as_ref(), 2), Some(0.0));
+    }
 }
