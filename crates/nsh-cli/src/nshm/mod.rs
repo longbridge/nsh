@@ -58,8 +58,9 @@ use std::{
 
 use anyhow::{Context as _, bail};
 pub(crate) use cargo_toml::relative;
-pub(crate) use dep::Added;
-use dep::{Dep, Origin};
+use dep::Dep;
+pub(crate) use dep::{Added, Origin, Ref};
+pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, git};
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
 
@@ -89,7 +90,7 @@ fn notice(verb: &str, what: impl std::fmt::Display) {
 }
 
 /// Where nshm are installed.
-fn root() -> anyhow::Result<PathBuf> {
+pub(crate) fn root() -> anyhow::Result<PathBuf> {
     nsh_bundler::nshm::installed_dir().context("no home directory to install nshm in: set NSH_HOME")
 }
 

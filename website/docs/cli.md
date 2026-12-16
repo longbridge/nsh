@@ -377,6 +377,14 @@ Writes the API record of a Rust nshm into its crate, `nsh-api/`: the TypeScript 
 nsh compat record [DIR] [--features <FEATURE>,...]
 ```
 
+## nsh compat check
+
+Checks the API record of a Rust nshm, for CI: it is what `nsh compat record` writes now, `cargo package` ships it, and it keeps the API of the highest published version at or below the crate's within a compatible version line ([Checking it in CI](./nshm.md#checking-it-in-ci)). `--features` describes the crate as for `record`. `--baseline` compares with another published version, or with the crate in a directory. `--format json` prints the result as one JSON document on stdout, with stable codes. It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it is not, and 2 when no published version could be read.
+
+```sh
+nsh compat check [DIR] [--features <FEATURE>,...] [--baseline <VERSION|PATH>] [--format json]
+```
+
 ## Signing commands
 
 These commands make and check signed packages (`.nshpkg`): app bundles that apps embedding NSH download and verify before running them. [Signed packages](./signed-packages.md) explains the model (an offline root key certifies release keys for some app ids).

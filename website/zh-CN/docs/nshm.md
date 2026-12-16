@@ -721,6 +721,31 @@ my-gauge.d.ts: GaugeProps.value 0.1.0
 
 在设定好一次发布的版本号之后记录，并和 crate 一起提交：已记录的声明保留首次记录时的版本，新的声明取 crate 当前的版本。记录随 crate 一起发布，所以 `Cargo.toml` 的 `include` 列表要包含 `nsh-api/`。记录默认用 crate 的全部 feature 描述它，也就是任何应用都能链接到的 API；`--features` 可改为只描述指定的 feature。描述 crate 的程序生成在它的 `.nsh/` 里，和应用一样不纳入版本控制。
 
+### 在 CI 中检查它
+
+在 nshm 的 crate 里运行 `nsh compat check`，当一次发布会让针对上个版本构建的包失效时，它会失败：
+
+1. **最新。** 提交的 `nsh-api/` 与 `nsh compat record` 现在从源码写出的一致。
+2. **随包发布。** `cargo package` 会把记录放进 crate。
+3. **兼容。** 它把记录与不高于 crate 当前版本的最高已发布版本的记录比较。这个版本来自 crates.io；对 `publish = false` 的 crate，则来自其 `repository` 的版本标签（`v0.3.1`）。它像 `nsh add` 安装 nshm 一样被安装。在一条兼容的版本线内（宿主接受的范围，如 `0.3.0` 到 `0.3.4`），已发布的内容要保留：不能删除；声明只能放宽（联合类型增加取值、参数变为可选）；应用传入的对象只能增加可选成员；每个名字保留它的版本。新名字的版本要晚于上一次发布。不兼容的版本（`0.4.0`）会列出改动，但不会失败。出于安全原因的删除列在 `nsh-api/closed.txt` 中，每行一个 `<name> -- <reason>`，名字写法与检查报告的一致。
+
+nshm 兼容或没有已发布的版本可比较时，它以 0 退出；不兼容、记录过时或没有随包发布时以 1 退出；读不到任何已发布版本（注册表或网络出错）时以 2 退出，这样 CI 能区分“未知”和“不兼容”。`--baseline 0.3.1` 与该版本比较，`--baseline <DIR>` 与某个目录中的 crate 比较，`--format json` 以带稳定代码的 JSON 输出结果。
+
+```yaml
+# .github/workflows/api.yml
+name: API
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
+      - run: nsh compat check
+```
+
+已发布的版本保留它发布时的记录，新名字在被记录时取 crate 当前的版本。所以在下一次发布的第一个 API 改动时就在 `Cargo.toml` 里设好它的版本，每次改动都运行 `nsh compat record` 并提交，然后发布。
+
 ### 打包的应用需要什么
 
 用到系统功能的 nshm 在 `Cargo.toml` 里声明打包的应用需要什么：写在 `[package.metadata.nsh]` 下；只有某个 feature 需要时，写在 `[package.metadata.nsh.features.<feature>]` 下。`nsh` 构建安装包时，会把应用链接的每个 crate 的条目（按 Cargo 实际开启的 feature）加进去；开发宿主拿到其中的 iOS `Info.plist` 键和 Android 条目：

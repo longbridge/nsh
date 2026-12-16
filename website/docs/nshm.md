@@ -874,6 +874,31 @@ my-gauge.d.ts: GaugeProps.value 0.1.0
 
 Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
 
+### Checking it in CI
+
+`nsh compat check`, run in the nshm's crate, fails when a release would break the packages built against the last one:
+
+1. **Fresh.** The committed `nsh-api/` is what `nsh compat record` writes from the sources now.
+2. **Shipped.** `cargo package` puts the record in the crate.
+3. **Compatible.** It compares the record with the one of the highest published version at or below the crate's. That version comes from crates.io, or from the version tags (`v0.3.1`) of the `repository` of a crate with `publish = false`, and is installed as `nsh add` installs nshm. Within a compatible version line, the one hosts accept (`0.3.0` to `0.3.4`), what shipped stays: nothing is removed, a declaration only widens (a union gains values, a parameter becomes optional), what apps pass in gains optional members only, and every name keeps its version. A new name has a version after the last release. A breaking version (`0.4.0`) lists what changed and does not fail. A removal made for security is listed in `nsh-api/closed.txt`, one `<name> -- <reason>` a line, with the name as the check reports it.
+
+It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it breaks or the record is stale or left out, and 2 when no published version could be read (the registry or the network failed), so CI tells "unknown" from "broken". `--baseline 0.3.1` compares with that version, `--baseline <DIR>` with the crate in a directory, and `--format json` prints the result as JSON with stable codes.
+
+```yaml
+# .github/workflows/api.yml
+name: API
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
+      - run: nsh compat check
+```
+
+A published version keeps the record it shipped, and a new name is dated with the crate's version when it is recorded. So set the version of the next release in `Cargo.toml` with its first API change, run `nsh compat record` and commit with each change, and publish.
+
 ### What the packaged app needs
 
 An nshm that uses a system feature declares what the packaged app needs in its `Cargo.toml`, under

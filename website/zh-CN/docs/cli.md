@@ -372,6 +372,14 @@ nsh component remove <NAME>...
 nsh compat record [DIR] [--features <FEATURE>,...]
 ```
 
+## nsh compat check
+
+供 CI 检查 Rust nshm 的 API 记录：记录与 `nsh compat record` 现在写出的一致，`cargo package` 会把它随包发布，并且在一条兼容的版本线内，它保留了不高于 crate 当前版本的最高已发布版本的 API（[在 CI 中检查它](./nshm.md#checking-it-in-ci)）。`--features` 与 `record` 一样决定如何描述 crate。`--baseline` 改为与另一个已发布版本或某个目录中的 crate 比较。`--format json` 在 stdout 上把结果输出为一个带稳定代码的 JSON 文档。nshm 兼容或没有已发布的版本可比较时以 0 退出，不兼容时以 1 退出，读不到任何已发布版本时以 2 退出。
+
+```sh
+nsh compat check [DIR] [--features <FEATURE>,...] [--baseline <VERSION|PATH>] [--format json]
+```
+
 ## 签名命令
 
 这些命令用于生成和校验签名包（`.nshpkg`）：嵌入 NSH 的应用会下载这些应用包，并在运行前进行校验。[签名包](./signed-packages.md)介绍了整个模型（由离线保存的根密钥为某些应用 id 认证 release 密钥）。

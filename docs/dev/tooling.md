@@ -1258,7 +1258,8 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 `crates/nsh-cli/src/nshm/` resolves, installs and locks; `crates/nsh-bundler/src/nshm.rs` reads the lock for TSX.
 `crates/nsh-cli/src/compat.rs` is `nsh compat record`: a Rust nshm's API record (`nsh-api/`), from the describe
 program of a workspace with that crate alone (`rust_app::for_crate`), named as `nsh_js::surface` names breaks
-(docs/dev/compatibility.md, "Rust nshm").
+(docs/dev/compatibility.md, "Rust nshm"). `nsh compat check` runs four steps on it (fresh, packaged, the baseline
+fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests use a stand-in `Fetch`.
 
 - `dep.rs`: `"dependencies"` entries by package name (`"^1.2"`, `{ github|git, tag|rev, version, features, targets }`,
   `{ path }`) and `nsh add` arguments (`crate[@req]`, `github:owner/repo[@req]`, Git URLs, `--path`). The
