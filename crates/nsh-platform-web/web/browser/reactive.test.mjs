@@ -1389,7 +1389,10 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
-  assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
+  assert.equal(url.fileURLToPath("file:///a%20b"), "/a b");
+  assert.equal(url.fileURLToPath("file:///%E4%BD%A0%E5%A5%BD.txt"), "/你好.txt");
+  assert.throws(() => url.fileURLToPath("file:///a%2Fb"), TypeError);
+  assert.throws(() => url.fileURLToPath("https://example.com/a"), TypeError);
   assert.equal(url.domainToUnicode("xn--bcher-kva.de"), "bücher.de");
   close();
 });
