@@ -64,6 +64,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
      * `fontSize`) leaves descenders and accents outside the box.
      */
     private boolean cut;
+    /** Whether it has underlines or strikethroughs ({@link TextLayouts.Decoration}). */
+    private boolean decorated;
 
     /** Press handling, once the view has press listeners. */
     Pressable press;
@@ -646,6 +648,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // Measured heights are exact (a fractional line height), the layout's
         // lines whole pixels: up to a pixel taller than the box is no cut.
         this.cut = shown < layout.getLineCount() || layout.getLineTop(layout.getLineCount()) > height + 1;
+        CharSequence text = layout.getText();
+        decorated = text instanceof android.text.Spanned
+                && ((android.text.Spanned) text).getSpans(0, text.length(), TextLayouts.Decoration.class).length > 0;
         ink = measureInk(shown);
         invalidate();
         // Directly, as `Box.reportInside` does: the invalidation of an empty text, or one out of a window, reaches no
@@ -746,7 +751,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     /**
      * Whether {@link #onDraw}'s text may draw in {@code [rx0, ry0, rx1, ry1]} in local coords: its clip rect (an em
-     * above the box to the last shown line), or, when the text is not cut, its lines and an em above and below them.
+     * above the box to the last shown line, and an em below it when the text has decorations), or, when the text is
+     * not cut, its lines and an em above and below them.
      */
     boolean textIntersects(float rx0, float ry0, float rx1, float ry1) {
         if (layout == null) return false;
@@ -757,6 +763,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
         y0 -= em;
         if (!cut) {
             y1 = Math.max(y1, contentY + layout.getLineTop(layout.getLineCount())) + em;
+        } else if (decorated) {
+            // An underline below the last line shown's descenders (`drawDecorations`).
+            y1 += em;
         }
         return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
@@ -770,13 +779,16 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // StaticLayout lays out), do not draw. Text that is not cut is not
         // clipped: its glyphs may reach past the box (see `cut`). Lines are
         // cut at the bottom only: the first line's accents may rise past the top.
-        if (cut) {
-            canvas.clipRect(0, -layout.getPaint().getTextSize(), Math.max(contentWidth, layout.getWidth()), shownHeight);
-        }
+        // Decorations are not clipped with them (`drawDecorations`): an
+        // underline below the descenders of the last line shown reaches
+        // past `shownHeight`.
+        int clipped = canvas.save();
+        if (cut) clipShown(canvas);
         drawBackgrounds(canvas);
         if (selStart >= 0) highlight(canvas, selStart, selEnd);
         else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
                 Math.min(areaEnd, layout.getText().length()));
+        canvas.restoreToCount(clipped);
         if (colored || transitioning) {
             // An animated `color`, or a transition of the text's color: the
             // text drawn as is into a layer, then painted over in the color
@@ -785,13 +797,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
             float em = layout.getPaint().getTextSize();
             int saved = canvas.saveLayer(-em, -em, Math.max(contentWidth, layout.getWidth()) + em,
                     Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
-            layout.draw(canvas);
-            drawDecorations(canvas);
+            drawText(canvas);
             canvas.drawColor(colored ? color : transitionColor, android.graphics.PorterDuff.Mode.SRC_IN);
             canvas.restoreToCount(saved);
         } else {
-            layout.draw(canvas);
-            drawDecorations(canvas);
+            drawText(canvas);
         }
         canvas.restore();
     }
@@ -956,7 +966,29 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
-    /** Underlines and strikethroughs, across the lines each run covers. */
+    /** Clips to the lines shown when they are cut ({@link #cut}): at {@link #shownHeight}, an em above the box. */
+    private void clipShown(Canvas canvas) {
+        canvas.clipRect(0, -layout.getPaint().getTextSize(), Math.max(contentWidth, layout.getWidth()), shownHeight);
+    }
+
+    /** The glyphs, clipped to the lines shown, then their decorations. */
+    private void drawText(Canvas canvas) {
+        if (cut) {
+            int saved = canvas.save();
+            clipShown(canvas);
+            layout.draw(canvas);
+            canvas.restoreToCount(saved);
+        } else {
+            layout.draw(canvas);
+        }
+        drawDecorations(canvas);
+    }
+
+    /**
+     * Underlines and strikethroughs, across the lines each run covers. When the lines are cut ({@link #cut}), only
+     * those of lines shown draw: a whole line's unclipped, so an underline below the descenders of the last one
+     * stays whole; a line the box cuts through clipped as its glyphs are.
+     */
     private void drawDecorations(Canvas canvas) {
         CharSequence text = layout.getText();
         if (!(text instanceof android.text.Spanned)) return;
@@ -987,6 +1019,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
             for (int line = layout.getLineForOffset(start); line < lines; line++) {
                 int lineStart = layout.getLineStart(line), lineEnd = layout.getLineVisibleEnd(line);
                 if (lineStart >= end) break;
+                // Past the lines shown; or through one the box cuts (a pixel of slack, as for `cut`).
+                if (cut && layout.getLineTop(line) >= shownHeight) break;
+                boolean through = cut && layout.getLineBottom(line) > shownHeight + 1;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
                 float x1 = layout.getPrimaryHorizontal(a);
@@ -994,34 +1029,93 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
+                int saved = through ? canvas.save() : -1;
+                if (through) clipShown(canvas);
                 if (d.underline) {
-                    float y = baseline + (Float.isNaN(d.offsetPx) ? underlineBelow(d.sizePx, thickness) : d.offsetPx + thickness / 2);
+                    float y = baseline + (Float.isNaN(d.offsetPx)
+                            ? underlineBelow(spanned, a, b, d.sizePx, thickness) : d.offsetPx + thickness / 2);
                     line(canvas, d.style, x1, x2, y, thickness);
                 }
                 if (d.strike) line(canvas, d.style, x1, x2, baseline - d.sizePx * 0.27f, thickness);
+                if (through) canvas.restoreToCount(saved);
             }
         }
     }
 
-    private android.graphics.Rect descenderBounds;
+    /** The paint {@link #underlineBelow} measures with, apart from the layout's, which it leaves alone. */
+    private static final android.text.TextPaint DESCENDER_PAINT = new android.text.TextPaint();
+    private static final android.graphics.Rect DESCENDER_BOUNDS = new android.graphics.Rect();
+    /** How far the ink of {@code g j p q y} reaches below the baseline, by typeface, size and style. */
+    private static final java.util.HashMap<DescenderKey, Float> DESCENDERS = new java.util.HashMap<>();
+
+    /** What the descender of {@link #underlineBelow} depends on: the run's typeface, size, synthetic bold or slant, variations and features. */
+    private static final class DescenderKey {
+        final android.graphics.Typeface typeface;
+        final float size, skew;
+        final boolean bold;
+        final String variation, features;
+
+        DescenderKey(android.text.TextPaint p) {
+            typeface = p.getTypeface();
+            size = p.getTextSize();
+            skew = p.getTextSkewX();
+            bold = p.isFakeBoldText();
+            variation = p.getFontVariationSettings();
+            features = p.getFontFeatureSettings();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof DescenderKey)) return false;
+            DescenderKey k = (DescenderKey) o;
+            return typeface == k.typeface && size == k.size && skew == k.skew && bold == k.bold
+                    && java.util.Objects.equals(variation, k.variation) && java.util.Objects.equals(features, k.features);
+        }
+
+        @Override
+        public int hashCode() {
+            int h = System.identityHashCode(typeface) * 31 + Float.floatToIntBits(size);
+            h = h * 31 + Float.floatToIntBits(skew) + (bold ? 1 : 0);
+            return h * 31 + java.util.Objects.hashCode(variation) * 7 + java.util.Objects.hashCode(features);
+        }
+    }
 
     /**
-     * How far below the baseline the center of a solid underline of
-     * {@code thickness} px goes at {@code sizePx} in the text's font: its
-     * usual place (center 0.11 em down), moved below the ink of
-     * {@code g j p q y} with a gap of the thickness, at least a point, as
-     * {@code nsh_core::TextDecoration::underline_top} places it on every
-     * backend, instead of crossing the descenders.
+     * How far below the baseline the center of a solid underline of {@code thickness} px goes under
+     * [{@code a}, {@code b}) of {@code spanned}, {@code sizePx} big: its usual place (center 0.11 em down), moved below
+     * the ink of {@code g j p q y} in the run's own fonts (their spans' typeface and weight applied; the deepest, when
+     * the run changes font) with a gap of the thickness, at least a point, as
+     * {@code nsh_core::TextDecoration::underline_top} places it on every backend, instead of crossing the descenders.
      */
-    private float underlineBelow(float sizePx, float thickness) {
-        android.text.TextPaint paint = layout.getPaint();
-        if (descenderBounds == null) descenderBounds = new android.graphics.Rect();
-        float size = paint.getTextSize();
-        paint.setTextSize(sizePx);
-        paint.getTextBounds("gjpqy", 0, 5, descenderBounds);
-        paint.setTextSize(size);
+    private float underlineBelow(android.text.Spanned spanned, int a, int b, float sizePx, float thickness) {
+        float descender = 0;
+        for (int at = a; at < b; ) {
+            int next = spanned.nextSpanTransition(at, b, android.text.style.MetricAffectingSpan.class);
+            android.text.TextPaint tp = DESCENDER_PAINT;
+            tp.set(layout.getPaint());
+            for (android.text.style.MetricAffectingSpan span
+                    : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
+                span.updateMeasureState(tp);
+            }
+            tp.setTextSize(sizePx);
+            descender = Math.max(descender, descender(tp));
+            at = next;
+        }
         float point = getResources().getDisplayMetrics().density;
-        return TextLayouts.Decoration.underlineTop(sizePx * 0.11f - thickness / 2, thickness, descenderBounds.bottom, point) + thickness / 2;
+        return TextLayouts.Decoration.underlineTop(sizePx * 0.11f - thickness / 2, thickness, descender, point) + thickness / 2;
+    }
+
+    /** How far the ink of {@code g j p q y} in {@code tp}'s font reaches below the baseline: measured once per font. */
+    private static float descender(android.text.TextPaint tp) {
+        DescenderKey key = new DescenderKey(tp);
+        Float descender = DESCENDERS.get(key);
+        if (descender == null) {
+            if (DESCENDERS.size() >= 64) DESCENDERS.clear();
+            tp.getTextBounds("gjpqy", 0, 5, DESCENDER_BOUNDS);
+            descender = (float) DESCENDER_BOUNDS.bottom;
+            DESCENDERS.put(key, descender);
+        }
+        return descender;
     }
 
     /** One decoration line centered on {@code y}. */
