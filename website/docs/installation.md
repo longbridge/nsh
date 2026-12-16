@@ -48,16 +48,16 @@ It installs to `%LOCALAPPDATA%\nsh` and adds its `bin` to your user `PATH` (open
 brew install longbridge/tap/nsh
 ```
 
-**Scoop** (x86_64 and arm64 Windows):
+**Scoop**:
 
 ```powershell
 scoop install nsh
 ```
 
-**mise** (all three):
+**mise**:
 
 ```sh
-mise use -g nsh
+mise use nsh
 ```
 
 **GitHub Actions** (Linux, macOS and Windows, with caching; [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh), [below](#github-actions)):
@@ -69,7 +69,7 @@ mise use -g nsh
 The archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) carry no version in their names, so `https://github.com/longbridge/nsh/releases/latest/download/<archive>` always fetches the latest. Each holds the CLI and the runtime of its own platform; the runtimes of the other platforms are [components](#components), added when they are first needed. The embedding SDKs are released alone, for native apps that embed NSH: `nsh-embed-ios.zip` and `nsh-embed-android.zip`.
 
 > [!NOTE]
-> The binaries are not signed yet. macOS quarantines files downloaded by a browser; the install script, Homebrew and mise download with `curl` and are not affected, otherwise run `xattr -dr com.apple.quarantine <dir>`. The Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later). Homebrew installs the Apple silicon and x86_64 Linux builds; use the install script or mise on the other Macs and Linux machines.
+> The binaries are not signed yet. macOS quarantines files downloaded by a browser; the install script, Homebrew and mise download with `curl` and are not affected, otherwise run `xattr -dr com.apple.quarantine <dir>`. The Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later). Homebrew installs the Apple silicon and x86_64 Linux builds; use the install script on the others.
 
 ## Components
 

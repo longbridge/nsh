@@ -89,7 +89,7 @@ brew install longbridge/tap/nsh
 </details>
 
 <details>
-<summary>Scoop (Windows)</summary>
+<summary>Scoop</summary>
 
 ```powershell
 scoop install nsh
@@ -101,7 +101,7 @@ scoop install nsh
 <summary>mise</summary>
 
 ```sh
-mise use -g nsh
+mise use nsh
 ```
 
 </details>

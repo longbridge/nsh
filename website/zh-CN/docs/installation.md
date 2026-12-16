@@ -48,16 +48,16 @@ irm https://nsh.dev/install.ps1 | iex
 brew install longbridge/tap/nsh
 ```
 
-**Scoop**（x86_64 和 arm64 Windows）：
+**Scoop**：
 
 ```powershell
 scoop install nsh
 ```
 
-**mise**（三个平台）：
+**mise**：
 
 ```sh
-mise use -g nsh
+mise use nsh
 ```
 
 **GitHub Actions**（Linux、macOS 和 Windows，带缓存；[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh)，[见下文](#github-actions)）：
@@ -69,7 +69,7 @@ mise use -g nsh
 压缩包（`nsh-macos-arm64.tar.gz`、`nsh-macos-x86_64.tar.gz`、`nsh-linux-x86_64.tar.gz`、`nsh-linux-arm64.tar.gz`、`nsh-windows-x86_64.zip`、`nsh-windows-arm64.zip`，各带一个 `.sha256`）的文件名不含版本号，所以 `https://github.com/longbridge/nsh/releases/latest/download/<压缩包>` 总是下载最新版本。每个压缩包包含 CLI 和所在平台自己的运行时；其他平台的运行时是[组件](#组件)，第一次用到时再安装。嵌入用的 SDK 单独发布，供嵌入 NSH 的原生应用使用：`nsh-embed-ios.zip` 和 `nsh-embed-android.zip`。
 
 > [!NOTE]
-> 二进制文件暂未签名。macOS 会隔离浏览器下载的文件；安装脚本、Homebrew 和 mise 用 `curl` 下载，不受影响，否则请运行 `xattr -dr com.apple.quarantine <目录>`。Linux 运行时需要 glibc 2.39 和 GTK 4.14 或更新版本（Ubuntu 24.04 及以后）。Homebrew 安装 Apple silicon 和 x86_64 Linux 的构建，其他 Mac 和 Linux 请用安装脚本或 mise。
+> 二进制文件暂未签名。macOS 会隔离浏览器下载的文件；安装脚本、Homebrew 和 mise 用 `curl` 下载，不受影响，否则请运行 `xattr -dr com.apple.quarantine <目录>`。Linux 运行时需要 glibc 2.39 和 GTK 4.14 或更新版本（Ubuntu 24.04 及以后）。Homebrew 安装 Apple silicon 和 x86_64 Linux 的构建，其他平台请用安装脚本。
 
 ## 组件
 
