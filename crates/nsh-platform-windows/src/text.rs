@@ -2138,8 +2138,8 @@ impl DWriteTextEngine {
             face: Shared(face.clone()),
             size,
             underline: (
-                underline_top(
-                    f32::from(m.underlinePosition) * scale,
+                -nsh_core::TextDecoration::underline_top(
+                    -f32::from(m.underlinePosition) * scale,
                     f32::from(m.underlineThickness) * scale,
                     descender_depth(face) * scale,
                 ),
@@ -3726,16 +3726,6 @@ impl Painter<'_> {
     }
 }
 
-/// Top of the underline above the baseline (negative: below it): the
-/// font's own `position`, moved down below the `descender` depth (points
-/// below the baseline) when the descenders of `g j p q y` would reach
-/// into it, with a gap of its `thickness` (at least a point) between them.
-/// Fonts such as Segoe UI and Microsoft YaHei put it within their
-/// descenders, which then cross the line.
-fn underline_top(position: f32, thickness: f32, descender: f32) -> f32 {
-    position.min(-(descender + thickness.max(1.0)))
-}
-
 /// How far the Latin descenders of `face` (`g j p q y`) reach below the
 /// baseline, in design units (0 when it has none of them).
 fn descender_depth(face: &IDWriteFontFace) -> f32 {
@@ -4721,20 +4711,6 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_underline_sits_below_the_descenders() {
-        // Segoe UI at 14 pt: the font's underline (1.6 pt below the
-        // baseline) is above the bottom of `g` (3 pt): moved to a
-        // thickness under it.
-        assert_eq!(underline_top(-1.6, 1.0, 3.0), -4.0);
-        // A thin line still keeps a point of space.
-        assert_eq!(underline_top(-1.6, 0.5, 3.0), -4.0);
-        // A font whose underline is already clear of its descenders, or
-        // one without descenders, keeps its own.
-        assert_eq!(underline_top(-5.0, 1.0, 3.0), -5.0);
-        assert_eq!(underline_top(-1.6, 1.0, 0.0), -1.6);
-    }
 
     #[test]
     fn a_translucent_selection_color_is_drawn_as_written() {

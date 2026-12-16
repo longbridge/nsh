@@ -85,6 +85,39 @@ fn from_pango(units: i32) -> f32 {
 unsafe extern "C" {
     fn hb_ot_metrics_get_position(font: *mut c_void, tag: u32, position: *mut i32) -> i32;
     fn hb_font_get_scale(font: *mut c_void, x: *mut i32, y: *mut i32);
+    fn hb_font_get_nominal_glyph(font: *mut c_void, unicode: u32, glyph: *mut u32) -> i32;
+    fn hb_font_get_glyph_extents(font: *mut c_void, glyph: u32, extents: *mut [i32; 4]) -> i32;
+}
+
+/// How far the ink of `g j p q y` in `font` at `size` points reaches below
+/// the baseline (0 when it has none of them, as an emoji font).
+fn latin_descender(font: &pango::Font, size: f32) -> f32 {
+    // SAFETY: as in `cap_and_x_height`.
+    let hb = unsafe { pango::ffi::pango_font_get_hb_font(font.to_glib_none().0) } as *mut c_void;
+    if hb.is_null() {
+        return 0.0;
+    }
+    let (mut sx, mut sy) = (0, 0);
+    // SAFETY: `hb` is a valid `hb_font_t`; both out pointers are locals.
+    unsafe { hb_font_get_scale(hb, &mut sx, &mut sy) };
+    if sy == 0 {
+        return 0.0;
+    }
+    let mut deepest = 0;
+    for c in ['g', 'j', 'p', 'q', 'y'] {
+        let mut glyph = 0;
+        // x bearing, y bearing (top, y-up), width, height (negative).
+        let mut extents = [0; 4];
+        // SAFETY: as above; the out pointers are locals.
+        let found = unsafe {
+            hb_font_get_nominal_glyph(hb, c as u32, &mut glyph) != 0
+                && hb_font_get_glyph_extents(hb, glyph, &mut extents) != 0
+        };
+        if found {
+            deepest = deepest.max(-(extents[1] + extents[3]));
+        }
+    }
+    deepest as f32 / sy as f32 * size
 }
 
 /// The cap height and x height (points) of `font` at `size` points, from
@@ -1031,8 +1064,13 @@ impl PangoTextEngine {
         let info = Arc::new(FontInfo {
             desc: desc.into(),
             size,
+            // Below the font's descenders (`TextDecoration::underline_top`).
             underline: (
-                from_pango(metrics.underline_position()),
+                -nsh_core::TextDecoration::underline_top(
+                    -from_pango(metrics.underline_position()),
+                    from_pango(metrics.underline_thickness()),
+                    latin_descender(font, size),
+                ),
                 from_pango(metrics.underline_thickness()),
             ),
             strikethrough: (
